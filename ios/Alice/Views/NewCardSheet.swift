@@ -10,6 +10,8 @@ struct NewCardSheet: View {
     @State private var priority = 0
     @State private var saving = false
     @State private var triage = false
+    /// One per opened sheet, so pressing Create again after a lost reply can't make a second card.
+    @State private var draft = CardDraft()
 
     var body: some View {
         NavigationStack {
@@ -56,11 +58,10 @@ struct NewCardSheet: View {
     private func save() async {
         guard !saving, let api = store.api, let boardId = board?.id ?? store.boards.first?.id else { return }
         saving = true
-        struct Create: Encodable { let title: String; let body: String; let priority: Int; let triage: Bool; let origin = "ui" }
         struct Edit: Encodable { let title: String; let body: String; let priority: Int }
         let ok = await store.act {
             if let c = editing { let _: Card = try await api.patch("/boards/\(boardId)/cards/\(c.id)", Edit(title: title, body: text, priority: priority)) }
-            else { let _: Card = try await api.post("/boards/\(boardId)/cards", Create(title: title, body: text, priority: priority, triage: triage)) }
+            else { _ = try await draft.create(api, board: boardId, title: title, body: text, priority: priority, triage: triage) }
         }
         saving = false
         if ok { dismiss() }

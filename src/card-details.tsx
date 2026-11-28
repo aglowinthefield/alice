@@ -1015,7 +1015,8 @@ export function CardDetails({
                   </div>
                 )}
                 <CardHistory entries={history} />
-                {card?.idempotencyKey && (
+                {/* Keys the web app makes are only there to make retries safe; a key someone chose is worth showing. */}
+                {card?.idempotencyKey && card.source !== "ui" && (
                   <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                     <span>Idempotency key</span>
                     <code className="select-all break-all font-mono text-foreground">

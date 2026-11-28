@@ -24,6 +24,7 @@ import { Chats, writeTopic } from "./chat.js";
 import { chatImagePath, publishChatImages, rasterType } from "./chat-images.js";
 import { draftPullRequest } from "./pr-draft.js";
 import { Readiness } from "./readiness.js";
+import { StagedUploads } from "./staged-uploads.js";
 import { attachmentPath, attachmentsPrompt, removeAttachmentFiles, removeCardAttachmentFiles, safeFileName, storeUpload, sweepOrphanAttachments } from "./attachments.js";
 
 import { PullRequestFeed } from "./pull-request-feed.js";
@@ -53,6 +54,9 @@ let board: Board;
 try { board = new Board(join(dataDir, "alice.sqlite")); board.recoverInterruptedRuns(); board.recoverAutoReviews(); sweepOrphanAttachments(dataDir, board.allAttachmentKeys()); }
 catch (error) { closeSync(lock); unlinkSync(lockPath); throw error; }
 const piBin = process.env.ALICE_PI_BIN ?? "pi";
+const staged = new StagedUploads(join(dataDir, "attachments", "uploads"));
+// An upload nobody claims within a day was abandoned (its dialog closed). This frees its disk without waiting for a restart.
+setInterval(() => staged.expire(), 3_600_000).unref();
 /** Cards whose discussion reply is being written; one at a time per card. */
 const discussing = new Set<string>();
 // Worktrunk hooks run in new card worktrees when `wt` is installed. Set ALICE_WT_BIN="" to turn them off.
@@ -242,6 +246,19 @@ function idempotencyKey(value: unknown) {
   if (value === undefined || value === null) return null;
   if (typeof value !== "string" || !value.trim() || value.length > 200) throw new Error("Idempotency key must be 1 to 200 characters");
   return value;
+}
+/** The file name (?name=) and media type (Content-Type) of a raw upload. */
+function uploadMeta(req: IncomingMessage) {
+  const name = new URL(req.url ?? "/", "http://localhost").searchParams.get("name") ?? "";
+  if (!name.trim() || name.length > 255) throw new Error("Name the file with ?name= (up to 255 characters)");
+  const type = (req.headers["content-type"] ?? "").split(";")[0].trim().toLowerCase() || "application/octet-stream";
+  if (!/^[\w.+-]+\/[\w.+-]+$/.test(type)) throw new Error("Content-Type must be a media type such as image/png");
+  return { name: safeFileName(name), type };
+}
+function uploadIds(value: unknown) {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value) || value.length > 50 || !value.every(id => typeof id === "string")) throw new Error("uploads must be an array of upload IDs");
+  return value as string[];
 }
 function dependencyIds(value: unknown) {
   if (value === undefined || value === null) return [];
@@ -554,6 +571,17 @@ const server = createServer(async (req, res) => {
       board.dismissConflictHotspot(repoBoard.repo, file);
       send(res, 200, { ok: true }); return;
     }
+    // Files for a card that doesn't exist yet. The new-card dialog uploads them here, then one create claims them by ID,
+    // so the card is made with its files in its lane by a single request that its idempotency key makes safe to repeat.
+    const uploadRoute = path.match(/^\/api\/boards\/([\w-]+)\/uploads$/);
+    if (uploadRoute && req.method === "POST") {
+      const repoBoard = board.getBoard(uploadRoute[1]);
+      if (!repoBoard) { send(res, 404, { error: "Board not found" }); return; }
+      const { name, type } = uploadMeta(req), id = randomUUID();
+      const size = await storeUpload(req, staged.path(id, name));
+      staged.add({ id, repo: repoBoard.repo, name, type, size });
+      send(res, 201, { id, name, type, size }); return;
+    }
     // Attachments stream as the raw request body (name in ?name=, type in Content-Type), never through JSON.
     const attachmentRoute = path.match(/^\/api\/boards\/([\w-]+)\/cards\/([\w-]+)\/attachments(?:\/([\w-]+))?$/);
     if (attachmentRoute) {
@@ -562,11 +590,7 @@ const server = createServer(async (req, res) => {
       const attachmentId = attachmentRoute[3];
       if (!attachmentId && req.method === "GET") { send(res, 200, board.listAttachments(card.id)); return; }
       if (!attachmentId && req.method === "POST") {
-        const name = new URL(req.url ?? "/", "http://localhost").searchParams.get("name") ?? "";
-        if (!name.trim() || name.length > 255) throw new Error("Name the file with ?name= (up to 255 characters)");
-        const type = (req.headers["content-type"] ?? "").split(";")[0].trim().toLowerCase() || "application/octet-stream";
-        if (!/^[\w.+-]+\/[\w.+-]+$/.test(type)) throw new Error("Content-Type must be a media type such as image/png");
-        const id = randomUUID(), cleanName = safeFileName(name);
+        const { name: cleanName, type } = uploadMeta(req), id = randomUUID();
         const size = await storeUpload(req, attachmentPath(dataDir, { cardId: card.id, id, name: cleanName }));
         try { send(res, 201, board.addAttachment({ id, cardId: card.id, name: cleanName, type, size })); }
         catch (error) { removeAttachmentFiles(dataDir, { cardId: card.id, id }); throw error; }
@@ -693,7 +717,13 @@ const server = createServer(async (req, res) => {
           const existing = key === null ? undefined : board.getCardByIdempotencyKey(repoBoard.repo, key);
           if (existing) { send(res, 200, existing); return; }
           if (input.triage !== undefined && typeof input.triage !== "boolean") throw new Error("triage must be true or false");
-          send(res, 201, board.createCard({ ...card, repo: repoBoard.repo, idempotencyKey: key, dependsOn: dependencyIds(input.dependsOn), origin: input.origin === "ui" ? "ui" : "api", source, triage: input.triage })); return;
+          const uploads = staged.take(uploadIds(input.uploads), repoBoard.repo);
+          // The files move inside the card's transaction; if the card isn't made they move back for another try.
+          send(res, 201, staged.attach(move => board.createCard({ ...card, repo: repoBoard.repo, idempotencyKey: key, dependsOn: dependencyIds(input.dependsOn), origin: input.origin === "ui" ? "ui" : "api", source, triage: input.triage as boolean | undefined,
+            inTransaction: made => { for (const upload of uploads) {
+              board.addAttachment({ id: upload.id, cardId: made.id, name: upload.name, type: upload.type, size: upload.size });
+              move(upload, attachmentPath(dataDir, { cardId: made.id, id: upload.id, name: upload.name }));
+            } } }))); return;
         }
       } else {
         const item = board.getCard(id);

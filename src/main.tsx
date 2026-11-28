@@ -60,8 +60,8 @@ import {
 } from "./dialog.js";
 import "highlight.js/styles/github-dark.css";
 import "./style.css";
-import { FilePicker, formatSize, uploadAttachment } from "./attachments.js";
-import { ago, api, date, listModels } from "./api.js";
+import { FilePicker, formatSize, stageUpload } from "./attachments.js";
+import { ago, api, date, listModels, newIdempotencyKey } from "./api.js";
 import { applyOrder, moveId } from "./model.js";
 import {
   agentPhases,
@@ -2240,7 +2240,7 @@ export function App() {
                 }),
               );
             }}
-            onCapture={async (board, title, triage) => {
+            onCapture={async (board, title, triage, idempotencyKey) => {
               let created = null as Card | null;
               const ok = await action(async () => {
                 created = await api<Card>(`/boards/${board.id}/cards`, {
@@ -2250,6 +2250,7 @@ export function App() {
                     body: "",
                     origin: "ui",
                     triage,
+                    idempotencyKey,
                   }),
                 });
               });
@@ -2362,6 +2363,27 @@ export function App() {
             }
           />
         </main>
+      )}
+      {/* Outside the board's main, which is hidden on Today and other pages, so a failed action shows on them too.
+          Settings shows the error in its own form instead. */}
+      {error && view !== "settings" && (
+        <div
+          role="alert"
+          className="fixed bottom-6 right-6 z-50 flex max-w-md items-start gap-3 rounded-md border border-destructive/30 bg-background px-4 py-3 text-sm text-destructive shadow-lg"
+        >
+          <XCircle size={16} className="mt-0.5 shrink-0" />
+          <div className="min-w-0 break-words">
+            <strong className="block">Action failed</strong>
+            {error}
+          </div>
+          <button
+            className="ml-auto"
+            onClick={() => setError("")}
+            aria-label="Dismiss error"
+          >
+            ×
+          </button>
+        </div>
       )}
       <main
         className="page-fade min-w-0 flex-1"
@@ -2671,25 +2693,6 @@ export function App() {
               </Button>
             </div>
           )}
-        {error && (
-          <div
-            role="alert"
-            className="fixed bottom-6 right-6 z-50 flex max-w-md items-start gap-3 rounded-md border border-destructive/30 bg-background px-4 py-3 text-sm text-destructive shadow-lg"
-          >
-            <XCircle size={16} className="mt-0.5 shrink-0" />
-            <div className="min-w-0 break-words">
-              <strong className="block">Action failed</strong>
-              {error}
-            </div>
-            <button
-              className="ml-auto"
-              onClick={() => setError("")}
-              aria-label="Dismiss error"
-            >
-              ×
-            </button>
-          </div>
-        )}
         {!selected && mergeConflicts.length > 0 && (
           <div
             role="alert"
@@ -4295,41 +4298,59 @@ export function App() {
             key={editing?.id ?? "new"}
             initial={editing ?? undefined}
             autoPickup={!!currentBoard?.autoPickupEnabled}
-            onSubmit={({ files, triage, ...value }) =>
-              action(async () => {
-                const owner = editing
-                  ? boards.find((item) => item.repo === editing.repo)?.id
-                  : boardId;
-                // The card exists first; its files stream up one by one after. Until they are all up it waits in
-                // Triage, so auto pickup cannot start it without them.
-                const holdForFiles = !triage && files.length > 0;
-                const saved = await api<Card>(
-                  `/boards/${owner}/cards${editing ? `/${editing.id}` : ""}`,
-                  {
-                    method: editing ? "PATCH" : "POST",
-                    body: JSON.stringify(
-                      editing
-                        ? value
-                        : {
-                            ...value,
-                            origin: "ui",
-                            triage: triage || holdForFiles,
-                          },
-                    ),
-                  },
-                );
-                for (const file of files)
-                  await uploadAttachment(owner!, saved.id, file);
-                if (holdForFiles)
-                  await api(`/boards/${owner}/cards/${saved.id}/status`, {
+            onSubmit={async ({ files, triage, draft, ...value }) => {
+              // A failure goes back to the form, which shows it inside the dialog: the page's alert is hidden from
+              // screen readers while the dialog is open.
+              setBusy(true);
+              try {
+                if (editing) {
+                  const owner = boards.find(
+                    (item) => item.repo === editing.repo,
+                  )?.id;
+                  const saved = await api<Card>(
+                    `/boards/${owner}/cards/${editing.id}`,
+                    { method: "PATCH", body: JSON.stringify(value) },
+                  );
+                  setEditing(null);
+                  setSelected(saved.id);
+                  refresh();
+                  return;
+                }
+                // Files go up first and one keyed create makes the card with them, in its lane. No half-made card
+                // exists while uploads run, and a retry after a lost reply gets back the card the first try made.
+                const { key, uploaded, signal } = draft;
+                try {
+                  const uploads: string[] = [];
+                  for (const file of files) {
+                    if (!uploaded.has(file))
+                      uploaded.set(
+                        file,
+                        (await stageUpload(boardId!, file, signal)).id,
+                      );
+                    uploads.push(uploaded.get(file)!);
+                  }
+                  const created = await api<Card>(`/boards/${boardId}/cards`, {
                     method: "POST",
-                    body: JSON.stringify({ status: "ready" }),
+                    signal,
+                    body: JSON.stringify({
+                      ...value,
+                      origin: "ui",
+                      triage,
+                      idempotencyKey: key,
+                      uploads,
+                    }),
                   });
-                setCreating(false);
-                setEditing(null);
-                setSelected(saved.id);
-              })
-            }
+                  setCreating(false);
+                  setSelected(created.id);
+                  refresh();
+                } catch (error) {
+                  // Closing the dialog cancelled this create; its late result must not touch the next dialog.
+                  if (!signal.aborted) throw error;
+                }
+              } finally {
+                setBusy(false);
+              }
+            }}
             busy={busy}
           />
         </DialogContent>
@@ -4672,6 +4693,15 @@ const shortcutList: [string, string][] = [
   [`${modKey} Enter`, "Create or save card in the form"],
   ["?", "Show or hide keyboard shortcuts"],
 ];
+/** What one opening of the new-card dialog keeps across retries of Create. */
+type Draft = {
+  key: string;
+  /** The staged upload ID of each file already sent. */
+  uploaded: WeakMap<File, string>;
+  /** Aborted when the dialog closes. */
+  signal: AbortSignal;
+};
+
 function CardForm({
   onSubmit,
   busy,
@@ -4685,6 +4715,7 @@ function CardForm({
     files: File[];
     /** Start the new card in Triage instead of Ready. */
     triage: boolean;
+    draft: Draft;
   }) => Promise<unknown>;
   busy: boolean;
   initial?: Card;
@@ -4695,19 +4726,40 @@ function CardForm({
   const [priority, setPriority] = useState<Priority>(initial?.priority ?? 0);
   const [files, setFiles] = useState<File[]>([]);
   const [triage, setTriage] = useState(false);
+  // One key and one upload per file for each time the dialog opens, however often Create is retried. Closing the
+  // dialog aborts what it still has in flight.
+  const [key] = useState(newIdempotencyKey);
+  const uploaded = useRef(new WeakMap<File, string>());
+  const open = useRef<AbortController | null>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    open.current = controller;
+    return () => controller.abort();
+  }, []);
   // Cmd/Ctrl+Enter submits even while the button is disabled, so a ref refuses a second submit until the first settles:
   // a duplicate create is a duplicate card, and with pickup on a duplicate paid run.
   const pending = useRef(false);
   const [submitting, setSubmitting] = useState(false);
+  const [failure, setFailure] = useState("");
   function submit(event: FormEvent) {
     event.preventDefault();
     if (pending.current) return;
     pending.current = true;
     setSubmitting(true);
-    void onSubmit({ title, body, priority, files, triage }).finally(() => {
-      pending.current = false;
-      setSubmitting(false);
-    });
+    setFailure("");
+    const draft = {
+      key,
+      uploaded: uploaded.current,
+      signal: open.current!.signal,
+    };
+    void onSubmit({ title, body, priority, files, triage, draft })
+      .catch((error: unknown) =>
+        setFailure(error instanceof Error ? error.message : String(error)),
+      )
+      .finally(() => {
+        pending.current = false;
+        setSubmitting(false);
+      });
   }
   const input =
     "w-full rounded-md border border-border bg-background px-3 py-2.5 text-sm text-foreground outline-none placeholder:text-muted-foreground focus:border-primary";
@@ -4722,93 +4774,101 @@ function CardForm({
       }}
       className="mt-6 space-y-5"
     >
-      <label className="block text-xs font-medium">
-        Title
-        <input
-          required
-          maxLength={200}
-          value={title}
-          onChange={(e) => setTitle(e.target.value)}
-          placeholder="What needs doing?"
-          className={`mt-2 ${input}`}
-        />
-      </label>
-      <label className="block text-xs font-medium">
-        Description
-        <textarea
-          value={body}
-          maxLength={16000}
-          onChange={(e) => setBody(e.target.value)}
-          placeholder="Context, acceptance criteria, and anything the agent should know…"
-          rows={5}
-          className={`mt-2 resize-y ${input}`}
-        />
-      </label>
-      <label className="block text-xs font-medium">
-        Priority
-        <input
-          type="number"
-          min={PRIORITY_MIN}
-          max={PRIORITY_MAX}
-          step={1}
-          value={priority}
-          onChange={(e) => {
-            const next = parsePriorityInput(e.target.value);
-            if (next !== null) setPriority(next);
-          }}
-          className={`mt-2 ${input}`}
-        />
-      </label>
-      {!initial && (
-        <div className="text-xs font-medium">
-          Attachments
-          <div className="mt-2 flex flex-wrap items-center gap-2">
-            <FilePicker
-              onPick={(picked) =>
-                setFiles((previous) => [...previous, ...picked])
-              }
-            />
-            {files.map((file, index) => (
-              <span
-                key={index}
-                className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-1 font-normal"
-              >
-                {file.name} ({formatSize(file.size)})
-                <button
-                  type="button"
-                  aria-label={`Remove ${file.name}`}
-                  onClick={() =>
-                    setFiles((previous) =>
-                      previous.filter((_, i) => i !== index),
-                    )
-                  }
+      {/* Locked while submitting: the request already holds these values, so a change now would not be saved. */}
+      <fieldset disabled={submitting} className="min-w-0 space-y-5">
+        <label className="block text-xs font-medium">
+          Title
+          <input
+            required
+            maxLength={200}
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            placeholder="What needs doing?"
+            className={`mt-2 ${input}`}
+          />
+        </label>
+        <label className="block text-xs font-medium">
+          Description
+          <textarea
+            value={body}
+            maxLength={16000}
+            onChange={(e) => setBody(e.target.value)}
+            placeholder="Context, acceptance criteria, and anything the agent should know…"
+            rows={5}
+            className={`mt-2 resize-y ${input}`}
+          />
+        </label>
+        <label className="block text-xs font-medium">
+          Priority
+          <input
+            type="number"
+            min={PRIORITY_MIN}
+            max={PRIORITY_MAX}
+            step={1}
+            value={priority}
+            onChange={(e) => {
+              const next = parsePriorityInput(e.target.value);
+              if (next !== null) setPriority(next);
+            }}
+            className={`mt-2 ${input}`}
+          />
+        </label>
+        {!initial && (
+          <div className="text-xs font-medium">
+            Attachments
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <FilePicker
+                onPick={(picked) =>
+                  setFiles((previous) => [...previous, ...picked])
+                }
+              />
+              {files.map((file, index) => (
+                <span
+                  key={index}
+                  className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-1 font-normal"
                 >
-                  ×
-                </button>
-              </span>
-            ))}
+                  {file.name} ({formatSize(file.size)})
+                  <button
+                    type="button"
+                    aria-label={`Remove ${file.name}`}
+                    onClick={() =>
+                      setFiles((previous) =>
+                        previous.filter((_, i) => i !== index),
+                      )
+                    }
+                  >
+                    ×
+                  </button>
+                </span>
+              ))}
+            </div>
           </div>
-        </div>
-      )}
-      {!initial && (
-        <>
-          <label className="flex items-center gap-2 text-xs font-medium">
-            <input
-              type="checkbox"
-              className="accent-primary"
-              checked={triage}
-              onChange={(e) => setTriage(e.target.checked)}
-            />
-            Start in Triage
-          </label>
-          <p className="text-xs leading-5 text-muted-foreground">
-            {triage
-              ? "The card waits in Triage until you move it to Ready."
-              : autoPickup
-                ? "The card starts in Ready, and auto pickup may start a run on it soon."
-                : "The card starts in Ready. Creating a card does not start an agent."}
-          </p>
-        </>
+        )}
+        {!initial && (
+          <>
+            <label className="flex items-center gap-2 text-xs font-medium">
+              <input
+                type="checkbox"
+                className="accent-primary"
+                checked={triage}
+                onChange={(e) => setTriage(e.target.checked)}
+              />
+              Start in Triage
+            </label>
+            <p className="text-xs leading-5 text-muted-foreground">
+              {triage
+                ? "The card waits in Triage until you move it to Ready."
+                : autoPickup
+                  ? "The card starts in Ready, and auto pickup may start a run on it soon."
+                  : "The card starts in Ready. Creating a card does not start an agent."}
+            </p>
+          </>
+        )}
+      </fieldset>
+      {failure && (
+        <p role="alert" className="text-sm text-destructive">
+          {failure}
+        </p>
       )}
       <div className="flex justify-end">
         <Button variant="main" disabled={busy || submitting} type="submit">

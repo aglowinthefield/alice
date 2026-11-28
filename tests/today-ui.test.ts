@@ -32,7 +32,8 @@ async function open(options: { cards: TestCard[]; settings?: Record<string, unkn
   const page = await browser.newPage(options.viewport ? { viewport: options.viewport } : {});
   const requests: { method: string; path: string; input: unknown }[] = [];
   // `createdStatus` overrides the lane a create answers with; otherwise it follows the server: Ready unless `triage`.
-  const state: { cards: TestCard[]; createdStatus?: string } = { cards: options.cards };
+  // `made` holds each created card by its idempotency key, and `dropReply` loses the next create's reply after the card is made.
+  const state: { cards: TestCard[]; createdStatus?: string; made: Map<string, unknown>; dropReply?: boolean } = { cards: options.cards, made: new Map() };
   await page.addInitScript(visit => { if (!sessionStorage.getItem("seeded")) { localStorage.setItem("alice-last-visit", visit); sessionStorage.setItem("seeded", "1"); } }, lastVisit);
   await page.route("**/api/**", async route => {
     const request = route.request(), path = new URL(request.url()).pathname;
@@ -42,8 +43,11 @@ async function open(options: { cards: TestCard[]; settings?: Record<string, unkn
     if (path === "/api/cards") return route.fulfill({ json: state.cards });
     if (/^\/api\/boards\/board-[ab]\/cards$/.test(path) && request.method() === "POST") {
       await options.holdCreate;
-      const input = request.postDataJSON() as { title: string; triage?: boolean };
-      return route.fulfill({ status: 201, json: { ...card("new", "/code/beta", state.createdStatus ?? (input.triage ? "triage" : "ready"), "2026-03-02T00:00:00.000Z"), title: input.title } });
+      const input = request.postDataJSON() as { title: string; triage?: boolean; idempotencyKey: string };
+      const existing = state.made.get(input.idempotencyKey);
+      if (!existing) state.made.set(input.idempotencyKey, { ...card(`new${state.made.size + 1}`, "/code/beta", state.createdStatus ?? (input.triage ? "triage" : "ready"), "2026-03-02T00:00:00.000Z"), title: input.title });
+      if (state.dropReply) { state.dropReply = false; return route.abort("connectionreset"); }
+      return route.fulfill({ status: existing ? 200 : 201, json: state.made.get(input.idempotencyKey) });
     }
     if (/^\/api\/boards\/board-[ab]\/cards$/.test(path)) return route.fulfill({ json: state.cards.filter(item => path.includes("board-a") === (item.repo === "/code/alpha")) });
     if (path.endsWith("/approval")) return route.fulfill({ json: { pending: false } });
@@ -107,11 +111,15 @@ test("quick capture adds a Ready card to the chosen repository, or a Triage card
     await input.fill("Server decides");
     await input.press("Enter");
     await page.getByText("Added to beta Triage").waitFor();
-    assert.deepEqual(requests.filter(item => item.method === "POST").map(item => [item.path, item.input]), [
+    const posts = requests.filter(item => item.method === "POST").map(item => [item.path, item.input as { idempotencyKey: string }] as const);
+    assert.deepEqual(posts.map(([path, { idempotencyKey: _key, ...input }]) => [path, input]), [
       ["/api/boards/board-b/cards", { title: "Water the plants", body: "", origin: "ui", triage: false }],
       ["/api/boards/board-b/cards", { title: "Maybe repot the fern", body: "", origin: "ui", triage: true }],
       ["/api/boards/board-b/cards", { title: "Server decides", body: "", origin: "ui", triage: false }],
     ]);
+    const keys = posts.map(([, input]) => input.idempotencyKey);
+    assert.ok(keys.every(key => /^ui:[0-9a-f]{32}$/.test(key)), keys.join());
+    assert.equal(new Set(keys).size, 3, "each capture is its own card");
     await page.reload();
     assert.equal(await page.getByRole("combobox", { name: "Repository" }).inputValue(), "board-b");
   } finally { await page.close(); }
@@ -146,6 +154,29 @@ test("quick capture creates one card however often it is submitted while the fir
     release();
     await page.getByText(/Added to \w+ Ready/).waitFor();
     assert.equal(await posts(), 1);
+  } finally { await page.close(); }
+});
+
+test("quick capture tried again after a lost reply sends the same key, so the server makes one card", async () => {
+  const { page, requests, state } = await open({ cards: [] });
+  try {
+    await page.getByText("Nothing needs you.").waitFor();
+    const input = page.getByRole("textbox", { name: "Capture a card" });
+    await input.fill("Renew the domain");
+    state.dropReply = true;
+    await input.press("Enter");
+    await page.locator('[role="alert"]').waitFor();
+    assert.equal(await input.inputValue(), "Renew the domain", "the title stays for another try");
+    await input.press("Enter");
+    await page.getByText(/Added to \w+ Ready/).waitFor();
+    const keys = requests.filter(item => item.method === "POST").map(item => (item.input as { idempotencyKey: string }).idempotencyKey);
+    assert.equal(keys.length, 2);
+    assert.equal(keys[0], keys[1], "the retry repeats the first try's key");
+    assert.equal(state.made.size, 1, "one card");
+    // The next capture is a different card, so it gets a new key.
+    await input.fill("Pay the invoice");
+    await input.press("Enter");
+    await eventually(() => Promise.resolve(state.made.size), 2);
   } finally { await page.close(); }
 });
 

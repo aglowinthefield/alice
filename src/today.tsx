@@ -14,7 +14,7 @@ import { Checkbox } from "./components/ui/checkbox";
 import { Input, Select } from "./components/ui/input";
 import { Circled } from "./components/ui/pen-mark";
 import { cn } from "./lib/utils";
-import { date } from "./api.js";
+import { date, newIdempotencyKey } from "./api.js";
 import { formatCost } from "./usage.js";
 import { repoName } from "./repo-appearance.js";
 import {
@@ -70,6 +70,8 @@ type Props = {
     board: Board,
     title: string,
     triage: boolean,
+    /** The same for every try of one capture, so a retry after a lost reply returns the card already made. */
+    key: string,
   ) => Promise<Card | null>;
 };
 
@@ -366,6 +368,8 @@ function Capture({
   // blocks it at once; the state disables Add.
   const pending = useRef(false);
   const [adding, setAdding] = useState(false);
+  // Kept until a card is confirmed, so trying again after a failure can't make a second one.
+  const key = useRef<string | null>(null);
   const board =
     boards.find((item) => item.id === boardId) ?? boards[0] ?? undefined;
   if (!board) return null;
@@ -374,11 +378,18 @@ function Capture({
     if (!title.trim() || pending.current) return;
     pending.current = true;
     setAdding(true);
-    const card = await onCapture(board, title.trim(), triage).finally(() => {
+    key.current ??= newIdempotencyKey();
+    const card = await onCapture(
+      board,
+      title.trim(),
+      triage,
+      key.current,
+    ).finally(() => {
       pending.current = false;
       setAdding(false);
     });
     if (!card) return;
+    key.current = null;
     setTitle("");
     setTriage(false);
     // The server decides the lane, so the confirmation names the one it reported.

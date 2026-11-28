@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chromium, type Page } from "playwright";
+import { chromium, type Browser, type Page, type Route } from "playwright";
 import { createServer } from "vite";
 
 const card = (id: string, status: string, title: string) => ({
@@ -16,94 +16,235 @@ const card = (id: string, status: string, title: string) => ({
   turnsIncomplete: 0,
 });
 
-test("the new-card dialog starts cards in Ready, offers Triage, and holds a card with files in Triage until they are up", async () => {
-  const server = await createServer({
-    server: { host: "127.0.0.1", port: 0, strictPort: false },
-  });
-  await server.listen();
-  const browser = await chromium.launch();
-  try {
-    const page = await browser.newPage();
-    await page.addInitScript(() => localStorage.setItem("alice-view", "board"));
-    let autoPickup = false;
-    const posts: [string, unknown][] = [];
-    // While set, a card-create request calls `hold.arrived` and waits for `hold.gate` before it is answered.
-    let hold: { gate: Promise<void>; arrived: () => void } | null = null;
-    await page.route("**/api/**", async (route) => {
-      const request = route.request(), path = new URL(request.url()).pathname;
-      if (request.method() === "POST") {
-        posts.push([path, path.endsWith("/attachments") ? "file" : request.postDataJSON()]);
-        if (path === "/api/boards/board/cards") {
-          if (hold) { hold.arrived(); await hold.gate; }
-          return route.fulfill({ json: card("new", request.postDataJSON().triage ? "triage" : "ready", request.postDataJSON().title) });
-        }
-        if (path.endsWith("/attachments"))
-          return route.fulfill({ json: { id: "a1", cardId: "new", messageId: null, name: "notes.txt", type: "text/plain", size: 5, createdAt: "2026-01-01" } });
-        return route.fulfill({ json: card("new", "ready", "With files") });
-      }
-      const data: Record<string, unknown> = {
-        "/api/boards": [{ id: "board", repo: "/tmp/repo", autoCollapseEmptySwimlanes: false, autoPickupEnabled: autoPickup, pickupConcurrency: 1 }],
-        "/api/settings": { confirmRunStart: false, cardDetailsLayout: "dialog", theme: "default" },
-        "/api/status": { draining: false, activeRuns: 0 },
-        "/api/boards/board/cards/new/approval": { pending: false },
-        "/api/boards/board/cards/new/push-progress": null,
-      };
-      // Everything else (the board's cards, the opened card's runs, history and so on) is empty.
-      await route.fulfill({ json: path in data ? data[path] : [] });
-    });
+type Create = { title: string; body: string; priority: number; origin: string; triage: boolean; idempotencyKey: string; uploads: string[] };
+type Gate = { arrived: () => void; gate: Promise<void> };
+const gate = (): Gate & { reached: Promise<void>; release: () => void } => {
+  let arrived!: () => void, release!: () => void;
+  const reached = new Promise<void>(resolve => { arrived = resolve; }), held = new Promise<void>(resolve => { release = resolve; });
+  return { arrived, reached, release, gate: held };
+};
 
-    const create = async (title: string, options: { triage?: boolean; file?: boolean; hint: RegExp }) => {
+/**
+ * A stand-in for the server. Files upload to `/uploads` first; a create claims them and, like the real server, a
+ * repeated idempotency key returns the card that key already made. `next` makes the next matching request misbehave.
+ */
+function fakeServer() {
+  const cards = new Map<string, ReturnType<typeof card>>(), byKey = new Map<string, string>();
+  const posts: (["upload", string] | ["create", Create])[] = [];
+  const next: { failUpload?: string; holdUpload?: Gate; holdCreate?: Gate; dropCreateReply?: boolean } = {};
+  const settings = { autoPickup: false };
+  const serve = async (route: Route) => {
+    const request = route.request(), url = new URL(request.url()), path = url.pathname;
+    if (request.method() === "POST" && path === "/api/boards/board/uploads") {
+      const name = url.searchParams.get("name")!;
+      posts.push(["upload", name]);
+      if (next.failUpload === name) { delete next.failUpload; return route.fulfill({ status: 500, json: { error: "Disk full" } }); }
+      const held = next.holdUpload;
+      if (held) { delete next.holdUpload; held.arrived(); await held.gate; }
+      // A request the page aborted while it was held can't be answered any more.
+      return route.fulfill({ status: 201, json: { id: `upload-${name}` } }).catch(() => {});
+    }
+    if (request.method() === "POST" && path === "/api/boards/board/cards") {
+      const input = request.postDataJSON() as Create;
+      posts.push(["create", input]);
+      const held = next.holdCreate;
+      if (held) { delete next.holdCreate; held.arrived(); await held.gate; }
+      const existing = byKey.get(input.idempotencyKey);
+      if (!existing) {
+        const id = `card${cards.size + 1}`;
+        cards.set(id, card(id, input.triage ? "triage" : "ready", input.title));
+        byKey.set(input.idempotencyKey, id);
+      }
+      // The card is made; only the reply is lost.
+      if (next.dropCreateReply) { delete next.dropCreateReply; return route.abort("connectionreset"); }
+      return route.fulfill({ status: existing ? 200 : 201, json: cards.get(byKey.get(input.idempotencyKey)!) });
+    }
+    const data: Record<string, unknown> = {
+      "/api/boards": [{ id: "board", repo: "/tmp/repo", autoPickupEnabled: settings.autoPickup, pickupConcurrency: 1 }],
+      "/api/settings": { confirmRunStart: false, cardDetailsLayout: "dialog", theme: "default" },
+      "/api/status": { draining: false, activeRuns: 0 },
+      "/api/boards/board/cards": [...cards.values()],
+    };
+    // Everything else (the opened card's runs, history and so on) is empty.
+    await route.fulfill({ json: path in data ? data[path] : path.endsWith("/approval") ? { pending: false } : path.endsWith("/push-progress") ? null : [] });
+  };
+  return { cards, posts, next, settings, serve, creates: () => posts.flatMap(post => (post[0] === "create" ? [post[1]] : [])) };
+}
+
+async function withBoard(run: (open: () => Promise<Page>, fake: ReturnType<typeof fakeServer>) => Promise<void>) {
+  const server = await createServer({ server: { host: "127.0.0.1", port: 0, strictPort: false } });
+  await server.listen();
+  const browser: Browser = await chromium.launch();
+  const fake = fakeServer();
+  try {
+    // A fresh page each time, since the board opens the card a create made.
+    await run(async () => {
+      const page = await browser.newPage();
+      await page.addInitScript(() => localStorage.setItem("alice-view", "board"));
+      await page.route("**/api/**", fake.serve);
       await page.goto(server.resolvedUrls!.local[0]);
       await page.getByRole("button", { name: "repo", exact: true }).click();
       await page.locator("body").click({ position: { x: 5, y: 5 } });
       await page.keyboard.press("n");
-      const dialog = page.getByRole("dialog");
-      await dialog.getByPlaceholder("What needs doing?").fill(title);
-      if (options.triage) await dialog.getByRole("checkbox", { name: "Start in Triage" }).check();
-      if (options.file) await dialog.getByLabel("Attach files").setInputFiles({ name: "notes.txt", mimeType: "text/plain", buffer: Buffer.from("notes") });
-      assert.match(await hintText(page), options.hint);
-      await dialog.getByRole("button", { name: "Create card" }).click();
-      await page.getByRole("heading", { name: "New card" }).waitFor({ state: "detached" });
-    };
-
-    await create("Decided", { hint: /starts in Ready\. Creating a card does not start an agent/ });
-    await create("Unsure", { triage: true, hint: /waits in Triage until you move it to Ready/ });
-    autoPickup = true;
-    await create("With files", { file: true, hint: /auto pickup may start a run on it soon/ });
-
-    const card_ = (title: string, triage: boolean) => ["/api/boards/board/cards", { title, body: "", priority: 0, origin: "ui", triage }];
-    assert.deepEqual(posts, [
-      card_("Decided", false),
-      card_("Unsure", true),
-      // Pickup must not start it before its files are attached, so it moves to Ready only after the upload.
-      card_("With files", true),
-      ["/api/boards/board/cards/new/attachments", "file"],
-      ["/api/boards/board/cards/new/status", { status: "ready" }],
-    ]);
-
-    // Submitting again while the create is pending, by a second submit in the same task or by Cmd/Ctrl+Enter, sends nothing.
-    posts.length = 0;
-    let release!: () => void, arrived!: () => void;
-    const gate = new Promise<void>(resolve => { release = resolve; }), reached = new Promise<void>(resolve => { arrived = resolve; });
-    hold = { gate, arrived };
-    await page.goto(server.resolvedUrls!.local[0]);
-    await page.getByRole("button", { name: "repo", exact: true }).click();
-    await page.locator("body").click({ position: { x: 5, y: 5 } });
-    await page.keyboard.press("n");
-    const dialog = page.getByRole("dialog"), title = dialog.getByPlaceholder("What needs doing?");
-    await title.fill("Only once");
-    await title.evaluate(element => { const form = element.closest("form")!; form.requestSubmit(); form.requestSubmit(); });
-    await reached;
-    assert.equal(await dialog.getByRole("button", { name: "Create card" }).isDisabled(), true, "Create card is disabled while pending");
-    await title.press("Meta+Enter");
-    await title.press("Control+Enter");
-    release();
-    await page.getByRole("heading", { name: "New card" }).waitFor({ state: "detached" });
-    assert.deepEqual(posts, [card_("Only once", false)]);
+      await page.getByRole("heading", { name: "New card" }).waitFor();
+      return page;
+    }, fake);
   } finally {
     await browser.close();
     await server.close();
   }
+}
+
+const file = (name: string) => ({ name, mimeType: "text/plain", buffer: Buffer.from(name) });
+const closed = (page: Page) => page.getByRole("heading", { name: "New card" }).waitFor({ state: "detached" });
+const createButton = (page: Page) => page.getByRole("dialog").getByRole("button", { name: "Create card" });
+/** A failed create is reported inside the dialog, where assistive technology can reach it. */
+const failed = (page: Page) => page.getByRole("dialog").getByRole("alert").waitFor();
+const withoutKey = ({ idempotencyKey: _key, ...rest }: Create) => rest;
+
+test("the new-card dialog starts cards in Ready, offers Triage, and makes a card with files in one keyed create", async () => {
+  await withBoard(async (open, fake) => {
+    const create = async (title: string, options: { triage?: boolean; files?: string[]; hint: RegExp }) => {
+      const page = await open(), dialog = page.getByRole("dialog");
+      await dialog.getByPlaceholder("What needs doing?").fill(title);
+      if (options.triage) await dialog.getByRole("checkbox", { name: "Start in Triage" }).check();
+      if (options.files) await dialog.getByLabel("Attach files").setInputFiles(options.files.map(file));
+      assert.match(await hintText(page), options.hint);
+      await createButton(page).click();
+      await closed(page);
+      await page.close();
+    };
+    await create("Decided", { hint: /starts in Ready\. Creating a card does not start an agent/ });
+    await create("Unsure", { triage: true, hint: /waits in Triage until you move it to Ready/ });
+    fake.settings.autoPickup = true;
+    await create("With files", { files: ["notes.txt"], hint: /auto pickup may start a run on it soon/ });
+
+    const fields = (title: string, triage: boolean, uploads: string[] = []) => ({ title, body: "", priority: 0, origin: "ui", triage, uploads });
+    // The file goes up before the card exists, so the card is made whole in Ready and pickup can't start it early.
+    assert.deepEqual(fake.posts.map(([kind, value]) => [kind, typeof value === "string" ? value : withoutKey(value)]), [
+      ["create", fields("Decided", false)],
+      ["create", fields("Unsure", true)],
+      ["upload", "notes.txt"],
+      ["create", fields("With files", false, ["upload-notes.txt"])],
+    ]);
+    const keys = fake.creates().map(item => item.idempotencyKey);
+    assert.ok(keys.every(key => /^ui:[0-9a-f]{32}$/.test(key)), keys.join());
+    assert.equal(new Set(keys).size, 3, "each opening of the dialog has its own key");
+    assert.deepEqual([...fake.cards.values()].map(item => item.status), ["ready", "triage", "ready"]);
+
+    // Submitting again while the create is pending, by a second submit in the same task or by Cmd/Ctrl+Enter, sends nothing.
+    fake.posts.length = 0;
+    const held = gate();
+    fake.next.holdCreate = held;
+    const page = await open(), title = page.getByRole("dialog").getByPlaceholder("What needs doing?");
+    await title.fill("Only once");
+    await title.evaluate(element => { const form = element.closest("form")!; form.requestSubmit(); form.requestSubmit(); });
+    await held.reached;
+    assert.equal(await createButton(page).isDisabled(), true, "Create card is disabled while pending");
+    await title.press("Meta+Enter");
+    await title.press("Control+Enter");
+    held.release();
+    await closed(page);
+    assert.deepEqual(fake.creates().map(withoutKey), [fields("Only once", false)]);
+  });
+});
+
+test("Create tried again after a lost reply replays its key and gets the one card the first try made", async () => {
+  await withBoard(async (open, fake) => {
+    fake.settings.autoPickup = true;
+    const page = await open(), dialog = page.getByRole("dialog");
+    await dialog.getByPlaceholder("What needs doing?").fill("Reply lost");
+    await dialog.getByLabel("Attach files").setInputFiles(file("notes.txt"));
+    fake.next.dropCreateReply = true;
+    await createButton(page).click();
+    await failed(page);
+    assert.equal(fake.cards.size, 1, "the server made the card before the reply was lost");
+    await createButton(page).click();
+    await closed(page);
+    const [first, retry] = fake.creates();
+    assert.deepEqual(retry, first, "the retry repeats the same keyed create, with the file it already uploaded");
+    assert.deepEqual(fake.posts.map(([kind]) => kind), ["upload", "create", "create"], "the file went up once");
+    assert.deepEqual([...fake.cards.values()].map(item => [item.title, item.status]), [["Reply lost", "ready"]], "one Ready card");
+  });
+});
+
+test("removing a file whose upload failed still makes the card in Ready, with the files that did upload", async () => {
+  await withBoard(async (open, fake) => {
+    const page = await open(), dialog = page.getByRole("dialog");
+    await dialog.getByPlaceholder("What needs doing?").fill("One file failed");
+    await dialog.getByLabel("Attach files").setInputFiles([file("a.txt"), file("b.txt")]);
+    fake.next.failUpload = "b.txt";
+    await createButton(page).click();
+    await failed(page);
+    assert.equal(fake.cards.size, 0, "no card exists while its files are unfinished");
+    await dialog.getByRole("button", { name: "Remove b.txt" }).click();
+    await createButton(page).click();
+    await closed(page);
+    assert.deepEqual(fake.posts.map(([kind, value]) => [kind, typeof value === "string" ? value : value.uploads]), [
+      ["upload", "a.txt"],
+      ["upload", "b.txt"],
+      // a.txt is not sent twice, and the removed file is not claimed.
+      ["create", ["upload-a.txt"]],
+    ]);
+    assert.deepEqual([...fake.cards.values()].map(item => item.status), ["ready"]);
+  });
+});
+
+test("closing the dialog while it is still uploading makes no card and leaves the next dialog alone", async () => {
+  await withBoard(async (open, fake) => {
+    const page = await open(), dialog = page.getByRole("dialog");
+    await dialog.getByPlaceholder("What needs doing?").fill("Closed early");
+    await dialog.getByLabel("Attach files").setInputFiles(file("big.txt"));
+    const held = gate();
+    fake.next.holdUpload = held;
+    await createButton(page).click();
+    await held.reached;
+    const aborted = page.waitForEvent("requestfailed", request => request.url().includes("/uploads"));
+    await page.keyboard.press("Escape");
+    await closed(page);
+    await aborted;
+    held.release();
+    // A different draft in a new dialog: the first submit's end must not close it or create from it.
+    await page.keyboard.press("n");
+    await page.getByRole("heading", { name: "New card" }).waitFor();
+    assert.equal(await dialog.getByPlaceholder("What needs doing?").inputValue(), "", "the new dialog starts empty");
+    assert.equal(await dialog.getByRole("alert").count(), 0, "cancelling is not reported as a failure");
+    // Nor on the page behind it, which a role query can't see while the dialog is open.
+    assert.equal(await page.locator('[role="alert"]').count(), 0);
+    await dialog.getByPlaceholder("What needs doing?").fill("Second draft");
+    await createButton(page).click();
+    await closed(page);
+    assert.deepEqual(fake.creates().map(item => [item.title, item.uploads]), [["Second draft", []]], "the closed dialog never created its card");
+    assert.deepEqual([...fake.cards.values()].map(item => item.title), ["Second draft"]);
+  });
+});
+
+test("the draft is locked while its upload is in flight, so the card made is the one the dialog shows", async () => {
+  await withBoard(async (open, fake) => {
+    const page = await open(), dialog = page.getByRole("dialog");
+    await dialog.getByPlaceholder("What needs doing?").fill("Locked draft");
+    await dialog.getByLabel("Attach files").setInputFiles(file("big.txt"));
+    const held = gate();
+    fake.next.holdUpload = held;
+    await createButton(page).click();
+    await held.reached;
+    const triage = dialog.getByRole("checkbox", { name: "Start in Triage" });
+    for (const [name, control] of [
+      ["Start in Triage", triage],
+      ["the title", dialog.getByPlaceholder("What needs doing?")],
+      ["the description", dialog.getByPlaceholder(/Context, acceptance criteria/)],
+      ["Attach files", dialog.getByRole("button", { name: "Attach files" })],
+      ["Remove big.txt", dialog.getByRole("button", { name: "Remove big.txt" })],
+    ] as const) assert.equal(await control.isDisabled(), true, `${name} is locked while submitting`);
+    // A forced click on the locked checkbox changes nothing, so the hint keeps matching what will be sent.
+    await triage.click({ force: true });
+    assert.equal(await triage.isChecked(), false);
+    assert.match(await hintText(page), /starts in Ready/);
+    held.release();
+    await closed(page);
+    assert.deepEqual(fake.creates().map(item => [item.title, item.triage]), [["Locked draft", false]]);
+    assert.deepEqual([...fake.cards.values()].map(item => item.status), ["ready"]);
+  });
 });
 
 /** The sentence under the Triage checkbox that says where the card will start. */

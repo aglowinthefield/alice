@@ -7,6 +7,8 @@ struct TodayView: View {
     @State private var boardId = ""
     @State private var adding = false
     @State private var triage = false
+    /// Keeps one key until a capture is confirmed, so trying again after a lost reply can't make a second card.
+    @State private var draft = CardDraft()
     @State private var reviewQueue: [CardRoute] = []
 
     private var cards: [Card] { store.allCards }
@@ -86,10 +88,9 @@ struct TodayView: View {
         let text = title.trimmingCharacters(in: .whitespaces)
         guard !text.isEmpty else { return }
         adding = true
-        struct Body: Encodable { let title: String; let body: String; let origin: String; let triage: Bool }
         var lane = CardStatus.ready
         if await store.act({
-            let card: Card = try await api.post("/boards/\(board.id)/cards", Body(title: text, body: "", origin: "ui", triage: triage))
+            let card = try await draft.create(api, board: board.id, title: text, body: "", triage: triage)
             lane = card.status
         }) {
             title = ""; triage = false; store.show("Added to \(board.name) \(lane.label)", failed: false)

@@ -132,11 +132,14 @@ test("repository boards expand home paths, inherit roots, and isolate cards", as
     assert.deepEqual(prefs((await request("/settings", "PATCH", { theme: "compline" })).data), { confirmRunStart: true, notifyOnReview: true, cardDetailsLayout: "side", theme: "compline", density: "default", showCardModels: false, agentModels: emptyAgentModels(), discordWebhookUrl: "", telemetryEnabled: false, telemetryAvailable: false, maxActiveAgents: 0 });
     assert.deepEqual(prefs((await request("/settings", "PATCH", { theme: "light" })).data), { confirmRunStart: true, notifyOnReview: true, cardDetailsLayout: "side", theme: "light", density: "default", showCardModels: false, agentModels: emptyAgentModels(), discordWebhookUrl: "", telemetryEnabled: false, telemetryAvailable: false, maxActiveAgents: 0 });
     assert.deepEqual(prefs((await request("/settings")).data), { confirmRunStart: true, notifyOnReview: true, cardDetailsLayout: "side", theme: "light", density: "default", showCardModels: false, agentModels: emptyAgentModels(), discordWebhookUrl: "", telemetryEnabled: false, telemetryAvailable: false, maxActiveAgents: 0 });
+    const beforeAdd = new Date().toISOString();
     assert.equal((await request("/boards", "POST", { repo: "~/code/alpha" })).status, 201);
+    const addedAt = new Date().toISOString();
     const first = (await request("/boards")).data[0];
     assert.equal(first.repo, realpathSync.native(alpha));
     assert.deepEqual([first.icon, first.color], ["alice_smile", "violet"]);
-    assert.equal(first.autoReviewEnabled, false);
+    assert.equal(first.autoReviewEnabled, true, "a new board starts with auto-review on");
+    assert.ok(first.autoReviewEnabledAt && first.autoReviewEnabledAt >= beforeAdd && first.autoReviewEnabledAt <= addedAt, "auto-review is on from when the board was added");
     assert.equal(first.autoPickupEnabled, false);
     assert.equal(first.pickupConcurrency, 2);
     assert.equal(first.pickupDailyLimit, 6);
@@ -177,6 +180,8 @@ test("repository boards expand home paths, inherit roots, and isolate cards", as
     assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", {})).status, 400);
     assert.equal((await request(`/boards/missing/settings`, "PATCH", { limitsEnabled: true })).status, 404);
     assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { autoReviewEnabled: "yes" })).status, 400);
+    const off = (await request(`/boards/${second.id}/settings`, "PATCH", { autoReviewEnabled: false })).data;
+    assert.deepEqual([off.autoReviewEnabled, off.autoReviewEnabledAt], [false, null], "the per-board toggle still turns auto-review off");
     assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { autoReviewEnabled: true, limitsEnabled: true })).status, 400);
     const auto = await request(`/boards/${first.id}/settings`, "PATCH", { autoReviewEnabled: true });
     assert.equal(auto.status, 200);
@@ -283,6 +288,7 @@ test("repository boards expand home paths, inherit roots, and isolate cards", as
     assert.equal((await request("/boards")).data.length, 1);
     const restored = await request("/boards", "POST", { repo: gamma });
     assert.equal(restored.data.id, first.id);
+    assert.equal(restored.data.autoReviewEnabled, false, "re-adding an existing board keeps its auto-review setting");
     assert.deepEqual([restored.data.icon, restored.data.color], ["alice_stern", "coral"]);
     assert.ok((await request(`/boards/${first.id}/cards`)).data.some((item: { id: string }) => item.id === card.id));
     // Close without merging takes an optional reason from a fixed list, and a note only alongside one.
@@ -303,9 +309,55 @@ test("repository boards expand home paths, inherit roots, and isolate cards", as
     assert.equal(closedBare.status, 200);
     assert.equal((await closedBare.json()).status, "done");
     assert.deepEqual((await request(`/stats?days=30`)).data.closeReasons, [{ reason: "superseded", count: 1 }, { reason: "", count: 1 }]);
+    // A card starts in Ready unless it is a follow-up or its caller asks for Triage.
+    const create = async (input: object) => { const { source, status } = (await request(`/boards/${first.id}/cards`, "POST", { title: "New", body: "", ...input })).data; return [source, status]; };
+    assert.deepEqual(await create({}), ["api", "triage"], "a caller that does not say who it is has not decided anything");
+    assert.deepEqual(await create({ idempotencyKey: "hermes:lane" }), ["hermes", "ready"]);
+    assert.deepEqual(await create({ origin: "ui" }), ["ui", "ready"]);
+    assert.deepEqual(await create({ source: "hermes" }), ["hermes", "ready"]);
+    assert.deepEqual(await create({ source: "follow-up", idempotencyKey: "follow-up:lane:0" }), ["follow-up", "triage"]);
+    assert.deepEqual(await create({ origin: "ui", triage: true }), ["ui", "triage"]);
+    assert.deepEqual(await create({ source: "cli", triage: false }), ["cli", "ready"]);
+    assert.match((await request(`/boards/${first.id}/cards`, "POST", { title: "Bad", body: "", triage: "yes" })).data.error, /triage must be true or false/);
+    // The new-card dialog uploads its files first, then one keyed create claims them; a replay returns the same card.
+    const stage = async (boardId: string, text: string) =>
+      (await (await fetch(`${url}/api/boards/${boardId}/uploads?name=notes.txt`, { method: "POST", headers: { "Content-Type": "text/plain" }, body: text })).json()).id as string;
+    const keyedFiles = { title: "With files", body: "", origin: "ui", idempotencyKey: "ui:files", uploads: [await stage(first.id, "notes")] };
+    const withFiles = await request(`/boards/${first.id}/cards`, "POST", keyedFiles);
+    assert.deepEqual([withFiles.status, withFiles.data.status], [201, "ready"], "a card made with its files starts in its lane");
+    const replay = await request(`/boards/${first.id}/cards`, "POST", keyedFiles);
+    assert.deepEqual([replay.status, replay.data.id, replay.data.status], [200, withFiles.data.id, "ready"], "a replay after a lost reply returns the first card and its lane");
+    const files = (await request(`/boards/${first.id}/cards/${withFiles.data.id}/attachments`)).data as { id: string; name: string; size: number }[];
+    assert.deepEqual(files.map(file => [file.name, file.size]), [["notes.txt", 5]]);
+    assert.equal(await (await fetch(`${url}/api/boards/${first.id}/cards/${withFiles.data.id}/attachments/${files[0].id}`)).text(), "notes");
+    // Naming an upload twice is refused without using it up, so the corrected create still gets the file.
+    const twice = await stage(first.id, "twice");
+    assert.match((await request(`/boards/${first.id}/cards`, "POST", { title: "Twice", body: "", uploads: [twice, twice] })).data.error, /more than once/);
+    const corrected = await request(`/boards/${first.id}/cards`, "POST", { title: "Corrected", body: "", uploads: [twice] });
+    assert.equal(corrected.status, 201);
+    assert.deepEqual((await request(`/boards/${first.id}/cards/${corrected.data.id}/attachments`)).data.map((file: { size: number }) => file.size), [5]);
+    // An upload is claimed once, only by a card on its own board, and a refused create makes no card.
+    assert.match((await request(`/boards/${first.id}/cards`, "POST", { title: "Reused", body: "", uploads: keyedFiles.uploads })).data.error, /not waiting on this board/);
+    assert.match((await request(`/boards/${second.id}/cards`, "POST", { title: "Elsewhere", body: "", uploads: [await stage(first.id, "x")] })).data.error, /not waiting on this board/);
+    assert.match((await request(`/boards/${first.id}/cards`, "POST", { title: "Bad uploads", body: "", uploads: "u1" })).data.error, /uploads must be an array/);
+    const titles = [...(await request(`/boards/${first.id}/cards`)).data, ...(await request(`/boards/${second.id}/cards`)).data].map((card: { title: string }) => card.title);
+    assert.deepEqual(titles.filter(title => ["Reused", "Elsewhere", "Bad uploads", "Twice"].includes(title)), []);
     assert.equal((await request(`/boards/${first.id}/cards`, "POST", { title: "Typed", body: "", origin: "ui" })).data.source, "ui");
     assert.equal((await request(`/boards/${first.id}/cards`, "POST", { title: "Agent", body: "", source: "hermes" })).data.source, "hermes");
-    assert.equal((await request(`/boards/${first.id}/cards`, "POST", { title: "Follow-up", body: "", source: "follow-up", idempotencyKey: "follow-up:run:0" })).data.source, "follow-up");
+    const followUp = (await request(`/boards/${first.id}/cards`, "POST", { title: "Follow-up", body: "", source: "follow-up", idempotencyKey: "follow-up:run:0" })).data;
+    assert.equal(followUp.source, "follow-up");
+    // Follow-up decisions are conditional on Triage: once dropped, a stale Start or plan rewrite gets 409 and changes nothing.
+    assert.equal((await request(`/boards/${first.id}/cards/${followUp.id}/close`, "POST", { reason: "not-needed", from: "triage" })).data.status, "done");
+    const staleStart = await request(`/boards/${first.id}/cards/${followUp.id}/status`, "POST", { status: "ready", from: "triage" });
+    assert.deepEqual([staleStart.status, staleStart.data.code], [409, "card_changed"]);
+    assert.equal((await request(`/boards/${first.id}/cards/${followUp.id}`, "PATCH", { title: "Plan", body: "", from: "triage" })).status, 409);
+    assert.match((await request(`/boards/${first.id}/cards/${followUp.id}/status`, "POST", { status: "ready", from: "ready" })).data.error, /from must be triage/);
+    // A plan rewrite names the text it was based on; an edit made since then wins.
+    const staleText = await request(`/boards/${first.id}/cards/${followUp.id}`, "PATCH", { title: "Plan", body: "", checked: { title: "Older", body: "" } });
+    assert.deepEqual([staleText.status, staleText.data.code], [409, "card_changed"]);
+    assert.match((await request(`/boards/${first.id}/cards/${followUp.id}`, "PATCH", { title: "Plan", body: "", checked: "Follow-up" })).data.error, /checked must hold the title and body/);
+    assert.equal((await request(`/boards/${first.id}/cards/${followUp.id}`, "PATCH", { title: "Plan", body: "", checked: { title: "Follow-up", body: "" } })).data.title, "Plan");
+    assert.match((await request(`/boards/${first.id}/cards/${followUp.id}/follow-ups?runId=nope`)).data.error, /runId must name one of this card's runs/);
   } catch (error) {
     // A reset connection says nothing about why the server went away, so keep what it printed and how it ended.
     throw new Error(`${error instanceof Error ? error.stack : error}\nserver exit=${child.exitCode} signal=${child.signalCode} stderr: ${output}`, { cause: error });

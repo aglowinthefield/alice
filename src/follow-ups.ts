@@ -1,5 +1,7 @@
 /** An item an agent listed under a "Follow-ups" heading in its report: work for later, not part of this card. */
 export type FollowUp = { title: string; body: string };
+/** What a reviewer does with a follow-up: leave it in Triage for later, move it to Ready, or close it without a run. */
+export type FollowUpDecision = "triage" | "start" | "drop";
 
 /**
  * Reads the list items under the report's last "Follow-ups" (or "Follow up") heading, up to the next heading.

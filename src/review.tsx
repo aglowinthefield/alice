@@ -70,7 +70,12 @@ function GeneralCommentForm({
           className="mt-2 w-full resize-y rounded-md border border-border bg-background p-2 text-sm"
         />
       </label>
-      <Button size="sm" disabled={busy || !text.trim()} type="submit">
+      <Button
+        variant="main"
+        size="sm"
+        disabled={busy || !text.trim()}
+        type="submit"
+      >
         Add general comment
       </Button>
     </form>
@@ -172,15 +177,15 @@ export function ReviewPanel({
           className="mt-2 flex items-center gap-3 rounded-md border border-status-interrupted/40 bg-status-interrupted/10 px-3 py-2 text-xs"
         >
           <span>The code changed since this diff was loaded.</span>
-          <Button size="sm" variant="outline" onClick={onRefresh}>
+          <Button size="sm" variant="secondary" onClick={onRefresh}>
             <RefreshCw size={13} /> Reload diff
           </Button>
         </div>
       )}
       <p className="mt-2 text-xs text-muted-foreground">
-        Card changes since its shared commit with main. Press + beside a code
-        line to annotate it. Comments stay on this exact diff; older comments
-        are kept as history, not moved to new lines.
+        Card changes since its shared commit with main. To comment on a line,
+        press + beside it. Comments stay on this diff. Alice keeps older
+        comments as history and does not move them to new lines.
       </p>
       {error && (
         <p role="alert" className="mt-3 text-xs text-destructive">
@@ -298,7 +303,7 @@ export function ReviewPanel({
                   {comment.state === "draft" && (
                     <Button
                       size="sm"
-                      variant="ghost"
+                      variant="text"
                       className="mt-2"
                       disabled={busy}
                       onClick={() => void onDelete(comment.id)}
@@ -395,12 +400,17 @@ function ReviewFile({
         />
       </label>
       <div className="flex gap-2">
-        <Button size="sm" disabled={busy || !text.trim()} type="submit">
+        <Button
+          variant="main"
+          size="sm"
+          disabled={busy || !text.trim()}
+          type="submit"
+        >
           Add comment
         </Button>
         <Button
           size="sm"
-          variant="ghost"
+          variant="text"
           type="button"
           onClick={() => setSelectedLine(null)}
         >
@@ -637,8 +647,8 @@ export function MergeConflictPanel({
         <div className="min-w-0 flex-1">
           <h3 className="font-semibold">Merge blocked by conflicts</h3>
           <p className="mt-1 text-muted-foreground">
-            Alice has not merged these changes into main. The card worktree
-            remains available.
+            Alice did not merge these changes into main. The card worktree is
+            still available.
           </p>
         </div>
         <button

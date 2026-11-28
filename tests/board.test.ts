@@ -3,9 +3,42 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Board, reportFromOutput } from "../server/board.js";
+import { Board, reportFromOutput, CardChangedError } from "../server/board.js";
+import { cardHistory } from "../server/card-history.js";
 import { emptyAgentModels, validateAgentModels } from "../shared/agent-models.js";
 import { DatabaseSync } from "node:sqlite";
+
+test("a follow-up decision sent from Triage changes nothing once the card has left Triage", () => {
+  const dir = mkdtempSync(join(tmpdir(), "alice-test-"));
+  const board = new Board(join(dir, "board.sqlite"));
+  try {
+    // A stale Start (and its plan rewrite) cannot reopen a follow-up someone already dropped.
+    const dropped = board.createCard({ title: "Drop me", body: "", repo: dir, idempotencyKey: "follow-up:run-1:0" });
+    assert.equal(board.closeReview(dropped.id, { reason: "not-needed", from: "triage" }).status, "done");
+    assert.throws(() => board.setStatus(dropped.id, "ready", undefined, "triage"), CardChangedError);
+    assert.throws(() => board.updateCard(dropped.id, { title: "Plan it", body: "", repo: dir, from: "triage" }), CardChangedError);
+    assert.equal(board.getCard(dropped.id)!.status, "done");
+    assert.equal(board.getCard(dropped.id)!.title, "Drop me");
+    // A plan rewrite based on text that has since been edited is refused, even while the card is still in Triage.
+    const edited = board.createCard({ title: "Edit me", body: "old", repo: dir, idempotencyKey: "follow-up:run-1:2" });
+    board.updateCard(edited.id, { title: "Edit me", body: "newer", repo: dir });
+    assert.throws(() => board.updateCard(edited.id, { title: "Plan: Edit me", body: "plan old", repo: dir, from: "triage", checked: { title: "Edit me", body: "old" } }), CardChangedError);
+    assert.equal(board.getCard(edited.id)!.body, "newer");
+    assert.equal(board.updateCard(edited.id, { title: "Plan: Edit me", body: "plan newer", repo: dir, from: "triage", checked: { title: "Edit me", body: "newer" } }).body, "plan newer");
+    // A stale Drop cannot close a follow-up that has already run.
+    const ran = board.createCard({ title: "Run me", body: "", repo: dir, idempotencyKey: "follow-up:run-1:1" });
+    assert.equal(board.setStatus(ran.id, "ready", undefined, "triage").status, "ready");
+    board.finish(board.claim(ran.id).id, "review");
+    assert.throws(() => board.closeReview(ran.id, { reason: "not-needed", from: "triage" }), CardChangedError);
+    assert.equal(board.getCard(ran.id)!.status, "review");
+    // The run's follow-ups include archived ones, and not those of a run whose id merely starts the same way.
+    board.setArchived(dir, [dropped.id], true);
+    board.createCard({ title: "Other run", body: "", repo: dir, idempotencyKey: "follow-up:run-10:0" });
+    board.createCard({ title: "Look-alike", body: "", repo: dir, idempotencyKey: "follow-up:run-1:other:0" });
+    board.createCard({ title: "No index", body: "", repo: dir, idempotencyKey: "follow-up:run-1:" });
+    assert.deepEqual(board.listFollowUps(dir, "run-1").map(card => [card.id, card.status]).sort(), [[dropped.id, "archived"], [ran.id, "review"], [edited.id, "triage"]].sort());
+  } finally { board.close(); rmSync(dir, { recursive: true, force: true }); }
+});
 
 test("manual cards persist and only one active attempt may be claimed", () => {
   const dir = mkdtempSync(join(tmpdir(), "alice-test-"));
@@ -124,6 +157,33 @@ test("a card records where it came from, and older cards get the source their ke
     const migrated = new Board(path);
     assert.deepEqual(ids.map(id => migrated.getCard(id)!.source), ["hermes", "plan", "follow-up", "sentinel", "pr-comment", "manual", "manual", "manual"]);
     migrated.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("job cards left by the removed sentinels are archived once, keeping their old status in history", () => {
+  const dir = mkdtempSync(join(tmpdir(), "alice-test-"));
+  try {
+    const path = join(dir, "board.sqlite");
+    const board = new Board(path);
+    const ids = ["sentinel:4:abc:def", "request:c1", null, "plan:x:y"].map(key => board.createCard({ title: String(key), body: "", repo: dir, idempotencyKey: key }).id);
+    const [fix, request, linked, plain] = ids;
+    board.close();
+    const raw = new DatabaseSync(path);
+    raw.exec("ALTER TABLE cards ADD COLUMN sentinelId TEXT; PRAGMA user_version = 2");
+    raw.prepare("UPDATE cards SET status='review' WHERE id IN (?, ?)").run(fix, plain);
+    raw.prepare("UPDATE cards SET status='failed', sentinelId=NULL WHERE id=?").run(request);
+    raw.prepare("UPDATE cards SET status='done', sentinelId='sentinel-1' WHERE id=?").run(linked);
+    raw.close();
+    const migrated = new Board(path);
+    assert.deepEqual(ids.map(id => migrated.getCard(id)!.status), ["archived", "archived", "archived", "review"]);
+    assert.equal(migrated.listCardEvents(fix).at(-1)?.fromStatus, "review");
+    migrated.close();
+    const restore = new DatabaseSync(path);
+    restore.prepare("UPDATE cards SET status='review' WHERE id=?").run(fix);
+    restore.close();
+    const reopened = new Board(path);
+    assert.equal(reopened.getCard(fix)!.status, "review", "the migration runs once, so a card restored afterwards stays restored");
+    reopened.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -283,7 +343,23 @@ test("existing boards gain default appearance without losing settings", () => {
     legacy.prepare("INSERT INTO boards(id, repo, autoCollapseEmptySwimlanes) VALUES (?, ?, 1)").run("old", dir);
     legacy.close();
     const board = new Board(path);
-    assert.deepEqual([board.getBoard("old")?.icon, board.getBoard("old")?.color, board.getBoard("old")?.autoCollapseEmptySwimlanes, board.getBoard("old")?.remoteUrl], ["sprinkle_donut", "violet", true, ""]);
+    assert.deepEqual([board.getBoard("old")?.icon, board.getBoard("old")?.color, board.getBoard("old")?.remoteUrl], ["alice_smile", "violet", ""]);
+    board.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("boards on a retired bakery icon move to an Alice expression once, and new boards start on one", () => {
+  const dir = mkdtempSync(join(tmpdir(), "alice-appearance-retired-"));
+  const path = join(dir, "board.sqlite");
+  try {
+    const legacy = new DatabaseSync(path);
+    legacy.exec("CREATE TABLE boards (id TEXT PRIMARY KEY, repo TEXT NOT NULL UNIQUE, archived INTEGER NOT NULL DEFAULT 0, icon TEXT NOT NULL DEFAULT 'sprinkle_donut')");
+    const add = legacy.prepare("INSERT INTO boards(id, repo, icon) VALUES (?, ?, ?)");
+    for (const [id, icon] of [["donut", "sprinkle_donut"], ["baguette", "baguette"], ["latte", "iced_latte"], ["odd", "pretzel"], ["kept", "alice_gasp"]]) add.run(id, join(dir, id), icon);
+    legacy.close();
+    const board = new Board(path);
+    assert.deepEqual(["donut", "baguette", "latte", "odd", "kept"].map(id => board.getBoard(id)?.icon), ["alice_smile", "alice_calm", "alice_stern", "alice_smile", "alice_gasp"]);
+    assert.equal(board.addRepo(join(dir, "new")).icon, "alice_smile", "the table's old default is not used");
     board.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
@@ -295,18 +371,18 @@ test("repository appearance is independent, survives restart, and stays with an 
     const board = new Board(path);
     const first = board.addRepo(join(dir, "first"));
     const second = board.addRepo(join(dir, "second"));
-    assert.equal(first.icon, "sprinkle_donut");
+    assert.equal(first.icon, "alice_smile");
     assert.equal(first.color, "violet");
-    assert.deepEqual([second.icon, second.color], ["sprinkle_donut", "violet"]);
-    assert.deepEqual([board.setAppearance(first.id, "croissant", "coral").icon, board.getBoard(first.id)?.color], ["croissant", "coral"]);
-    assert.deepEqual([board.getBoard(second.id)?.icon, board.getBoard(second.id)?.color], ["sprinkle_donut", "violet"]);
+    assert.deepEqual([second.icon, second.color], ["alice_smile", "violet"]);
+    assert.deepEqual([board.setAppearance(first.id, "alice_stern", "coral").icon, board.getBoard(first.id)?.color], ["alice_stern", "coral"]);
+    assert.deepEqual([board.getBoard(second.id)?.icon, board.getBoard(second.id)?.color], ["alice_smile", "violet"]);
     assert.equal(board.setRemoteUrl(first.id, "https://github.com/o/first").remoteUrl, "https://github.com/o/first");
     assert.throws(() => board.setRemoteUrl(first.id, "file:///etc/passwd"), /http/);
     assert.equal(board.getBoard(second.id)?.remoteUrl, "");
     board.archiveBoard(first.id);
     board.close();
     const reopened = new Board(path);
-    assert.deepEqual([reopened.addRepo(join(dir, "first")).icon, reopened.getBoard(first.id)?.color], ["croissant", "coral"]);
+    assert.deepEqual([reopened.addRepo(join(dir, "first")).icon, reopened.getBoard(first.id)?.color], ["alice_stern", "coral"]);
     assert.equal(reopened.getBoard(first.id)?.remoteUrl, "https://github.com/o/first");
     reopened.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -366,6 +442,8 @@ test("existing cards become repository boards without losing runs", () => {
     legacy.close();
     const board = new Board(path);
     assert.deepEqual(board.listRepos(), [repo]);
+    const migrated = board.boardForRepo(repo)!;
+    assert.deepEqual([migrated.autoReviewEnabled, migrated.autoReviewEnabledAt], [false, null], "a board backfilled from old cards keeps auto-review off");
     assert.equal(board.listCards(repo)[0]?.id, "old-card");
     assert.equal(board.listCards(repo)[0]?.priority, 0, "cards from before priorities migrate to Normal");
     assert.equal(board.listRuns("old-card")[0]?.sessionId, "old-session");
@@ -436,14 +514,11 @@ test("existing repository boards gain removal support on upgrade", () => {
     legacy.close();
     const reopened = new Board(path);
     assert.equal(reopened.getBoard(item.id)?.repo, repo);
-    assert.equal(reopened.getBoard(item.id)?.autoCollapseEmptySwimlanes, false);
     assert.equal(reopened.getBoard(item.id)?.pickupDailyLimit, 6);
     assert.equal(reopened.getBoard(item.id)?.autoPickupStarts, 0);
     assert.equal(reopened.getBoard(item.id)?.autoPickupNextAt, null);
-    assert.equal(reopened.setAutoCollapseEmptySwimlanes(item.id, true).autoCollapseEmptySwimlanes, true);
     reopened.close();
     const persisted = new Board(path);
-    assert.equal(persisted.listBoards()[0]?.autoCollapseEmptySwimlanes, true);
     persisted.archiveBoard(item.id);
     assert.deepEqual(persisted.listBoards(), []);
     persisted.close();
@@ -576,6 +651,40 @@ test("a card whose latest report ends with a alice-plan block is plan-only", () 
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("new cards start in Ready unless they are follow-ups or ask for Triage", () => {
+  const dir = mkdtempSync(join(tmpdir(), "alice-lane-"));
+  try {
+    const board = new Board(join(dir, "board.sqlite"));
+    const cases: [Partial<Parameters<Board["createCard"]>[0]>, string, string][] = [
+      [{ origin: "ui" }, "ui", "ready"],
+      [{}, "api", "triage"],
+      [{ source: "cli" }, "cli", "ready"],
+      [{ source: "hermes" }, "hermes", "ready"],
+      [{ idempotencyKey: "hermes:42" }, "hermes", "ready"],
+      [{ source: "follow-up" }, "follow-up", "triage"],
+      [{ idempotencyKey: "follow-up:run-1:0" }, "follow-up", "triage"],
+      [{ origin: "ui", triage: true }, "ui", "triage"],
+      [{ source: "cli", triage: true }, "cli", "triage"],
+      [{ source: "hermes", triage: true }, "hermes", "triage"],
+    ];
+    for (const [input, source, status] of cases) {
+      const card = board.createCard({ title: "T", body: "", repo: dir, ...input });
+      assert.deepEqual([card.source, card.status], [source, status], JSON.stringify(input));
+    }
+    // A card created in Ready never moved there: its history has a note and no status change. A real move still records one.
+    const events = (id: string) => board.listCardEvents(id).map(event => `${event.fromStatus}>${event.toStatus}: ${event.reason}`);
+    const ready = board.createCard({ title: "From Hermes", body: "", repo: dir, source: "hermes" });
+    assert.deepEqual(events(ready.id), ["null>null: Created in Ready: cards from hermes skip Triage"]);
+    const moved = board.createCard({ title: "Unsure", body: "", repo: dir, triage: true });
+    assert.deepEqual(events(moved.id), []);
+    board.setStatus(moved.id, "ready");
+    assert.deepEqual(events(moved.id), ["triage>ready: Moved to Ready"]);
+    assert.deepEqual(cardHistory(board.getCard(ready.id)!, board.listCardEvents(ready.id), [], []).map(entry => [entry.from, entry.to, entry.text]),
+      [[null, null, "Card created"], [null, null, "Created in Ready: cards from hermes skip Triage"]]);
+    board.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("creating cards from a plan records their ids and refuses a second set", () => {
   const dir = mkdtempSync(join(tmpdir(), "alice-plan-"));
   try {
@@ -593,7 +702,9 @@ test("creating cards from a plan records their ids and refuses a second set", ()
     const [first, second] = done.createdCardIds!.map(id => board.getCard(id)!);
     assert.equal(first.title, "First");
     assert.deepEqual([first.source, second.source], ["plan", "plan"]);
+    assert.deepEqual([first.status, second.status], ["ready", "ready"], "accepting the plan decided its tasks");
     assert.deepEqual(second.dependsOn, [first.id]);
+    assert.equal(second.blocked, true, "the second task waits on the first");
     assert.throws(() => board.createPlanCards(card.id), /already created/);
     board.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }

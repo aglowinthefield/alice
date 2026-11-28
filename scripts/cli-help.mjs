@@ -5,23 +5,24 @@ import { banner, c, columns, pad, pretty, wrap } from "./cli-style.mjs";
 const BOARD = ["--board ID|PATH", "the board (default: the one whose repository holds the current directory, or the only one)"];
 const JSON_OUT = ["--json", "print the full API data"];
 const SOURCE = ["--source NAME", "where the card came from (default: cli); agents give their name"];
+const TRIAGE = ["--triage", "start in Triage instead of Ready, for a card you are unsure of"];
 const PRIORITY = ["--priority P", "-100 to 100, or low, normal, high or urgent (default: normal)"];
 
-export const GROUPS = ["Cards", "Runs", "Tidy up", "Boards", "Sentinels", "Setup"];
+export const GROUPS = ["Cards", "Runs", "Tidy up", "Boards", "Setup"];
 
 export const COMMANDS = [
   {
-    name: "add", group: "Cards", args: "TITLE...", summary: "quick capture: a new Triage card",
-    full: "TITLE... [--body BODY] [--priority P] [--source NAME] [--board ID|PATH] [--json]",
-    details: "The words after add become the title.",
-    options: [["--body BODY", "the description"], PRIORITY, SOURCE, BOARD, JSON_OUT],
+    name: "add", group: "Cards", args: "TITLE...", summary: "quick capture: a new Ready card",
+    full: "TITLE... [--body BODY] [--priority P] [--source NAME] [--triage] [--board ID|PATH] [--json]",
+    details: "The words after add become the title. The card starts in Ready, so on a board with pickup on it can start a paid run without --yes; --triage holds it in Triage, where pickup never starts it.",
+    options: [["--body BODY", "the description"], PRIORITY, SOURCE, TRIAGE, BOARD, JSON_OUT],
     examples: [["alice add Fix the flaky login test", ""], ["alice add Ship it --priority urgent", ""]],
   },
   {
     name: "create", group: "Cards", args: "--title TITLE", summary: "a new card, with a key or dependencies",
-    full: "--title TITLE [--body BODY] [--key KEY] [--priority P] [--source NAME] [--after CARD_ID]... [--board ID|PATH] [--json]",
-    details: "--key KEY (up to 200 characters) is idempotent per board: if a card with that key exists, in any status, it is printed instead of creating another.\n--after CARD_ID (repeatable) makes the new card wait until each named card is Done or archived.\n--source NAME records where the card came from, shown on its Details tab; it defaults to cli. Agents name themselves, for example --source hermes.",
-    options: [["--title TITLE", "the title"], ["--body BODY", "the description"], ["--key KEY", "create once per board; later calls print the same card"], PRIORITY, SOURCE, ["--after CARD_ID", "wait for that card first (repeatable)"], BOARD, JSON_OUT],
+    full: "--title TITLE [--body BODY] [--key KEY] [--priority P] [--source NAME] [--triage] [--after CARD_ID]... [--board ID|PATH] [--json]",
+    details: "The card starts in Ready, so on a board with pickup on it can start a paid run without --yes once the cards it waits on are Done; --triage holds it in Triage, where pickup never starts it.\n--key KEY (up to 200 characters) is idempotent per board: if a card with that key exists, in any status, it is printed instead of creating another.\n--after CARD_ID (repeatable) makes the new card wait until each named card is Done or archived.\n--source NAME records where the card came from, shown on its Details tab; it defaults to cli. Agents name themselves, for example --source hermes.",
+    options: [["--title TITLE", "the title"], ["--body BODY", "the description"], ["--key KEY", "create once per board; later calls print the same card"], PRIORITY, SOURCE, TRIAGE, ["--after CARD_ID", "wait for that card first (repeatable)"], BOARD, JSON_OUT],
     examples: [["alice create --title 'Add the API' --key gh-42/t1", ""], ["alice create --title 'Use the API' --after CARD_ID", "start only after CARD_ID is done"]],
   },
   {
@@ -160,7 +161,7 @@ export const COMMANDS = [
   {
     name: "agents", group: "Boards", args: "[N|auto]", summary: "agents at once across all boards: show or set",
     full: "[N|auto] [--json]",
-    details: "Card runs and agent reviews on every board share this many slots, since each ends with the repository's tests. auto is a quarter of the CPU cores, at least 2. Automatic work (pickup, send-backs, CI and hook fixes, sentinels, reviews) waits for a slot; a run you start yourself always starts.",
+    details: "Card runs and agent reviews on every board share this many slots, since each ends with the repository's tests. auto is a quarter of the CPU cores, at least 2. Automatic work (pickup, send-backs, CI and hook fixes, reviews) waits for a slot; a run you start yourself always starts.",
     options: [JSON_OUT],
     examples: [["alice agents 4", ""], ["alice agents auto", ""]],
   },
@@ -177,24 +178,6 @@ export const COMMANDS = [
     details: "With no argument, prints the pickup state. on, and reset (which clears the 24-hour count), can start paid Pi runs, so they need --yes. --limit and --budget are stored, and apply only while the board's limits are on (see limits).",
     options: [["--concurrency N", "runs at once, 1 to 4"], ["--limit N|off", "most automatic starts per rolling 24 hours; 0 or off means no limit"], ["--budget USD|off", "stop starting once 24 hours of runs cost this much"], BOARD, ["--yes", "confirm"]],
     examples: [["alice pickup on --concurrency 2 --budget 20 --yes", ""], ["alice pickup off", ""]],
-  },
-  {
-    name: "sentinels", group: "Sentinels", summary: "list monitors: state, schedule, latest run",
-    full: "[--board ID|PATH] [--json]",
-    details: "Sentinels are persistent monitors that are not cards. Pausing or finishing a job card never changes a sentinel.",
-    options: [BOARD, JSON_OUT],
-  },
-  {
-    name: "sentinel-pause", group: "Sentinels", args: "SENTINEL_ID", summary: "stop its future runs",
-    full: "SENTINEL_ID [--board ID|PATH] [--json]", details: "Also holds its unstarted jobs.", options: [BOARD, JSON_OUT],
-  },
-  {
-    name: "sentinel-resume", group: "Sentinels", args: "SENTINEL_ID", summary: "let it run again, at once",
-    full: "SENTINEL_ID [--board ID|PATH] [--json]", options: [BOARD, JSON_OUT],
-  },
-  {
-    name: "sentinel-run", group: "Sentinels", args: "SENTINEL_ID", summary: "run an enabled sentinel now",
-    full: "SENTINEL_ID [--board ID|PATH] [--json]", options: [BOARD, JSON_OUT],
   },
   {
     name: "service", group: "Setup", args: "ACTION", summary: "run Alice in the background: install, restart, logs",

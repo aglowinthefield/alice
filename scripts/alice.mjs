@@ -21,7 +21,7 @@ function options(argv) {
   const values = new Set(["board", "title", "body", "key", "priority", "source", "concurrency", "limit", "budget", "integration", "host", "reason", "note"]);
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === "--json" || arg === "--yes" || arg === "--all" || arg === "--watch" || arg === "--print") result[arg.slice(2)] = true;
+    if (arg === "--json" || arg === "--yes" || arg === "--all" || arg === "--watch" || arg === "--print" || arg === "--triage") result[arg.slice(2)] = true;
     else if (arg === "--help" || arg === "-h") result.help = true;
     else if (arg === "--version" || arg === "-v") result.version = true;
     else if (arg.startsWith("--") && lists.has(arg.slice(2))) {
@@ -206,14 +206,18 @@ async function main() {
     return;
   }
   const variadic = ["start", "recover", "archive", "add", "purge-attachments", "attach"];
+<<<<<<< 971fc1a8d5ac522e009ca99043a8290f0aafca68
   const expected = { service: 1, doctor: 0, open: 0, limits: 0, agents: 0, board: 0, "board-add": 0, pr: 1, boards: 0, cards: 0, tui: 0, create: 0, ready: 1, triage: 1, runs: 1, conflicts: 0, sentinels: 0, "sentinel-pause": 1, "sentinel-resume": 1, "sentinel-run": 1, show: 1, edit: 1, restore: 1, close: 1, "approve-approved": 0, stats: 0, depend: 1, undepend: 1 };
+=======
+  const expected = { service: 1, doctor: 0, open: 0, limits: 0, agents: 0, board: 0, "board-add": 0, pr: 1, boards: 0, cards: 0, tui: 0, create: 0, ready: 1, triage: 1, runs: 1, conflicts: 0, show: 1, edit: 1, restore: 1, close: 1, stats: 0, depend: 1, undepend: 1 };
+>>>>>>> c828ce9a2b1a91d316b39a1b74a58b16226f2df4
   if (!(command in expected) && command !== "pickup" && !variadic.includes(command)) throw unknown(command);
   if ((command === "board" || command === "board-add" || command === "open") && args.length > 1 || command === "pr" && args.length > 2) throw new Error(`Invalid arguments for ${command}\n${usageLine(command)}`);
   if (command === "attach" && args.length < 2) throw new Error(`attach needs a card ID and at least one file\n${usageLine(command)}`);
   if (command === "board" || command === "board-add" || command === "open" ? false : command === "pr" ? !args.length : command === "pickup" ? args.length > 1 || (args.length === 1 && !["on", "off", "reset"].includes(args[0])) : command === "limits" ? args.length > 1 || (args.length === 1 && !["on", "off"].includes(args[0])) : command === "agents" ? args.length > 1 || (args.length === 1 && !/^(auto|\d{1,2})$/.test(args[0])) : variadic.includes(command) ? !args.length && command !== "add" : args.length !== expected[command]) throw new Error(`Invalid arguments for ${command}\n${usageLine(command)}`);
   if (command === "add" && opts.title !== undefined) throw new Error("add takes its title as words, not --title");
   if (!["create", "edit", "add"].includes(command) && (opts.title !== undefined || opts.body !== undefined)) throw new Error("--title and --body are only valid with create, add or edit");
-  if (command !== "create" && command !== "add" && (opts.key !== undefined || opts.priority !== undefined || opts.source !== undefined)) throw new Error("--key, --priority and --source are only valid with create or add");
+  if (command !== "create" && command !== "add" && (opts.key !== undefined || opts.priority !== undefined || opts.source !== undefined || opts.triage)) throw new Error("--key, --priority, --source and --triage are only valid with create or add");
   if (opts.priority !== undefined && priorityValue(opts.priority) === null) throw new Error("Priority must be a whole number from -100 to 100, or low, normal, high, or urgent");
   if (command !== "close" && (opts.reason !== undefined || opts.note !== undefined)) throw new Error("--reason and --note are only valid with close");
   if (opts.note !== undefined && opts.reason === undefined) throw new Error("--note needs --reason; use --reason other for free text");
@@ -330,6 +334,7 @@ async function main() {
     if (opts.priority !== undefined) input.priority = Object.hasOwn(priorities, opts.priority) ? opts.priority : Number(opts.priority);
     if (opts.key !== undefined) input.idempotencyKey = opts.key;
     if (opts.after.length) input.dependsOn = opts.after;
+    if (opts.triage) input.triage = true;
     const card = await request(origin, `${path}/cards`, "POST", input);
     print(card, opts.json, [`${card.id}\t${card.status}\tpriority:${priorityName(card.priority)}\t${card.title}${card.dependsOn?.length ? `\tafter:${card.dependsOn.join(",")}` : ""}`]);
   } else if (command === "depend" || command === "undepend") {
@@ -448,19 +453,6 @@ async function main() {
     const card = args.length === 1 ? await findCard(origin, path, args[0])
       : await request(origin, `${path}/cards/${encodeURIComponent(args[0])}/pull-request`, "PUT", { url: args[1] === "off" ? "" : args[1] });
     print(card, opts.json, [`${card.id}\t${card.prUrl ?? "no pull request"}${card.prOverrideUrl ? "\t(linked)" : ""}${card.prState ? `\t${card.prState.toLowerCase()}` : ""}${card.prChecks ? `\tchecks:${card.prChecks}` : ""}${card.prError ? `\t${card.prError}` : ""}`]);
-  } else if (command === "sentinels") {
-    const sentinels = await request(origin, `${path}/sentinels`);
-    print(sentinels, opts.json, sentinels.map(item => {
-      const last = item.runs[0];
-      return `${item.sentinel.id}\t${item.sentinel.kind}\t${item.sentinel.enabled ? "enabled" : "paused"}\tevery:${Math.round(item.sentinel.intervalMs / 1000)}s\tnext:${item.sentinel.enabled ? item.sentinel.nextRunAt : "-"}\tlast-run:${last ? `${last.status} ${last.startedAt}` : "none"}\tjobs:${item.jobs.length}`;
-    }));
-  } else if (command === "sentinel-pause" || command === "sentinel-resume" || command === "sentinel-run") {
-    const id = encodeURIComponent(args[0]);
-    const sentinels = await request(origin, `${path}/sentinels`);
-    if (!sentinels.some(item => item.sentinel.id === args[0])) throw new Error(`Sentinel not found on this board: ${args[0]}`);
-    const updated = command === "sentinel-run" ? await request(origin, `/api/sentinels/${id}/run`, "POST")
-      : await request(origin, `/api/sentinels/${id}`, "PATCH", { enabled: command === "sentinel-resume" });
-    print(updated, opts.json, [`${updated.id}\t${updated.kind}\t${updated.enabled ? "enabled" : "paused"}\tnext:${updated.nextRunAt}`]);
   } else if (command === "conflicts") {
     const conflicts = await request(origin, `${path}/conflicts`);
     print(conflicts, opts.json, conflicts.map(item => `${item.cardId}\t${item.details ?? ""}`));

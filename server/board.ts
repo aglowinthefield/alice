@@ -164,6 +164,12 @@ export function chatTitle(message: string): string {
 
 /** A run could not start because the repository already has as many runs as its auto-pickup concurrency allows. */
 export class RunLimitError extends Error {}
+/** A conditional change found the card in another status, or with other text, than the caller saw: someone changed it first. */
+export class CardChangedError extends Error {}
+/** Refuses the change when the caller expected the card in status `from` and it has moved on since. */
+function expectStatus(card: Card, from: CardStatus | undefined) {
+  if (from && card.status !== from) throw new CardChangedError(`This card is ${card.status} now, not ${from}, so nothing changed`);
+}
 
 export class Board {
   private db: DatabaseSync;
@@ -1251,6 +1257,14 @@ export class Board {
     const row = this.db.prepare("SELECT id FROM cards WHERE repo=? AND idempotencyKey=?").get(repo, key) as { id: string } | undefined;
     return row && this.getCard(row.id);
   }
+  /** Cards made from run `runId`'s report follow-ups (key `follow-up:<runId>:<index>`), in any status including archived. */
+  listFollowUps(repo: string, runId: string): Card[] {
+    const prefix = `follow-up:${runId}:`;
+    // Only `<prefix><index>`: a key such as `follow-up:<runId>:other:0` is some other card's.
+    return (this.db.prepare(`SELECT id FROM cards WHERE repo=? AND substr(idempotencyKey, 1, ?)=?
+        AND substr(idempotencyKey, ? + 1) <> '' AND substr(idempotencyKey, ? + 1) NOT GLOB '*[^0-9]*'`)
+      .all(repo, prefix.length, prefix, prefix.length, prefix.length) as { id: string }[]).map(row => this.getCard(row.id)!);
+  }
   /** `dependsOn` lists cards on the same board that must be Done before this one starts. */
   createCard(input: { title: string; body: string; repo: string; idempotencyKey?: string | null; priority?: CardPriority; dependsOn?: string[]; origin?: CardOrigin;
     /** Defaults to what the key's prefix implies (see `sourceFromKey`), then `ui` or `api` by origin. */ source?: CardSource;
@@ -1299,9 +1313,13 @@ export class Board {
     this.db.prepare("UPDATE cards SET createdCardIds=? WHERE id=?").run(JSON.stringify([...made.values()]), cardId);
     return this.getCard(cardId)!;
   }
-  updateCard(id: string, input: { title: string; body: string; repo: string; priority?: CardPriority }): Card {
+  updateCard(id: string, input: { title: string; body: string; repo: string; priority?: CardPriority; from?: CardStatus;
+    /** The text the caller based this edit on; the edit is refused if the card's text has changed since. */ checked?: { title: string; body: string } }): Card {
     const card = this.getCard(id);
     if (!card) throw new Error("Card not found");
+    expectStatus(card, input.from);
+    if (input.checked && (input.checked.title !== card.title || input.checked.body !== card.body))
+      throw new CardChangedError("This card's text changed since you checked it, so nothing changed");
     if (card.status === "running") throw new Error("Cannot edit a running card");
     if (input.repo !== card.repo) throw new Error("Cannot change a card's repository; create a card on the other board");
     this.db.prepare("UPDATE cards SET title=?, body=?, priority=?, updatedAt=? WHERE id=?").run(input.title, input.body, parsePriority(input.priority ?? card.priority), now(), id);
@@ -1327,9 +1345,10 @@ export class Board {
       return moved;
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
   }
-  setStatus(id: string, status: "triage" | "ready" | "done", reason?: string): Card {
+  setStatus(id: string, status: "triage" | "ready" | "done", reason?: string, from?: CardStatus): Card {
     const card = this.getCard(id);
     if (!card) throw new Error("Card not found");
+    expectStatus(card, from);
     if (card.status === "running" || card.status === "interrupted") throw new Error("Resolve the active or interrupted run first");
     if (card.status === "archived") throw new Error("Restore this archived card to Done first");
     if (this.getApproval(id)) throw new Error("Approval is in progress; retry Approve and merge into local main");
@@ -1346,9 +1365,10 @@ export class Board {
     return this.getCard(id)!;
   }
   // Drops a Triage, Ready, Failed or Review card to Done without merging. Runs, worktree and branch stay, so Reopen can bring it back.
-  closeReview(id: string, why: { reason?: CloseReason; note?: string } = {}): Card {
+  closeReview(id: string, why: { reason?: CloseReason; note?: string; from?: CardStatus } = {}): Card {
     const card = this.getCard(id);
     if (!card) throw new Error("Card not found");
+    expectStatus(card, why.from);
     if (!["triage", "ready", "failed", "review"].includes(card.status)) throw new Error("Only Triage, Ready, Failed and Review cards can be closed without merging");
     if (this.getApproval(id)) throw new Error("Approval is in progress; retry Approve and merge into local main");
     // The status change, its reason text and the picked reason land together or not at all.

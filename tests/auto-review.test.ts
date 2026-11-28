@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { Board } from "../server/board.js";
 import { Integration } from "../server/integration.js";
 import { AutoReview, promptDiff, reviewerPrompt, reviewerVerdict } from "../server/auto-review.js";
-import { RunLimitError } from "../server/board.js";
+import { RunLimitError, StaleChecklistError } from "../server/board.js";
 import { AutoPickup } from "../server/auto-pickup.js";
 import { Worker } from "../server/worker.js";
 
@@ -454,6 +454,8 @@ test("reviewer can leave a checklist only a person can do, and malformed lists a
     '"humanChecks":[1]',
     '"humanChecks":["  "]',
     `"humanChecks":${JSON.stringify(["x".repeat(200)])}`,
+    // Padding counts: a 200-character item is too long even though it trims to 190.
+    `"humanChecks":${JSON.stringify([`     ${"x".repeat(190)}     `])}`,
     `"humanChecks":${JSON.stringify(Array.from({ length: 9 }, (_, index) => `check ${index}`))}`,
   ]) assert.throws(() => reviewerVerdict(settle(`{"verdict":"needs_human","reason":"x",${bad}}`)), /invalid or ambiguous/, bad);
   assert.equal(reviewerVerdict(settle(JSON.stringify({ verdict: "approve", reason: "x", humanChecks: ["x".repeat(199)] }))).humanChecks?.[0].length, 199);
@@ -474,12 +476,56 @@ test("a hand-off's checks are stored on its run and ticks persist per run", asyn
     assert.equal(job.details, "Agent requested human review: Screens need a look");
     assert.deepEqual(JSON.parse(job.humanChecks), ["Check dark mode", "Check light mode"]);
     assert.equal(job.humanChecksTicked, "");
-    assert.equal(item.board.tickHumanCheck(card.id, run.id, 1, true).humanChecksTicked, "[1]");
-    assert.equal(item.board.tickHumanCheck(card.id, run.id, 0, true).humanChecksTicked, "[0,1]");
-    assert.equal(item.board.tickHumanCheck(card.id, run.id, 1, false).humanChecksTicked, "[0]");
-    assert.throws(() => item.board.tickHumanCheck(card.id, run.id, 2, true), /No such check/);
-    assert.throws(() => item.board.tickHumanCheck("other-card", run.id, 0, true), /not found/);
+    // Every saved tick moves the revision on, and the next save has to name the new one.
+    let revision = job.humanChecksRevision;
+    const tick = (index: number, ticked: boolean) => {
+      const saved = item.board.tickHumanCheck(card.id, run.id, revision, index, ticked);
+      assert.equal(saved.humanChecksRevision, revision + 1);
+      revision = saved.humanChecksRevision;
+      return saved.humanChecksTicked;
+    };
+    assert.equal(tick(1, true), "[1]");
+    assert.equal(tick(0, true), "[0,1]");
+    assert.throws(() => item.board.tickHumanCheck(card.id, run.id, revision - 1, 1, false), StaleChecklistError, "a save made before the last one is refused");
+    assert.equal(item.board.getAutoReviewJob(run.id)!.humanChecksTicked, "[0,1]", "a refused save changes nothing");
+    assert.equal(tick(1, false), "[0]");
+    assert.throws(() => item.board.tickHumanCheck(card.id, run.id, revision, 2, true), /No such check/);
+    assert.throws(() => item.board.tickHumanCheck("other-card", run.id, revision, 0, true), /not found/);
     assert.equal(item.board.getAutoReviewJob(run.id)!.humanChecksTicked, "[0]", "ticks survive a reload of the job");
+
+    // A restart cuts a review of this run off, and the requeued review replaces the checklist on the same run.
+    item.board.sqlite.prepare("UPDATE auto_review_jobs SET state='running' WHERE runId=?").run(run.id);
+    item.board.recoverAutoReviews();
+    writeFileSync(join(item.dir, "fake-pi"), `#!/bin/sh\ncat <<'EVENTS'\n${settle('{"verdict":"needs_human","reason":"New list","humanChecks":["Check the iPad layout"]}')}EVENTS\n`);
+    // Starting the re-review clears the list and moves the revision on, so a save sent now is refused at once.
+    item.board.beginAutoReview(card.id, run.id);
+    assert.ok(item.board.getAutoReviewJob(run.id)!.humanChecksRevision > revision);
+    assert.throws(() => item.board.tickHumanCheck(card.id, run.id, revision, 0, true), StaleChecklistError);
+    item.board.sqlite.prepare("UPDATE auto_review_jobs SET state='needs_human', requeued=1 WHERE runId=?").run(run.id);
+    await item.auto.tick();
+    const rereviewed = item.board.getAutoReviewJob(run.id)!;
+    assert.deepEqual(JSON.parse(rereviewed.humanChecks), ["Check the iPad layout"]);
+    assert.notEqual(rereviewed.humanChecksRevision, revision);
+    assert.throws(() => item.board.tickHumanCheck(card.id, run.id, revision, 0, true), /checklist changed/, "a tick from the old list is refused");
+    assert.equal(item.board.getAutoReviewJob(run.id)!.humanChecksTicked, "", "the new list starts unticked");
+    assert.equal(item.board.tickHumanCheck(card.id, run.id, rereviewed.humanChecksRevision, 0, true).humanChecksTicked, "[0]");
+  } finally { item.close(); }
+});
+
+test("an approval whose pull request draft is rejected keeps its checks and keeps the error private", async () => {
+  const item = fixture('{"verdict":"approve","reason":"Logic is right","humanChecks":["Try it on a phone"]}');
+  try {
+    pullRequestBoard(item);
+    await new Promise(resolve => setTimeout(resolve, 5));
+    const { run } = item.reviewedCard();
+    await new AutoReview(item.board, new Integration(item.board, item.data), join(item.dir, "fake-pi"), undefined,
+      async () => { throw new Error("Agent approved, but the pull request draft needs a person: title rejected SECRET-MARKER"); }).tick();
+    const job = item.board.getAutoReviewJob(run.id)!;
+    assert.equal(job.state, "needs_human");
+    assert.deepEqual(JSON.parse(job.humanChecks), ["Try it on a phone"]);
+    const handoff = item.board.autoReviewHandoff(run.id) ?? "";
+    assert.doesNotMatch(handoff, /SECRET-MARKER/);
+    assert.match(job.details, /SECRET-MARKER/, "raw diagnostics stay local");
   } finally { item.close(); }
 });
 

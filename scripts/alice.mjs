@@ -116,7 +116,6 @@ function cardId(value) {
 }
 
 const usageKeys = ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "cost"];
-// Older attempts have null usage: they are unknown, not free.
 /** The checks the agent reviewer left for a person on a review job, with whether each is ticked. */
 function humanChecks(job) {
   try {
@@ -124,6 +123,10 @@ function humanChecks(job) {
     return (job?.humanChecks ? JSON.parse(job.humanChecks) : []).map((text, index) => ({ text, ticked: ticked.has(index) }));
   } catch { return []; }
 }
+/** Reviewer text on one plain row: line breaks and tabs show escaped, and terminal control characters never reach the terminal. */
+const oneRow = text => String(text).replace(/[\u0000-\u001f\u007f-\u009f]/g, char =>
+  ({ "\n": "\\n", "\r": "\\r", "\t": "\\t" })[char] ?? `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
+// Older attempts have null usage: they are unknown, not free.
 function usageTotal(items) {
   const recorded = items.filter(item => typeof item.cost === "number");
   const total = Object.fromEntries(usageKeys.map(key => [key, recorded.length ? recorded.reduce((sum, item) => sum + (item[key] ?? 0), 0) : null]));
@@ -391,7 +394,7 @@ async function main() {
       `attempts\t${runs.length}`,
       ...runs.map(run => `#${run.attempt}\t${run.status}\t${run.agent || "-"}${run.error ? `\t${run.error}` : ""}`),
       `auto-review\t${review ? `${review.state}${review.details ? `\t${review.details}` : ""}` : "none"}`,
-      ...humanChecks(review).map(check => `check\t[${check.ticked ? "x" : " "}] ${check.text}`),
+      ...humanChecks(review).map(check => `check\t[${check.ticked ? "x" : " "}] ${oneRow(check.text)}`),
     ]);
   } else if (command === "edit") {
     const id = args[0];

@@ -117,7 +117,7 @@ export function reviewerVerdict(stream: string): ReviewerVerdict {
   if (!sendsBack) {
     const checks = fields.humanChecks;
     if (checks !== undefined && (!Array.isArray(checks) || checks.length > maxHumanChecks ||
-      checks.some(check => typeof check !== "string" || !check.trim() || check.trim().length >= maxHumanCheckLength))) throw invalid();
+      checks.some(check => typeof check !== "string" || !check.trim() || check.length >= maxHumanCheckLength))) throw invalid();
     const humanChecks = (checks as string[] | undefined)?.map(check => check.trim()) ?? [];
     return { verdict: fields.verdict as "approve" | "needs_human", reason: fields.reason, ...(humanChecks.length ? { humanChecks } : {}) };
   }
@@ -198,6 +198,8 @@ export class AutoReview {
     try { this.board.beginAutoReview(card.id, run.id); }
     catch { return; } // Another action changed the candidate before it could be claimed.
     let fingerprint = "", work = "";
+    /** The checks of an approval whose work was verified unchanged; kept if opening the pull request fails. */
+    let approvedChecks: string[] | undefined;
     // Local main moves while a review runs (another card merges, an update fast-forwards it), which changes the
     // fingerprint but not this card's work. Only a new run or a new tree stops the review; when only main moved,
     // carry on with the fingerprint for the current main.
@@ -263,6 +265,8 @@ export class AutoReview {
         return;
       }
       const checks = { humanChecks: verdict.humanChecks };
+      // The work is verified unchanged, so a failed draft or push below still leaves this list for the person.
+      approvedChecks = verdict.humanChecks;
       // Nothing merges into local main without a person: on a local board, and on a pull-request board where Alice
       // cannot push, the agent's approval is advice and the card waits in Review for Approve.
       if (!pullRequests || !this.openPullRequest) {
@@ -292,7 +296,7 @@ export class AutoReview {
       // Reviewer stderr can hold secrets, so the public pull request note never carries it. Only errors Alice wrote
       // for this purpose are published; push, hook, git and reviewer failures stay local.
       const publicReason = error instanceof PublicReviewError ? reason : error instanceof ReviewerError ? "the agent reviewer failed or gave no usable verdict" : "Alice hit an error; see the card's auto-review details";
-      this.board.finishAutoReview(run.id, "needs_human", reason, fingerprint, undefined, `The agent review stopped before a verdict: ${publicReason}`);
+      this.board.finishAutoReview(run.id, "needs_human", reason, fingerprint, undefined, `The agent review stopped before a verdict: ${publicReason}`, { humanChecks: approvedChecks });
       console.error(`Auto-review left card ${card.id} for a human: ${reason}`);
     }
   }

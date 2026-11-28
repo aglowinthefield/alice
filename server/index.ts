@@ -9,7 +9,7 @@ import { execFile, execFileSync } from "node:child_process";
 import { homedir, hostname } from "node:os";
 import { randomUUID } from "node:crypto";
 import { join, extname, isAbsolute, resolve, sep } from "node:path";
-import { Board, closeReasons, isCloseReason, parseCardSource, parsePriority, type Card } from "./board.js";
+import { Board, StaleChecklistError, closeReasons, isCloseReason, parseCardSource, parsePriority, type Card } from "./board.js";
 import { buildStats } from "./stats.js";
 import { renderMetrics } from "./metrics.js";
 import { turboCacheUsage } from "./turbo-summary.js";
@@ -280,7 +280,7 @@ const server = createServer(async (req, res) => {
     const syncRoute = path.match(/^\/api\/boards\/([\w-]+)\/sync$/);
     const localMergesRoute = path.match(/^\/api\/boards\/([\w-]+)\/local-merges$/);
     const mainResetRoute = path.match(/^\/api\/boards\/([\w-]+)\/main\/reset$/);
-    const cardRoute = path.match(/^\/api\/boards\/([\w-]+)\/cards(?:\/([\w-]+)(?:\/(start|status|runs|resolve|stop|review|approve|approval|withdraw|conflict|comments|request-changes|auto-review|push-progress|dependencies|(?<pullRequestAction>pull-request|publish|pr-draft)|accept-findings|create-plan|close|discussion|history|ready-check))?)?$/);
+    const cardRoute = path.match(/^\/api\/boards\/([\w-]+)\/cards(?:\/([\w-]+)(?:\/(start|status|runs|resolve|stop|review|approve|approval|withdraw|conflict|comments|request-changes|auto-review|human-checks|push-progress|dependencies|(?<pullRequestAction>pull-request|publish|pr-draft)|accept-findings|create-plan|close|discussion|history|ready-check))?)?$/);
     // Prometheus metrics for the operator's own monitoring; off unless ALICE_METRICS=1. See docs/metrics.md.
     if (path === "/metrics" && req.method === "GET") {
       if (process.env.ALICE_METRICS !== "1") { send(res, 404, { error: "Metrics are off. Set ALICE_METRICS=1 to serve them." }); return; }
@@ -700,9 +700,9 @@ const server = createServer(async (req, res) => {
         if (req.method === "GET" && action === "runs") { send(res, 200, board.listRunsWithKinds(id)); return; }
         if (req.method === "GET" && action === "auto-review") { send(res, 200, board.listAutoReviewJobs(id)); return; }
         if (req.method === "POST" && action === "human-checks") {
-          const { runId, index, ticked } = await body(req);
-          if (typeof runId !== "string" || !/^[\w-]+$/.test(runId) || typeof index !== "number" || typeof ticked !== "boolean") throw new Error("Send runId, index and ticked");
-          send(res, 200, board.tickHumanCheck(id, runId, index, ticked)); return;
+          const { runId, revision, index, ticked } = await body(req);
+          if (typeof runId !== "string" || !/^[\w-]+$/.test(runId) || !Number.isSafeInteger(revision) || typeof index !== "number" || typeof ticked !== "boolean") throw new Error("Send runId, revision, index and ticked");
+          send(res, 200, board.tickHumanCheck(id, runId, revision as number, index, ticked)); return;
         }
         if (req.method === "GET" && action === "history") { send(res, 200, cardHistory(item, board.listCardEvents(id), board.listRuns(id), board.listAutoReviewJobs(id))); return; }
         if (req.method === "GET" && action === "push-progress") { send(res, 200, integration.pushProgress(id)); return; }
@@ -869,6 +869,7 @@ const server = createServer(async (req, res) => {
       send(res, 409, { code: error.code, error: error.message, cardId: error.cardId, files: error.files, details: error.details }, errorType(error));
       return;
     }
+    if (error instanceof StaleChecklistError) { send(res, 409, { code: "checklist_stale", error: error.message }, errorType(error)); return; }
     if (error instanceof PoisonedSessionError) { send(res, 409, { code: "session_rejected", error: error.message, cardId: error.cardId, runId: error.runId }, errorType(error)); return; }
     const message = error instanceof Error ? error.message : "Unknown error";
     const status = /not found/i.test(message) ? 404 : 400;

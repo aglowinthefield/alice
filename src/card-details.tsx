@@ -1,4 +1,4 @@
-import { useEffect, useState, type CSSProperties } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { checkBeforeReady, turnIntoPlans } from "./ready-check.js";
 import {
   Check,
@@ -96,6 +96,28 @@ export function CardDetails({
   const [runs, setRuns] = useState<Run[]>([]);
   const [comments, setComments] = useState<ReviewComment[]>([]);
   const [autoJobs, setAutoJobs] = useState<AutoReviewJob[]>([]);
+  /**
+   * Clicks waiting to be saved, per run. Saves go to the server one at a time in click order, each naming the
+   * checklist revision the last answer gave; the server refuses an older one (409). `ticked` and `checks` are what
+   * the person sees until the last save answers.
+   */
+  const tickQueues = useRef(
+    new Map<
+      string,
+      {
+        chain: Promise<void>;
+        pending: number;
+        revision: number;
+        checks: string;
+        ticked: string;
+        failed: boolean;
+      }
+    >(),
+  );
+  /** Unsaved ticks shown over the confirmed list, per run, only while the list is the one they were made on. */
+  const [unsaved, setUnsaved] = useState<
+    Record<string, { checks: string; ticked: string }>
+  >({});
   const [copiedCardId, setCopiedCardId] = useState<string | null>(null);
   const [closing, setClosing] = useState(false);
   const [expandedDetails, setExpandedDetails] = useState(false);
@@ -173,7 +195,14 @@ export function CardDetails({
           setRuns(attempts);
           setApprovalPending(approval.pending);
           setComments(annotations);
-          setAutoJobs(jobs);
+          setAutoJobs((current) =>
+            jobs.map((job) =>
+              newerChecklist(
+                current.find((item) => item.runId === job.runId),
+                job,
+              ),
+            ),
+          );
         }
       } catch (err) {
         if (current) {
@@ -255,11 +284,18 @@ export function CardDetails({
     };
   }, [boardId, cardId, reviewFingerprint]);
   const currentComments = comments.filter((item) => item.cardId === cardId);
+  /** A run's job as the person sees it: the confirmed list with any unsaved ticks over it. */
+  const shownJob = (job: AutoReviewJob | undefined) => {
+    const pending = job && unsaved[job.runId];
+    return job && pending && pending.checks === (job.humanChecks ?? "")
+      ? { ...job, humanChecksTicked: pending.ticked }
+      : job;
+  };
   const reviewEntries = [...runs]
     .sort((a, b) => b.attempt - a.attempt)
     .map((run) => ({
       attempt: run.attempt,
-      job: autoJobs.find((job) => job.runId === run.id),
+      job: shownJob(autoJobs.find((job) => job.runId === run.id)),
       requested: currentComments.filter(
         (item) => item.runId === run.id && item.state === "requested",
       ),
@@ -305,45 +341,84 @@ export function CardDetails({
   }, [boardId, cardId, busy, pushing]);
   const side = settings?.cardDetailsLayout === "side";
   /** The agent review of the latest attempt, whose checks a person ticks before deciding. */
-  const latestJob = autoJobs.find((job) => job.runId === runs[0]?.id);
-  const replaceJob = (job: AutoReviewJob) =>
+  const latestJob = shownJob(autoJobs.find((job) => job.runId === runs[0]?.id));
+  /** Takes a run's job from a save or reload answer, unless the list on screen has a newer revision. */
+  const mergeJob = (job: AutoReviewJob) =>
     setAutoJobs((jobs) =>
-      jobs.map((item) => (item.runId === job.runId ? job : item)),
+      jobs.map((item) =>
+        item.runId === job.runId ? newerChecklist(item, job) : item,
+      ),
     );
-  /** Shows the tick at once and keeps it on the run; a failed save puts the box back. */
-  const tickHumanCheck = async (
+  /** Shows the tick at once and saves it after any earlier ones; a refused or failed save reloads the run's list. */
+  const tickHumanCheck = (
     job: AutoReviewJob,
     index: number,
     ticked: boolean,
   ) => {
+    const runId = job.runId;
+    const previous = tickQueues.current.get(runId);
+    // With nothing pending, a new batch starts from the confirmed list on screen.
+    if (!previous?.pending)
+      tickQueues.current.set(runId, {
+        chain: previous?.chain ?? Promise.resolve(),
+        pending: 0,
+        revision: job.humanChecksRevision ?? 0,
+        checks: job.humanChecks ?? "",
+        ticked: job.humanChecksTicked ?? "",
+        failed: false,
+      });
+    const queue = tickQueues.current.get(runId)!;
     const current = new Set<number>(
-      job.humanChecksTicked ? JSON.parse(job.humanChecksTicked) : [],
+      queue.ticked ? JSON.parse(queue.ticked) : [],
     );
     if (ticked) current.add(index);
     else current.delete(index);
-    replaceJob({
-      ...job,
-      humanChecksTicked: current.size
-        ? JSON.stringify([...current].sort((a, b) => a - b))
-        : "",
-    });
+    const shown = current.size
+      ? JSON.stringify([...current].sort((a, b) => a - b))
+      : "";
+    queue.ticked = shown;
+    queue.pending++;
+    const checks = queue.checks;
+    setUnsaved((all) => ({ ...all, [runId]: { checks, ticked: shown } }));
     setError("");
-    try {
-      replaceJob(
-        await api<AutoReviewJob>(
-          `/boards/${boardId}/cards/${cardId}/human-checks`,
-          {
-            method: "POST",
-            body: JSON.stringify({ runId: job.runId, index, ticked }),
-          },
-        ),
-      );
-    } catch (err) {
-      replaceJob(job);
-      const message = err instanceof Error ? err.message : String(err);
-      setError(message);
-      onError(message);
-    }
+    queue.chain = queue.chain.then(async () => {
+      // After one save fails, the rest of the batch was made on a list that may be gone; the reload shows the truth.
+      if (!queue.failed) {
+        try {
+          const saved = await api<AutoReviewJob>(
+            `/boards/${boardId}/cards/${cardId}/human-checks`,
+            {
+              method: "POST",
+              body: JSON.stringify({
+                runId,
+                revision: queue.revision,
+                index,
+                ticked,
+              }),
+            },
+          );
+          queue.revision = saved.humanChecksRevision ?? queue.revision;
+          mergeJob(saved);
+        } catch (err) {
+          queue.failed = true;
+          const message = err instanceof Error ? err.message : String(err);
+          setError(message);
+          onError(message);
+        }
+      }
+      if (--queue.pending) return;
+      setUnsaved(({ [runId]: _done, ...rest }) => rest);
+      if (!queue.failed) return;
+      try {
+        const fresh = await api<AutoReviewJob[]>(
+          `/boards/${boardId}/cards/${cardId}/auto-review`,
+        );
+        const latest = fresh.find((item) => item.runId === runId);
+        if (latest) mergeJob(latest);
+      } catch {
+        // The next poll reloads the list.
+      }
+    });
   };
   const action = async (fn: () => Promise<unknown>) => {
     setBusy(true);
@@ -2080,6 +2155,27 @@ function RunReport({
   );
 }
 
+/**
+ * The job to keep when the server sends one: a checklist only replaces the one on screen when its revision is not
+ * older. Every save and every re-review moves the revision on, so a late poll or answer never undoes a newer list.
+ */
+function newerChecklist(
+  current: AutoReviewJob | undefined,
+  incoming: AutoReviewJob,
+): AutoReviewJob {
+  if (
+    !current ||
+    (incoming.humanChecksRevision ?? 0) >= (current.humanChecksRevision ?? 0)
+  )
+    return incoming;
+  return {
+    ...incoming,
+    humanChecks: current.humanChecks,
+    humanChecksTicked: current.humanChecksTicked,
+    humanChecksRevision: current.humanChecksRevision,
+  };
+}
+
 /** The checks the agent reviewer left for a person on this run, with whether each is ticked. */
 function humanChecks(
   job: AutoReviewJob | undefined,
@@ -2128,9 +2224,7 @@ function HumanChecks({
                 onChange={(event) => onToggle?.(index, event.target.checked)}
               />
               <span
-                className={
-                  check.ticked ? "text-muted-foreground" : "text-foreground/80"
-                }
+                className={`min-w-0 wrap-anywhere ${check.ticked ? "text-muted-foreground" : "text-foreground/80"}`}
               >
                 {check.text}
               </span>

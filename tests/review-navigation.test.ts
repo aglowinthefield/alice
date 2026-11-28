@@ -322,22 +322,19 @@ test("the side panel switches cards without leaking the previous card's review o
 test("the reviewer's checks for a person show as checkboxes whose ticks persist on the run", async () => {
   const page = await browser.newPage();
   const job = { cardId: "card", runId: "run", state: "needs_human", details: "Agent requested human review: screens need a look", fingerprint: "", startedAt: "2026-01-01", finishedAt: "2026-01-01",
-    agent: "", interruptions: 0, requeued: 0, changes: "", humanChecks: JSON.stringify(["Open the card in dark mode", "Open the card in light mode"]), humanChecksTicked: "" };
+    agent: "", interruptions: 0, requeued: 0, changes: "", humanChecks: JSON.stringify(["Open the card in dark mode", "Open the card in light mode"]), humanChecksTicked: "", humanChecksRevision: 4 };
   const older = { ...job, runId: "old", humanChecks: JSON.stringify(["Check the old build"]), humanChecksTicked: "" };
   const ticks: unknown[] = [];
   await page.route("**/api/**", async route => {
     const path = new URL(route.request().url()).pathname;
     if (path.endsWith("/human-checks")) {
-      const tick = route.request().postDataJSON() as { runId: string; index: number; ticked: boolean };
+      const tick = route.request().postDataJSON() as Tick;
       ticks.push(tick);
-      const ticked = new Set<number>(job.humanChecksTicked ? JSON.parse(job.humanChecksTicked) : []);
-      if (tick.ticked) ticked.add(tick.index); else ticked.delete(tick.index);
-      job.humanChecksTicked = ticked.size ? JSON.stringify([...ticked].sort()) : "";
-      await route.fulfill({ json: job });
+      await route.fulfill({ json: saveLikeServer(job, tick) });
       return;
     }
     const data: Record<string, unknown> = {
-      "/api/boards": [{ id: "board", repo: "/tmp/repo", autoCollapseEmptySwimlanes: false }],
+      "/api/boards": [{ id: "board", repo: "/tmp/repo" }],
       "/api/settings": { confirmRunStart: false, cardDetailsLayout: "dialog", theme: "default" },
       "/api/boards/board/cards": [{ id: "card", title: "Review card", body: "", repo: "/tmp/repo", source: "manual", status: "review", createdAt: "2026-01-01", updatedAt: "2026-01-01", turns: 1, turnsIncomplete: 0 }],
       "/api/boards/board/conflicts": [],
@@ -369,7 +366,7 @@ test("the reviewer's checks for a person show as checkboxes whose ticks persist 
     await checks.getByText("0 of 2 done").waitFor();
     await light.check();
     await checks.getByText("1 of 2 done").waitFor();
-    assert.deepEqual(ticks, [{ runId: "run", index: 1, ticked: true }]);
+    assert.deepEqual(ticks, [{ runId: "run", revision: 4, index: 1, ticked: true }], "a tick names the checklist it was made on");
     // A reload reads the ticks back from the run.
     await page.reload();
     await page.getByRole("group", { name: "Checks for you" }).getByRole("checkbox", { name: "Open the card in light mode" }).waitFor();
@@ -381,7 +378,7 @@ test("the reviewer's checks for a person show as checkboxes whose ticks persist 
     assert.equal(await history.isChecked(), true);
     await history.uncheck();
     await page.getByText("0 of 2 done").waitFor();
-    assert.deepEqual(ticks.at(-1), { runId: "run", index: 1, ticked: false });
+    assert.deepEqual(ticks.at(-1), { runId: "run", revision: 5, index: 1, ticked: false }, "the second save names the revision the first returned");
     assert.equal(await page.getByRole("checkbox", { name: "Check the old build" }).isDisabled(), true);
   } finally { await page.close(); }
 });
@@ -391,7 +388,7 @@ test("a review without checks shows no checklist", async () => {
   await page.route("**/api/**", async route => {
     const path = new URL(route.request().url()).pathname;
     const data: Record<string, unknown> = {
-      "/api/boards": [{ id: "board", repo: "/tmp/repo", autoCollapseEmptySwimlanes: false }],
+      "/api/boards": [{ id: "board", repo: "/tmp/repo" }],
       "/api/settings": { confirmRunStart: false, cardDetailsLayout: "dialog", theme: "default" },
       "/api/boards/board/cards": [{ id: "card", title: "Review card", body: "", repo: "/tmp/repo", source: "manual", status: "review", createdAt: "2026-01-01", updatedAt: "2026-01-01", turns: 1, turnsIncomplete: 0 }],
       "/api/boards/board/conflicts": [],
@@ -415,5 +412,232 @@ test("a review without checks shows no checklist", async () => {
     await page.getByRole("tab", { name: /^Reviews?\b/ }).click();
     await page.getByText("Agent review: needs you").waitFor();
     assert.equal(await page.getByRole("group", { name: "Checks for you" }).count(), 0);
+  } finally { await page.close(); }
+});
+
+
+type Tick = { runId: string; revision: number; index: number; ticked: boolean };
+/**
+ * Saves a tick on `job` the way the server does: a save must name the current revision, or it is refused with 409,
+ * and every save moves the revision on.
+ */
+function saveLikeServer(job: { humanChecksTicked: string; humanChecksRevision: number }, tick: Tick) {
+  if (tick.revision !== job.humanChecksRevision)
+    throw Object.assign(new Error("The agent reviewer's checklist changed since you opened it; reload to see the current one"), { status: 409 });
+  const ticked = new Set<number>(job.humanChecksTicked ? JSON.parse(job.humanChecksTicked) : []);
+  if (tick.ticked) ticked.add(tick.index); else ticked.delete(tick.index);
+  job.humanChecksTicked = ticked.size ? JSON.stringify([...ticked].sort((a, b) => a - b)) : "";
+  job.humanChecksRevision++;
+  return { ...job };
+}
+
+/**
+ * A Review card whose latest review left `job`'s checks; `onTick` answers each tick save and returns the job, or
+ * throws an error whose `status` (400 by default) the save answers with.
+ * `onPoll` runs after a poll has read the job and before it answers, so a test can hold a poll with old ticks.
+ */
+async function checklistCard(page: import("playwright").Page, job: Record<string, unknown>, onTick: (tick: Tick) => Promise<unknown>,
+  onPoll?: () => Promise<void>) {
+  await page.route("**/api/**", async route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path.endsWith("/human-checks")) {
+      try { await route.fulfill({ json: await onTick(route.request().postDataJSON()) }); }
+      catch (error) { await route.fulfill({ status: (error as { status?: number }).status ?? 400, json: { error: (error as Error).message } }); }
+      return;
+    }
+    if (path.endsWith("/auto-review") && onPoll) {
+      const snapshot = structuredClone(job);
+      await onPoll();
+      await route.fulfill({ json: [snapshot] });
+      return;
+    }
+    const data: Record<string, unknown> = {
+      "/api/boards": [{ id: "board", repo: "/tmp/repo" }],
+      "/api/settings": { confirmRunStart: false, cardDetailsLayout: "dialog", theme: "default" },
+      "/api/boards/board/cards": [{ id: "card", title: "Review card", body: "", repo: "/tmp/repo", source: "manual", status: "review", createdAt: "2026-01-01", updatedAt: "2026-01-01", turns: 1, turnsIncomplete: 0 }],
+      "/api/boards/board/conflicts": [],
+      "/api/boards/board/cards/card/runs": [{ id: "run", attempt: 1, status: "review", output: "", error: null, worktree: null, startedAt: "2026-01-01", finishedAt: "2026-01-01", startedBy: "manual" }],
+      "/api/boards/board/cards/card/approval": { pending: false },
+      "/api/boards/board/cards/card/pr-draft": { startedAt: 0, steps: [], fingerprint: null },
+      "/api/boards/board/cards/card/push-progress": null,
+      "/api/boards/board/cards/card/history": [],
+      "/api/boards/board/cards/card/comments": [],
+      "/api/boards/board/cards/card/auto-review": [job],
+      "/api/boards/board/cards/card/review": { fingerprint: "a".repeat(64), files: [] },
+    };
+    if (path === "/api/status") { await route.fulfill({ json: { draining: false, activeRuns: 0 } }); return; }
+    assert.ok(path in data, `Unexpected API request: ${path}`);
+    await route.fulfill({ json: data[path] });
+  });
+  await page.goto(new URL("/board/board", url).href);
+  await page.getByRole("button", { name: /Review card/ }).click();
+}
+
+test("tick saves reach the server in click order, so a slow check never undoes a later uncheck", async () => {
+  const page = await browser.newPage();
+  const job = { cardId: "card", runId: "run", state: "needs_human", details: "", fingerprint: "", startedAt: "2026-01-01", finishedAt: "2026-01-01",
+    agent: "", interruptions: 0, requeued: 0, changes: "", humanChecks: JSON.stringify(["Open it on a phone"]), humanChecksTicked: "", humanChecksRevision: 2 };
+  const ticks: unknown[] = [];
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  let firstArrived!: () => void, secondSaved!: () => void;
+  const first = new Promise<void>(resolve => { firstArrived = resolve; });
+  const second = new Promise<void>(resolve => { secondSaved = resolve; });
+  try {
+    await checklistCard(page, job, async tick => {
+      ticks.push(tick);
+      // The first save is slow to reach the server; the server applies each save when it gets there.
+      if (ticks.length === 1) { firstArrived(); await held; }
+      const saved = saveLikeServer(job, tick);
+      if (ticks.length === 2) secondSaved();
+      return saved;
+    });
+    const box = page.getByRole("group", { name: "Checks for you" }).getByRole("checkbox", { name: "Open it on a phone" });
+    await box.check();
+    await first;
+    await box.uncheck();
+    assert.equal(await box.isChecked(), false, "the uncheck shows at once");
+    assert.equal(ticks.length, 1, "the second save waits for the first");
+    release();
+    await second;
+    assert.deepEqual(ticks, [{ runId: "run", revision: 2, index: 0, ticked: true }, { runId: "run", revision: 3, index: 0, ticked: false }], "each save names the revision the last one returned");
+    await page.getByRole("group", { name: "Checks for you" }).getByText("0 of 1 done").waitFor();
+    assert.equal(await box.isChecked(), false, "the first save's late answer does not tick the box again");
+    await page.reload();
+    const reloaded = page.getByRole("group", { name: "Checks for you" }).getByRole("checkbox", { name: "Open it on a phone" });
+    await reloaded.waitFor();
+    assert.equal(await reloaded.isChecked(), false, "the server kept the uncheck");
+  } finally { await page.close(); }
+});
+
+test("a check with a long URL wraps on a narrow screen and keeps its checkbox in view", async () => {
+  const page = await browser.newPage({ viewport: { width: 360, height: 800 } });
+  // One unbroken token: no hyphen, slash or space the browser could break at on its own.
+  const link = `https://staging.example.com/settings?session=${"x7Kq9".repeat(28)}`;
+  assert.ok(`Open ${link}`.length < 200, "a valid check");
+  const job = { cardId: "card", runId: "run", state: "needs_human", details: "", fingerprint: "", startedAt: "2026-01-01", finishedAt: "2026-01-01",
+    agent: "", interruptions: 0, requeued: 0, changes: "", humanChecks: JSON.stringify([`Open ${link}`]), humanChecksTicked: "", humanChecksRevision: 1 };
+  try {
+    await checklistCard(page, job, async () => job);
+    const group = page.getByRole("group", { name: "Checks for you" });
+    const box = group.getByRole("checkbox");
+    await box.waitFor();
+    const text = group.getByText(link);
+    const [boxArea, textArea, fits] = await Promise.all([box.boundingBox(), text.boundingBox(), text.evaluate(element => element.scrollWidth <= element.clientWidth)]);
+    assert.ok(boxArea && boxArea.x >= 0 && boxArea.x + boxArea.width <= 360 && boxArea.width > 0, `checkbox in view: ${JSON.stringify(boxArea)}`);
+    assert.ok(textArea && textArea.x + textArea.width <= 360, `text inside the screen: ${JSON.stringify(textArea)}`);
+    assert.ok(textArea.height > 30, "the URL wraps onto more than one line");
+    assert.equal(fits, true, "nothing overflows the label");
+  } finally { await page.close(); }
+});
+
+
+
+/** Resolves after the page has painted twice, so state set by the previous poll is on screen. */
+const painted = (page: import("playwright").Page) => page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+
+test("a poll sent before a save finished does not clear the saved tick", async () => {
+  const page = await browser.newPage();
+  const job = { cardId: "card", runId: "run", state: "needs_human", details: "", fingerprint: "", startedAt: "2026-01-01", finishedAt: "2026-01-01",
+    agent: "", interruptions: 0, requeued: 0, changes: "", humanChecks: JSON.stringify(["Open it on a phone"]), humanChecksTicked: "", humanChecksRevision: 1 };
+  // Polls answer at once until `hold` is set; then each one reads the job and waits for its own release.
+  let hold = false;
+  const held: { release: () => void }[] = [];
+  let arrivedNext: (() => void) | undefined;
+  const nextPoll = () => new Promise<void>(resolve => { arrivedNext = resolve; });
+  try {
+    await checklistCard(page, job, async tick => saveLikeServer(job, tick), async () => {
+      if (!hold) return;
+      let release!: () => void;
+      const done = new Promise<void>(resolve => { release = resolve; });
+      held.push({ release });
+      arrivedNext?.();
+      await done;
+    });
+    const box = page.getByRole("group", { name: "Checks for you" }).getByRole("checkbox", { name: "Open it on a phone" });
+    await box.waitFor();
+    hold = true;
+    await nextPoll(); // This poll has read the job before the tick.
+    await box.check();
+    await page.getByRole("group", { name: "Checks for you" }).getByText("1 of 1 done").waitFor();
+    const following = nextPoll();
+    held[0].release(); // The stale poll answers with no ticks after the save was confirmed.
+    await following; // The next poll only starts once the stale one has been applied.
+    await painted(page);
+    assert.equal(await box.isChecked(), true, "the confirmed tick stays checked");
+    hold = false;
+    held[1].release(); // A poll sent after the save carries the tick.
+    await painted(page);
+    assert.equal(await box.isChecked(), true);
+  } finally { await page.close(); }
+});
+
+test("after a failed save, ticking another check does not bring the failed tick back", async () => {
+  const page = await browser.newPage();
+  const job = { cardId: "card", runId: "run", state: "needs_human", details: "", fingerprint: "", startedAt: "2026-01-01", finishedAt: "2026-01-01",
+    agent: "", interruptions: 0, requeued: 0, changes: "", humanChecks: JSON.stringify(["Open it on a phone", "Open it on a tablet"]), humanChecksTicked: "", humanChecksRevision: 1 };
+  let saves = 0;
+  let releaseSecond!: () => void;
+  const secondHeld = new Promise<void>(resolve => { releaseSecond = resolve; });
+  let secondArrived!: () => void;
+  const second = new Promise<void>(resolve => { secondArrived = resolve; });
+  try {
+    await checklistCard(page, job, async tick => {
+      saves++;
+      if (saves === 1) throw new Error("Saving failed");
+      secondArrived();
+      await secondHeld;
+      return saveLikeServer(job, tick);
+    });
+    const group = page.getByRole("group", { name: "Checks for you" });
+    const phone = group.getByRole("checkbox", { name: "Open it on a phone" });
+    const tablet = group.getByRole("checkbox", { name: "Open it on a tablet" });
+    await phone.check({ force: true, noWaitAfter: true }).catch(() => {}); // Its save fails, so the box may flip back.
+    await page.getByText("Saving failed").first().waitFor();
+    await group.getByText("0 of 2 done").waitFor(); // The list reloaded from the server.
+    assert.equal(await phone.isChecked(), false);
+    await tablet.check();
+    await second;
+    assert.equal(await phone.isChecked(), false, "the failed tick stays cleared while the next save runs");
+    assert.equal(await tablet.isChecked(), true);
+    releaseSecond();
+    await group.getByText("1 of 2 done").waitFor();
+    assert.equal(await phone.isChecked(), false);
+    assert.equal(await tablet.isChecked(), true, "the saved tick stays checked");
+  } finally { await page.close(); }
+});
+
+
+test("a save that arrives after a re-review replaced the list is refused and the new list stays unticked", async () => {
+  const page = await browser.newPage();
+  const job = { cardId: "card", runId: "run", state: "needs_human", details: "", fingerprint: "", startedAt: "2026-01-01", finishedAt: "2026-01-01",
+    agent: "", interruptions: 0, requeued: 0, changes: "", humanChecks: JSON.stringify(["Open it on a phone"]), humanChecksTicked: "", humanChecksRevision: 1 };
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  let arrived!: () => void;
+  const saving = new Promise<void>(resolve => { arrived = resolve; });
+  const refused: number[] = [];
+  try {
+    await checklistCard(page, job, async tick => {
+      arrived();
+      await held; // The save is slow to reach the server.
+      try { return saveLikeServer(job, tick); }
+      catch (error) { refused.push((error as { status: number }).status); throw error; }
+    });
+    const group = page.getByRole("group", { name: "Checks for you" });
+    await group.getByRole("checkbox", { name: "Open it on a phone" }).check();
+    await saving;
+    // Meanwhile the run is reviewed again and the new review leaves a different list on the same run.
+    Object.assign(job, { humanChecks: JSON.stringify(["Check the iPad layout"]), humanChecksTicked: "", humanChecksRevision: job.humanChecksRevision + 2 });
+    const ipad = group.getByRole("checkbox", { name: "Check the iPad layout" });
+    await ipad.waitFor(); // A poll with the newer revision replaced the list on screen.
+    assert.equal(await ipad.isChecked(), false, "the old click does not tick the new list");
+    release();
+    await page.getByText(/checklist changed since you opened it/).first().waitFor();
+    assert.deepEqual(refused, [409]);
+    await group.getByText("0 of 1 done").waitFor();
+    assert.equal(await ipad.isChecked(), false);
+    assert.equal(await group.getByRole("checkbox", { name: "Open it on a phone" }).count(), 0);
+    assert.equal(job.humanChecksTicked, "", "the server kept the new list unticked");
   } finally { await page.close(); }
 });

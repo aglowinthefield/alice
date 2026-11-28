@@ -283,7 +283,7 @@ flowchart LR
 - Alice only considers runs that reach Review after review was turned on: for a new board, after you added it.
 - Failed reviews aren't retried.
 - The reviewer reads the repository's `AGENTS.md`, `CLAUDE.md` and review instructions and runs the checks they ask for itself, instead of sending the card back for missing proof. Checks only a person can do, such as device runs, screenshots or staging access, leave the card for you.
-- When it hands a card to you, or approves work a person should still try, the reviewer can list up to 8 checks only a person can do. They show as checkboxes under **Checks for you** on the card's Overview and Reviews tabs. Ticks are saved on that attempt, so a new attempt starts with a fresh list. `alice show` prints them with `[x]` for ticked.
+- When it hands a card to you, or approves work a person should still try, the reviewer can list up to 8 checks only a person can do. They show as checkboxes under **Checks for you** on the card's Overview and Reviews tabs. Ticks are saved on that attempt, so a new attempt starts with a fresh list. A re-review of the same attempt, such as one after a restart, replaces the list and clears its ticks. A tick made on a list that has changed since you opened it, by another tick or a re-review, is refused and the card reloads the current list. `alice show` prints them with `[x]` for ticked.
 - Turning the setting off stops a review in progress from opening a PR.
 - The reviewer is a full Pi agent in the card's worktree, with the same tools, extensions, skills, and context files as a card run. It can read code and run builds or tests, and runs locally with your permissions. It's told not to change anything; if the work changes during review, the card is left for you.
 

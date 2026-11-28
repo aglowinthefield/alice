@@ -617,3 +617,59 @@ test("requesting changes while the pushed PR waits on GitHub keeps the comments 
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test("a person ticks the reviewer's checks over HTTP and reads them back from the run's review", async () => {
+  const home = mkdtempSync(join(tmpdir(), "alice-checks-"));
+  const repo = join(home, "code", "alpha");
+  mkdirSync(repo, { recursive: true });
+  execFileSync("git", ["init", "-q", repo]);
+  execFileSync("git", ["-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "initial"]);
+  const port = await freePort();
+  const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
+    cwd: process.cwd(),
+    env: { ...process.env, ALICE_HOST: "", ALICE_ALLOWED_HOSTS: "", HOME: home, USERPROFILE: home, ALICE_DATA_DIR: join(home, "data"), ALICE_PORT: String(port) },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let output = "", db: DatabaseSync | undefined;
+  child.stderr?.on("data", chunk => { output += chunk.toString(); });
+  try {
+    const url = `http://127.0.0.1:${port}`;
+    async function request(path: string, method = "GET", input?: unknown) {
+      const response = await fetch(`${url}/api${path}`, { method, headers: input ? { "Content-Type": "application/json" } : undefined, body: input ? JSON.stringify(input) : undefined });
+      return { status: response.status, data: await response.json() };
+    }
+    await serverStarted(url, child, () => output);
+    const board = (await request("/boards", "POST", { repo })).data;
+    const card = (await request(`/boards/${board.id}/cards`, "POST", { title: "Checked by hand", body: "" })).data;
+    const base = `/boards/${board.id}/cards/${card.id}`;
+    // A finished agent review of the card's run that left two checks for a person.
+    db = new DatabaseSync(join(home, "data", "alice.sqlite"));
+    db.prepare(`INSERT INTO auto_review_jobs(cardId, runId, state, details, startedAt, finishedAt, humanChecks, humanChecksRevision)
+      VALUES (?, 'run-1', 'needs_human', 'Agent requested human review: look', '2026-01-01', '2026-01-01', ?, 3)`).run(card.id, JSON.stringify(["Check dark mode", "Check light mode"]));
+    const ticked = await request(`${base}/human-checks`, "POST", { runId: "run-1", revision: 3, index: 1, ticked: true });
+    assert.equal(ticked.status, 200, JSON.stringify(ticked.data));
+    assert.equal(ticked.data.humanChecksTicked, "[1]");
+    const [job] = (await request(`${base}/auto-review`)).data;
+    assert.equal(job.humanChecksTicked, "[1]", "the tick is kept on the run");
+    assert.equal(job.humanChecksRevision, 4, "the save moved the revision on");
+    // A save made on the list as it was before the last save is refused, so the client reloads.
+    const stale = await request(`${base}/human-checks`, "POST", { runId: "run-1", revision: 3, index: 0, ticked: true });
+    assert.equal(stale.status, 409);
+    assert.equal(stale.data.code, "checklist_stale");
+    assert.match(stale.data.error, /checklist changed/);
+    assert.equal((await request(`${base}/human-checks`, "POST", { runId: "run-1", index: 0, ticked: true })).status, 400, "a tick must name its checklist");
+    assert.equal((await request(`${base}/human-checks`, "POST", { runId: "run-1", revision: 4, index: 5, ticked: true })).status, 400);
+    assert.deepEqual((({ humanChecksTicked, humanChecksRevision }) => ({ humanChecksTicked, humanChecksRevision }))((await request(`${base}/auto-review`)).data[0]),
+      { humanChecksTicked: "[1]", humanChecksRevision: 4 }, "refused saves change nothing");
+    const next = await request(`${base}/human-checks`, "POST", { runId: "run-1", revision: 4, index: 0, ticked: true });
+    assert.equal(next.status, 200);
+    assert.equal(next.data.humanChecksTicked, "[0,1]");
+  } finally {
+    db?.close(); // An open handle keeps the database locked on Windows.
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGTERM");
+      await new Promise(resolve => child.once("close", resolve));
+    }
+    rmSync(home, { recursive: true, force: true });
+  }
+});

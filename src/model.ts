@@ -121,6 +121,8 @@ export type AutoReviewJob = {
   humanChecks?: string;
   /** JSON list of the indexes into `humanChecks` a person has ticked for this run; empty when none. */
   humanChecksTicked?: string;
+  /** Goes up on every saved tick and every re-review; a save names the revision it was made on. */
+  humanChecksRevision?: number;
 } & UsageFields;
 export type AliceSettings = {
   confirmRunStart: boolean;

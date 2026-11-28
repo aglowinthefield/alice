@@ -242,6 +242,8 @@ export class GraphScene {
   private nodes = new Map<string, NodeObject>();
   private edges = new Map<string, EdgeObject>();
   private edgeList: GraphEdge[] = [];
+  /** The last `setGraph` input, so a refresh that changes nothing draws nothing. */
+  private graphKey = "";
   /** The hovered node's dependency chain, or null when nothing is hovered. */
   private hovered: string | null = null;
   private chain: Set<string> | null = null;
@@ -371,6 +373,11 @@ export class GraphScene {
 
   /** Adds, updates and removes nodes and edges. Removed ones release their geometry, material and label. */
   setGraph(nodes: SceneNode[], edges: GraphEdge[]) {
+    // The Visualizer rebuilds its nodes on every render and clock tick; with reduced
+    // motion an unchanged graph must not cost a frame.
+    const key = JSON.stringify([nodes, edges]);
+    if (key === this.graphKey) return;
+    this.graphKey = key;
     const ids = new Set(nodes.map((node) => node.id));
     for (const [id, node] of this.nodes)
       if (!ids.has(id)) {

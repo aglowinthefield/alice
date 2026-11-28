@@ -20,8 +20,10 @@ const card = (id: string, status: string, dependsOn: string[] = [], extra: Recor
   runAgent: "", reviewAgent: "", dependsOn, blocked: false, ...extra,
 });
 
-async function open(cards: unknown[], theme = "default", triage = "show") {
+/** `init` holds scripts to run before the page's own, so a test that needs one does not pay for a second load. */
+async function open(cards: unknown[], theme = "default", triage = "show", init: string[] = []) {
   const page = await browser.newPage({ viewport: { width: 1200, height: 800 } });
+  for (const script of init) await page.addInitScript(script);
   // Triage cards start hidden; most tests draw them, so they opt in unless a test says otherwise.
   await page.addInitScript((value) => localStorage.setItem("bakery-visualizer-triage", value), triage);
   const data: Record<string, unknown> = {
@@ -152,8 +154,9 @@ test("a card leaving the board drops its label, and closing the view removes the
   } finally { await page.close(); }
 });
 
+/** Waits for the graph's first draw, which is part of loading the page, so it gets the 30 s a page load gets. */
 const ready = (page: Page, count: number) =>
-  page.waitForFunction((n) => [...document.querySelectorAll<HTMLElement>("[data-viz-label]")].filter(el => el.style.display !== "none").length === n, count);
+  page.waitForFunction((n) => [...document.querySelectorAll<HTMLElement>("[data-viz-label]")].filter(el => el.style.display !== "none").length === n, count, { timeout: 30_000 });
 
 /** Mean brightness of the graph area, from a screenshot. */
 const brightness = async (page: Page) => {
@@ -208,16 +211,40 @@ test("the glow setting changes bloom and is remembered", async () => {
 
 // In-page helpers are strings: tsx would wrap functions defined inside them in a `__name` call the page lacks.
 
-/** Counts animation frames the page asks for, so a test can see whether the render loop runs. */
-const countFrames = (page: Page) => page.addInitScript(`
+/**
+ * Counts animation frames the page asks for and when it last asked, so a test can see whether the
+ * render loop runs. Waits on these poll on a timer: Playwright's default polling asks for frames too.
+ */
+const countFrames = `
   window.__frames = 0;
+  window.__lastFrame = performance.now();
   const raf = window.requestAnimationFrame.bind(window);
-  window.requestAnimationFrame = function (callback) { window.__frames++; return raf(callback); };
-`);
-const framesIn = async (page: Page, ms: number) => {
-  const before = await page.evaluate<number>("window.__frames");
+  window.requestAnimationFrame = function (callback) {
+    window.__frames++;
+    window.__lastFrame = performance.now();
+    return raf(callback);
+  };
+`;
+/**
+ * The Visualizer's 15 s clock tick rebuilds an unchanged graph. This runs it every second and
+ * counts the runs, so an idle check can show it spanned a tick. A second leaves room for the
+ * 400 ms settle wait between ticks, so a frame per tick fails the count rather than that wait.
+ */
+const fastClockTick = `
+  window.__ticks = 0;
+  const every = window.setInterval.bind(window);
+  window.setInterval = function (callback, ms) {
+    if (ms !== 15000) return every(callback, ms);
+    return every(function () { window.__ticks++; callback(); }, 1000);
+  };
+`;
+/** Frames asked for and clock ticks run over `ms`. */
+const idleFor = async (page: Page, ms: number) => {
+  const read = () => page.evaluate<{ frames: number; ticks: number }>("({ frames: window.__frames, ticks: window.__ticks })");
+  const before = await read();
   await page.waitForTimeout(ms);
-  return (await page.evaluate<number>("window.__frames")) - before;
+  const after = await read();
+  return { frames: after.frames - before.frames, ticks: after.ticks - before.ticks };
 };
 /**
  * Waits for the page to ask for more than five frames. A wait rather than a count in a fixed
@@ -225,7 +252,7 @@ const framesIn = async (page: Page, ms: number) => {
  */
 const framesKeepComing = async (page: Page) => {
   const before = await page.evaluate<number>("window.__frames");
-  await page.waitForFunction(`window.__frames > ${before + 5}`, undefined, { timeout: 10_000 });
+  await page.waitForFunction(`window.__frames > ${before + 5}`, undefined, { timeout: 10_000, polling: 100 });
 };
 const setHidden = (page: Page, hidden: boolean) => page.evaluate(`
   Object.defineProperty(document, "hidden", { configurable: true, get: function () { return ${hidden}; } });
@@ -233,24 +260,21 @@ const setHidden = (page: Page, hidden: boolean) => page.evaluate(`
 `);
 
 test("the render loop runs with motion, stops while the tab is hidden, and idles with reduced motion", async () => {
-  const viz = await open(cards);
+  const viz = await open(cards, "default", "show", [countFrames, fastClockTick]);
   try {
-    await countFrames(viz);
-    await viz.reload();
     await ready(viz, 4);
     await framesKeepComing(viz);
     await setHidden(viz, true);
     await viz.waitForTimeout(100);
-    assert.equal(await framesIn(viz, 400), 0, "no frames while hidden");
+    assert.equal((await idleFor(viz, 400)).frames, 0, "no frames while hidden");
     await setHidden(viz, false);
     await framesKeepComing(viz);
     await viz.emulateMedia({ reducedMotion: "reduce" });
     // A frame already in flight may still land, so wait for the requests to stop rather than sleeping.
-    await viz.waitForFunction(`new Promise(function (resolve) {
-      const seen = window.__frames;
-      setTimeout(function () { resolve(window.__frames === seen); }, 400);
-    })`, undefined, { timeout: 10_000, polling: 100 });
-    assert.equal(await framesIn(viz, 400), 0, "reduced motion renders only on change");
+    await viz.waitForFunction("performance.now() - window.__lastFrame > 400", undefined, { timeout: 10_000, polling: 100 });
+    const idle = await idleFor(viz, 1200);
+    assert.ok(idle.ticks > 0, "the clock ticked while idle");
+    assert.equal(idle.frames, 0, "reduced motion renders only on change");
   } finally { await viz.close(); }
 });
 

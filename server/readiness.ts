@@ -14,11 +14,13 @@ export type HookCheck = { state: "queued" | "running" | "passed" | "failed" | "u
 export type ReadinessProgress = { startedAt: number; steps: { at: number; text: string }[] };
 type Stored = { draft?: PullRequestDraft; hooks?: HookCheck };
 type Job = { runId: string; abort: AbortController; progress: ReadinessProgress; draft?: Promise<PullRequestDraft>; hooks?: Promise<void>; hookState?: HookCheck };
+type SlotWaiter = { key: string; start: () => void };
 
 /** Hook failures in a row sent back to the agent from Review before Alice leaves the next one for a person. */
 const maxHookSendBacks = loopGuards.hookSendBacks;
 /** Drafts written at once, so a restart with many cards in Review does not start dozens of Pi processes. */
 const draftConcurrency = 2;
+const draftSlotKey = (runId: string) => `readiness-draft:${runId}`;
 
 /**
  * Gets github-pr cards ready to open their pull request while the operator reviews them, so Approve only pushes.
@@ -32,6 +34,9 @@ export class Readiness {
   private repoQueues = new Map<string, Promise<void>>();
   private drafting = 0;
   private draftWaiters: (() => void)[] = [];
+  /** Drafts written at Review that wait for a machine agent slot, oldest first; see `agentSlot`. */
+  private slotWaiters: SlotWaiter[] = [];
+  private slotTimer?: ReturnType<typeof setInterval>;
   constructor(private board: Board, private integration: Integration, private deps: {
     draft: (card: Card, run: Run, onProgress: (step: string) => void) => Promise<PullRequestDraft>;
     /** Sends a refused hook's output to the agent as a new run. False when no run can start yet. */
@@ -78,7 +83,7 @@ export class Readiness {
     const wants = this.wants(card, run), stored = this.stored(run.id);
     if (!wants.draft && !wants.hooks) return;
     const job = this.job(card, run);
-    if (wants.draft && !stored.draft && !job.draft) this.startDraft(card, run, job);
+    if (wants.draft && !stored.draft && !job.draft) this.startDraft(card, run, job, true);
     if (wants.hooks && !stored.hooks && !job.hooks) this.startHooks(card, run, job);
   }
 
@@ -92,17 +97,30 @@ export class Readiness {
     const stored = this.stored(run.id).draft;
     if (stored) return Promise.resolve(stored);
     const job = this.job(card, run);
+    // Someone needs it now, so a draft waiting for an agent slot starts: like a person's run, it counts but is not refused.
+    if (job.draft) this.startWaiting(draftSlotKey(run.id));
     return job.draft ?? this.startDraft(card, run, job);
   }
 
-  private startDraft(card: Card, run: Run, job: Job): Promise<PullRequestDraft> {
+  /**
+   * A draft written at Review with nobody waiting on it (`background`) runs Pi like any agent, so it waits for a machine
+   * agent slot and holds it until it settles, and pickup leaves it a free one. One someone asks for starts at once: the
+   * agent reviewer and automatic pull requests already hold a slot, and a person is never refused.
+   */
+  private startDraft(card: Card, run: Run, job: Job, background = false): Promise<PullRequestDraft> {
+    const slot = background ? draftSlotKey(run.id) : undefined;
     const pending = (async () => {
-      await this.draftSlot();
+      if (slot) await this.agentSlot(slot, job.abort.signal);
       try {
-        const draft = await this.deps.draft(card, run, text => this.step(job, text));
-        if (draft.source === "agent" || !draft.problem) this.save(run, { draft });
-        return draft;
-      } finally { this.releaseDraftSlot(); }
+        await this.draftSlot();
+        try {
+          const fresh = this.board.getCard(card.id);
+          if (slot && (!fresh || this.latest(fresh)?.id !== run.id)) throw new Error("The card moved on before its pull request draft started");
+          const draft = await this.deps.draft(card, run, text => this.step(job, text));
+          if (draft.source === "agent" || !draft.problem) this.save(run, { draft });
+          return draft;
+        } finally { this.releaseDraftSlot(); }
+      } finally { if (slot) this.board.releaseAgentSlot(slot); }
     })();
     job.draft = pending;
     // A failed or unkept draft is retried by the next request.
@@ -117,6 +135,38 @@ export class Readiness {
   private releaseDraftSlot(): void {
     const next = this.draftWaiters.shift();
     if (next) next(); else this.drafting--;
+  }
+  /** Takes a machine agent slot for `key`, or queues for one; a new attempt on the card drops it from the queue. */
+  private agentSlot(key: string, signal: AbortSignal): Promise<void> {
+    if (!this.board.atMachineCapacity()) { this.board.holdAgentSlot(key); return Promise.resolve(); }
+    this.board.queueForAgentSlot(key);
+    return new Promise<void>((resolve, reject) => {
+      const waiter: SlotWaiter = { key, start: resolve };
+      this.slotWaiters.push(waiter);
+      signal.addEventListener("abort", () => {
+        if (!this.slotWaiters.includes(waiter)) return;
+        this.slotWaiters = this.slotWaiters.filter(item => item !== waiter);
+        this.board.releaseAgentSlot(key);
+        reject(new Error("A new attempt started before the pull request draft could"));
+      }, { once: true });
+      // Slots free when runs and reviews finish, which nothing here hears about, so the queue looks every second.
+      this.slotTimer ??= setInterval(() => {
+        try { this.startWaiting(); } catch (error) { console.error(`Could not start a waiting pull request draft: ${String(error)}`); }
+      }, 1000);
+      this.slotTimer.unref?.();
+    });
+  }
+  /** Starts waiting drafts while agent slots are free, and `now` (a draft someone asked for) whether or not one is. */
+  private startWaiting(now?: string): void {
+    const start = (waiter: SlotWaiter) => {
+      this.slotWaiters = this.slotWaiters.filter(item => item !== waiter);
+      this.board.holdAgentSlot(waiter.key);
+      waiter.start();
+    };
+    const asked = now && this.slotWaiters.find(item => item.key === now);
+    if (asked) start(asked);
+    while (this.slotWaiters.length && !this.board.atMachineCapacity()) start(this.slotWaiters[0]);
+    if (!this.slotWaiters.length && this.slotTimer) { clearInterval(this.slotTimer); this.slotTimer = undefined; }
   }
 
   private startHooks(card: Card, run: Run, job: Job): void {

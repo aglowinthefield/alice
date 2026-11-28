@@ -4,7 +4,7 @@ The full feature reference. For an overview, see the [README](../README.md).
 
 Alice is a local kanban board that hands coding tasks to Pi agents, one Git worktree per card. Nothing reaches your `main` branch until you approve it.
 
-Alice doesn't push, deploy, or write to an issue tracker unless you turn it on. PRs open only on GitHub pull request boards, and a board can opt in to pushing `main` after each local merge (see [Reviewing and merging](#reviewing-and-merging)).
+New boards start with [unattended review](#unattended-review) on. On a GitHub pull request board, an agent reviewer's approval pushes `alice/<card>` and opens a PR without you; turn review off in the board's settings to stop that. Apart from that, Alice doesn't push, deploy, or write to an issue tracker unless you turn it on. PRs open only on GitHub pull request boards, and a board can opt in to pushing `main` after each local merge (see [Reviewing and merging](#reviewing-and-merging)).
 
 ```mermaid
 flowchart LR
@@ -29,7 +29,7 @@ flowchart LR
 - [Reviewing and merging](#reviewing-and-merging)
 - [GitHub pull request mode](#github-pull-request-mode)
 - [Watching a run](#watching-a-run)
-- [Automation (opt-in)](#automation-opt-in)
+- [Automation](#automation)
 - [CLI](#cli)
 - [Boards and lanes](#boards-and-lanes)
 - [Server, data, and restarts](#server-data-and-restarts)
@@ -55,8 +55,8 @@ To run a single production server instead, run `npm run build && ALICE_SERVE_UI=
 Then:
 
 1. Add a repository by entering its Git root, either an absolute path or a `~/` path. The repository needs at least one commit, because worktrees start from `HEAD`.
-2. Create a card. New cards start in **Triage**.
-3. Move the card to **Ready**, then start it. Starting a run uses paid model tokens.
+2. Create a card. New cards start in **Ready**; tick **Start in Triage** to hold one you're unsure of.
+3. Start it. Starting a run uses paid model tokens, and with auto pickup on, Alice starts Ready cards itself within the board's limits.
 4. When Pi finishes, the card moves to **Review**. Read the diff, then **Approve and merge into local main** (or **Approve and open PR** on a github-pr board) or **Request changes**.
 
 Uncommitted or untracked files in your checkout don't appear in card worktrees.
@@ -66,7 +66,7 @@ Uncommitted or untracked files in your checkout don't appear in card worktrees.
 Alice opens on **Today**, which covers every repository at once. After you open a board, Alice reopens on that board until you click **Today** in the sidebar again.
 
 - **Since your last visit** gives a count of cards merged since you last opened Alice, how many cards need you, and the last-24h cost across repositories.
-- **Capture** adds a Triage card to the repository you pick. Alice remembers the repository. From a terminal, `alice add ...` does the same thing for the repository you're in.
+- **Capture** adds a Ready card to the repository you pick, or a Triage card with **Triage** ticked. Alice remembers the repository. From a terminal, `alice add ...` does the same thing for the repository you're in.
 - **Needs you** lists Review cards (longest-waiting first), then Failed and Interrupted cards. The sidebar shows the same count next to **Today**.
 - **Review N cards** opens Review cards one at a time, oldest first. When a card leaves Review, either because you approved it or because it ran again, the next card opens. **Next card** skips ahead. Closing the card ends the queue.
 - **Running** and **Finished since your last visit** list the rest. Click any card to open its details.
@@ -86,7 +86,8 @@ If [Worktrunk](https://worktrunk.dev) is installed, Alice runs your repository's
 ```mermaid
 stateDiagram-v2
   direction LR
-  [*] --> Triage
+  [*] --> Ready: you, an agent you directed, or a plan
+  [*] --> Triage: follow-up, unnamed API caller, or --triage
   Triage --> Ready: approve
   Ready --> Running: start
   Running --> Review: Pi finished
@@ -247,9 +248,9 @@ A card that has run more than once shows an amber attempt count, in every lane i
 
 Provider errors show only their HTTP status. Pi's stderr goes to the server console, not the board, because it can contain request details.
 
-## Automation (opt-in)
+## Automation
 
-Both features are off by default and set per repository in **Settings**. Both can start paid Pi runs, and both need the server to keep running.
+Both features are set per repository. Automatic pickup is opt-in and off by default. Unattended review is on for boards added after it became the default, and off on older boards unless you turned it on; adding a board never changes an existing board's setting. Both can start paid Pi runs, and both need the server to keep running.
 
 The board header shows **Last 24 hours**: the cost of attempts and agent reviews that are running or finished in the last 24 hours.
 
@@ -279,8 +280,8 @@ flowchart LR
   C -. needs a person or unclear verdict .-> H
 ```
 
-- It's set per repository. Open the repository's edit (pencil) dialog and enable it.
-- Alice only considers runs that reach Review after you enable it.
+- It's set per repository and is on for a board you add, with `alice board-add` or in the UI. To turn it off, open the repository's edit (pencil) dialog and click **Turn off unattended review**; the same button turns it back on. Re-adding an archived board keeps the setting it had.
+- Alice only considers runs that reach Review after review was turned on: for a new board, after you added it.
 - Failed reviews aren't retried.
 - The reviewer reads the repository's `AGENTS.md`, `CLAUDE.md` and review instructions and runs the checks they ask for itself, instead of sending the card back for missing proof. Checks only a person can do, such as device runs, screenshots or staging access, leave the card for you.
 - Turning the setting off stops a review in progress from opening a PR.
@@ -317,11 +318,13 @@ npm run alice -- pr CARD_ID [URL|off]
 ```
 
 - `doctor` runs setup checks and prints `PASS`, `WARN` or `FAIL` for each, then a count; it exits 1 if any check fails. It checks Node 24, git and its committer identity, `pi` and its model list, Worktrunk (optional), `gh` sign-in (a failure only on boards using GitHub pull requests), the data directory and its lock, whether the server answers, and each board's repository and integration or pickup errors. The server line comes right after the versions and says which instance you reached and whether it's local or remote. Against a non-loopback `ALICE_URL` it checks only the server and boards, since tools and paths are on the server's machine, and names each board `<host>:<path>`. After the checks come `INFO` rows that never pass or fail: the CLI's path, every `ALICE_*` variable the CLI sees (names containing `TOKEN`, `SECRET`, `KEY`, `PASSWORD`, `WEBHOOK` or `ENDPOINT` print as `set (hidden)`), and what the server reports about itself: host, active runs, agent models, telemetry and whether a Discord webhook is set. A remote server's own environment variables stay on its machine. `--json` prints the checks.
-- `add` is quick capture: the words after it become the title of a new Triage card. It takes the same `--body`, `--priority` and `--source` as `create`.
+- `add` is quick capture: the words after it become the title of a new Ready card. It takes the same `--body`, `--priority`, `--source` and `--triage` as `create`.
+- New cards start in Ready, since a card you type, a plan task you accept and a card an agent such as Hermes files are already decided. Follow-ups, which an agent suggests at the end of a run, start in Triage, and so do cards from an API caller that names no `source` or key prefix, since nothing says who decided them. `--triage` (`"triage": true` in the API) starts any card in Triage. Plan tasks wait on the tasks they depend on, and auto pickup's concurrency, daily start and budget limits still decide when a Ready card runs.
 - Without `--board`, commands use the board whose repository contains your current directory. Outside every repository, they use the only board, or ask for `--board ID|PATH` if you have several. Add `--json` for full API responses.
 - Commands that can start paid runs need `--yes`: `start`, `pickup on`, `pickup reset`, and `ready` on a board with pickup enabled.
+- `add` and `create` don't ask for `--yes`, but on a board with pickup enabled the Ready card they make can start a paid run as soon as a slot is free. Add `--triage` to keep the card in Triage, where pickup never starts it.
 - `ready` runs the same check as the board's Move to Ready (see [Card lifecycle](#card-lifecycle)). A flagged card is listed with its flags and stays in Triage; repeat with `--yes` to move it anyway, and the flags still print to stderr. In `tui`, `r` on a flagged card lists the flags and asks `y/N`. The API is `GET /api/boards/BOARD/cards/CARD/ready-check`, which returns `{ flags }` and moves nothing.
-- `create --key KEY` makes re-runs safe. If the board already has a card with that key, in any status including archived, the CLI prints that card instead of creating another. Keys are unique per board and up to 200 characters. The API takes the same value as `idempotencyKey` and returns 200 for an existing card, 201 for a new one.
+- `create --key KEY` makes re-runs safe. If the board already has a card with that key, in any status including archived, the CLI prints that card instead of creating another. Keys are unique per board and up to 200 characters. The API takes the same value as `idempotencyKey` and returns 200 for an existing card, 201 for a new one. Capture and the new-card dialog, on the web and in the iOS app, send a key with every create, so trying again after a lost reply returns the card the first try made instead of a second one, which with pickup on would be a second paid run.
 - `create --source NAME` (also on `add`) records where the card came from; the CLI sends `cli` when you leave it out. An agent should give its own name, such as `hermes`. The API takes the same value as `source`: a lower-case name of up to 40 letters, digits, dots, dashes or underscores. An API caller that sends none gets the source its `idempotencyKey` prefix implies (`hermes:`, `plan:`, `follow-up:`), otherwise `api`. Alice itself records `ui`, `plan` and `follow-up`, and callers can't claim `manual` or `plan`. Cards made before sources existed say `manual` unless their key prefix named their path. The card's Details tab shows the source.
 - `cards` on a terminal prints the board's lanes with the web board's badges (failure reason, Your turn, quiet, retries, PR). Archive and all but the 5 newest Done cards need `--all`; `--watch` redraws every 2 seconds, scrolls with `j`/`k` when the board is taller than the terminal, and quits with `q`. Piped, it prints one tab-separated line per card: ID, status, priority, attempt count, review rounds, and title.
 - `running` covers every board at once, laid out for a pane about 40 columns wide: the runs, agent reviews, PR drafts and automatic PR openings going now (card, repository, kind, time so far and the agent's current tool, or a draft's latest step), then the cards waiting for you (Review cards that are your turn, Failed and Interrupted, as Today lists them, leaving out cards Alice is still handling: a queued start, a refused push waiting for a run slot, or a pull request it is about to open or opening; a card whose automatic open failed comes back), then how many will start without you (Ready cards on boards with pickup on, queued starts, hook fixes waiting for a run slot, agent reviews in line, PR drafts waiting for a drafting slot, and cards waiting for their pull request to be opened). A long repository name is shortened before the time or the tool is. `--watch` redraws every 2 seconds; in a pane too short for everything, the three counts stay pinned at the top and the list scrolls with `j`/`k`, the arrow keys, space and `b`, or `g` and `G`. Piped, each item is one tab-separated line, with tabs and line breaks in titles turned into spaces: `running KIND CARD REPO ELAPSED TOOL TITLE`, `waiting CARD REPO STEP TITLE`, then `queued TOTAL runs:N reviews:N drafts:N prs:N`. A server error prints on one line. `--json` prints `{ active, waiting, queued }`; the API behind the first part is `GET /api/running`, which marks what waits with `queued: true`.
@@ -382,6 +385,7 @@ A repository can also set **Card retries**, a model ladder for card runs: a card
 - The server listens only on `127.0.0.1` and has no authentication. Don't expose it on a network.
 - Data and worktrees live in `~/.local/share/alice/`. To change this, set `ALICE_DATA_DIR`. You can also set `ALICE_PORT`, `ALICE_PI_BIN` to use a different `pi` binary, and `ALICE_WT_BIN` to use a different `wt` binary. Set `ALICE_WT_BIN=` (empty) to turn off Worktrunk hooks. Paste a Discord channel webhook into Settings (or set `ALICE_DISCORD_WEBHOOK_URL`, which applies when Settings has none) and Alice posts a message when a run finishes: the card title and the run summary for a card ready for review, or the error for a failed run. Stopped runs are not posted. The URL is a secret: Settings hides it, and it must be a discord.com webhook. **Notify this browser when a card needs you** in Settings turns on Web Push for that browser: a notification when a card becomes your turn in Review (nothing else, such as the agent reviewer or GitHub CI, still holds it) or fails, even with no Alice tab open. Clicking one opens the card. At most once a day, and only when some Review card has sat there longer than its board's **Days in Review before a card is stale** (board settings, 3 by default, 0 for off), a digest lists those cards and opens Today, where each has Approve, **Run again on current main** (a run that first brings the work up to date with main) and Close; the board marks them **Stale**. Each browser turns it on separately, it needs HTTPS or localhost (see [HTTPS on a tailnet](#https-on-a-tailnet)), and cards that already needed you are not replayed. Brave needs **Use Google services for push messaging** turned on (Settings → Privacy and security); without it, and in Chromium builds without Google services, subscribing fails with "push service error". The server checks every 10 seconds and keeps its push key in `push-vapid.json` in the data directory. Set `ALICE_TELEMETRY_ENDPOINT` to an OTLP/HTTP endpoint to show an opt-in Settings toggle for anonymous usage counts; nothing is sent without both. [docs/telemetry.md](telemetry.md) lists every field. Set `ALICE_METRICS=1` to serve Prometheus metrics on `/metrics` for your own scraper; [docs/metrics.md](metrics.md) lists them.
 - On Windows, Alice finds `pi`, `wt` and `gh` through `PATH` and `PATHEXT`, and runs npm's `pi.cmd` shim as `node cli.js`. Repository paths can be `C:\\code\\app` or `~\\code\\app`. Data lives in `%USERPROFILE%\\.local\\share\\alice`. A run's **Stop** ends Pi but not any processes Pi started. An auto-review verification command runs under `cmd.exe`, so write it for that shell.
+- The new-card dialog uploads its files before the card exists, as raw bodies to `POST /api/boards/:board/uploads?name=` (the same form as attachment uploads), then lists the returned IDs in the create's `uploads`. The card is made with its files in its lane by that one request, so pickup can't start it before its files are there, and closing the dialog mid-upload leaves no card. An upload is claimed once, by a card on its own board; one nobody claims is removed after a day or at the next startup.
 - Files attached to cards and discussion messages live in `<data dir>/attachments/<card id>/`. Clicking an image thumbnail opens it in a lightbox: the arrow keys, the side buttons or the thumbnail strip step through the other images in the same list, **Full size** shows the image at its natural size (scroll to pan), and **Open original** opens the file in a new tab. Cmd- or Ctrl-click on a thumbnail still opens the file in a new tab directly. Deleting an attachment removes its file. Archiving a card or removing its board keeps the files, because both can be undone. To reclaim the space, use **Purge attachments** on an archived card or `alice purge-attachments CARD_ID... --yes`. It deletes the card's folder and its attachment records, and it cannot be undone, even if you restore the card.
 - Agents keep evidence as attachments too. A work run's prompt tells the agent to save screenshots and other generated files with `alice attach CARD_ID FILE... --board ID` instead of reporting `/tmp` paths. The command reads each file as the agent's own user, uploads it through the normal attachment route (nothing leaves Alice), and prints a markdown line such as `![before.png](/api/boards/…/cards/…/attachments/…)` to paste into the report. The report shows attached images inline and falls back to a link when a file is missing. Only Alice's own attachment and chat-image URLs render as images; a local path in report text is never read. In a GitHub pull request body or comment, Alice rewrites those relative links to plain text saying the file is kept in Alice, because screenshots are never published to GitHub.
 - Only one server can own a data directory, which it locks with `server.lock`. If the PID in the lock is no longer running, the next server takes over the lock.

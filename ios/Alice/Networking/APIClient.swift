@@ -17,9 +17,9 @@ final class APIClient: @unchecked Sendable {
     private let decoder: JSONDecoder
     private let encoder = JSONEncoder()
 
-    init(baseURL: URL) {
+    /// Tests pass a configuration whose protocol classes answer in place of a server.
+    init(baseURL: URL, configuration config: URLSessionConfiguration = .default) {
         self.baseURL = baseURL
-        let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 30
         config.waitsForConnectivity = false
         session = URLSession(configuration: config)

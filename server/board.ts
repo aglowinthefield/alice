@@ -62,6 +62,13 @@ export type CiFeedbackSource = "ci" | "push" | "commit" | "conflict" | "comment"
 /** Sources only Alice itself sets; API callers may not claim them. */
 const serverOnlySources = new Set(["manual", "plan", "sentinel", "pr-comment"]);
 /** A source from an API caller: a lower-case name of up to 40 letters, digits, dots, dashes or underscores. */
+/**
+ * Sources whose cards start in Triage: a follow-up is an agent's suggestion nobody has decided on, `api` is a caller that
+ * did not say who it is, and PR comments and sentinels came from outside. Cards from the board (`ui`), the CLI, an
+ * accepted plan or a named agent such as Hermes were already decided, so they start in Ready; auto pickup's limits still
+ * decide when they run.
+ */
+const undecidedSources = new Set(["api", "follow-up", "pr-comment", "sentinel"]);
 export function parseCardSource(value: unknown): CardSource | undefined {
   if (value === undefined || value === null) return undefined;
   if (typeof value !== "string" || !/^[a-z0-9][a-z0-9._-]{0,39}$/.test(value)) throw new Error("Source must be a lower-case name of up to 40 letters, digits, dots, dashes or underscores, such as hermes");
@@ -164,6 +171,12 @@ export function chatTitle(message: string): string {
 
 /** A run could not start because the repository already has as many runs as its auto-pickup concurrency allows. */
 export class RunLimitError extends Error {}
+/** A conditional change found the card in another status, or with other text, than the caller saw: someone changed it first. */
+export class CardChangedError extends Error {}
+/** Refuses the change when the caller expected the card in status `from` and it has moved on since. */
+function expectStatus(card: Card, from: CardStatus | undefined) {
+  if (from && card.status !== from) throw new CardChangedError(`This card is ${card.status} now, not ${from}, so nothing changed`);
+}
 
 export class Board {
   private db: DatabaseSync;
@@ -425,7 +438,8 @@ export class Board {
     if (!approvalColumns.has("preparedHead")) this.db.exec("ALTER TABLE approvals ADD COLUMN preparedHead TEXT");
     if (!approvalColumns.has("merged")) this.db.exec("ALTER TABLE approvals ADD COLUMN merged INTEGER NOT NULL DEFAULT 0");
     // Preserve old cards and runs. A stored repository path is never reinterpreted against today's cwd.
-    for (const row of this.db.prepare("SELECT DISTINCT repo FROM cards WHERE repo NOT IN (SELECT repo FROM boards)").all() as { repo: string }[]) this.addRepo(row.repo);
+    // These boards existed before as card groups, so they keep auto-review off rather than taking the new-board default.
+    for (const row of this.db.prepare("SELECT DISTINCT repo FROM cards WHERE repo NOT IN (SELECT repo FROM boards)").all() as { repo: string }[]) this.addRepo(row.repo, false);
   }
   /** The database handle, for stores that keep their own tables beside the board's. */
   get sqlite(): DatabaseSync { return this.db; }
@@ -503,14 +517,15 @@ export class Board {
     const row = this.db.prepare(`SELECT ${boardFields} FROM boards WHERE id=? AND archived=0`).get(id) as BoardRow | undefined;
     return row && this.toBoard(row);
   }
-  addRepo(repo: string): RepoBoard {
+  addRepo(repo: string, autoReview = true): RepoBoard {
     const existing = this.db.prepare("SELECT id FROM boards WHERE repo=?").get(repo) as { id: string } | undefined;
     if (existing) {
       this.db.prepare("UPDATE boards SET archived=0 WHERE id=?").run(existing.id);
       return this.getBoard(existing.id)!;
     }
     const id = randomUUID();
-    this.db.prepare("INSERT INTO boards(id, repo, icon) VALUES (?, ?, ?)").run(id, repo, repoIcons[0]);
+    // New boards start with auto-review on; the column default stays 0 so older rows are never flipped.
+    this.db.prepare("INSERT INTO boards(id, repo, icon, autoReviewEnabled, autoReviewEnabledAt) VALUES (?, ?, ?, ?, ?)").run(id, repo, repoIcons[0], autoReview ? 1 : 0, autoReview ? now() : null);
     return this.getBoard(id)!;
   }
   setAppearance(id: string, icon: string, color: string): RepoBoard {
@@ -1249,36 +1264,44 @@ export class Board {
     const row = this.db.prepare("SELECT id FROM cards WHERE repo=? AND idempotencyKey=?").get(repo, key) as { id: string } | undefined;
     return row && this.getCard(row.id);
   }
+  /** Cards made from run `runId`'s report follow-ups (key `follow-up:<runId>:<index>`), in any status including archived. */
+  listFollowUps(repo: string, runId: string): Card[] {
+    const prefix = `follow-up:${runId}:`;
+    // Only `<prefix><index>`: a key such as `follow-up:<runId>:other:0` is some other card's.
+    return (this.db.prepare(`SELECT id FROM cards WHERE repo=? AND substr(idempotencyKey, 1, ?)=?
+        AND substr(idempotencyKey, ? + 1) <> '' AND substr(idempotencyKey, ? + 1) NOT GLOB '*[^0-9]*'`)
+      .all(repo, prefix.length, prefix, prefix.length, prefix.length) as { id: string }[]).map(row => this.getCard(row.id)!);
+  }
   /** `dependsOn` lists cards on the same board that must be Done before this one starts. */
   createCard(input: { title: string; body: string; repo: string; idempotencyKey?: string | null; priority?: CardPriority; dependsOn?: string[]; origin?: CardOrigin;
     /** Defaults to what the key's prefix implies (see `sourceFromKey`), then `ui` or `api` by origin. */ source?: CardSource;
-    /** Makes the card Ready in the same transaction, with this reason in its history. */ ready?: string;
+    /** Starts the card in Triage whatever its source, for a card its author is unsure of. */ triage?: boolean;
     /** Runs inside the same transaction, after the card exists. If it throws, no card is made. */ inTransaction?: (card: Card) => void }): Card {
     const key = input.idempotencyKey ?? null;
     if (key !== null && (!key.trim() || key.length > 200)) throw new Error("Idempotency key must be 1 to 200 characters");
     const existing = key === null ? undefined : this.getCardByIdempotencyKey(input.repo, key);
     if (existing) return existing;
-    const id = randomUUID(), time = now();
+    const id = randomUUID(), time = now(), source = input.source ?? sourceFromKey(key) ?? (input.origin === "ui" ? "ui" : "api");
+    const ready = !input.triage && !undecidedSources.has(source);
     this.addRepo(input.repo);
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      this.db.prepare("INSERT INTO cards(id, title, body, repo, status, source, idempotencyKey, createdAt, updatedAt, priority, unseen) VALUES (?, ?, ?, ?, 'triage', ?, ?, ?, ?, ?, ?)")
-        .run(id, input.title, input.body, input.repo, input.source ?? sourceFromKey(key) ?? (input.origin === "ui" ? "ui" : "api"), key, time, time, parsePriority(input.priority ?? 0), input.origin === "ui" ? 0 : 1);
+      this.db.prepare("INSERT INTO cards(id, title, body, repo, status, source, idempotencyKey, createdAt, updatedAt, priority, unseen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        .run(id, input.title, input.body, input.repo, ready ? "ready" : "triage", source, key, time, time, parsePriority(input.priority ?? 0), input.origin === "ui" ? 0 : 1);
       for (const parent of new Set(input.dependsOn ?? [])) {
         this.checkDependency(this.getCard(id)!, parent);
         this.db.prepare("INSERT INTO card_dependencies(cardId, dependsOn) VALUES (?, ?)").run(id, parent);
       }
-      if (input.ready !== undefined) {
-        this.db.prepare("UPDATE cards SET status='ready', updatedAt=? WHERE id=?").run(now(), id);
-        this.explain(id, input.ready);
-      }
+      // Created in its lane, so there is no status change to record; a note says why it skipped Triage.
+      if (ready) this.noteCard(id, `Created in Ready: cards from ${source} skip Triage`);
       input.inTransaction?.(this.getCard(id)!);
       this.db.exec("COMMIT");
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
     return this.getCard(id)!;
   }
   /**
-   * Creates Triage cards from the plan in the card's latest run report and records their ids on the card.
+   * Creates Ready cards from the plan in the card's latest run report and records their ids on the card. Each waits on
+   * the subtasks it names, so pickup takes them in dependency order.
    * Each subtask has a stable idempotency key, so a retry after a partial failure reuses the cards already made.
    * A card whose plan was used once refuses a second set.
    */
@@ -1297,9 +1320,13 @@ export class Board {
     this.db.prepare("UPDATE cards SET createdCardIds=? WHERE id=?").run(JSON.stringify([...made.values()]), cardId);
     return this.getCard(cardId)!;
   }
-  updateCard(id: string, input: { title: string; body: string; repo: string; priority?: CardPriority }): Card {
+  updateCard(id: string, input: { title: string; body: string; repo: string; priority?: CardPriority; from?: CardStatus;
+    /** The text the caller based this edit on; the edit is refused if the card's text has changed since. */ checked?: { title: string; body: string } }): Card {
     const card = this.getCard(id);
     if (!card) throw new Error("Card not found");
+    expectStatus(card, input.from);
+    if (input.checked && (input.checked.title !== card.title || input.checked.body !== card.body))
+      throw new CardChangedError("This card's text changed since you checked it, so nothing changed");
     if (card.status === "running") throw new Error("Cannot edit a running card");
     if (input.repo !== card.repo) throw new Error("Cannot change a card's repository; create a card on the other board");
     this.db.prepare("UPDATE cards SET title=?, body=?, priority=?, updatedAt=? WHERE id=?").run(input.title, input.body, parsePriority(input.priority ?? card.priority), now(), id);
@@ -1325,9 +1352,10 @@ export class Board {
       return moved;
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
   }
-  setStatus(id: string, status: "triage" | "ready" | "done", reason?: string): Card {
+  setStatus(id: string, status: "triage" | "ready" | "done", reason?: string, from?: CardStatus): Card {
     const card = this.getCard(id);
     if (!card) throw new Error("Card not found");
+    expectStatus(card, from);
     if (card.status === "running" || card.status === "interrupted") throw new Error("Resolve the active or interrupted run first");
     if (card.status === "archived") throw new Error("Restore this archived card to Done first");
     if (this.getApproval(id)) throw new Error("Approval is in progress; retry Approve and merge into local main");
@@ -1344,9 +1372,10 @@ export class Board {
     return this.getCard(id)!;
   }
   // Drops a Triage, Ready, Failed or Review card to Done without merging. Runs, worktree and branch stay, so Reopen can bring it back.
-  closeReview(id: string, why: { reason?: CloseReason; note?: string } = {}): Card {
+  closeReview(id: string, why: { reason?: CloseReason; note?: string; from?: CardStatus } = {}): Card {
     const card = this.getCard(id);
     if (!card) throw new Error("Card not found");
+    expectStatus(card, why.from);
     if (!["triage", "ready", "failed", "review"].includes(card.status)) throw new Error("Only Triage, Ready, Failed and Review cards can be closed without merging");
     if (this.getApproval(id)) throw new Error("Approval is in progress; retry Approve and merge into local main");
     // The status change, its reason text and the picked reason land together or not at all.

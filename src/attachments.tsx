@@ -16,30 +16,38 @@ import {
   DialogContent,
   DialogDescription,
   DialogTitle,
-} from "./components/ui/dialog.js";
+} from "./dialog.js";
 import type { Attachment } from "./model.js";
 
 const attachmentsUrl = (boardId: string, cardId: string) =>
   `/api/boards/${boardId}/cards/${cardId}/attachments`;
 
 /** Streams the file as the raw request body, so a large file never goes through JSON or memory. */
-export async function uploadAttachment(
+export const uploadAttachment = (
   boardId: string,
   cardId: string,
   file: File,
-): Promise<Attachment> {
-  const response = await fetch(
-    `${attachmentsUrl(boardId, cardId)}?name=${encodeURIComponent(file.name)}`,
-    {
-      method: "POST",
-      headers: { "Content-Type": file.type || "application/octet-stream" },
-      body: file,
-    },
-  );
+): Promise<Attachment> => upload(attachmentsUrl(boardId, cardId), file);
+
+/** Uploads a file for a card not made yet; the create that lists the returned ID in `uploads` attaches it. */
+export const stageUpload = (
+  boardId: string,
+  file: File,
+  signal?: AbortSignal,
+): Promise<{ id: string }> =>
+  upload(`/api/boards/${boardId}/uploads`, file, signal);
+
+async function upload<T>(url: string, file: File, signal?: AbortSignal) {
+  const response = await fetch(`${url}?name=${encodeURIComponent(file.name)}`, {
+    method: "POST",
+    headers: { "Content-Type": file.type || "application/octet-stream" },
+    body: file,
+    signal,
+  });
   const data = await response.json();
   if (!response.ok)
     throw new Error(data.error ?? `Upload failed (${response.status})`);
-  return data as Attachment;
+  return data as T;
 }
 
 export function formatSize(bytes: number): string {
@@ -117,7 +125,6 @@ export function AttachmentLightbox({
             step(1);
           }
         }}
-        overlayClassName="bg-black/85"
         className="flex h-[92vh] w-[min(96vw,1400px)] flex-col gap-3 overflow-hidden p-4"
       >
         {item && (

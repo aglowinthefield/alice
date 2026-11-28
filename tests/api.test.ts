@@ -315,7 +315,7 @@ test("repository boards expand home paths, inherit roots, and isolate cards", as
     assert.deepEqual(await create({ idempotencyKey: "hermes:lane" }), ["hermes", "ready"]);
     assert.deepEqual(await create({ origin: "ui" }), ["ui", "ready"]);
     assert.deepEqual(await create({ source: "hermes" }), ["hermes", "ready"]);
-    assert.deepEqual(await create({ source: "follow-up", idempotencyKey: "follow-up:run:0" }), ["follow-up", "triage"]);
+    assert.deepEqual(await create({ source: "follow-up", idempotencyKey: "follow-up:lane:0" }), ["follow-up", "triage"]);
     assert.deepEqual(await create({ origin: "ui", triage: true }), ["ui", "triage"]);
     assert.deepEqual(await create({ source: "cli", triage: false }), ["cli", "ready"]);
     assert.match((await request(`/boards/${first.id}/cards`, "POST", { title: "Bad", body: "", triage: "yes" })).data.error, /triage must be true or false/);
@@ -342,6 +342,22 @@ test("repository boards expand home paths, inherit roots, and isolate cards", as
     assert.match((await request(`/boards/${first.id}/cards`, "POST", { title: "Bad uploads", body: "", uploads: "u1" })).data.error, /uploads must be an array/);
     const titles = [...(await request(`/boards/${first.id}/cards`)).data, ...(await request(`/boards/${second.id}/cards`)).data].map((card: { title: string }) => card.title);
     assert.deepEqual(titles.filter(title => ["Reused", "Elsewhere", "Bad uploads", "Twice"].includes(title)), []);
+    assert.equal((await request(`/boards/${first.id}/cards`, "POST", { title: "Typed", body: "", origin: "ui" })).data.source, "ui");
+    assert.equal((await request(`/boards/${first.id}/cards`, "POST", { title: "Agent", body: "", source: "hermes" })).data.source, "hermes");
+    const followUp = (await request(`/boards/${first.id}/cards`, "POST", { title: "Follow-up", body: "", source: "follow-up", idempotencyKey: "follow-up:run:0" })).data;
+    assert.equal(followUp.source, "follow-up");
+    // Follow-up decisions are conditional on Triage: once dropped, a stale Start or plan rewrite gets 409 and changes nothing.
+    assert.equal((await request(`/boards/${first.id}/cards/${followUp.id}/close`, "POST", { reason: "not-needed", from: "triage" })).data.status, "done");
+    const staleStart = await request(`/boards/${first.id}/cards/${followUp.id}/status`, "POST", { status: "ready", from: "triage" });
+    assert.deepEqual([staleStart.status, staleStart.data.code], [409, "card_changed"]);
+    assert.equal((await request(`/boards/${first.id}/cards/${followUp.id}`, "PATCH", { title: "Plan", body: "", from: "triage" })).status, 409);
+    assert.match((await request(`/boards/${first.id}/cards/${followUp.id}/status`, "POST", { status: "ready", from: "ready" })).data.error, /from must be triage/);
+    // A plan rewrite names the text it was based on; an edit made since then wins.
+    const staleText = await request(`/boards/${first.id}/cards/${followUp.id}`, "PATCH", { title: "Plan", body: "", checked: { title: "Older", body: "" } });
+    assert.deepEqual([staleText.status, staleText.data.code], [409, "card_changed"]);
+    assert.match((await request(`/boards/${first.id}/cards/${followUp.id}`, "PATCH", { title: "Plan", body: "", checked: "Follow-up" })).data.error, /checked must hold the title and body/);
+    assert.equal((await request(`/boards/${first.id}/cards/${followUp.id}`, "PATCH", { title: "Plan", body: "", checked: { title: "Follow-up", body: "" } })).data.title, "Plan");
+    assert.match((await request(`/boards/${first.id}/cards/${followUp.id}/follow-ups?runId=nope`)).data.error, /runId must name one of this card's runs/);
   } catch (error) {
     // A reset connection says nothing about why the server went away, so keep what it printed and how it ended.
     throw new Error(`${error instanceof Error ? error.stack : error}\nserver exit=${child.exitCode} signal=${child.signalCode} stderr: ${output}`, { cause: error });

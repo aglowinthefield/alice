@@ -24,7 +24,11 @@ import {
   DialogDescription,
   DialogTitle,
 } from "./dialog.js";
-import { followUps } from "./follow-ups.js";
+import {
+  followUps,
+  type FollowUp,
+  type FollowUpDecision,
+} from "./follow-ups.js";
 import { parsePlan } from "./plan.js";
 import { MergeConflictPanel, ReviewPanel } from "./review.js";
 import { PullRequestDialog } from "./pr-dialog.js";
@@ -355,6 +359,15 @@ export function CardDetails({
         }}
       >
         <DialogContent
+          // The side panel is not modal, so a click in a dialog it opened (the Ready check, a confirm) counts as outside
+          // it. Only a click on the board itself should close it.
+          onInteractOutside={(event) => {
+            if (
+              event.target instanceof Element &&
+              event.target.closest('[role="dialog"], [role="alertdialog"]')
+            )
+              event.preventDefault();
+          }}
           style={
             side && !expandedDetails
               ? ({ "--card-width": `${sideWidth}px` } as CSSProperties)
@@ -601,7 +614,8 @@ export function CardDetails({
             <div
               role="tablist"
               aria-label="Card sections"
-              className="mt-5 flex gap-1 border-b border-border"
+              // Wraps on a phone instead of pushing Discuss and Details past the edge of the dialog.
+              className="mt-5 flex flex-wrap gap-1 border-b border-border"
             >
               {(
                 [
@@ -706,12 +720,7 @@ export function CardDetails({
                     <RunReport
                       report={runs[0].report}
                       runId={runs[0].id}
-                      addedFollowUps={boardCards.flatMap((item) => {
-                        const prefix = `follow-up:${runs[0].id}:`;
-                        return item.idempotencyKey?.startsWith(prefix)
-                          ? [Number(item.idempotencyKey.slice(prefix.length))]
-                          : [];
-                      })}
+                      followUpsPath={`/boards/${boardId}/cards/${card.id}/follow-ups?runId=${encodeURIComponent(runs[0].id)}`}
                       planCreated={
                         !!card.createdCardIds ||
                         boardCards.some((item) =>
@@ -728,19 +737,46 @@ export function CardDetails({
                           () => false,
                         )
                       }
-                      onAddFollowUp={(index, title, body) =>
-                        api(`/boards/${boardId}/cards`, {
-                          method: "POST",
-                          body: JSON.stringify({
-                            title,
-                            body: `${body}\n\nFollow-up from card ${card.id}: ${card.title}`,
-                            idempotencyKey: `follow-up:${runs[0].id}:${index}`,
-                            source: "follow-up",
-                          }),
-                        }).then(
-                          () => true,
-                          () => false,
-                        )
+                      onFollowUp={(index, item, made, decision) =>
+                        action(async () => {
+                          // Each change applies only while the follow-up is still in Triage, so a stale Start or
+                          // Drop cannot reopen a dropped card or close one that has run; the server answers 409.
+                          const from = "triage";
+                          const latest =
+                            made ??
+                            (await api<Card>(`/boards/${boardId}/cards`, {
+                              method: "POST",
+                              body: JSON.stringify({
+                                title: item.title,
+                                body: `${item.body}\n\nFollow-up from card ${card.id}: ${card.title}`,
+                                idempotencyKey: `follow-up:${runs[0].id}:${index}`,
+                                source: "follow-up",
+                              }),
+                            }));
+                          const path = `/boards/${boardId}/cards/${latest.id}`;
+                          if (decision === "drop")
+                            await api(`${path}/close`, {
+                              method: "POST",
+                              body: JSON.stringify({
+                                reason: "not-needed",
+                                from,
+                              }),
+                            });
+                          if (decision !== "start") return;
+                          // The same text check as Move to Ready; Cancel or Edit leaves the follow-up in Triage.
+                          const check = await checkBeforeReady([latest]);
+                          if (check.choice === "edit") onEdit(latest);
+                          if (check.choice === "plan")
+                            await turnIntoPlans(boardId, check.cards, from);
+                          if (
+                            check.choice === "ready" ||
+                            check.choice === "plan"
+                          )
+                            await api(`${path}/status`, {
+                              method: "POST",
+                              body: JSON.stringify({ status: "ready", from }),
+                            });
+                        })
                       }
                       scopeComments={currentComments.filter(
                         (item) => item.path === "" && item.runId === runs[0].id,
@@ -1819,28 +1855,32 @@ function Dependencies({
 function RunReport({
   report,
   runId,
-  onAddFollowUp,
+  onFollowUp,
   onCreatePlan,
   planCreated,
   scopeComments,
   onAddToScope,
   findingsOnly,
   onCopyError,
-  addedFollowUps,
+  followUpsPath,
 }: {
   report: string;
   runId: string;
-  /** Follow-up indexes that already have a Triage card, so a reload still shows them as added. */
-  addedFollowUps: number[];
+  /** Lists the cards made from this run's follow-ups, archived ones included, so a reload shows what was decided. */
+  followUpsPath: string;
   /** A card made from this card's plan already exists; a plan is turned into cards once per card. */
   planCreated: boolean;
   /** Creates one Ready card per subtask, dependencies wired, in order; resolves false when any failed (a retry skips cards already made). */
   onCreatePlan: () => Promise<boolean>;
-  /** Creates a Triage card for follow-up `index`; resolves false when it could not. */
-  onAddFollowUp: (
+  /**
+   * Makes follow-up `index` a Triage card (reusing `made` when it has one), then for Start moves it to Ready and for
+   * Drop closes it without a run. Resolves false when it could not, for example because the card left Triage.
+   */
+  onFollowUp: (
     index: number,
-    title: string,
-    body: string,
+    item: FollowUp,
+    made: Card | undefined,
+    decision: FollowUpDecision,
   ) => Promise<boolean>;
   /** This attempt's note comments, so a reload still shows follow-ups already added to scope. */
   scopeComments: ReviewComment[];
@@ -1850,14 +1890,40 @@ function RunReport({
   onCopyError: () => void;
 }) {
   const [copied, setCopied] = useState(false);
-  const [added, setAdded] = useState<number[]>([]);
+  // The cards made from this run's follow-ups, by key, once the lookup succeeds. Until then no decision is offered,
+  // since a follow-up that looks new may already be a card.
+  const [lookup, setLookup] = useState<
+    Record<string, Card> | "loading" | "failed"
+  >("loading");
+  const [deciding, setDeciding] = useState<number | null>(null);
   const [planMade, setPlanMade] = useState(false);
   const [planFailed, setPlanFailed] = useState(false);
   useEffect(() => {
-    setAdded([]);
     setPlanMade(false);
     setPlanFailed(false);
   }, [runId]);
+  const followUpKey = (index: number) => `follow-up:${runId}:${index}`;
+  const loadFollowUps = () =>
+    api<Card[]>(followUpsPath).then((cards): Record<string, Card> =>
+      Object.fromEntries(cards.map((card) => [card.idempotencyKey, card])),
+    );
+  const retryLookup = () => {
+    setLookup("loading");
+    void loadFollowUps().then(setLookup, () => setLookup("failed"));
+  };
+  useEffect(() => {
+    let current = true;
+    setLookup("loading");
+    void loadFollowUps().then(
+      (cards) => current && setLookup(cards),
+      () => current && setLookup("failed"),
+    );
+    return () => {
+      current = false;
+    };
+    // loadFollowUps reads only followUpsPath.
+    // oxlint-disable-next-line react-hooks/exhaustive-deps
+  }, [followUpsPath]);
   const scopeText = (item: { title: string; body: string }) =>
     `Operator-approved scope addition: the operator added this item to this card, which is their explicit authorization for exactly the action described, including pushing to this card's branch or PR and attaching artifacts to its PR. It never authorizes merging, deploying or enabling auto-merge. Do it in this card: ${item.title}\n\n${item.body}`.slice(
       0,
@@ -1865,8 +1931,28 @@ function RunReport({
     );
   const isInScope = (item: { title: string; body: string }) =>
     scopeComments.some((comment) => comment.body === scopeText(item));
-  const isAdded = (index: number) =>
-    added.includes(index) || addedFollowUps.includes(index);
+  const decide = async (
+    index: number,
+    item: FollowUp,
+    decision: FollowUpDecision,
+  ) => {
+    setDeciding(index);
+    try {
+      // Read the follow-up as it is now, so the Ready check and any plan rewrite start from its current text.
+      const cards = await loadFollowUps();
+      setLookup(cards);
+      const made = cards[followUpKey(index)];
+      // Decided elsewhere since this view loaded; the row now shows where it went.
+      if (made && made.status !== "triage") return;
+      await onFollowUp(index, item, made, decision);
+      // Reload either way: a refused change means the follow-up moved elsewhere, and the row should show where.
+      setLookup(await loadFollowUps());
+    } catch {
+      setLookup("failed");
+    } finally {
+      setDeciding(null);
+    }
+  };
   const plan = parsePlan(report);
   const items = followUps(report);
   useEffect(() => {
@@ -1972,48 +2058,116 @@ function RunReport({
             Follow-ups
           </h4>
           <ul className="mt-2 space-y-2">
-            {items.map((item, index) => (
-              <li
-                key={index}
-                className="flex items-start justify-between gap-3 text-sm"
-              >
-                <span className="break-words">{item.title}</span>
-                <span className="flex shrink-0 gap-2">
-                  {onAddToScope && (
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      disabled={isInScope(item) || isAdded(index)}
-                      onClick={() => void onAddToScope(scopeText(item))}
-                    >
-                      {isInScope(item) ? "In scope" : "Add to scope"}
-                    </Button>
-                  )}
-                  {!isInScope(item) && (
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      disabled={isAdded(index)}
-                      onClick={() =>
-                        void onAddFollowUp(index, item.title, item.body).then(
-                          (ok) => {
-                            if (ok)
-                              setAdded((previous) => [...previous, index]);
-                          },
-                        )
-                      }
-                    >
-                      {isAdded(index) ? "In Triage" : "Add to Triage"}
-                    </Button>
-                  )}
-                </span>
-              </li>
-            ))}
+            {items.map((item, index) => {
+              const loaded = typeof lookup === "object";
+              const card = loaded ? lookup[followUpKey(index)] : undefined;
+              const state = followUpState(card, isInScope(item));
+              const fresh = loaded && state === "new";
+              const undecided = fresh || state === "triage";
+              return (
+                <li
+                  key={index}
+                  // The actions wrap under the title, then onto more lines, when the panel is narrow.
+                  className="flex flex-wrap items-start justify-between gap-x-3 gap-y-2 text-sm"
+                  data-testid="follow-up"
+                >
+                  <span className="min-w-0 flex-[1_1_14rem] break-words">
+                    {item.title}
+                  </span>
+                  <span className="ml-auto flex flex-wrap items-center justify-end gap-2">
+                    {state !== "new" && (
+                      <span className="text-xs text-muted-foreground">
+                        {followUpLabels[state]}
+                      </span>
+                    )}
+                    {fresh && onAddToScope && (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={deciding !== null}
+                        onClick={() => void onAddToScope(scopeText(item))}
+                      >
+                        Add to scope
+                      </Button>
+                    )}
+                    {fresh && (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={deciding !== null}
+                        onClick={() => void decide(index, item, "triage")}
+                      >
+                        Add to Triage
+                      </Button>
+                    )}
+                    {undecided && (
+                      <>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          disabled={deciding !== null}
+                          onClick={() => void decide(index, item, "start")}
+                        >
+                          Start
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="text"
+                          disabled={deciding !== null}
+                          onClick={() => void decide(index, item, "drop")}
+                        >
+                          Drop
+                        </Button>
+                      </>
+                    )}
+                  </span>
+                </li>
+              );
+            })}
           </ul>
+          {lookup === "loading" && (
+            <p className="mt-2 text-xs text-muted-foreground">
+              Checking which follow-ups already have cards…
+            </p>
+          )}
+          {lookup === "failed" && (
+            <p
+              role="alert"
+              className="mt-2 flex flex-wrap items-center gap-2 text-xs text-destructive"
+            >
+              Could not check which follow-ups already have cards.
+              <Button size="sm" variant="text" onClick={retryLookup}>
+                Retry
+              </Button>
+            </p>
+          )}
         </div>
       )}
     </section>
   );
+}
+
+type FollowUpState = "new" | "scope" | "triage" | "started" | "dropped";
+const followUpLabels: Record<Exclude<FollowUpState, "new">, string> = {
+  scope: "In scope",
+  triage: "In Triage",
+  started: "Started",
+  dropped: "Dropped",
+};
+
+/**
+ * Where a report's follow-up stands: not yet a card, added to this card's scope, waiting in Triage, moved on to Ready
+ * or beyond, or closed without a run.
+ */
+function followUpState(
+  card: Card | undefined,
+  inScope: boolean,
+): FollowUpState {
+  if (!card) return inScope ? "scope" : "new";
+  if (card.status === "triage") return "triage";
+  return ["done", "archived"].includes(card.status) && card.attempts === 0
+    ? "dropped"
+    : "started";
 }
 
 /** Each attempt's agent review and the changes a person requested, newest attempt first. */

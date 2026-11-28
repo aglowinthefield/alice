@@ -3,10 +3,42 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Board, reportFromOutput } from "../server/board.js";
+import { Board, reportFromOutput, CardChangedError } from "../server/board.js";
 import { cardHistory } from "../server/card-history.js";
 import { emptyAgentModels, validateAgentModels } from "../shared/agent-models.js";
 import { DatabaseSync } from "node:sqlite";
+
+test("a follow-up decision sent from Triage changes nothing once the card has left Triage", () => {
+  const dir = mkdtempSync(join(tmpdir(), "alice-test-"));
+  const board = new Board(join(dir, "board.sqlite"));
+  try {
+    // A stale Start (and its plan rewrite) cannot reopen a follow-up someone already dropped.
+    const dropped = board.createCard({ title: "Drop me", body: "", repo: dir, idempotencyKey: "follow-up:run-1:0" });
+    assert.equal(board.closeReview(dropped.id, { reason: "not-needed", from: "triage" }).status, "done");
+    assert.throws(() => board.setStatus(dropped.id, "ready", undefined, "triage"), CardChangedError);
+    assert.throws(() => board.updateCard(dropped.id, { title: "Plan it", body: "", repo: dir, from: "triage" }), CardChangedError);
+    assert.equal(board.getCard(dropped.id)!.status, "done");
+    assert.equal(board.getCard(dropped.id)!.title, "Drop me");
+    // A plan rewrite based on text that has since been edited is refused, even while the card is still in Triage.
+    const edited = board.createCard({ title: "Edit me", body: "old", repo: dir, idempotencyKey: "follow-up:run-1:2" });
+    board.updateCard(edited.id, { title: "Edit me", body: "newer", repo: dir });
+    assert.throws(() => board.updateCard(edited.id, { title: "Plan: Edit me", body: "plan old", repo: dir, from: "triage", checked: { title: "Edit me", body: "old" } }), CardChangedError);
+    assert.equal(board.getCard(edited.id)!.body, "newer");
+    assert.equal(board.updateCard(edited.id, { title: "Plan: Edit me", body: "plan newer", repo: dir, from: "triage", checked: { title: "Edit me", body: "newer" } }).body, "plan newer");
+    // A stale Drop cannot close a follow-up that has already run.
+    const ran = board.createCard({ title: "Run me", body: "", repo: dir, idempotencyKey: "follow-up:run-1:1" });
+    assert.equal(board.setStatus(ran.id, "ready", undefined, "triage").status, "ready");
+    board.finish(board.claim(ran.id).id, "review");
+    assert.throws(() => board.closeReview(ran.id, { reason: "not-needed", from: "triage" }), CardChangedError);
+    assert.equal(board.getCard(ran.id)!.status, "review");
+    // The run's follow-ups include archived ones, and not those of a run whose id merely starts the same way.
+    board.setArchived(dir, [dropped.id], true);
+    board.createCard({ title: "Other run", body: "", repo: dir, idempotencyKey: "follow-up:run-10:0" });
+    board.createCard({ title: "Look-alike", body: "", repo: dir, idempotencyKey: "follow-up:run-1:other:0" });
+    board.createCard({ title: "No index", body: "", repo: dir, idempotencyKey: "follow-up:run-1:" });
+    assert.deepEqual(board.listFollowUps(dir, "run-1").map(card => [card.id, card.status]).sort(), [[dropped.id, "archived"], [ran.id, "review"], [edited.id, "triage"]].sort());
+  } finally { board.close(); rmSync(dir, { recursive: true, force: true }); }
+});
 
 test("manual cards persist and only one active attempt may be claimed", () => {
   const dir = mkdtempSync(join(tmpdir(), "alice-test-"));

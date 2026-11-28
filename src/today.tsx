@@ -31,7 +31,7 @@ import {
   isStaleReview,
   reviewAgeDays,
 } from "./stale-review.js";
-import topiaryLine from "./alice-line.png";
+import topiaryLine from "./topiary-line.png";
 
 /** Review cards past their board's stale threshold, oldest first: what the daily push digest lists. */
 export const staleReviewCards = (

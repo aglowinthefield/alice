@@ -185,5 +185,5 @@ export class Telemetry {
 export function runOutcome(run: { status: string; error: string | null }): "topiary.runs.finished" | "topiary.runs.failed" | "topiary.runs.stopped" | null {
   if (run.status === "review") return "topiary.runs.finished";
   if (run.status !== "failed") return null;
-  return /(?:Topiary|Alice) sent SIGTERM: manual stop/.test(run.error ?? "") ? "topiary.runs.stopped" : "topiary.runs.failed";
+  return /Topiary sent SIGTERM: manual stop/.test(run.error ?? "") ? "topiary.runs.stopped" : "topiary.runs.failed";
 }

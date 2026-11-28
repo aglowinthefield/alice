@@ -85,10 +85,10 @@ test("service stop and uninstall need --yes; uninstall keeps the env file", { sk
 test("launchd agents load the env file through a shell and keep the server alive", () => {
   const paths = { root: "/opt/topiary", node: "/n/bin/node", npm: "/n/bin/npm", envFile: "/h/.config/topiary/topiary.env", units: "/h/Library/LaunchAgents", logs: "/h/Library/Logs/topiary", home: "/h" };
   const agents = service.launchdAgents(paths, "/n/bin:/usr/bin");
-  const server = agents["dev.alice.server.plist"];
+  const server = agents["dev.topiary.server.plist"];
   assert.match(server, /<string>set -a; \[ -f "\$0" \] &amp;&amp; \. "\$0"; set \+a; exec "\/n\/bin\/npm" start<\/string><string>\/h\/\.config\/topiary\/topiary\.env<\/string>/);
   assert.match(server, /<key>KeepAlive<\/key><true\/>/);
-  assert.match(agents["dev.alice.update.plist"], /<key>StartInterval<\/key><integer>120<\/integer>/);
+  assert.match(agents["dev.topiary.update.plist"], /<key>StartInterval<\/key><integer>120<\/integer>/);
 });
 
 test("doctor's service check fails when the unit's npm is gone", { skip: process.platform !== "linux" }, () => {

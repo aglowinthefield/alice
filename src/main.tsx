@@ -689,7 +689,7 @@ export function App() {
     }, 150);
   };
   const [repoPath, setRepoPath] = useState("");
-  const [iconDraft, setIconDraft] = useState<RepoIcon>("alice_smile");
+  const [iconDraft, setIconDraft] = useState<RepoIcon>("topiary_smile");
   const [colorDraft, setColorDraft] = useState<RepoColor>("violet");
   const [repoCheck, setRepoCheck] = useState<{
     path: string;

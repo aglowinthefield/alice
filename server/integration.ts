@@ -10,7 +10,6 @@ import { semanticTitleProblem } from "../src/pr-title.js";
 import { githubMarkdown } from "./github-markdown.js";
 import { githubRepo } from "./github-url.js";
 import { commitIdentityArgs } from "./git-identity.js";
-import { cardBranch, cardBranches } from "./legacy-names.js";
 import { behindOriginMessage, compareWithOriginMain, fetchOriginBestEffort, hasOrigin, syncMainWithOrigin } from "./origin.js";
 
 function gitCommand(repo: string, args: string[], index?: string, raw = false, maxBuffer = 8 * 1024 * 1024): string {
@@ -83,7 +82,7 @@ const worktreeArgs = {
 } as const;
 function worktreeProblem(facts: WorktreeFacts, repo: string, worktree: string, cardId: string): string | null {
   if (realpathSync.native(facts.repoTop) !== realpathSync.native(repo) || realpathSync.native(facts.worktreeTop) !== realpathSync.native(worktree) ||
-    realpathSync.native(facts.repoCommon) !== realpathSync.native(facts.worktreeCommon) || !cardBranches(cardId).includes(facts.branch)) return "Card worktree is not on its expected branch in this repository";
+    realpathSync.native(facts.repoCommon) !== realpathSync.native(facts.worktreeCommon) || facts.branch !== `topiary/${cardId}`) return "Card worktree is not on its expected branch in this repository";
   if (facts.unmerged) return "Resolve conflicts in the card worktree before review";
   return null;
 }
@@ -111,11 +110,11 @@ export type LocalMerge = { card: Card; candidate: string; commits: number; block
 export type MainRecovery = { tip: string; originMain: string; recoveryBranch: string; localCommits: number; resettable: boolean; reason: string };
 /** Why a locally merged card's candidate cannot become a PR as it is, or "". */
 function publishBlocker(repo: string, card: Card, candidate: string): string {
-  if (card.prOverrideUrl) return `Linked to ${card.prOverrideUrl}; Topiary only pushes ${cardBranch(repo, card.id)}`;
+  if (card.prOverrideUrl) return `Linked to ${card.prOverrideUrl}; Topiary only pushes topiary/${card.id}`;
   if (!hasCommit(repo, candidate)) return `The approved commit ${candidate.slice(0, 12)} is no longer in the repository`;
   // The candidate was built on local main. Other local merges under it would ride along in this PR.
   const merges = git(repo, "rev-list", "--merges", `refs/remotes/origin/main..${candidate}`).split("\n").filter(Boolean);
-  if (merges.length) return `${cardBranch(repo, card.id)} includes ${merges.length} merge commit${merges.length === 1 ? "" : "s"} from local main that origin/main lacks (${git(repo, "log", "-1", "--format=%s", merges[0])}), which would land in this pull request. Rebase the card branch onto origin/main yourself, then publish`;
+  if (merges.length) return `topiary/${card.id} includes ${merges.length} merge commit${merges.length === 1 ? "" : "s"} from local main that origin/main lacks (${git(repo, "log", "-1", "--format=%s", merges[0])}), which would land in this pull request. Rebase the card branch onto origin/main yourself, then publish`;
   return "";
 }
 function isAncestor(repo: string, ancestor: string, descendant: string) {
@@ -614,7 +613,7 @@ export class Integration {
       const current = this.board.getCard(card.id);
       if (current?.status !== "review" || this.board.listRuns(card.id)[0]?.id !== run.id) return result("skipped", `Not brought up to date with main ${after}: the card changed while Topiary was checking it`);
       if (busy()) return defer();
-      const cardRef = cardBranch(repo, card.id), ref = `refs/heads/${cardRef}`;
+      const cardRef = `topiary/${card.id}`, ref = `refs/heads/${cardRef}`;
       const newHead = ownCommits
         ? git(worktree, ...commitIdentityArgs(worktree), "commit-tree", branch.tree, "-p", head, "-p", main, "-m", `Merge ${mainName} into ${cardRef}`, "-m", `${parent.title} (${parent.id}) merged; Topiary brought this card up to date.`)
         : main;
@@ -662,7 +661,7 @@ export class Integration {
   async openPullRequest(card: Card, reviewedFingerprint: string, github: GitHub, draft?: { title: string; body: string }, pushedBy: "operator" | "ci-fix" | "agent-review" | "auto-pull-request" = "operator", prechecked?: () => Promise<string | null>, handoff?: string): Promise<Card> {
     const repoBoard = this.board.boardForRepo(card.repo);
     if (repoBoard?.integration !== "github-pr") throw new Error("This board merges locally; use Approve and merge into local main");
-    if (card.prOverrideUrl) throw new Error(`This card is linked to ${card.prOverrideUrl}. Topiary only pushes ${cardBranch(card.repo, card.id)}; update that pull request yourself, or clear the link`);
+    if (card.prOverrideUrl) throw new Error(`This card is linked to ${card.prOverrideUrl}. Topiary only pushes topiary/${card.id}; update that pull request yourself, or clear the link`);
     const slug = boardGithubRepo(repoBoard);
     return this.trackPush(card.id, async (step, push) => {
       step("Checking GitHub access");
@@ -677,7 +676,7 @@ export class Integration {
       if (this.board.hasDraftReviewComments(card.id, run.id)) throw new Error("Submit or remove draft review comments before approving");
       const inspected = this.snapshot(card, false);
       if (!reviewedFingerprint || inspected.fingerprint !== reviewedFingerprint) throw new Error("Worktree or main changed since review; refresh the diff before approving");
-      const branch = cardBranch(repo, card.id);
+      const branch = `topiary/${card.id}`;
       // An open PR keeps its title and body; only a new one must pass the repository's title check.
       const existing = await github.findByBranch(slug, branch);
       const hasOpenPr = existing?.state === "OPEN";
@@ -756,7 +755,7 @@ export class Integration {
     if (!clean(worktree)) throw new Error("The card worktree has uncommitted changes after Topiary committed it; a hook may have changed files");
     const candidate = git(worktree, "rev-parse", "HEAD");
     step("Running the pre-push hook on that commit (git push --dry-run, nothing is pushed)");
-    try { await pushBranch(worktree, `${candidate}:refs/heads/${cardBranch(worktree, card.id)}`, () => {}, { flags: ["--dry-run"], signal }); }
+    try { await pushBranch(worktree, `${candidate}:refs/heads/topiary/${card.id}`, () => {}, { flags: ["--dry-run"], signal }); }
     catch (error) {
       if (error instanceof PushError && error.hookFailed) throw new PushHookError(error, candidate);
       if (error instanceof PushError) return { candidate, state: "unchecked", detail: error.message };
@@ -770,7 +769,7 @@ export class Integration {
    * run summary. `pushed` is what Topiary just pushed, commented on an open PR; null when nothing was pushed.
    */
   private async ensurePullRequest(card: Card, output: string, slug: string, github: GitHub, pushed: { sha: string; why: string } | null, content?: { title: string; body: string }, handoff?: string): Promise<{ number: number; url: string; handoffPosted: boolean }> {
-    const branch = cardBranch(card.repo, card.id);
+    const branch = `topiary/${card.id}`;
     const existing = await github.findByBranch(slug, branch);
     let url = existing?.state === "OPEN" ? existing.url : "";
     const summary = (output || "").trim().slice(-3000);
@@ -814,7 +813,7 @@ export class Integration {
     const repoBoard = this.board.boardForRepo(card.repo);
     if (repoBoard?.integration !== "github-pr") throw new Error("Switch this board to GitHub pull requests before publishing a card as a pull request");
     if (card.status !== "done") throw new Error("Only a Done card that was merged into local main can be published as a pull request");
-    if (card.prOverrideUrl) throw new Error(`This card is linked to ${card.prOverrideUrl}. Topiary only pushes ${cardBranch(card.repo, card.id)}; clear the link first`);
+    if (card.prOverrideUrl) throw new Error(`This card is linked to ${card.prOverrideUrl}. Topiary only pushes topiary/${card.id}; clear the link first`);
     const slug = boardGithubRepo(repoBoard);
     return this.trackPush(card.id, async (step, push) => {
       step("Checking GitHub access");
@@ -828,7 +827,7 @@ export class Integration {
       const blocker = publishBlocker(repo, card, candidate);
       if (blocker) throw new Error(blocker);
       if (isAncestor(repo, candidate, "refs/remotes/origin/main")) throw new Error("This card's approved work is already on origin/main; there is nothing to publish");
-      const branch = cardBranch(repo, card.id);
+      const branch = `topiary/${card.id}`;
       const state = remoteBranchState(repo, branch, candidate, null);
       let toPush = candidate;
       let merged = 0;
@@ -885,7 +884,7 @@ export class Integration {
       const card = this.board.getCard(id);
       if (card?.locallyMerged) return refuse(`${card.title} (${id}) is still merged only into local main; publish it as a pull request first`);
       const onOrigin = (ref: string) => hasCommit(repo, ref) && parents.slice(1).every(parent => isAncestor(repo, parent, ref));
-      if (!cardBranches(id).some(branch => onOrigin(`refs/remotes/origin/${branch}`)) && !onOrigin("refs/remotes/origin/main")) return refuse(`Card ${id}'s merged work is not on origin yet; publish it as a pull request first`);
+      if (!onOrigin(`refs/remotes/origin/topiary/${id}`) && !onOrigin("refs/remotes/origin/main")) return refuse(`Card ${id}'s merged work is not on origin yet; publish it as a pull request first`);
     }
     return { ...recovery, resettable: true, reason: "" };
   }
@@ -1011,7 +1010,7 @@ export class Integration {
     try {
       git(repo, "worktree", "add", "--detach", scratch, base);
       try {
-        git(scratch, ...commitIdentityArgs(scratch), "merge", "--no-ff", "--no-edit", ...mergeMessage(card, cardBranch(repo, card.id)), approved.candidate);
+        git(scratch, ...commitIdentityArgs(scratch), "merge", "--no-ff", "--no-edit", ...mergeMessage(card, `topiary/${card.id}`), approved.candidate);
       } catch (error) {
         // No integration was published. Read the scratch index before removing it so the UI can name the conflicts.
         let files: string[] = [];

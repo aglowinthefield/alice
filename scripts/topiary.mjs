@@ -1,6 +1,4 @@
 #!/usr/bin/env node
-// First, so TOPIARY_* settings are filled from ALICE_* ones before anything reads them.
-import "../server/data-dir.ts";
 import { createReadStream } from "node:fs";
 import { stat } from "node:fs/promises";
 import { homedir } from "node:os";

@@ -7,7 +7,6 @@ import type { Board, Card, RepoBoard } from "./board.js";
 import { githubRepo, parsePullRequestUrl } from "./github-url.js";
 import { githubMarkdown } from "./github-markdown.js";
 import { loopGuards } from "./repo-limits.js";
-import { cardBranch, cardBranches } from "./legacy-names.js";
 
 // GitHub pull request integration. On a `github-pr` board a card is Done once its PR has merged on GitHub
 // and the merge commit is on origin/main. Local main is only ever fast-forwarded to origin/main.
@@ -160,7 +159,7 @@ export type PrComment = { id: string; at: string; author: string; association: s
 export type PrRequest = { author: string; comment: string; path?: string; line?: number | null };
 // Only people with a say in the repository can send a card back; anyone else's comment is just a comment.
 const trustedAssociations = ["OWNER", "MEMBER", "COLLABORATOR"];
-const mentionsTopiary = (body: string) => /^\s*\/(?:topiary|alice)(?![\w-])/i.test(body);
+const mentionsTopiary = (body: string) => /^\s*\/topiary(?![\w-])/i.test(body);
 
 /**
  * The requests in `comments` posted after `since`: each comment by a trusted author that starts with `/topiary`
@@ -368,14 +367,10 @@ export async function linkedPullRequest(github: GitHub, repo: string, card: Card
     if (!link) throw new Error(`Invalid pull request link ${card.prOverrideUrl}`);
     return recent?.find(pr => pr.number === link.number) ?? github.view(link.repo, link.number);
   }
-  const branches = cardBranches(card.id);
-  const known = recent?.find(pr => branches.includes(pr.headRefName));
+  const branch = `topiary/${card.id}`;
+  const known = recent?.find(pr => pr.headRefName === branch);
   if (known || (recent && !card.prNumber)) return known;
-  for (const branch of branches) {
-    const found = await github.findByBranch(repo, branch);
-    if (found) return found;
-  }
-  return undefined;
+  return github.findByBranch(repo, branch);
 }
 
 /**
@@ -701,7 +696,7 @@ export class GitHubSync {
    * the branch is force-deleted, which is safe only because GitHub confirmed the PR merged. A dirty worktree is kept.
    */
   private async removeWorktree(repo: string, card: Card): Promise<void> {
-    const branch = cardBranch(repo, card.id), worktree = join(this.dataDir, "worktrees", card.id);
+    const branch = `topiary/${card.id}`, worktree = join(this.dataDir, "worktrees", card.id);
     try {
       if (this.wtBin && worktrunkVersion(this.wtBin)) await run(this.wtBin, ["-C", repo, "remove", branch, "--yes", "--foreground", "--force-delete"], repo, 120_000);
       else {

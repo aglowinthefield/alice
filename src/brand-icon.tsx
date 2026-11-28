@@ -1,10 +1,10 @@
 import { useEffect, useState } from "react";
 import { repoIcons } from "./repo-appearance.js";
 
-// Topiary is the default brand mark; her other expressions are the alternatives. alice_smile is the same face as topiary.
+// Topiary is the default brand mark; her other expressions are the alternatives. topiary_smile is the same face as topiary.
 const brandIcons: readonly string[] = [
   "topiary",
-  ...repoIcons.filter((name) => name !== "alice_smile"),
+  ...repoIcons.filter((name) => name !== "topiary_smile"),
 ];
 
 const storageKey = "topiary-icon";

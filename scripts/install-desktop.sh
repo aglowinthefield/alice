@@ -10,7 +10,7 @@ set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 app=${TOPIARY_DESKTOP_APP:-/Applications/Topiary.app}
 state=${XDG_STATE_HOME:-$HOME/.local/state}/topiary
-label=dev.alice.desktop-update logname=topiary-desktop-update
+label=dev.topiary.desktop-update logname=topiary-desktop-update
 mkdir -p "$state"
 
 if [[ ${1:-} == --launchd ]]; then

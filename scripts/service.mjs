@@ -8,8 +8,7 @@ import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const ACTIONS = ["install", "uninstall", "start", "stop", "restart", "status", "logs"];
-// The launchd labels keep Alice's name from before the rename, so an existing install is replaced rather than doubled.
-const LABEL = "dev.alice.server", UPDATE_LABEL = "dev.alice.update";
+const LABEL = "dev.topiary.server", UPDATE_LABEL = "dev.topiary.update";
 const NAMES = { service: "topiary.service", update: "topiary-update.service", timer: "topiary-update.timer", label: LABEL, updateLabel: UPDATE_LABEL, logs: "topiary" };
 
 /**

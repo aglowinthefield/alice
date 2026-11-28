@@ -1,4 +1,4 @@
-import { databaseFile, dataDir as defaultDataDir } from "./data-dir.js";
+import { dataDir as defaultDataDir } from "./data-dir.js";
 import { Discord, isDiscordWebhookUrl } from "./discord.js";
 import { readyFlags } from "../src/card-lint.js";
 import { isTheme, themeNames, type ThemeName } from "../src/themes.js";
@@ -51,7 +51,7 @@ const lockPath = join(dataDir, "server.lock");
 const lock = acquireLock(lockPath);
 if (promoteStagedUi(process.cwd())) console.log("Serving the UI built by the last update.");
 let board: Board;
-try { board = new Board(databaseFile(dataDir)); board.recoverInterruptedRuns(); board.recoverAutoReviews(); sweepOrphanAttachments(dataDir, board.allAttachmentKeys()); }
+try { board = new Board(join(dataDir, "topiary.sqlite")); board.recoverInterruptedRuns(); board.recoverAutoReviews(); sweepOrphanAttachments(dataDir, board.allAttachmentKeys()); }
 catch (error) { closeSync(lock); unlinkSync(lockPath); throw error; }
 const piBin = process.env.TOPIARY_PI_BIN ?? "pi";
 const staged = new StagedUploads(join(dataDir, "attachments", "uploads"));

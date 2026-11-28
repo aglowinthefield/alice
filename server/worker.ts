@@ -12,7 +12,6 @@ import { compareWithOriginMain, fetchOriginBestEffort, hasOrigin } from "./origi
 import { commitIdentityArgs } from "./git-identity.js";
 import { loopGuards } from "./repo-limits.js";
 import { STUCK_MESSAGE, StuckDetector } from "./stuck.js";
-import { cardBranch } from "./legacy-names.js";
 
 /**
  * What the worktree's uncommitted work looks like now: the changed and untracked paths with a hash of each file's
@@ -176,7 +175,7 @@ export class Worker {
     try { git(root, "rev-parse", "--verify", "HEAD^{commit}"); }
     catch { throw new Error(`Repository ${root} has no HEAD commit. Make an initial commit before starting a run; Topiary will not commit for you.`); }
     const worktree = join(this.dataDir, "worktrees", card.id);
-    const branch = cardBranch(root, card.id);
+    const branch = `topiary/${card.id}`;
     const conflict = this.board.getMergeFailure(card.id);
     const latestRun = this.board.listRuns(card.id)[0];
     if (latestRun && this.board.hasDraftReviewComments(card.id, latestRun.id)) throw new Error("Submit or remove draft review comments before running Pi again");

@@ -221,9 +221,7 @@ function workText(body: string): string {
 export function isPlanningCard(card: { title: string; body: string }): boolean {
   return (
     /^\s*(?:plan|break\s+down|split)\b/i.test(card.title) ||
-    /\b(?:topiary|alice)-plan\b|\b(?:do\s+not|don't)\s+implement\b/i.test(
-      card.body ?? "",
-    )
+    /\btopiary-plan\b|\b(?:do\s+not|don't)\s+implement\b/i.test(card.body ?? "")
   );
 }
 

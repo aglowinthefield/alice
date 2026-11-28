@@ -7,13 +7,12 @@
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 
 export default function wrapUp(pi) {
-  // The ALICE_ names are for a run a server from before the rename started.
-  const record = process.env.TOPIARY_SESSION_RECORD ?? process.env.ALICE_SESSION_RECORD;
+  const record = process.env.TOPIARY_SESSION_RECORD;
   if (record) pi.on("session_start", (_event, ctx) => {
     try { writeFileSync(record, ctx?.sessionManager?.getSessionFile?.() ?? ""); }
     catch (error) { console.error(`Topiary could not record the session file: ${error instanceof Error ? error.message : String(error)}`); }
   });
-  const file = process.env.TOPIARY_WRAP_UP_FILE ?? process.env.ALICE_WRAP_UP_FILE;
+  const file = process.env.TOPIARY_WRAP_UP_FILE;
   if (!file) return;
   let busy = false;
   pi.on("agent_start", () => { busy = true; });

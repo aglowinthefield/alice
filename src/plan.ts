@@ -8,7 +8,7 @@ export type Subtask = { id: string; title: string; body: string; dependsOn: stri
  * A report without the block has no plan.
  */
 export function parsePlan(report: string): { subtasks: Subtask[] } | { error: string } | null {
-  const blocks = [...report.matchAll(/^```(?:topiary|alice)-plan[ \t]*\n([\s\S]*?)^```[ \t]*$/gm)];
+  const blocks = [...report.matchAll(/^```topiary-plan[ \t]*\n([\s\S]*?)^```[ \t]*$/gm)];
   if (!blocks.length) return null;
   let data: unknown;
   try { data = JSON.parse(blocks[blocks.length - 1][1]); } catch { return { error: "The plan is not valid JSON." }; }

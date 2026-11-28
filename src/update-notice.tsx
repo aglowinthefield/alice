@@ -34,7 +34,7 @@ const installHint = (updates: Updates, activeRuns: number) =>
       : "Nothing is running, so it restarts right away.";
 
 // Every card commit starts "Topiary card: ", which says nothing in a list of mostly card commits.
-const subjectText = (subject: string) => subject.replace(/^(?:Topiary|Alice) card: /, "");
+const subjectText = (subject: string) => subject.replace(/^Topiary card: /, "");
 
 /** The pending commits, newest first: short hash in a fixed column so wrapped subjects line up. */
 function Changelog({

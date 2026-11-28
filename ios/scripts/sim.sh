@@ -28,16 +28,16 @@ xcodebuild -project Topiary.xcodeproj -scheme Topiary -configuration Debug -sdk 
   | grep -E 'error:|warning: unre|BUILD (SUCCEEDED|FAILED)' | grep -v '^ld: warning' | head -60
 test -d build/Build/Products/Debug-iphonesimulator/Topiary.app || exit 1
 [ "$mode" = build ] && exit 0
-xcrun simctl terminate "$DEV" dev.alice.ios 2>/dev/null || true
+xcrun simctl terminate "$DEV" dev.topiary.ios 2>/dev/null || true
 xcrun simctl install "$DEV" build/Build/Products/Debug-iphonesimulator/Topiary.app
 if [ "$mode" = shot ]; then
   name=$1; shift
-  xcrun simctl launch "$DEV" dev.alice.ios "$@" >/dev/null
+  xcrun simctl launch "$DEV" dev.topiary.ios "$@" >/dev/null
   sleep ${SHOT_WAIT:-5}
   xcrun simctl io "$DEV" screenshot "/tmp/topiary-$name.png" >/dev/null 2>&1
   echo "shot /tmp/topiary-$name.png"
 else
-  xcrun simctl launch "$DEV" dev.alice.ios "$@"
+  xcrun simctl launch "$DEV" dev.topiary.ios "$@"
 fi
 REMOTE
 if [ "$mode" = test ]; then

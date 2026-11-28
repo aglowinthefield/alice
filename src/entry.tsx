@@ -1,4 +1,3 @@
-import "./legacy-storage.js";
 import { createRoot } from "react-dom/client";
 import { App } from "./main.js";
 import { registerPushWorker } from "./web-push.js";

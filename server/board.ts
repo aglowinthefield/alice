@@ -1,4 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
+import { z } from "zod";
 import { randomUUID } from "node:crypto";
 import { addAgent, type Usage } from "./agent.js";
 import type { CacheUsage } from "./turbo-summary.js";
@@ -52,21 +53,30 @@ const usageValues = (usage: Usage) => usageColumns.map(column => usage[column]);
 export const cardPriorities = { low: -10, normal: 0, high: 50, urgent: 100 } as const;
 export type CardPriorityName = keyof typeof cardPriorities;
 export const PRIORITY_MIN = -100, PRIORITY_MAX = 100;
+const priorityRule = { error: "Priority must be a whole number from -100 to 100, or low, normal, high, or urgent" };
+/** A priority from an API caller: a name, or a whole number in range. */
+export const cardPriority = z.union([
+  z.enum(Object.keys(cardPriorities) as CardPriorityName[], priorityRule).transform(name => cardPriorities[name] as CardPriority),
+  z.int(priorityRule).min(PRIORITY_MIN, priorityRule).max(PRIORITY_MAX, priorityRule),
+], priorityRule);
 export function parsePriority(value: unknown): CardPriority {
-  if (typeof value === "string" && Object.hasOwn(cardPriorities, value)) return cardPriorities[value as CardPriorityName];
-  if (typeof value === "number" && Number.isInteger(value) && value >= PRIORITY_MIN && value <= PRIORITY_MAX) return value;
-  throw new Error("Priority must be a whole number from -100 to 100, or low, normal, high, or urgent");
+  const parsed = cardPriority.safeParse(value);
+  if (!parsed.success) throw new Error(priorityRule.error);
+  return parsed.data;
 }
 /** Why a card has feedback waiting for its next run: failed CI, a refused push, a merge conflict, or a request made on the PR. */
 export type CiFeedbackSource = "ci" | "push" | "commit" | "conflict" | "comment";
 /** Sources only Alice itself sets; API callers may not claim them. */
 const serverOnlySources = new Set(["manual", "plan", "sentinel", "pr-comment"]);
-/** A source from an API caller: a lower-case name of up to 40 letters, digits, dots, dashes or underscores. */
+const sourceRule = { error: "Source must be a lower-case name of up to 40 letters, digits, dots, dashes or underscores, such as hermes" };
+/** A source from an API caller: a lower-case name of up to 40 letters, digits, dots, dashes or underscores. Absent or null means none. */
+export const cardSource = z.string(sourceRule).regex(/^[a-z0-9][a-z0-9._-]{0,39}$/, sourceRule)
+  .refine(value => !serverOnlySources.has(value), { error: issue => `Source ${String(issue.input)} is set by Alice itself` })
+  .nullish().transform(value => value ?? undefined);
 export function parseCardSource(value: unknown): CardSource | undefined {
-  if (value === undefined || value === null) return undefined;
-  if (typeof value !== "string" || !/^[a-z0-9][a-z0-9._-]{0,39}$/.test(value)) throw new Error("Source must be a lower-case name of up to 40 letters, digits, dots, dashes or underscores, such as hermes");
-  if (serverOnlySources.has(value)) throw new Error(`Source ${value} is set by Alice itself`);
-  return value;
+  const parsed = cardSource.safeParse(value);
+  if (!parsed.success) throw new Error(parsed.error.issues[0].message);
+  return parsed.data;
 }
 /**
  * The source an idempotency key's prefix implies, or null when it implies none. Only prefixes one path writes count:

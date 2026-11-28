@@ -2,6 +2,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { generateVAPIDKeys, sendNotification } from "web-push";
+import { z } from "zod";
 import { reviewActionLabels, type Board, type Card } from "./board.js";
 import { isStaleReview, reviewAgeDays } from "../src/stale-review.js";
 
@@ -13,7 +14,13 @@ import { isStaleReview, reviewAgeDays } from "../src/stale-review.js";
 // Once a day at most, and only when some Review card has gone stale (see src/stale-review.ts), one digest lists the
 // stale cards and opens Today, where each has Approve, Run again on current main and Close.
 
-export type PushSubscriptionInput = { endpoint: string; keys: { p256dh: string; auth: string } };
+const endpointRule = { error: "A push subscription needs an https endpoint" }, keysRule = { error: "A push subscription needs its p256dh and auth keys" };
+/** What a browser's PushSubscription.toJSON() sends to POST /api/push/subscriptions. */
+export const pushSubscription = z.object({
+  endpoint: z.string(endpointRule).startsWith("https://", endpointRule).max(2000, endpointRule),
+  keys: z.object({ p256dh: z.string(keysRule).max(200, keysRule), auth: z.string(keysRule).max(100, keysRule) }, keysRule),
+}, endpointRule);
+export type PushSubscriptionInput = z.output<typeof pushSubscription>;
 export type Notice = { title: string; body: string; tag: string; url: string };
 type Kind = "turn" | "failed" | "stuck";
 /** Sends one notice to one subscription; rejects with a `statusCode` of 404 or 410 when the subscription is gone. */
@@ -54,13 +61,14 @@ export class PushNotifications {
   publicKey(): string { return this.vapid().publicKey; }
 
   subscribe(input: unknown): void {
-    const subscription = parseSubscription(input);
+    const parsed = pushSubscription.safeParse(input);
+    if (!parsed.success) throw new Error(parsed.error.issues[0].message);
+    const subscription = parsed.data;
     this.db.prepare("INSERT INTO push_subscriptions (endpoint, p256dh, auth, createdAt) VALUES (?, ?, ?, ?) ON CONFLICT(endpoint) DO UPDATE SET p256dh=excluded.p256dh, auth=excluded.auth")
       .run(subscription.endpoint, subscription.keys.p256dh, subscription.keys.auth, new Date().toISOString());
   }
 
-  unsubscribe(endpoint: unknown): void {
-    if (typeof endpoint !== "string") throw new Error("endpoint is required");
+  unsubscribe(endpoint: string): void {
     this.db.prepare("DELETE FROM push_subscriptions WHERE endpoint=?").run(endpoint);
   }
 
@@ -168,12 +176,4 @@ export function digestNotice(stale: Card[], now: number): Notice {
   if (stale.length > shown) lines.push(`and ${stale.length - shown} more`);
   const count = `${stale.length} ${stale.length === 1 ? "card has" : "cards have"}`;
   return { title: `${count} sat in Review too long`, body: lines.join("\n").slice(0, 400), tag: "stale-review-digest", url: "/today" };
-}
-
-function parseSubscription(input: unknown): PushSubscriptionInput {
-  const value = input as { endpoint?: unknown; keys?: { p256dh?: unknown; auth?: unknown } } | null;
-  const endpoint = value?.endpoint, p256dh = value?.keys?.p256dh, auth = value?.keys?.auth;
-  if (typeof endpoint !== "string" || !endpoint.startsWith("https://") || endpoint.length > 2000) throw new Error("A push subscription needs an https endpoint");
-  if (typeof p256dh !== "string" || typeof auth !== "string" || p256dh.length > 200 || auth.length > 100) throw new Error("A push subscription needs its p256dh and auth keys");
-  return { endpoint, keys: { p256dh, auth } };
 }

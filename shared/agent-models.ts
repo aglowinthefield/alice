@@ -32,7 +32,7 @@ export const defaultChatModel: AgentModel = {
   thinking: "low",
 };
 // No spaces or leading "-": the value becomes a Pi CLI argument and must never read as a flag.
-const modelPattern = /^[A-Za-z0-9._:/][A-Za-z0-9._:/-]*$/;
+export const modelPattern = /^[A-Za-z0-9._:/][A-Za-z0-9._:/-]*$/;
 
 /** Validates one model choice from API input. Missing fields inherit; anything unknown or malformed throws. */
 export function validateAgentModel(value: unknown, label: string): AgentModel {

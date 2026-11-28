@@ -25,5 +25,5 @@ jobs:
       - name: Build for simulator
         run: |
           cd ios
-          xcodebuild -project Alice.xcodeproj -scheme Alice -sdk iphonesimulator \
+          xcodebuild -project Topiary.xcodeproj -scheme Topiary -sdk iphonesimulator \
             -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build-for-testing

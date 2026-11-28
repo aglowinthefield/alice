@@ -22,8 +22,8 @@ export type ReadyChoice =
   | { choice: "cancel" };
 
 /**
- * Rewrites each card to ask for a plan instead of code (see planningCard). Its run then ends with a alice-plan block,
- * which Alice turns into small cards once you accept it. Call it before moving the cards to Ready. The server refuses a card
+ * Rewrites each card to ask for a plan instead of code (see planningCard). Its run then ends with a topiary-plan block,
+ * which Topiary turns into small cards once you accept it. Call it before moving the cards to Ready. The server refuses a card
  * whose title or body changed since the check read it, so an edit made while the dialog was open is never overwritten.
  * With `from`, it also refuses a card that has left that status.
  */

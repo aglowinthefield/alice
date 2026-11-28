@@ -7,7 +7,7 @@ import { spawn } from "node:child_process";
 import { command, killTree, posixShell, worktrunkVersion } from "../server/platform.js";
 
 function withDir(fn: (dir: string) => void) {
-  const dir = mkdtempSync(join(tmpdir(), "alice-platform-"));
+  const dir = mkdtempSync(join(tmpdir(), "topiary-platform-"));
   try {
     fn(dir);
   } finally {
@@ -80,7 +80,7 @@ test("on Windows an .exe on PATH is resolved and an unknown name is left alone",
     );
   }));
 
-// Windows Terminal's `wt.exe` app alias opens a dialog for `--version`, so Alice must not run it to ask.
+// Windows Terminal's `wt.exe` app alias opens a dialog for `--version`, so Topiary must not run it to ask.
 // The fake is a shell script, which only runs off Windows.
 test("on Windows a wt under WindowsApps is never run to check for Worktrunk", { skip: process.platform === "win32" && "needs a shebang script" }, () =>
   withDir((dir) => {

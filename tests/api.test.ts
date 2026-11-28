@@ -43,7 +43,7 @@ function prefs(data: Record<string, unknown>) {
 }
 
 test("repository boards expand home paths, inherit roots, and isolate cards", async () => {
-  const home = mkdtempSync(join(tmpdir(), "alice-api-"));
+  const home = mkdtempSync(join(tmpdir(), "topiary-api-"));
   const alpha = join(home, "code", "alpha"), beta = join(home, "code", "beta"), gamma = join(home, "code", "gamma");
   mkdirSync(alpha, { recursive: true }); mkdirSync(beta); mkdirSync(gamma);
   mkdirSync(join(home, "code", "alpine"));
@@ -52,7 +52,7 @@ test("repository boards expand home paths, inherit roots, and isolate cards", as
   const port = await freePort();
   const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
     cwd: process.cwd(),
-    env: { ...process.env, ALICE_HOST: "", ALICE_ALLOWED_HOSTS: "", HOME: home, USERPROFILE: home, ALICE_DATA_DIR: join(home, "data"), ALICE_PORT: String(port) },
+    env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, USERPROFILE: home, TOPIARY_DATA_DIR: join(home, "data"), TOPIARY_PORT: String(port) },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let output = "";
@@ -73,7 +73,7 @@ test("repository boards expand home paths, inherit roots, and isolate cards", as
     for (const [host, origin, expected] of [
       ["127.0.0.1:4317", "http://127.0.0.1:4317", 200],
       ["localhost:4317", "http://localhost:4317", 200],
-      ["alice.localhost:49000", "http://alice.localhost:49000", 200],
+      ["topiary.localhost:49000", "http://topiary.localhost:49000", 200],
       ["127.0.0.1:4317", "http://127.0.0.1:5173", 200],
       ["127.0.0.1:4317", "http://127.0.0.1:49000", 403],
       ["127.0.0.1:4317", "https://untrusted.example", 403],
@@ -101,7 +101,7 @@ test("repository boards expand home paths, inherit roots, and isolate cards", as
     // The Logs view: the server's own output, including a debug line for each failed request.
     assert.equal((await request("/logs?after=x")).status, 400);
     const logs = (await request("/logs")).data as { startedAt: string; entries: { seq: number; level: string; message: string }[] };
-    assert.ok(logs.entries.some(entry => entry.level === "info" && entry.message === `Alice listening on http://127.0.0.1:${port}`));
+    assert.ok(logs.entries.some(entry => entry.level === "info" && entry.message === `Topiary listening on http://127.0.0.1:${port}`));
     assert.ok(logs.entries.some(entry => entry.level === "debug" && entry.message === "GET /api/logs?after=x -> 400: after must be a whole number"));
     assert.deepEqual((await request(`/logs?after=${logs.entries.at(-1)!.seq}`)).data.entries, []);
     assert.deepEqual((await request("/path-suggestions?path=~%2Fcode%2Fal")).data, ["~/code/alpha/", "~/code/alpine/"]);
@@ -137,7 +137,7 @@ test("repository boards expand home paths, inherit roots, and isolate cards", as
     const addedAt = new Date().toISOString();
     const first = (await request("/boards")).data[0];
     assert.equal(first.repo, realpathSync.native(alpha));
-    assert.deepEqual([first.icon, first.color], ["alice_smile", "violet"]);
+    assert.deepEqual([first.icon, first.color], ["topiary_smile", "violet"]);
     assert.equal(first.autoReviewEnabled, true, "a new board starts with auto-review on");
     assert.ok(first.autoReviewEnabledAt && first.autoReviewEnabledAt >= beforeAdd && first.autoReviewEnabledAt <= addedAt, "auto-review is on from when the board was added");
     assert.equal(first.autoPickupEnabled, false);
@@ -159,15 +159,15 @@ test("repository boards expand home paths, inherit roots, and isolate cards", as
     assert.equal((await request(`/boards/${second.id}/chats/${chat.id}`, "PATCH", { model: "has space", thinking: "low" })).status, 400);
     assert.equal((await request(`/boards/${second.id}/chats`)).data.find((item: { id: string }) => item.id === chat.id).thinking, "minimal");
     assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { icon: "unknown", color: "coral" })).status, 400);
-    assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { icon: "alice_stern", color: "red; background:url(x)" })).status, 400);
-    assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { icon: "alice_stern" })).status, 400);
-    assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { icon: "alice_stern", color: "coral", limitsEnabled: true })).status, 400);
-    assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { icon: "croissant", color: "coral" })).status, 400, "the bakery icons are retired");
-    const appearance = await request(`/boards/${first.id}/settings`, "PATCH", { icon: "alice_stern", color: "coral" });
+    assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { icon: "topiary_stern", color: "red; background:url(x)" })).status, 400);
+    assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { icon: "topiary_stern" })).status, 400);
+    assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { icon: "topiary_stern", color: "coral", limitsEnabled: true })).status, 400);
+    assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { icon: "croissant", color: "coral" })).status, 400, "the pastry icons are retired");
+    const appearance = await request(`/boards/${first.id}/settings`, "PATCH", { icon: "topiary_stern", color: "coral" });
     assert.equal(appearance.status, 200);
-    assert.deepEqual([appearance.data.icon, appearance.data.color], ["alice_stern", "coral"]);
+    assert.deepEqual([appearance.data.icon, appearance.data.color], ["topiary_stern", "coral"]);
     assert.deepEqual([(await request("/boards")).data.find((item: { id: string }) => item.id === first.id).icon,
-      (await request("/boards")).data.find((item: { id: string }) => item.id === second.id).color], ["alice_stern", "violet"]);
+      (await request("/boards")).data.find((item: { id: string }) => item.id === second.id).color], ["topiary_stern", "violet"]);
     assert.equal(first.remoteUrl, "");
     for (const remoteUrl of ["javascript:alert(1)", "github.com/owner/repo", `https://example.com/${"x".repeat(500)}`, 42])
       assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { remoteUrl })).status, 400);
@@ -242,7 +242,7 @@ test("repository boards expand home paths, inherit roots, and isolate cards", as
     for (const source of ["Hermes", "", "a b", 7, "x".repeat(41)])
       assert.match((await request(`/boards/${first.id}/cards`, "POST", { title: "Bad", body: "", source })).data.error, /Source must be a lower-case name/);
     for (const source of ["manual", "plan", "sentinel", "pr-comment"])
-      assert.match((await request(`/boards/${first.id}/cards`, "POST", { title: "Claimed", body: "", source })).data.error, /set by Alice itself/);
+      assert.match((await request(`/boards/${first.id}/cards`, "POST", { title: "Claimed", body: "", source })).data.error, /set by Topiary itself/);
     assert.match((await request(`/boards/${first.id}/cards/${card.id}/start`, "POST")).data.error, /Move.*Ready/);
     assert.deepEqual((await request(`/boards/${first.id}/cards/${card.id}/runs`)).data, []);
     assert.deepEqual(await request(`/boards/${first.id}/cards/${card.id}/push-progress`), { status: 200, data: null }, "card details poll push progress");
@@ -280,7 +280,7 @@ test("repository boards expand home paths, inherit roots, and isolate cards", as
     const moved = await request(`/boards/${first.id}`, "PATCH", { repo: "~/code/gamma" });
     assert.equal(moved.data.repo, realpathSync.native(gamma));
     assert.equal(moved.status, 200);
-    assert.deepEqual([moved.data.icon, moved.data.color], ["alice_stern", "coral"]);
+    assert.deepEqual([moved.data.icon, moved.data.color], ["topiary_stern", "coral"]);
     assert.equal((await request(`/boards/${first.id}/cards`)).data[0].repo, realpathSync.native(gamma));
     assert.equal((await request(`/boards/${first.id}`, "DELETE")).status, 200);
     assert.equal((await request(`/boards/${first.id}/cards`)).status, 404);
@@ -289,7 +289,7 @@ test("repository boards expand home paths, inherit roots, and isolate cards", as
     const restored = await request("/boards", "POST", { repo: gamma });
     assert.equal(restored.data.id, first.id);
     assert.equal(restored.data.autoReviewEnabled, false, "re-adding an existing board keeps its auto-review setting");
-    assert.deepEqual([restored.data.icon, restored.data.color], ["alice_stern", "coral"]);
+    assert.deepEqual([restored.data.icon, restored.data.color], ["topiary_stern", "coral"]);
     assert.ok((await request(`/boards/${first.id}/cards`)).data.some((item: { id: string }) => item.id === card.id));
     // Close without merging takes an optional reason from a fixed list, and a note only alongside one.
     const dropped = (await request(`/boards/${first.id}/cards`, "POST", { title: "Dropped", body: "" })).data;
@@ -371,7 +371,7 @@ test("repository boards expand home paths, inherit roots, and isolate cards", as
 });
 
 test("Pi model settings validate per phase and the model list comes from pi --list-models", async () => {
-  const home = mkdtempSync(join(tmpdir(), "alice-api-models-"));
+  const home = mkdtempSync(join(tmpdir(), "topiary-api-models-"));
   const repo = join(home, "repo"), fakePi = join(home, "pi-fake"), calls = join(home, "calls.txt");
   execFileSync("git", ["init", "-q", repo]);
   writeFileSync(fakePi, `#!/bin/sh
@@ -383,7 +383,7 @@ printf '%s\\n' 'provider      model              context  max-out  thinking  ima
   const port = await freePort();
   const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
     cwd: process.cwd(),
-    env: { ...process.env, ALICE_HOST: "", ALICE_ALLOWED_HOSTS: "", HOME: home, USERPROFILE: home, ALICE_DATA_DIR: join(home, "data"), ALICE_PORT: String(port), ALICE_PI_BIN: fakePi },
+    env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, USERPROFILE: home, TOPIARY_DATA_DIR: join(home, "data"), TOPIARY_PORT: String(port), TOPIARY_PI_BIN: fakePi },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let output = "";
@@ -433,7 +433,7 @@ printf '%s\\n' 'provider      model              context  max-out  thinking  ima
 });
 
 test("POST start while the server drains answers 202 queued and does not start a run", async () => {
-  const home = mkdtempSync(join(tmpdir(), "alice-drain-"));
+  const home = mkdtempSync(join(tmpdir(), "topiary-drain-"));
   const repo = join(home, "code", "alpha");
   mkdirSync(repo, { recursive: true });
   execFileSync("git", ["init", "-q", repo]);
@@ -441,7 +441,7 @@ test("POST start while the server drains answers 202 queued and does not start a
   const port = await freePort();
   const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
     cwd: process.cwd(),
-    env: { ...process.env, ALICE_HOST: "", ALICE_ALLOWED_HOSTS: "", HOME: home, USERPROFILE: home, ALICE_DATA_DIR: join(home, "data"), ALICE_PORT: String(port) },
+    env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, USERPROFILE: home, TOPIARY_DATA_DIR: join(home, "data"), TOPIARY_PORT: String(port) },
     stdio: ["ignore", "pipe", "pipe", "ipc"],
   });
   let output = "";
@@ -475,7 +475,7 @@ test("POST start while the server drains answers 202 queued and does not start a
 });
 
 test("card lists report the live tool and turn of a running card, and null once it finishes", async () => {
-  const home = mkdtempSync(join(tmpdir(), "alice-live-"));
+  const home = mkdtempSync(join(tmpdir(), "topiary-live-"));
   const repo = join(home, "code", "alpha");
   mkdirSync(repo, { recursive: true });
   execFileSync("git", ["init", "-q", repo]);
@@ -495,7 +495,7 @@ ${event({ type: "agent_settled", aborted: false })}
   const port = await freePort();
   const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
     cwd: process.cwd(),
-    env: { ...process.env, ALICE_HOST: "", ALICE_ALLOWED_HOSTS: "", HOME: home, USERPROFILE: home, ALICE_DATA_DIR: join(home, "data"), ALICE_PORT: String(port), ALICE_PI_BIN: fakePi, ALICE_WT_BIN: join(home, "no-wt") },
+    env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, USERPROFILE: home, TOPIARY_DATA_DIR: join(home, "data"), TOPIARY_PORT: String(port), TOPIARY_PI_BIN: fakePi, TOPIARY_WT_BIN: join(home, "no-wt") },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let output = "";
@@ -540,7 +540,7 @@ ${event({ type: "agent_settled", aborted: false })}
 });
 
 test("requesting changes starts the next attempt at once and sends the comments to Pi", async () => {
-  const home = mkdtempSync(join(tmpdir(), "alice-reqchanges-"));
+  const home = mkdtempSync(join(tmpdir(), "topiary-reqchanges-"));
   const repo = join(home, "code", "alpha");
   mkdirSync(repo, { recursive: true });
   execFileSync("git", ["init", "-q", repo]);
@@ -554,7 +554,7 @@ echo '${JSON.stringify({ type: "agent_settled", aborted: false })}'
   const port = await freePort();
   const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
     cwd: process.cwd(),
-    env: { ...process.env, ALICE_HOST: "", ALICE_ALLOWED_HOSTS: "", HOME: home, USERPROFILE: home, ALICE_DATA_DIR: join(home, "data"), ALICE_PORT: String(port), ALICE_PI_BIN: fakePi, ALICE_WT_BIN: join(home, "no-wt") },
+    env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, USERPROFILE: home, TOPIARY_DATA_DIR: join(home, "data"), TOPIARY_PORT: String(port), TOPIARY_PI_BIN: fakePi, TOPIARY_WT_BIN: join(home, "no-wt") },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let output = "";
@@ -596,7 +596,7 @@ echo '${JSON.stringify({ type: "agent_settled", aborted: false })}'
 });
 
 test("requesting changes while the pushed PR waits on GitHub keeps the comments and starts nothing, even during a drain", async () => {
-  const home = mkdtempSync(join(tmpdir(), "alice-reqwait-"));
+  const home = mkdtempSync(join(tmpdir(), "topiary-reqwait-"));
   const repo = join(home, "code", "alpha");
   mkdirSync(repo, { recursive: true });
   execFileSync("git", ["init", "-q", repo]);
@@ -607,7 +607,7 @@ test("requesting changes while the pushed PR waits on GitHub keeps the comments 
   const port = await freePort();
   const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
     cwd: process.cwd(),
-    env: { ...process.env, ALICE_HOST: "", ALICE_ALLOWED_HOSTS: "", HOME: home, USERPROFILE: home, ALICE_DATA_DIR: join(home, "data"), ALICE_PORT: String(port), ALICE_PI_BIN: fakePi, ALICE_WT_BIN: join(home, "no-wt") },
+    env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, USERPROFILE: home, TOPIARY_DATA_DIR: join(home, "data"), TOPIARY_PORT: String(port), TOPIARY_PI_BIN: fakePi, TOPIARY_WT_BIN: join(home, "no-wt") },
     stdio: ["ignore", "pipe", "pipe", "ipc"],
   });
   let output = "", db: DatabaseSync | undefined;
@@ -632,7 +632,7 @@ test("requesting changes while the pushed PR waits on GitHub keeps the comments 
       }
       return { card, base };
     };
-    db = new DatabaseSync(join(home, "data", "alice.sqlite"));
+    db = new DatabaseSync(join(home, "data", "topiary.sqlite"));
     const first = await toReview("Waiting"), second = await toReview("Draining");
     db!.prepare("UPDATE boards SET integration='github-pr' WHERE id=?").run(board.id);
     const requestWhileWaiting = async ({ card, base }: { card: { id: string }; base: string }) => {
@@ -665,7 +665,7 @@ test("requesting changes while the pushed PR waits on GitHub keeps the comments 
 });
 
 test("a person ticks the reviewer's checks over HTTP and reads them back from the run's review", async () => {
-  const home = mkdtempSync(join(tmpdir(), "alice-checks-"));
+  const home = mkdtempSync(join(tmpdir(), "topiary-checks-"));
   const repo = join(home, "code", "alpha");
   mkdirSync(repo, { recursive: true });
   execFileSync("git", ["init", "-q", repo]);
@@ -673,7 +673,7 @@ test("a person ticks the reviewer's checks over HTTP and reads them back from th
   const port = await freePort();
   const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
     cwd: process.cwd(),
-    env: { ...process.env, ALICE_HOST: "", ALICE_ALLOWED_HOSTS: "", HOME: home, USERPROFILE: home, ALICE_DATA_DIR: join(home, "data"), ALICE_PORT: String(port) },
+    env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, USERPROFILE: home, TOPIARY_DATA_DIR: join(home, "data"), TOPIARY_PORT: String(port) },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let output = "", db: DatabaseSync | undefined;
@@ -689,7 +689,7 @@ test("a person ticks the reviewer's checks over HTTP and reads them back from th
     const card = (await request(`/boards/${board.id}/cards`, "POST", { title: "Checked by hand", body: "" })).data;
     const base = `/boards/${board.id}/cards/${card.id}`;
     // A finished agent review of the card's run that left two checks for a person.
-    db = new DatabaseSync(join(home, "data", "alice.sqlite"));
+    db = new DatabaseSync(join(home, "data", "topiary.sqlite"));
     db.prepare(`INSERT INTO auto_review_jobs(cardId, runId, state, details, startedAt, finishedAt, humanChecks, humanChecksRevision)
       VALUES (?, 'run-1', 'needs_human', 'Agent requested human review: look', '2026-01-01', '2026-01-01', ?, 3)`).run(card.id, JSON.stringify(["Check dark mode", "Check light mode"]));
     const ticked = await request(`${base}/human-checks`, "POST", { runId: "run-1", revision: 3, index: 1, ticked: true });

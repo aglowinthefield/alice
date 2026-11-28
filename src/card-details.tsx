@@ -23,7 +23,7 @@ import {
   DialogContent,
   DialogDescription,
   DialogTitle,
-} from "./components/ui/dialog";
+} from "./dialog.js";
 import { followUps } from "./follow-ups.js";
 import { parsePlan } from "./plan.js";
 import { MergeConflictPanel, ReviewPanel } from "./review.js";
@@ -396,8 +396,6 @@ export function CardDetails({
         }}
       >
         <DialogContent
-          showOverlay={!side || expandedDetails || smallScreen}
-          overlayClassName={side ? "bg-black/25 backdrop-blur-none" : undefined}
           style={
             side && !expandedDetails
               ? ({ "--card-width": `${sideWidth}px` } as CSSProperties)
@@ -405,9 +403,9 @@ export function CardDetails({
           }
           className={
             expandedDetails
-              ? "left-0 top-0 h-[100dvh] max-h-[100dvh] w-screen translate-x-0 translate-y-0 rounded-none [--pop-x:0px] [--pop-y:6px]"
+              ? "left-0 top-[var(--titlebar-h)] h-[calc(100dvh_-_var(--titlebar-h))] max-h-[calc(100dvh_-_var(--titlebar-h))] w-screen translate-0 rounded-none"
               : side
-                ? "right-0 left-auto top-0 h-[100dvh] max-h-[100dvh] w-screen translate-x-0 translate-y-0 rounded-none lg:w-[min(var(--card-width),95vw)] origin-right [--pop-x:32px] [--pop-y:0px]"
+                ? "right-0 left-auto top-[var(--titlebar-h)] h-[calc(100dvh_-_var(--titlebar-h))] max-h-[calc(100dvh_-_var(--titlebar-h))] w-screen translate-0 rounded-none lg:w-[min(var(--card-width),95vw)] origin-right"
                 : "w-[min(94vw,750px)]"
           }
         >
@@ -456,12 +454,12 @@ export function CardDetails({
             </DialogTitle>
             {card && card.status !== "running" && (
               <Button
-                variant="ghost"
-                size="icon"
-                className="size-7 shrink-0"
+                variant="text"
+                size="sm"
+                className="size-7 shrink-0 px-0"
                 disabled={busy}
                 aria-label="Edit title and description"
-                title="Edit title and description. Doesn't affect runs or reviews."
+                title="Edit title and description. Runs and reviews do not change."
                 onClick={() => onEdit(card)}
               >
                 <Pencil size={14} />
@@ -510,7 +508,7 @@ export function CardDetails({
               </span>
               <Button
                 size="sm"
-                variant="ghost"
+                variant="text"
                 className="ml-auto"
                 onClick={queue.onNext}
               >
@@ -535,7 +533,7 @@ export function CardDetails({
                     title={
                       card.status === "running"
                         ? "Priority cannot change while a run is active"
-                        : "Higher priority Ready cards are picked up first (-100 to 100)"
+                        : "Auto pickup starts higher-priority Ready cards first (-100 to 100)"
                     }
                     onBlur={(event) => {
                       const priority = parsePriorityInput(event.target.value);
@@ -566,7 +564,7 @@ export function CardDetails({
               )}
               <Button
                 size="sm"
-                variant="ghost"
+                variant="text"
                 className="ml-auto"
                 onClick={() => setExpandedDetails((value) => !value)}
               >
@@ -624,7 +622,7 @@ export function CardDetails({
                 <Button
                   className="mt-2"
                   size="sm"
-                  variant="outline"
+                  variant="secondary"
                   disabled={busy}
                   onClick={() =>
                     action(async () => {
@@ -892,6 +890,7 @@ export function CardDetails({
                         />
                       </label>
                       <Button
+                        variant="main"
                         size="sm"
                         type="submit"
                         disabled={
@@ -924,18 +923,18 @@ export function CardDetails({
                     <p className="mt-1 text-destructive">{runs[0].error}</p>
                     <p className="mt-2 text-xs text-muted-foreground">
                       Inspect the latest attempt and its worktree below before
-                      retrying. No changes were merged from this run.
+                      you retry. Alice merged no changes from this run.
                     </p>
                     {runs[0].failureKind === "invalid-history" && (
                       <div className="mt-2 flex flex-wrap items-center gap-2">
                         <p className="text-xs text-muted-foreground">
                           The provider rejected this card&apos;s saved Pi
-                          session, so Run again would fail the same way.
-                          Recovering starts a fresh session in the same worktree
-                          and keeps its changes and the old session as evidence.
+                          session, so Run again fails the same way. Recovering
+                          starts a fresh session in the same worktree and keeps
+                          its changes and the old session as evidence.
                         </p>
                         <Button
-                          variant="outline"
+                          variant="secondary"
                           disabled={busy}
                           onClick={() =>
                             action(() =>
@@ -1041,7 +1040,7 @@ export function CardDetails({
                     </code>
                     <Button
                       size="sm"
-                      variant="ghost"
+                      variant="text"
                       aria-label="Copy card ID"
                       onClick={() => {
                         void navigator.clipboard
@@ -1081,15 +1080,6 @@ export function CardDetails({
                   </div>
                 )}
                 <CardHistory entries={history} />
-                {card?.sentinelId && (
-                  <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                    <span>Found by a sentinel</span>
-                    <code className="select-all break-all font-mono text-foreground">
-                      {card.findingKey}
-                    </code>
-                    <span>run {card.sentinelRunId?.slice(0, 8)}</span>
-                  </div>
-                )}
                 {card?.idempotencyKey && (
                   <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                     <span>Idempotency key</span>
@@ -1104,6 +1094,7 @@ export function CardDetails({
           <div className="mt-6 flex flex-wrap gap-2 border-t border-border pt-5">
             {card?.status === "triage" && (
               <Button
+                variant="main"
                 disabled={busy}
                 onClick={async () => {
                   const check = await checkBeforeReady([card]);
@@ -1125,7 +1116,7 @@ export function CardDetails({
             )}
             {card?.status === "ready" && runs.length === 0 && (
               <Button
-                variant="outline"
+                variant="secondary"
                 disabled={busy}
                 onClick={() =>
                   action(() =>
@@ -1150,7 +1141,7 @@ export function CardDetails({
                     : "Queued, starts after restart"}
                 </span>
                 <Button
-                  variant="outline"
+                  variant="secondary"
                   disabled={busy}
                   onClick={() =>
                     action(() =>
@@ -1170,7 +1161,7 @@ export function CardDetails({
                 <Button
                   // In review the next step is a decision. Rerunning is secondary unless changes were
                   // requested or a conflict needs Pi.
-                  variant={reviewDecisionPending ? "outline" : "default"}
+                  variant={reviewDecisionPending ? "secondary" : "main"}
                   className={reviewDecisionPending ? "order-last" : undefined}
                   disabled={
                     busy ||
@@ -1219,7 +1210,7 @@ export function CardDetails({
               )}
             {card?.status === "running" && runs[0] && (
               <Button
-                variant="destructive"
+                variant="main"
                 disabled={busy}
                 onClick={() =>
                   action(() =>
@@ -1234,7 +1225,7 @@ export function CardDetails({
             )}
             {card?.status === "review" && currentReview?.files.length === 0 && (
               <Button
-                variant="outline"
+                variant="secondary"
                 disabled={
                   busy ||
                   approvalPending ||
@@ -1265,7 +1256,7 @@ export function CardDetails({
             )}
             {card?.status === "review" && currentReview?.files.length !== 0 && (
               <Button
-                variant={reviewDecisionPending ? "default" : "outline"}
+                variant={reviewDecisionPending ? "main" : "secondary"}
                 disabled={
                   busy ||
                   !currentReview ||
@@ -1356,7 +1347,7 @@ export function CardDetails({
             )}
             {card?.status === "review" && !changesRequested && (
               <Button
-                variant="outline"
+                variant="secondary"
                 disabled={
                   busy ||
                   !currentReview ||
@@ -1396,8 +1387,8 @@ export function CardDetails({
             )}
             {changesRequested && (
               <span className="self-center text-xs text-muted-foreground">
-                Changes requested, but the new attempt didn't start. Run again;
-                Pi will receive your feedback.
+                Alice saved your requested changes, but the new attempt did not
+                start. Run again to send Pi your feedback.
               </span>
             )}
             {card?.status === "review" &&
@@ -1415,7 +1406,7 @@ export function CardDetails({
               )}
             {card?.status === "review" && approvalPending && (
               <Button
-                variant="ghost"
+                variant="text"
                 disabled={busy}
                 onClick={async () => {
                   if (
@@ -1438,7 +1429,7 @@ export function CardDetails({
               ["triage", "ready"].includes(card.status) &&
               runs.length === 0 && (
                 <Button
-                  variant="outline"
+                  variant="secondary"
                   disabled={busy}
                   onClick={() =>
                     action(() =>
@@ -1454,7 +1445,7 @@ export function CardDetails({
               )}
             {(card?.status === "done" || card?.status === "failed") && (
               <Button
-                variant="outline"
+                variant="secondary"
                 disabled={busy}
                 onClick={() =>
                   action(() =>
@@ -1474,7 +1465,7 @@ export function CardDetails({
               card?.status === "ready") && (
               <>
                 <Button
-                  variant="outline"
+                  variant="secondary"
                   disabled={busy}
                   onClick={() => setClosing(true)}
                 >
@@ -1498,7 +1489,7 @@ export function CardDetails({
             )}
             {card?.status === "done" && (
               <Button
-                variant="outline"
+                variant="secondary"
                 disabled={busy}
                 onClick={() =>
                   action(() =>
@@ -1514,7 +1505,7 @@ export function CardDetails({
             )}
             {card?.status === "archived" && (
               <Button
-                variant="outline"
+                variant="secondary"
                 disabled={busy}
                 onClick={() =>
                   action(() =>
@@ -1530,15 +1521,15 @@ export function CardDetails({
             )}
             {card?.status === "archived" && (card.attachmentCount ?? 0) > 0 && (
               <Button
-                variant="outline"
+                variant="secondary"
                 disabled={busy}
                 onClick={async () => {
                   if (
                     await confirmAction(
-                      `${card.attachmentCount === 1 ? "The attachment" : `All ${card.attachmentCount} attachments`} of "${card.title}" will be permanently deleted from disk. This cannot be undone, even if you restore the card.`,
+                      `Alice permanently deletes ${card.attachmentCount === 1 ? "the attachment" : `all ${card.attachmentCount} attachments`} of "${card.title}" from disk. You cannot undo this, even if you restore the card.`,
                       {
                         title: "Delete attachments?",
-                        confirmLabel: "Delete",
+                        confirmLabel: "Delete attachments",
                         destructive: true,
                       },
                     )
@@ -1564,7 +1555,7 @@ export function CardDetails({
               <Button
                 className="mt-3"
                 size="sm"
-                variant="outline"
+                variant="secondary"
                 disabled={busy}
                 onClick={async () => {
                   if (
@@ -1715,7 +1706,7 @@ function PullRequestLink({
         />
         <Button
           type="submit"
-          variant="outline"
+          variant="secondary"
           size="sm"
           disabled={busy || draft.trim() === (card.prOverrideUrl ?? "")}
         >
@@ -1765,7 +1756,7 @@ function LiveStatus({ run, turns }: { run: Run; turns: number }) {
         </span>
       </div>
       <p className="mt-1 leading-6 text-foreground/80">
-        {narration || "Starting up…"}
+        {narration || "Starting…"}
       </p>
     </section>
   );
@@ -1861,7 +1852,7 @@ function Dependencies({
               </span>
               <Button
                 size="sm"
-                variant="ghost"
+                variant="text"
                 className="ml-auto"
                 aria-label={`Remove dependency on ${item.title}`}
                 disabled={busy}
@@ -1964,7 +1955,7 @@ function RunReport({
         </h3>
         <Button
           size="sm"
-          variant="ghost"
+          variant="text"
           aria-label="Copy report as markdown"
           onClick={() => {
             void navigator.clipboard
@@ -2016,7 +2007,7 @@ function RunReport({
               <Button
                 className="mt-3"
                 size="sm"
-                variant="outline"
+                variant="secondary"
                 disabled={planMade || planCreated}
                 onClick={() =>
                   void onCreatePlan().then((ok) => {
@@ -2031,8 +2022,8 @@ function RunReport({
               </Button>
               {planFailed && (
                 <p className="mt-2 text-xs text-destructive">
-                  Could not create every card. Try again; cards already made are
-                  kept.
+                  Alice could not create every card. Try again to create the
+                  rest.
                 </p>
               )}
             </>
@@ -2055,7 +2046,7 @@ function RunReport({
                   {onAddToScope && (
                     <Button
                       size="sm"
-                      variant="outline"
+                      variant="secondary"
                       disabled={isInScope(item) || isAdded(index)}
                       onClick={() => void onAddToScope(scopeText(item))}
                     >
@@ -2065,7 +2056,7 @@ function RunReport({
                   {!isInScope(item) && (
                     <Button
                       size="sm"
-                      variant="outline"
+                      variant="secondary"
                       disabled={isAdded(index)}
                       onClick={() =>
                         void onAddFollowUp(index, item.title, item.body).then(

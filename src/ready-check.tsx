@@ -8,7 +8,7 @@ import {
   DialogContent,
   DialogDescription,
   DialogTitle,
-} from "./components/ui/dialog.js";
+} from "./dialog.js";
 import type { Card } from "./model.js";
 
 /**
@@ -96,7 +96,7 @@ export function ReadyCheckHost() {
           Edit {several ? "the first one" : "it"} now, or move{" "}
           {several ? "them" : "it"} to Ready anyway.
           {wide.length > 0 &&
-            ` Turn into a plan rewrites ${several ? (wide.length > 1 ? `the ${wide.length} wide cards` : "the wide card") : "it"} to ask for a breakdown instead of code; the run proposes small cards for you to review.`}
+            ` Turn into a plan rewrites ${several ? (wide.length > 1 ? `the ${wide.length} wide cards` : "the wide card") : "it"} to ask for a breakdown instead of code. The run proposes small cards for you to review.`}
         </DialogDescription>
         <div
           className="mt-4 max-h-[50vh] space-y-3 overflow-y-auto"
@@ -132,7 +132,7 @@ export function ReadyCheckHost() {
         </div>
         <div className="mt-5 flex justify-end gap-2">
           <Button
-            variant="outline"
+            variant="secondary"
             autoFocus
             onClick={() =>
               ask && answer({ choice: "edit", card: ask.flagged[0].card })
@@ -142,13 +142,13 @@ export function ReadyCheckHost() {
           </Button>
           {wide.length > 0 && (
             <Button
-              variant="outline"
+              variant="secondary"
               onClick={() => answer({ choice: "plan", cards: wide })}
             >
               Turn into a plan
             </Button>
           )}
-          <Button onClick={() => answer({ choice: "ready" })}>
+          <Button variant="main" onClick={() => answer({ choice: "ready" })}>
             Ready anyway
           </Button>
         </div>

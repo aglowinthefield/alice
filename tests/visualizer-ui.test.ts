@@ -25,7 +25,7 @@ async function open(cards: unknown[], theme = "default", triage = "show") {
   // Triage cards start hidden; most tests draw them, so they opt in unless a test says otherwise.
   await page.addInitScript((value) => localStorage.setItem("alice-visualizer-triage", value), triage);
   const data: Record<string, unknown> = {
-    "/api/boards": [{ id: "board", repo: "/tmp/repo", autoCollapseEmptySwimlanes: false }],
+    "/api/boards": [{ id: "board", repo: "/tmp/repo" }],
     "/api/settings": { confirmRunStart: false, cardDetailsLayout: "dialog", theme },
     "/api/boards/board/cards": cards,
     "/api/boards/board/conflicts": [],
@@ -129,7 +129,7 @@ test("colors follow the active theme and are re-read when data-theme changes", a
     const darkColor = await label.evaluate(el => getComputedStyle(el).color);
     assert.ok(dark[0] < 80 && dark[1] < 80 && dark[2] < 80, `dark theme background ${dark}`);
 
-    await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
+    await page.evaluate(() => { document.documentElement.classList.remove("dark"); document.documentElement.dataset.theme = "light"; });
     await page.waitForFunction(({ was }) => getComputedStyle(document.querySelector('[data-viz-label="mid"] div:last-child')!).color !== was, { was: darkColor });
     await page.waitForTimeout(150);
     const light = await pixel(page, 20, 400);
@@ -372,7 +372,7 @@ test("without WebGL the graph is plain SVG with state colors, labels, hover and 
       };
     `);
     const data: Record<string, unknown> = {
-      "/api/boards": [{ id: "board", repo: "/tmp/repo", autoCollapseEmptySwimlanes: false }],
+      "/api/boards": [{ id: "board", repo: "/tmp/repo" }],
       "/api/settings": { confirmRunStart: false, cardDetailsLayout: "dialog", theme: "default" },
       "/api/boards/board/cards": chainCards,
       "/api/boards/board/conflicts": [],

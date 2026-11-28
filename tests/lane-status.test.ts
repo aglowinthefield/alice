@@ -20,7 +20,7 @@ test("each lane keeps its label and a readable status dot in both palettes and w
   await page.route("**/api/**", async route => {
     const path = new URL(route.request().url()).pathname;
     const data: Record<string, unknown> = {
-      "/api/boards": [{ id: "board", repo: "/tmp/repo", autoCollapseEmptySwimlanes: false }],
+      "/api/boards": [{ id: "board", repo: "/tmp/repo" }],
       "/api/settings": { confirmRunStart: false, cardDetailsLayout: "dialog" },
       "/api/boards/board/cards": statuses.map(status => ({ id: status, title: `${status} card`, body: "", repo: "/tmp/repo", source: "manual", status, createdAt: "2026-01-01", updatedAt: "2026-01-01", turns: 0, turnsIncomplete: 0 })),
       "/api/boards/board/conflicts": [],
@@ -36,6 +36,7 @@ test("each lane keeps its label and a readable status dot in both palettes and w
     assert.equal(await page.getByRole("button", { name: /ready card/ }).isVisible(), true);
     assert.equal(await page.getByRole("button", { name: /archived card/ }).count(), 0, "Archive starts collapsed");
     await page.getByRole("button", { name: "Expand Archive lane" }).click();
+    await page.getByRole("button", { name: "Expand Done lane" }).click();
     let defaultColors: string[] = [];
     for (const theme of ["default", "compline", "compline-light", "hearth", "gruvbox-dark", "gruvbox-light", "nord"]) {
       await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
@@ -57,7 +58,8 @@ test("each lane keeps its label and a readable status dot in both palettes and w
         const b = luminance(surface);
         assert.ok((Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05) >= 4.5, `${theme} ${status}: ${dot} against ${surface}`);
       }
-      assert.equal(colors.size, statuses.length, `${theme} dots are distinct`);
+      // Statuses take the house tones, where Done shares Triage's neutral.
+      assert.equal(colors.size, statuses.length - 1, `${theme} dots are distinct apart from Done`);
       if (theme === "default") defaultColors = [...colors];
       else assert.notDeepEqual([...colors], defaultColors, "switching palettes changes status dots");
       await page.getByRole("button", { name: "Collapse Done lane" }).click();

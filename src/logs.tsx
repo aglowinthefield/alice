@@ -85,10 +85,10 @@ export function Logs() {
         <div>
           <h1 className="text-[27px] font-semibold tracking-[-.05em]">Logs</h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            This Alice server's output
+            This Topiary server's output
             {startedAt &&
               ` since it started ${new Date(startedAt).toLocaleString()}`}
-            . Alice keeps the last 2,000 lines.
+            . Topiary keeps the last 2,000 lines.
           </p>
         </div>
         <div className="flex items-center gap-2">

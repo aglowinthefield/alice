@@ -1,5 +1,5 @@
 import XCTest
-@testable import Alice
+@testable import Topiary
 
 /// Decodes card lists the way APIClient does (a plain JSONDecoder), without a server.
 final class DecodingTests: XCTestCase {

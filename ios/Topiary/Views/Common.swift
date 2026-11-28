@@ -31,7 +31,7 @@ struct BrandIcon: View {
         ZStack {
             RoundedRectangle(cornerRadius: size * 0.28).fill(T.card)
             RoundedRectangle(cornerRadius: size * 0.28).stroke(T.border)
-            if let image = RepoBadge.image("alice") {
+            if let image = RepoBadge.image("topiary") {
                 Image(uiImage: image).resizable().scaledToFit().padding(size * 0.1)
             }
         }

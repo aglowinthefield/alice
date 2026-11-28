@@ -18,7 +18,7 @@
   --text-sidebar-meta: 11px;
   --text-sidebar-heading: 11px;
 }
-/* Alice's older shadcn roles, drawn from the house roles so a palette only sets those. The primary colour is a neutral:
+/* Topiary's older shadcn roles, drawn from the house roles so a palette only sets those. The primary colour is a neutral:
    ink. Pen, the app's own voice, rings focus. Card statuses map onto the house tones; Triage and Done share neutral. */
 :root {
   --background: var(--color-paper);
@@ -146,7 +146,7 @@ select:not([multiple]) { appearance: none; padding-right: 1.75rem; background-re
 .markdown input[type="checkbox"] { margin-right: .4em; accent-color: var(--primary); }
 .markdown li:has(> input[type="checkbox"]), .markdown li.task-list-item { list-style: none; }
 /* Card activity: a light travels round the border while an agent works on the card, the border breathes slowly
-   while it waits on something outside Alice (CI, GitHub), and turns amber when a running agent has gone quiet. */
+   while it waits on something outside Topiary (CI, GitHub), and turns amber when a running agent has gone quiet. */
 @property --activity-angle { syntax: "<angle>"; initial-value: 0deg; inherits: false; }
 @keyframes activity-orbit { to { --activity-angle: 360deg; } }
 @keyframes activity-breathe { 50% { border-color: color-mix(in srgb, var(--status-review) 70%, transparent); } }

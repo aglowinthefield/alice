@@ -34,7 +34,7 @@ async function open(options: { cards: TestCard[]; settings?: Record<string, unkn
   // `createdStatus` overrides the lane a create answers with; otherwise it follows the server: Ready unless `triage`.
   // `made` holds each created card by its idempotency key, and `dropReply` loses the next create's reply after the card is made.
   const state: { cards: TestCard[]; createdStatus?: string; made: Map<string, unknown>; dropReply?: boolean } = { cards: options.cards, made: new Map() };
-  await page.addInitScript(visit => { if (!sessionStorage.getItem("seeded")) { localStorage.setItem("alice-last-visit", visit); sessionStorage.setItem("seeded", "1"); } }, lastVisit);
+  await page.addInitScript(visit => { if (!sessionStorage.getItem("seeded")) { localStorage.setItem("topiary-last-visit", visit); sessionStorage.setItem("seeded", "1"); } }, lastVisit);
   await page.route("**/api/**", async route => {
     const request = route.request(), path = new URL(request.url()).pathname;
     requests.push({ method: request.method(), path, input: request.postDataJSON() });

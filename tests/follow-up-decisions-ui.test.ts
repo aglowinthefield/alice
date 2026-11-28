@@ -26,7 +26,7 @@ type Options = {
 
 /**
  * A Review card whose report lists four follow-ups; the second and fourth are already Triage cards, and an unrelated
- * card's key merely starts like the first one's. The mock server applies `from` and `checked` as Alice does: a change
+ * card's key merely starts like the first one's. The mock server applies `from` and `checked` as Topiary does: a change
  * is refused with 409 when the card left that status or its text changed. Every write is recorded.
  */
 async function open(layout: "dialog" | "side", options: Options = {}) {

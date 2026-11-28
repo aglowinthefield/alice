@@ -1,13 +1,14 @@
-// Cards opened before Bakery became Alice push `bakery/<id>`, and GitHub closes a PR whose head branch is renamed.
-// This module is the one place that knows the old name; once no open card is on such a branch, inline `alice/<id>`.
+// Cards opened before the renames push `alice/<id>` or `bakery/<id>`, and GitHub closes a PR whose head branch is
+// renamed. This module is the one place that knows the old branch names; once no open card is on one, inline
+// `topiary/<id>`.
 import { execFileSync } from "node:child_process";
 
 /** The branches a card's PR may come from, newest name first. */
-export const cardBranches = (cardId: string): string[] => [`alice/${cardId}`, `bakery/${cardId}`];
+export const cardBranches = (cardId: string): string[] => [`topiary/${cardId}`, `alice/${cardId}`, `bakery/${cardId}`];
 
 /**
  * The branch a card works on in `repo`: the first of `cardBranches` that exists there, locally or on origin, else
- * `alice/<id>`.
+ * `topiary/<id>`.
  */
 export function cardBranch(repo: string, cardId: string): string {
   const branches = cardBranches(cardId);

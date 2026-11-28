@@ -1,6 +1,6 @@
 ---
 version: alpha
-name: Alice
+name: Topiary
 description: A dense, quiet board for running coding agents across repos, used all day on desktop, web and iOS.
 colors:
   primary: "#151417"
@@ -114,21 +114,21 @@ components:
     typography: "{typography.pen}"
 ---
 
-# Alice design
+# Topiary design
 
-Alice follows the `house-style` skill and takes its parts from the [@house registry](https://aglowinthefield.github.io/house/). This file records Alice's values and the places it goes beyond or departs from that skill. The values live in `src/styles/house.css` (vendored), `src/theme-palettes.css` and `src/style.css`; update this file with them.
+Topiary follows the `house-style` skill and takes its parts from the [@house registry](https://aglowinthefield.github.io/house/). This file records Topiary's values and the places it goes beyond or departs from that skill. The values live in `src/styles/house.css` (vendored), `src/theme-palettes.css` and `src/style.css`; update this file with them.
 
 ## Overview
 
-A tool Tom keeps open all day to dispatch, watch and review agent work across repos. It reads like Linear's issue board crossed with a macOS sidebar app, printed in ink on paper: compact rows, quiet neutrals, colour only for card status and diffs, and a blue pen for Alice's own voice.
+A tool Tom keeps open all day to dispatch, watch and review agent work across repos. It reads like Linear's issue board crossed with a macOS sidebar app, printed in ink on paper: compact rows, quiet neutrals, colour only for card status and diffs, and a blue pen for Topiary's own voice.
 
 ## The registry
 
-`components.json` registers `@house`, and `npx shadcn add @house/<item> --overwrite` copies the parts into `src/components/ui` and `src/styles/house.css`. Never edit a copied file: change it in [aglowinthefield/house](https://github.com/aglowinthefield/house) and add it again, or wrap it in Alice. `src/dialog.tsx` is such a wrapper; it gives the house dialog Alice's form width, a scroll past 90vh and a close button. `chart.tsx` is the one shadcn part left.
+`components.json` registers `@house`, and `npx shadcn add @house/<item> --overwrite` copies the parts into `src/components/ui` and `src/styles/house.css`. Never edit a copied file: change it in [aglowinthefield/house](https://github.com/aglowinthefield/house) and add it again, or wrap it in Topiary. `src/dialog.tsx` is such a wrapper; it gives the house dialog Topiary's form width, a scroll past 90vh and a close button. `chart.tsx` is the one shadcn part left.
 
 ## Colors
 
-Default is the house palette: paper and ink in light, the same print inverted in dark. The primary colour is ink. Pen marks focus rings and Alice's own marks; status tones mark lane icons, card stripes and badges, with the label beside them in ink. Code, diff and syntax colours have no house role, so Alice keeps its own (syntax after GitHub's).
+Default is the house palette: paper and ink in light, the same print inverted in dark. The primary colour is ink. Pen marks focus rings and Topiary's own marks; status tones mark lane icons, card stripes and badges, with the label beside them in ink. Code, diff and syntax colours have no house role, so Topiary keeps its own (syntax after GitHub's).
 
 Card statuses map onto the house tones: Triage and Done neutral, Ready attention, Running info, Review success, Failed danger, Interrupted warning, Archived other. `statusTone` in `src/model.ts` and the `--status-*` variables in `src/style.css` hold the same map.
 
@@ -136,7 +136,7 @@ Users can switch palettes in Settings: Default, Compline, Hearth, Gruvbox and No
 
 ## Typography
 
-Inter for the interface, system monospace for code, IDs and paths. Each page has at most one display title in Rampart One at 76px. Dates, tallies and section heads under it are small print: 11px tracked monospace capitals in the muted ink. Alice speaks in Hachi Maru Pop, in pen, and never sets labels, buttons or data in it. Sidebar sizes are fixed (13px items, 11px metadata) and ignore the density setting; everything else scales with it.
+Inter for the interface, system monospace for code, IDs and paths. Each page has at most one display title in Rampart One at 76px. Dates, tallies and section heads under it are small print: 11px tracked monospace capitals in the muted ink. Topiary speaks in Hachi Maru Pop, in pen, and never sets labels, buttons or data in it. Sidebar sizes are fixed (13px items, 11px metadata) and ignore the density setting; everything else scales with it.
 
 ## Layout
 
@@ -148,15 +148,15 @@ Everything sits flat on the paper; the sidebar shares the page's paper, split by
 
 ## Shapes
 
-House parts use `--radius-house`, 3px. Alice's older surfaces keep `--radius: 0.3rem`, with Tailwind's `rounded-sm` to `rounded-xl` derived from it at 0.55, 0.75, 1 and 1.35 times.
+House parts use `--radius-house`, 3px. Topiary's older surfaces keep `--radius: 0.3rem`, with Tailwind's `rounded-sm` to `rounded-xl` derived from it at 0.55, 0.75, 1 and 1.35 times.
 
 ## Components
 
 Built on the house parts (Radix underneath) with Lucide icons. Buttons come in four weights: main (solid ink, one per view), row (outlined with a 2px hard shadow, repeated on every row), secondary (outlined) and text (underlined). Dialogs fade in over 160 ms and pop over 180 ms, and close without an exit animation; view transitions are off.
 
-Today follows the hub's reference build: the date in small print over the display title, the tallies, the capture field, then ruled small-print section heads over dense rows. Alice's line drawing stands at the right, cropped by the page edge, and says one thing in a pen bubble: which stale card has waited longest. The pen circles that card's age and stars cards twice past their board's stale threshold. Alice and her bubble only show once the page is wide enough that they cover nothing.
+Today follows the hub's reference build: the date in small print over the display title, the tallies, the capture field, then ruled small-print section heads over dense rows. Alice's line drawing stands at the right, cropped by the page edge, and says one thing in a pen bubble: which stale card has waited longest. The pen circles that card's age and stars cards twice past their board's stale threshold. Topiary and her bubble only show once the page is wide enough that they cover nothing.
 
-The sidebar opens with Alice's face, zoomed so her expression reads at 40px, beside "Alice" over the server's host name and version. There is no footer. Its entries are links; the current one carries the house pen circle instead of a fill. A repository's pages (Kanban, Pull requests, Visualizer, Chat) sit 16px in, on a 1px rail in the hairline colour, and the list slides open and shut over 180 ms.
+The sidebar opens with Topiary's face, zoomed so her expression reads at 40px, beside "Topiary" over the server's host name and version. There is no footer. Its entries are links; the current one carries the house pen circle instead of a fill. A repository's pages (Kanban, Pull requests, Visualizer, Chat) sit 16px in, on a 1px rail in the hairline colour, and the list slides open and shut over 180 ms.
 
 The Cmd+K (Ctrl+K) command palette is a dialog with the same motion, placed high on the screen like Spotlight. Its rows are 32px, show the command's own shortcut at the right, and cards appear only once something is typed. A command that needs a card acts on the focused or open card, or asks which card.
 
@@ -164,7 +164,7 @@ The Windows desktop app has no native frame. A 32px title bar row in the sidebar
 
 ## Do's and Don'ts
 
-- Do keep live progress motion: the orbit on a card whose agent is working, the slow breathe on one waiting, the pulse on cards that move along during a drag. These are Alice's spinner equivalents and stop under reduced motion.
+- Do keep live progress motion: the orbit on a card whose agent is working, the slow breathe on one waiting, the pulse on cards that move along during a drag. These are Topiary's spinner equivalents and stop under reduced motion.
 - Don't add new looping motion beyond progress indicators.
 - Do keep the sidebar at its fixed sizes when changing density.
 - Don't use type below 11px. Small print and sidebar metadata sit at that floor.

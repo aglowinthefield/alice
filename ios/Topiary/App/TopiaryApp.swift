@@ -1,7 +1,7 @@
 import SwiftUI
 
 @main
-struct AliceApp: App {
+struct TopiaryApp: App {
     @StateObject private var store = AppStore()
     @Environment(\.scenePhase) private var phase
 

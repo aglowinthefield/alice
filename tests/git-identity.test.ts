@@ -12,8 +12,8 @@ function git(repo: string, ...args: string[]) {
   return execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" }).trim();
 }
 
-test("Alice's approval commits and merge are the operator's: their identity, signed with their key", () => {
-  const dir = mkdtempSync(join(tmpdir(), "alice-identity-"));
+test("Topiary's approval commits and merge are the operator's: their identity, signed with their key", () => {
+  const dir = mkdtempSync(join(tmpdir(), "topiary-identity-"));
   const repo = join(dir, "repo"), data = join(dir, "data"), key = join(dir, "signing");
   mkdirSync(repo); mkdirSync(join(data, "worktrees"), { recursive: true });
   execFileSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", "operator", "-f", key]);
@@ -29,7 +29,7 @@ test("Alice's approval commits and merge are the operator's: their identity, sig
     const created = board.createCard({ title: "Operator work", body: "", repo });
     board.setStatus(created.id, "ready");
     const run = board.claim(created.id), worktree = join(data, "worktrees", created.id);
-    git(repo, "worktree", "add", "-qb", `alice/${created.id}`, worktree, "HEAD");
+    git(repo, "worktree", "add", "-qb", `topiary/${created.id}`, worktree, "HEAD");
     board.attach(run.id, process.pid, worktree);
     board.finish(run.id, "review");
     writeFileSync(join(worktree, "README.md"), "original\nreviewed\n");
@@ -38,22 +38,22 @@ test("Alice's approval commits and merge are the operator's: their identity, sig
     const format = "--format=%an <%ae>|%cn <%ce>|%G?|%GS|%s";
     assert.deepEqual([git(repo, "log", "-1", format, "main"), git(repo, "log", "-1", format, "main^2")], [
       "Operator <operator@example.invalid>|Operator <operator@example.invalid>|G|operator@example.invalid|Merge card: Operator work",
-      "Operator <operator@example.invalid>|Operator <operator@example.invalid>|G|operator@example.invalid|Alice card: Operator work",
+      "Operator <operator@example.invalid>|Operator <operator@example.invalid>|G|operator@example.invalid|Topiary card: Operator work",
     ]);
   } finally { board.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("Alice fills in its own name and email only where the repository has none", () => {
-  const dir = mkdtempSync(join(tmpdir(), "alice-identity-"));
+test("Topiary fills in its own name and email only where the repository has none", () => {
+  const dir = mkdtempSync(join(tmpdir(), "topiary-identity-"));
   const saved = { global: process.env.GIT_CONFIG_GLOBAL, system: process.env.GIT_CONFIG_NOSYSTEM };
   try {
     writeFileSync(join(dir, "empty-gitconfig"), "");
     process.env.GIT_CONFIG_GLOBAL = join(dir, "empty-gitconfig");
     process.env.GIT_CONFIG_NOSYSTEM = "1";
     git(dir, "init", "-q");
-    assert.deepEqual(commitIdentityArgs(dir), ["-c", "user.name=Alice", "-c", "user.email=alice@localhost"]);
+    assert.deepEqual(commitIdentityArgs(dir), ["-c", "user.name=Topiary", "-c", "user.email=topiary@localhost"]);
     git(dir, "config", "user.email", "operator@example.invalid");
-    assert.deepEqual(commitIdentityArgs(dir), ["-c", "user.name=Alice"]);
+    assert.deepEqual(commitIdentityArgs(dir), ["-c", "user.name=Topiary"]);
     git(dir, "config", "user.name", "Operator");
     assert.deepEqual(commitIdentityArgs(dir), []);
   } finally {

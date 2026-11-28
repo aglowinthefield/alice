@@ -1,5 +1,5 @@
 import XCTest
-@testable import Alice
+@testable import Topiary
 
 /// Stands in for the server's card create: a repeated idempotency key returns the card that key already made, and
 /// `dropNextReply` makes the next card but loses the reply, as a dropped connection would.
@@ -49,7 +49,7 @@ final class CardDraftTests: XCTestCase {
         FakeCards.keys = []; FakeCards.made = [:]; FakeCards.dropNextReply = false
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [FakeCards.self]
-        return APIClient(baseURL: URL(string: "http://alice.test")!, configuration: config)
+        return APIClient(baseURL: URL(string: "http://topiary.test")!, configuration: config)
     }
 
     func testTryingAgainAfterALostReplyGetsTheCardTheFirstTryMade() async throws {

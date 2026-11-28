@@ -14,7 +14,7 @@ export {
   DialogTrigger,
 } from "./components/ui/overlay";
 
-/** The house dialog with Alice's defaults: room for a form, a scroll past 90vh, and a close button. A non-modal Dialog draws no overlay. */
+/** The house dialog with Topiary's defaults: room for a form, a scroll past 90vh, and a close button. A non-modal Dialog draws no overlay. */
 export function DialogContent({
   className,
   showClose = true,

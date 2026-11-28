@@ -40,7 +40,7 @@ import {
   needsYourReview,
   reviewActionLabels,
   type AutoReviewJob,
-  type AliceSettings,
+  type TopiarySettings,
   type Card,
   type MergeConflict,
   type ReviewComment,
@@ -66,7 +66,7 @@ type Props = {
   onOpenCard: (id: string) => void;
   /** Opens the repository's Pull requests page on this card's PR; absent when the remote has none. */
   onOpenPullRequest?: () => void;
-  settings: AliceSettings | null;
+  settings: TopiarySettings | null;
   conflict: MergeConflict | undefined;
   onClose: () => void;
   onEdit: (card: Card) => void;
@@ -112,7 +112,7 @@ export function CardDetails({
     setReply("");
   }, [cardId]);
   const [sideWidth, setSideWidth] = useState(
-    () => Number(localStorage.getItem("alice-side-width")) || 900,
+    () => Number(localStorage.getItem("topiary-side-width")) || 900,
   );
   const [smallScreen, setSmallScreen] = useState(
     () => window.matchMedia("(max-width: 1023px)").matches,
@@ -398,7 +398,7 @@ export function CardDetails({
                     Math.max(520, window.innerWidth - event.clientX),
                   );
                   setSideWidth(width);
-                  localStorage.setItem("alice-side-width", String(width));
+                  localStorage.setItem("topiary-side-width", String(width));
                 }
               }}
               onKeyDown={(event) => {
@@ -413,7 +413,7 @@ export function CardDetails({
                       previous + (event.key === "ArrowLeft" ? 32 : -32),
                     ),
                   );
-                  localStorage.setItem("alice-side-width", String(width));
+                  localStorage.setItem("topiary-side-width", String(width));
                   return width;
                 });
               }}
@@ -586,8 +586,8 @@ export function CardDetails({
             card.locallyMerged && (
               <div className="mt-4 rounded-md border border-border p-3 text-xs">
                 <p>
-                  Alice merged this card into local main, not through a pull
-                  request. Publish as PR pushes the approved work to alice/
+                  Topiary merged this card into local main, not through a pull
+                  request. Publish as PR pushes the approved work to topiary/
                   {card.id}, opens a pull request, and moves the card back to
                   Review until the PR merges.
                 </p>
@@ -905,7 +905,7 @@ export function CardDetails({
                     <p className="mt-1 text-destructive">{runs[0].error}</p>
                     <p className="mt-2 text-xs text-muted-foreground">
                       Inspect the latest attempt and its worktree below before
-                      you retry. Alice merged no changes from this run.
+                      you retry. Topiary merged no changes from this run.
                     </p>
                     {runs[0].failureKind === "invalid-history" && (
                       <div className="mt-2 flex flex-wrap items-center gap-2">
@@ -1046,7 +1046,7 @@ export function CardDetails({
                       {card.source}
                     </code>
                     {card.source === "manual" && (
-                      <span>(made before Alice recorded sources)</span>
+                      <span>(made before Topiary recorded sources)</span>
                     )}
                   </div>
                 )}
@@ -1263,7 +1263,7 @@ export function CardDetails({
                   if (
                     integration !== "github-pr" &&
                     !(await confirmAction(
-                      `Approve the reviewed diff and merge into local main for ${card.repo}? This commits unignored files. Git refuses to overwrite conflicting local changes. Alice checks Git conflicts and whitespace, but does not run tests or push.`,
+                      `Approve the reviewed diff and merge into local main for ${card.repo}? This commits unignored files. Git refuses to overwrite conflicting local changes. Topiary checks Git conflicts and whitespace, but does not run tests or push.`,
                     ))
                   )
                     return;
@@ -1359,8 +1359,8 @@ export function CardDetails({
             )}
             {changesRequested && (
               <span className="self-center text-xs text-muted-foreground">
-                Alice saved your requested changes, but the new attempt did not
-                start. Run again to send Pi your feedback.
+                Topiary saved your requested changes, but the new attempt did
+                not start. Run again to send Pi your feedback.
               </span>
             )}
             {card?.status === "review" &&
@@ -1498,7 +1498,7 @@ export function CardDetails({
                 onClick={async () => {
                   if (
                     await confirmAction(
-                      `Alice permanently deletes ${card.attachmentCount === 1 ? "the attachment" : `all ${card.attachmentCount} attachments`} of "${card.title}" from disk. You cannot undo this, even if you restore the card.`,
+                      `Topiary permanently deletes ${card.attachmentCount === 1 ? "the attachment" : `all ${card.attachmentCount} attachments`} of "${card.title}" from disk. You cannot undo this, even if you restore the card.`,
                       {
                         title: "Delete attachments?",
                         confirmLabel: "Delete attachments",
@@ -1634,7 +1634,7 @@ function PullRequestLink({
             #{card.prNumber}
           </a>
         ) : (
-          `none yet (looks for alice/${card.id})`
+          `none yet (looks for topiary/${card.id})`
         )}
         {onOpenPullRequest && (
           <>
@@ -2044,7 +2044,7 @@ function RunReport({
               </Button>
               {planFailed && (
                 <p className="mt-2 text-xs text-destructive">
-                  Alice could not create every card. Try again to create the
+                  Topiary could not create every card. Try again to create the
                   rest.
                 </p>
               )}

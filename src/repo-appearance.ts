@@ -1,17 +1,17 @@
 // Keep the persisted choices in one place for the API and the picker.
-// Alice's expressions: plain, cross and worried brows, each with a closed, smiling and open mouth.
+// Topiary's expressions: plain, cross and worried brows, each with a closed, smiling and open mouth.
 export const repoIcons = [
-  "alice_smile",
-  "alice_calm",
-  "alice_surprised",
-  "alice_stern",
-  "alice_smirk",
-  "alice_huh",
-  "alice_worried",
-  "alice_wry",
-  "alice_gasp",
+  "topiary_smile",
+  "topiary_calm",
+  "topiary_surprised",
+  "topiary_stern",
+  "topiary_smirk",
+  "topiary_huh",
+  "topiary_worried",
+  "topiary_wry",
+  "topiary_gasp",
 ] as const;
-/** The bakery icons boards used before, oldest first. Their images stay in public/icons for links in old PR comments. */
+/** The pastry icons boards used before, oldest first. Their images stay in public/icons for links in old PR comments. */
 export const retiredRepoIcons = [
   "sprinkle_donut",
   "baguette",

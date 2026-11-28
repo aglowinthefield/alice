@@ -168,7 +168,7 @@ test("deleting an attachment asks first: Cancel or Escape keeps it, Delete remov
 
     await remove.click();
     await confirm.waitFor();
-    assert.match(await confirm.textContent() ?? "", /Alice permanently deletes "screen.png"/);
+    assert.match(await confirm.textContent() ?? "", /Topiary permanently deletes "screen.png"/);
     assert.equal(await confirm.getByRole("button", { name: "Delete attachment" }).count(), 1);
     await confirm.getByRole("button", { name: "Cancel" }).click();
     await confirm.waitFor({ state: "hidden" });
@@ -237,7 +237,7 @@ test("purging an archived card's attachments asks first: Cancel or Escape sends 
 
     await purge.click();
     await confirm.waitFor();
-    assert.match(await confirm.textContent() ?? "", /Alice permanently deletes all 2 attachments of "Old work" from disk/);
+    assert.match(await confirm.textContent() ?? "", /Topiary permanently deletes all 2 attachments of "Old work" from disk/);
     await confirm.getByRole("button", { name: "Cancel" }).click();
     await confirm.waitFor({ state: "hidden" });
 

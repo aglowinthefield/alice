@@ -49,13 +49,13 @@ export type Board = {
   integration?: "local" | "github-pr";
   /** Why GitHub sync last failed; auto pickup waits while it is set. */
   integrationError?: string;
-  /** A sync problem Alice is retrying (a failed fetch); pickup is not paused. */
+  /** A sync problem Topiary is retrying (a failed fetch); pickup is not paused. */
   integrationWarning?: string;
   /** When GitHub sync last completed. */
   integrationSyncedAt?: string | null;
   /** The operator picked the integration mode; detection leaves it alone. */
   integrationChosen?: boolean;
-  /** Whether GitHub main only accepts pull requests; null until Alice could check. */
+  /** Whether GitHub main only accepts pull requests; null until Topiary could check. */
   githubMainProtected?: boolean | null;
   /** What the GitHub main check found, or why it could not run. */
   integrationNote?: string;
@@ -118,7 +118,7 @@ export type AutoReviewJob = {
   /** JSON list of `{ path, line?, comment }` the agent reviewer sent the card back with; empty when none. */
   changes: string;
 } & UsageFields;
-export type AliceSettings = {
+export type TopiarySettings = {
   confirmRunStart: boolean;
   notifyOnReview: boolean;
   cardDetailsLayout: "dialog" | "side";
@@ -133,7 +133,7 @@ export type AliceSettings = {
   /** The limit in force (automatic resolved) and the agents running now. */
   activeAgentsLimit?: number;
   activeAgents?: number;
-  /** False when the server has no ALICE_TELEMETRY_ENDPOINT; the toggle is then hidden. */
+  /** False when the server has no TOPIARY_TELEMETRY_ENDPOINT; the toggle is then hidden. */
   telemetryAvailable?: boolean;
 };
 export type ReviewComment = {

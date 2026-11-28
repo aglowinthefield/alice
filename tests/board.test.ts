@@ -3,9 +3,11 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Board, reportFromOutput } from "../server/board.js";
+import { Board } from "../server/board.js";
+import { reportFromOutput } from "../server/migrations/00000000T0000-baseline.js";
 import { emptyAgentModels, validateAgentModels } from "../shared/agent-models.js";
 import { DatabaseSync } from "node:sqlite";
+import { insertCard, preMigrationDatabase } from "./pre-migration.js";
 
 test("manual cards persist and only one active attempt may be claimed", () => {
   const dir = mkdtempSync(join(tmpdir(), "alice-test-"));
@@ -115,13 +117,13 @@ test("a card records where it came from, and older cards get the source their ke
     assert.equal(board.createCard({ title: "Agent", body: "", repo: dir, source: "hermes" }).source, "hermes");
     assert.equal(board.createCard({ title: "Old Hermes", body: "", repo: dir, idempotencyKey: "hermes:t_new" }).source, "hermes", "a key prefix stands in for a missing source");
     assert.equal(board.createCard({ title: "CLI", body: "", repo: dir, idempotencyKey: "plan:x:y", source: "cli" }).source, "cli", "an explicit source wins over the key");
-    const keys = ["hermes:t_1", "plan:card:a", "follow-up:run:0", "sentinel:4:abc:def", "request:issues/comments:9", "alice-local-1234", "nightly-1", null];
-    const ids = keys.map((key, index) => board.createCard({ title: `Legacy ${index}`, body: "", repo: dir, idempotencyKey: key }).id);
     board.close();
-    const raw = new DatabaseSync(path);
-    raw.exec("UPDATE cards SET source='manual'; PRAGMA user_version = 1");
+    const legacy = join(dir, "legacy.sqlite"), raw = preMigrationDatabase(legacy);
+    const keys = ["hermes:t_1", "plan:card:a", "follow-up:run:0", "sentinel:4:abc:def", "request:issues/comments:9", "alice-local-1234", "nightly-1", null];
+    const ids = keys.map((idempotencyKey, index) => { insertCard(raw, { id: `legacy-${index}`, repo: dir, idempotencyKey }); return `legacy-${index}`; });
+    raw.exec("PRAGMA user_version = 1");
     raw.close();
-    const migrated = new Board(path);
+    const migrated = new Board(legacy);
     assert.deepEqual(ids.map(id => migrated.getCard(id)!.source), ["hermes", "plan", "follow-up", "sentinel", "pr-comment", "manual", "manual", "manual"]);
     migrated.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -131,15 +133,14 @@ test("job cards left by the removed sentinels are archived once, keeping their o
   const dir = mkdtempSync(join(tmpdir(), "alice-test-"));
   try {
     const path = join(dir, "board.sqlite");
-    const board = new Board(path);
-    const ids = ["sentinel:4:abc:def", "request:c1", null, "plan:x:y"].map(key => board.createCard({ title: String(key), body: "", repo: dir, idempotencyKey: key }).id);
-    const [fix, request, linked, plain] = ids;
-    board.close();
-    const raw = new DatabaseSync(path);
+    const raw = preMigrationDatabase(path);
     raw.exec("ALTER TABLE cards ADD COLUMN sentinelId TEXT; PRAGMA user_version = 2");
-    raw.prepare("UPDATE cards SET status='review' WHERE id IN (?, ?)").run(fix, plain);
-    raw.prepare("UPDATE cards SET status='failed', sentinelId=NULL WHERE id=?").run(request);
-    raw.prepare("UPDATE cards SET status='done', sentinelId='sentinel-1' WHERE id=?").run(linked);
+    const ids = ["fix", "request", "linked", "plain"], [fix, request, linked, plain] = ids;
+    insertCard(raw, { id: fix, repo: dir, status: "review", idempotencyKey: "sentinel:4:abc:def" });
+    insertCard(raw, { id: request, repo: dir, status: "failed", idempotencyKey: "request:c1" });
+    insertCard(raw, { id: linked, repo: dir, status: "done" });
+    raw.prepare("UPDATE cards SET sentinelId='sentinel-1' WHERE id=?").run(linked);
+    insertCard(raw, { id: plain, repo: dir, status: "review", idempotencyKey: "plan:x:y" });
     raw.close();
     const migrated = new Board(path);
     assert.deepEqual(ids.map(id => migrated.getCard(id)!.status), ["archived", "archived", "archived", "review"]);
@@ -440,20 +441,13 @@ test("existing cards become repository boards without losing runs", () => {
 test("older approval tables gain prepared merge columns without losing pending approvals", () => {
   const dir = mkdtempSync(join(tmpdir(), "alice-test-"));
   try {
-    const path = join(dir, "board.sqlite"), first = new Board(path);
-    const closed = first.createCard({ title: "Collapse", body: "", repo: dir });
-    first.setStatus(closed.id, "ready");
-    const closedRun = first.claim(closed.id);
-    first.finish(closedRun.id, "review");
-    const pending = first.createCard({ title: "Pending", body: "", repo: dir });
-    first.setStatus(pending.id, "ready");
-    const pendingRun = first.claim(pending.id);
-    first.finish(pendingRun.id, "review");
-    first.close();
-    const legacy = new DatabaseSync(path);
+    const path = join(dir, "board.sqlite"), legacy = preMigrationDatabase(path);
+    const closed = { id: "closed" }, pending = { id: "pending" }, pendingRun = { id: "run-pending" };
+    insertCard(legacy, { id: closed.id, repo: dir, status: "done" });
+    insertCard(legacy, { id: pending.id, repo: dir, status: "review" });
+    for (const id of [closed.id, pending.id]) legacy.prepare("INSERT INTO runs(id, cardId, attempt, status, sessionId, startedAt, finishedAt, changedFiles) VALUES (?, ?, 1, 'review', 's', '2026-10-01', '2026-10-01', 1)").run(`run-${id}`, id);
     legacy.exec("DROP TABLE approvals; CREATE TABLE approvals (cardId TEXT PRIMARY KEY, runId TEXT NOT NULL, candidate TEXT NOT NULL)");
     legacy.prepare("INSERT INTO approvals VALUES (?, ?, ?)").run(pending.id, pendingRun.id, "old-commit");
-    legacy.prepare("UPDATE cards SET status='done' WHERE id=?").run(closed.id);
     legacy.close();
 
     const upgraded = new Board(path);
@@ -470,14 +464,9 @@ test("existing repository boards gain removal support on upgrade", () => {
   const dir = mkdtempSync(join(tmpdir(), "alice-test-"));
   try {
     const path = join(dir, "board.sqlite"), repo = join(dir, "repo");
-    const first = new Board(path);
-    const item = first.addRepo(repo);
-    first.close();
-    const legacy = new DatabaseSync(path);
-    legacy.exec("ALTER TABLE boards RENAME TO boards_new");
-    legacy.exec("CREATE TABLE boards (id TEXT PRIMARY KEY, repo TEXT NOT NULL UNIQUE)");
-    legacy.exec("INSERT INTO boards(id, repo) SELECT id, repo FROM boards_new");
-    legacy.exec("DROP TABLE boards_new");
+    const item = { id: "b1" }, legacy = preMigrationDatabase(path);
+    legacy.exec("DROP TABLE boards; CREATE TABLE boards (id TEXT PRIMARY KEY, repo TEXT NOT NULL UNIQUE)");
+    legacy.prepare("INSERT INTO boards(id, repo) VALUES (?, ?)").run(item.id, repo);
     legacy.close();
     const reopened = new Board(path);
     assert.equal(reopened.getBoard(item.id)?.repo, repo);
@@ -644,10 +633,8 @@ test("creating cards from a plan records their ids and refuses a second set", ()
 test("the four old priority levels move to their numeric values once", () => {
   const path = join(mkdtempSync(join(tmpdir(), "alice-priority-")), "board.db");
   const repo = "/tmp/priority-repo";
-  const first = new Board(path);
-  const ids = [-1, 0, 1, 2].map(priority => first.createCard({ title: `p${priority}`, body: "", repo }).id);
-  const db = new DatabaseSync(path);
-  [-1, 0, 1, 2].forEach((priority, index) => db.prepare("UPDATE cards SET priority=? WHERE id=?").run(priority, ids[index]));
+  const db = preMigrationDatabase(path);
+  const ids = [-1, 0, 1, 2].map(priority => { insertCard(db, { id: `p${priority}`, repo, priority }); return `p${priority}`; });
   db.exec("PRAGMA user_version = 0");
   db.close();
   const migrated = new Board(path);

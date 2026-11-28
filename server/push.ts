@@ -32,23 +32,8 @@ export class PushNotifications {
   private timer: ReturnType<typeof setInterval> | undefined;
   private keys: VapidKeys | undefined;
 
-  constructor(private board: Board, private db: DatabaseSync, private dataDir: string, private send: Send = sendWebPush, private clock: () => number = Date.now) {
-    db.exec(`
-      CREATE TABLE IF NOT EXISTS push_subscriptions (endpoint TEXT PRIMARY KEY, p256dh TEXT NOT NULL, auth TEXT NOT NULL, createdAt TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS push_seen (cardId TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('turn','failed','stuck')), PRIMARY KEY (cardId, kind));
-      CREATE TABLE IF NOT EXISTS push_digest (id INTEGER PRIMARY KEY CHECK(id=1), sentAt TEXT NOT NULL);
-    `);
-    // Older tables reject 'stuck'. SQLite cannot alter a CHECK, so rebuild the table; it has only these two columns.
-    const seenSchema = (db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='push_seen'").get() as { sql: string }).sql;
-    if (!seenSchema.includes("'stuck'")) db.exec(`
-      BEGIN;
-      CREATE TABLE push_seen_new (cardId TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('turn','failed','stuck')), PRIMARY KEY (cardId, kind));
-      INSERT INTO push_seen_new SELECT cardId, kind FROM push_seen;
-      DROP TABLE push_seen;
-      ALTER TABLE push_seen_new RENAME TO push_seen;
-      COMMIT;
-    `);
-  }
+  /** `db` is the board's database; its push tables come from server/migrations. */
+  constructor(private board: Board, private db: DatabaseSync, private dataDir: string, private send: Send = sendWebPush, private clock: () => number = Date.now) {}
 
   /** The server's VAPID public key, made on first use and kept in the data directory. Browsers subscribe with it. */
   publicKey(): string { return this.vapid().publicKey; }

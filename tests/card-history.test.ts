@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { insertCard, preMigrationDatabase } from "./pre-migration.js";
 import { Board } from "../server/board.js";
 import { cardHistory } from "../server/card-history.js";
 
@@ -106,14 +107,13 @@ test("an upgrade interrupted after adding closeReason finishes on the next start
   const dir = mkdtempSync(join(tmpdir(), "alice-test-"));
   try {
     const file = join(dir, "board.sqlite");
-    let board = new Board(file);
-    const card = board.createCard({ title: "Old", body: "", repo: dir });
-    board.closeReview(card.id);
-    board.close();
-    const db = new DatabaseSync(file);
-    db.exec("ALTER TABLE card_events DROP COLUMN closeNote; UPDATE card_events SET closeReason=NULL");
+    const db = preMigrationDatabase(file), card = { id: "old" };
+    db.exec("ALTER TABLE card_events DROP COLUMN closeNote");
+    insertCard(db, { id: card.id, repo: dir });
+    db.prepare("UPDATE cards SET status='done' WHERE id=?").run(card.id);
+    db.exec("UPDATE card_events SET reason='Closed from triage without merging'");
     db.close();
-    board = new Board(file);
+    const board = new Board(file);
     try {
       assert.deepEqual(board.listCardEvents(card.id).map(event => [event.closeReason, event.closeNote]), [["", ""]]);
       const next = board.createCard({ title: "New", body: "", repo: dir });
@@ -127,16 +127,13 @@ test("closes recorded before reasons existed count as closes without a reason", 
   const dir = mkdtempSync(join(tmpdir(), "alice-test-"));
   try {
     const file = join(dir, "board.sqlite");
-    let board = new Board(file);
-    const card = board.createCard({ title: "Old", body: "", repo: dir });
-    board.setStatus(card.id, "ready");
-    board.finish(board.claim(card.id).id, "review");
-    board.closeReview(card.id);
-    board.close();
-    const db = new DatabaseSync(file);
+    const db = preMigrationDatabase(file), card = { id: "old" };
     db.exec("ALTER TABLE card_events DROP COLUMN closeReason; ALTER TABLE card_events DROP COLUMN closeNote");
+    insertCard(db, { id: card.id, repo: dir });
+    for (const status of ["ready", "running", "review", "done"]) db.prepare("UPDATE cards SET status=? WHERE id=?").run(status, card.id);
+    db.exec("UPDATE card_events SET reason='Closed without merging; the worktree and branch stay, and Reopen brings it back to Review' WHERE toStatus='done'");
     db.close();
-    board = new Board(file);
+    const board = new Board(file);
     try {
       assert.deepEqual(board.listCardEvents(card.id).map(event => event.closeReason), [null, null, null, ""]);
       assert.deepEqual(board.statsInput().closes.map(item => item.reason), [""]);

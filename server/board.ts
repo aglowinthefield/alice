@@ -7,15 +7,16 @@ import { validateSharedCaches, type SharedCache } from "../shared/shared-caches.
 import { defaultChatModel, parseAgentModels, parseBoardAgentModels, resolveAgentModel, validateAgentModel, validateAgentModels, validateBoardAgentModels, type AgentModel, type AgentModels, type AgentPhase, type BoardAgentModels } from "../shared/agent-models.js";
 import { githubRepo, parsePullRequestUrl } from "./github-url.js";
 import { atMachineCapacity, atRunCapacity, autoStartRefusal, machineAgentLimit, maxMachineAgents, budgetReached, dailyStartsReached, loopGuards, nextStartAt } from "./repo-limits.js";
-import { classifyProviderFailure, isProviderFailureKind, type ProviderFailureKind } from "./provider-failure.js";
+import { isProviderFailureKind, type ProviderFailureKind } from "./provider-failure.js";
 import { summarizeFailure } from "./failure-summary.js";
 import type { ThemeName } from "../src/themes.js";
 import { parsePlan } from "../src/plan.js";
-import { defaultStaleReviewDays, validateStaleReviewDays } from "../src/stale-review.js";
+import { validateStaleReviewDays } from "../src/stale-review.js";
 import { conflictHotspotCards, conflictHotspotDays, type ConflictHotspot } from "../src/model.js";
 import { classifyRuns, type RunKind } from "../src/run-kinds.js";
-import { repoColors, repoIcons, retiredRepoIcons, type RepoColor, type RepoIcon } from "../src/repo-appearance.js";
+import { repoColors, repoIcons, type RepoColor, type RepoIcon } from "../src/repo-appearance.js";
 import type { StatsInput } from "./stats.js";
+import { migrate } from "./migrate.js";
 import type { Card, CardPriority, CardPullRequest, CardSource, CardStatus, ReviewAction, ReviewWait, Run, UsageFields } from "../shared/wire.js";
 export type { Card, CardPriority, CardPullRequest, CardSource, CardStatus, ReviewAction, ReviewWait, Run, UsageFields };
 export { reviewActionLabels } from "../shared/card-state.js";
@@ -43,7 +44,6 @@ const toRepoBoard = (row: BoardRow, starts: string[], cost24h: number): RepoBoar
 const limitSettings = (row: BoardRow) => ({ ...row, limitsEnabled: row.limitsEnabled !== 0 });
 // Token and cost columns are NULL for attempts recorded before Alice tracked usage; new attempts start at 0.
 const usageColumns = ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "cost"] as const;
-const usageDefinitions = "inputTokens INTEGER, outputTokens INTEGER, cacheReadTokens INTEGER, cacheWriteTokens INTEGER, cost REAL";
 const usageUpdate = usageColumns.map(column => `${column}=COALESCE(${column}, 0)+?`).join(", ");
 const usageValues = (usage: Usage) => usageColumns.map(column => usage[column]);
 // A card's usage sums its attempts and agent reviews; usageIncomplete is 1 when an older one has no record.
@@ -141,16 +141,6 @@ const cardQuery = `SELECT cards.*, COALESCE(SUM(runs.turns), 0) AS turns, COALES
   CASE WHEN cards.status='running' THEN (SELECT latest.stuck FROM runs latest WHERE latest.cardId=cards.id ORDER BY latest.attempt DESC LIMIT 1) END AS stuck
   FROM cards LEFT JOIN runs ON runs.cardId=cards.id`;
 
-/**
- * Older runs kept only the transcript. Their final message is the text after the last turn summary, since Alice
- * writes a "Turn N:" line only for turns that used tools and the final reply uses none.
- */
-export function reportFromOutput(output: string): string | null {
-  const marker = [...output.matchAll(/(?:^|\n)Turn \d+:[^\n]*\n(?:worktree: [^\n]*\n)?/g)].at(-1);
-  if (!marker) return null;
-  return output.slice(marker.index + marker[0].length).trim() || null;
-}
-
 /** Pi restores a resumed session's earlier model and thinking when a flag is omitted, so an empty field means the chat default, never "no flag". */
 function chatChoice(choice: unknown): AgentModel {
   const { model, thinking } = validateAgentModel(choice, "chat");
@@ -169,261 +159,8 @@ export class Board {
   private db: DatabaseSync;
   constructor(path: string) {
     this.db = new DatabaseSync(path);
-    this.db.exec(`PRAGMA journal_mode = WAL;
-      CREATE TABLE IF NOT EXISTS cards (id TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL, repo TEXT NOT NULL, status TEXT NOT NULL, source TEXT NOT NULL, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0, unseen INTEGER NOT NULL DEFAULT 0);
-      CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, cardId TEXT NOT NULL REFERENCES cards(id), attempt INTEGER NOT NULL, status TEXT NOT NULL, pid INTEGER, worktree TEXT, sessionId TEXT NOT NULL, output TEXT NOT NULL DEFAULT '', error TEXT, startedAt TEXT, finishedAt TEXT, turns INTEGER NOT NULL DEFAULT 0, turnsIncomplete INTEGER NOT NULL DEFAULT 0, startedBy TEXT NOT NULL DEFAULT 'manual', ${usageDefinitions}, UNIQUE(cardId, attempt));
-      CREATE TABLE IF NOT EXISTS boards (id TEXT PRIMARY KEY, repo TEXT NOT NULL UNIQUE, archived INTEGER NOT NULL DEFAULT 0, icon TEXT NOT NULL DEFAULT 'alice_smile', color TEXT NOT NULL DEFAULT 'violet', remoteUrl TEXT NOT NULL DEFAULT '', autoReviewEnabled INTEGER NOT NULL DEFAULT 0, autoReviewEnabledAt TEXT, autoPickupEnabled INTEGER NOT NULL DEFAULT 0, pickupConcurrency INTEGER NOT NULL DEFAULT 2, pickupDailyLimit INTEGER NOT NULL DEFAULT 6, autoPickupResetRunRowid INTEGER NOT NULL DEFAULT 0, autoPickupEnabledAt TEXT, autoPickupError TEXT NOT NULL DEFAULT '', agentModels TEXT NOT NULL DEFAULT '{}', pickupCostBudget REAL);
-      CREATE TABLE IF NOT EXISTS approvals (cardId TEXT PRIMARY KEY, runId TEXT NOT NULL, candidate TEXT NOT NULL, preparedHead TEXT, merged INTEGER NOT NULL DEFAULT 0);
-      CREATE TABLE IF NOT EXISTS external_integrations (cardId TEXT PRIMARY KEY REFERENCES cards(id), runId TEXT NOT NULL REFERENCES runs(id), candidate TEXT NOT NULL, mergeCommit TEXT NOT NULL, integratedAt TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS queued_starts (cardId TEXT PRIMARY KEY REFERENCES cards(id), queuedAt TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS merge_failures (cardId TEXT PRIMARY KEY, files TEXT NOT NULL, details TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS conflict_events (id INTEGER PRIMARY KEY AUTOINCREMENT, repo TEXT NOT NULL, cardId TEXT NOT NULL, file TEXT NOT NULL, createdAt TEXT NOT NULL);
-      CREATE INDEX IF NOT EXISTS conflict_events_window ON conflict_events(createdAt, repo, file);
-      CREATE TABLE IF NOT EXISTS conflict_hotspot_dismissals (repo TEXT NOT NULL, file TEXT NOT NULL, lastEventId INTEGER NOT NULL, PRIMARY KEY(repo, file));
-      CREATE TABLE IF NOT EXISTS dependent_updates (cardId TEXT PRIMARY KEY, parentId TEXT NOT NULL, deferredAt TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS auto_review_jobs (cardId TEXT NOT NULL, runId TEXT NOT NULL PRIMARY KEY, state TEXT NOT NULL CHECK(state IN ('running','needs_human','approved','merged','pull_request')), details TEXT NOT NULL DEFAULT '', fingerprint TEXT NOT NULL DEFAULT '', startedAt TEXT NOT NULL, finishedAt TEXT, ${usageDefinitions});
-      CREATE TABLE IF NOT EXISTS auto_pull_requests (runId TEXT PRIMARY KEY, cardId TEXT NOT NULL, at TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS pr_readiness (runId TEXT PRIMARY KEY, cardId TEXT NOT NULL, data TEXT NOT NULL, updatedAt TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS review_comments (id TEXT PRIMARY KEY, cardId TEXT NOT NULL REFERENCES cards(id), runId TEXT NOT NULL REFERENCES runs(id), fingerprint TEXT NOT NULL, path TEXT NOT NULL, line INTEGER NOT NULL, fileLine INTEGER, kind TEXT NOT NULL CHECK(kind IN ('add','remove','context')), code TEXT NOT NULL, body TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'draft' CHECK(state IN ('draft','requested')), createdAt TEXT NOT NULL);
-      CREATE INDEX IF NOT EXISTS review_comments_card ON review_comments(cardId, runId, state);
-      CREATE TABLE IF NOT EXISTS discussion_messages (id TEXT PRIMARY KEY, cardId TEXT NOT NULL REFERENCES cards(id), role TEXT NOT NULL CHECK(role IN ('user','agent','error')), body TEXT NOT NULL, createdAt TEXT NOT NULL);
-      CREATE INDEX IF NOT EXISTS discussion_messages_card ON discussion_messages(cardId, createdAt);
-      -- Files the operator attached to a card, or to one of its discussion messages (messageId). The bytes live on disk; see server/attachments.ts.
-      CREATE TABLE IF NOT EXISTS attachments (id TEXT PRIMARY KEY, cardId TEXT NOT NULL REFERENCES cards(id), messageId TEXT REFERENCES discussion_messages(id), name TEXT NOT NULL, type TEXT NOT NULL, size INTEGER NOT NULL, createdAt TEXT NOT NULL);
-      CREATE INDEX IF NOT EXISTS attachments_card ON attachments(cardId, createdAt);
-      CREATE INDEX IF NOT EXISTS cards_repo_status ON cards(repo, status);
-      CREATE TABLE IF NOT EXISTS chats (id TEXT PRIMARY KEY, boardId TEXT NOT NULL, title TEXT NOT NULL, topic TEXT NOT NULL DEFAULT '', createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL, model TEXT NOT NULL DEFAULT '', thinking TEXT NOT NULL DEFAULT '', unread INTEGER NOT NULL DEFAULT 0);
-      CREATE INDEX IF NOT EXISTS chats_board ON chats(boardId, updatedAt);
-      CREATE TABLE IF NOT EXISTS chat_messages (id TEXT PRIMARY KEY, chatId TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE, role TEXT NOT NULL CHECK(role IN ('user','agent','error')), body TEXT NOT NULL, parts TEXT NOT NULL DEFAULT '[]', createdAt TEXT NOT NULL);
-      CREATE INDEX IF NOT EXISTS chat_messages_chat ON chat_messages(chatId, createdAt);
-      CREATE TABLE IF NOT EXISTS card_dependencies (cardId TEXT NOT NULL REFERENCES cards(id), dependsOn TEXT NOT NULL REFERENCES cards(id), PRIMARY KEY (cardId, dependsOn));
-      CREATE INDEX IF NOT EXISTS card_dependencies_parent ON card_dependencies(dependsOn);
-      DELETE FROM card_dependencies WHERE cardId NOT IN (SELECT id FROM cards) OR dependsOn NOT IN (SELECT id FROM cards);
-      CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK(id=1), confirmRunStart INTEGER NOT NULL CHECK(confirmRunStart IN (0, 1)), cardDetailsLayout TEXT NOT NULL DEFAULT 'dialog' CHECK(cardDetailsLayout IN ('dialog', 'side')), theme TEXT NOT NULL DEFAULT 'default', notifyOnReview INTEGER NOT NULL DEFAULT 0 CHECK(notifyOnReview IN (0, 1)), agentModels TEXT NOT NULL DEFAULT '{}');
-      INSERT OR IGNORE INTO settings(id, confirmRunStart) VALUES (1, 0);
-      CREATE TABLE IF NOT EXISTS card_events (id INTEGER PRIMARY KEY AUTOINCREMENT, cardId TEXT NOT NULL, at TEXT NOT NULL, fromStatus TEXT, toStatus TEXT, reason TEXT NOT NULL DEFAULT '');
-      CREATE INDEX IF NOT EXISTS card_events_card ON card_events(cardId, id);
-      CREATE TABLE IF NOT EXISTS pr_request_acks (commentId TEXT PRIMARY KEY, at TEXT NOT NULL);
-      -- Every status change lands here, whichever code path made it. The method that made it then fills in the reason (see explain).
-      CREATE TRIGGER IF NOT EXISTS card_status_events AFTER UPDATE OF status ON cards WHEN OLD.status IS NOT NEW.status BEGIN
-        INSERT INTO card_events(cardId, at, fromStatus, toStatus) VALUES (NEW.id, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), OLD.status, NEW.status);
-      END;`);
-    // Scripts may pass an idempotency key so a re-run returns the card it already created on that board.
-    const cardColumns = new Set((this.db.prepare("PRAGMA table_info(cards)").all() as { name: string }[]).map(column => column.name));
-    if (!cardColumns.has("priority")) this.db.exec("ALTER TABLE cards ADD COLUMN priority INTEGER NOT NULL DEFAULT 0");
-    // Priorities used to be four levels (-1, 0, 1, 2); they are now numbers, so the old levels move to their shorthand values once.
-    if ((this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version < 1) {
-      this.db.exec("UPDATE cards SET priority = CASE priority WHEN -1 THEN -10 WHEN 1 THEN 50 WHEN 2 THEN 100 ELSE priority END; PRAGMA user_version = 1");
-    }
-    if (!cardColumns.has("idempotencyKey")) this.db.exec("ALTER TABLE cards ADD COLUMN idempotencyKey TEXT");
-    // Every card was 'manual' before sources were recorded. Cards whose key prefix names their path get that source once.
-    if ((this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version < 2) {
-      this.db.exec("BEGIN IMMEDIATE");
-      const keyed = this.db.prepare("SELECT id, idempotencyKey FROM cards WHERE source='manual' AND idempotencyKey IS NOT NULL").all() as { id: string; idempotencyKey: string }[];
-      const update = this.db.prepare("UPDATE cards SET source=? WHERE id=?");
-      for (const row of keyed) { const source = sourceFromKey(row.idempotencyKey); if (source) update.run(source, row.id); }
-      this.db.exec("PRAGMA user_version = 2; COMMIT");
-    }
-    // Sentinels are gone. Their job cards are archived once, so they don't land on the board; the status trigger keeps their old status in card_events.
-    if ((this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version < 3) {
-      const madeBySentinel = `idempotencyKey LIKE 'sentinel:%' OR idempotencyKey LIKE 'request:%'${cardColumns.has("sentinelId") ? " OR sentinelId IS NOT NULL" : ""}`;
-      this.db.exec(`UPDATE cards SET status='archived', updatedAt='${now()}' WHERE status!='archived' AND (${madeBySentinel}); PRAGMA user_version = 3`);
-    }
-    // 1 for a card made outside the board UI (CLI, chat, agents, scripts, plans) until the operator opens the board.
-    // Cards that exist before this column are not new, and a card made in the board UI never is.
-    if (!cardColumns.has("unseen")) this.db.exec("ALTER TABLE cards ADD COLUMN unseen INTEGER NOT NULL DEFAULT 0");
-    for (const column of ["prOverrideUrl TEXT", "prNumber INTEGER", "prUrl TEXT", "prState TEXT", "prChecks TEXT", "prError TEXT", "ciReworks INTEGER NOT NULL DEFAULT 0", "ciReworkSha TEXT", "prPushedRunId TEXT", "prCiPending INTEGER NOT NULL DEFAULT 0", "createdCardIds TEXT", "conflictRepairs INTEGER NOT NULL DEFAULT 0", "conflictRepairKey TEXT", "prCommentsSeen TEXT", "autoRetries INTEGER NOT NULL DEFAULT 0", "autoRetryAt TEXT"])
-      if (!cardColumns.has(column.split(" ")[0])) this.db.exec(`ALTER TABLE cards ADD COLUMN ${column}`);
-    if (!cardColumns.has("prPushedRunId")) {
-      // Before this column, a PR was opened from the latest run unless a CI fix run came after it. When a fix run may
-      // have, the card stays unknown and shows as needing you (Approve pushes the fix) rather than silently waiting.
-      this.db.exec(`UPDATE cards SET prPushedRunId=(SELECT id FROM runs WHERE runs.cardId=cards.id ORDER BY attempt DESC LIMIT 1)
-        WHERE prNumber IS NOT NULL AND prOverrideUrl IS NULL AND (ciReworks=0 OR (SELECT COUNT(*) FROM runs WHERE runs.cardId=cards.id)=1)`);
-    }
-    // CI failures from a card's PR, waiting to be handed to the card's next run.
-    this.db.exec("CREATE TABLE IF NOT EXISTS ci_feedback (cardId TEXT PRIMARY KEY REFERENCES cards(id), headSha TEXT NOT NULL, failures TEXT NOT NULL, createdAt TEXT NOT NULL)");
-    // 'ci' for a PR's failed checks, 'push' for a pre-push hook that refused the push, 'commit' for a commit hook that refused the commit.
-    if (!(this.db.prepare("PRAGMA table_info(ci_feedback)").all() as { name: string }[]).some(column => column.name === "source")) this.db.exec("ALTER TABLE ci_feedback ADD COLUMN source TEXT NOT NULL DEFAULT 'ci'");
-    // A close without merging records why ('' when skipped); every other event leaves it NULL. Closes from before the columns
-    // existed count as skipped, found by the text closeReview gave them. All or nothing, and a database left with only
-    // closeReason by an interrupted upgrade gets the rest.
-    const eventColumns = new Set((this.db.prepare("PRAGMA table_info(card_events)").all() as { name: string }[]).map(column => column.name));
-    if (!eventColumns.has("closeReason") || !eventColumns.has("closeNote")) {
-      this.db.exec("BEGIN IMMEDIATE");
-      try {
-        if (!eventColumns.has("closeReason")) this.db.exec("ALTER TABLE card_events ADD COLUMN closeReason TEXT");
-        if (!eventColumns.has("closeNote")) this.db.exec("ALTER TABLE card_events ADD COLUMN closeNote TEXT NOT NULL DEFAULT ''");
-        this.db.exec("UPDATE card_events SET closeReason='' WHERE closeReason IS NULL AND toStatus='done' AND (reason LIKE 'Closed without merging%' OR reason LIKE 'Closed from % without merging')");
-        this.db.exec("COMMIT");
-      } catch (error) { this.db.exec("ROLLBACK"); throw error; }
-    }
-    // A start the run limit refused waits for a free slot (untilSlot=1) with the reason its history line gives.
-    const queuedColumns = new Set((this.db.prepare("PRAGMA table_info(queued_starts)").all() as { name: string }[]).map(column => column.name));
-    for (const column of ["untilSlot INTEGER NOT NULL DEFAULT 0", "why TEXT NOT NULL DEFAULT ''"]) if (!queuedColumns.has(column.split(" ")[0])) this.db.exec(`ALTER TABLE queued_starts ADD COLUMN ${column}`);
-    this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS cards_idempotency_key ON cards(repo, idempotencyKey) WHERE idempotencyKey IS NOT NULL");
-    const commentColumns = new Set((this.db.prepare("PRAGMA table_info(review_comments)").all() as { name: string }[]).map(column => column.name));
-    const chatColumns = new Set((this.db.prepare("PRAGMA table_info(chats)").all() as { name: string }[]).map(column => column.name));
-    if (!chatColumns.has("topic")) this.db.exec("ALTER TABLE chats ADD COLUMN topic TEXT NOT NULL DEFAULT ''");
-    if (!chatColumns.has("unread")) this.db.exec("ALTER TABLE chats ADD COLUMN unread INTEGER NOT NULL DEFAULT 0");
-    if (!commentColumns.has("fileLine")) this.db.exec("ALTER TABLE review_comments ADD COLUMN fileLine INTEGER");
-    const settingsColumns = new Set((this.db.prepare("PRAGMA table_info(settings)").all() as { name: string }[]).map(column => column.name));
-    if (!settingsColumns.has("cardDetailsLayout")) this.db.exec("ALTER TABLE settings ADD COLUMN cardDetailsLayout TEXT NOT NULL DEFAULT 'dialog' CHECK(cardDetailsLayout IN ('dialog', 'side'))");
-    if (!settingsColumns.has("theme")) {
-      this.db.exec("ALTER TABLE settings ADD COLUMN theme TEXT NOT NULL DEFAULT 'default'");
-    } else {
-      // Older theme columns carry a CHECK that rejects newer themes. Themes are
-      // validated against src/themes.ts now, so rebuild the table without it.
-      const schema = (this.db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='settings'").get() as { sql: string }).sql;
-      if (schema.includes("CHECK(theme")) {
-        this.db.exec(`BEGIN IMMEDIATE;
-          CREATE TABLE settings_new (id INTEGER PRIMARY KEY CHECK(id=1), confirmRunStart INTEGER NOT NULL CHECK(confirmRunStart IN (0, 1)), cardDetailsLayout TEXT NOT NULL DEFAULT 'dialog' CHECK(cardDetailsLayout IN ('dialog', 'side')), theme TEXT NOT NULL DEFAULT 'default', notifyOnReview INTEGER NOT NULL DEFAULT 0 CHECK(notifyOnReview IN (0, 1)), agentModels TEXT NOT NULL DEFAULT '{}', density TEXT NOT NULL DEFAULT 'default' CHECK(density IN ('compact', 'default', 'cozy')));
-          INSERT INTO settings_new SELECT id, confirmRunStart, cardDetailsLayout, CASE WHEN theme='dark' THEN 'default' ELSE theme END, ${settingsColumns.has("notifyOnReview") ? "notifyOnReview" : "0"}, ${settingsColumns.has("agentModels") ? "agentModels" : "'{}'"}, ${settingsColumns.has("density") ? "density" : "'default'"} FROM settings;
-          DROP TABLE settings;
-          ALTER TABLE settings_new RENAME TO settings;
-          COMMIT;`);
-      }
-    }
-    const migratedSettings = new Set((this.db.prepare("PRAGMA table_info(settings)").all() as { name: string }[]).map(column => column.name));
-    if (!migratedSettings.has("notifyOnReview")) this.db.exec("ALTER TABLE settings ADD COLUMN notifyOnReview INTEGER NOT NULL DEFAULT 0 CHECK(notifyOnReview IN (0, 1))");
-    if (!migratedSettings.has("agentModels")) this.db.exec("ALTER TABLE settings ADD COLUMN agentModels TEXT NOT NULL DEFAULT '{}'");
-    if (!migratedSettings.has("showCardModels")) this.db.exec("ALTER TABLE settings ADD COLUMN showCardModels INTEGER NOT NULL DEFAULT 0 CHECK(showCardModels IN (0, 1))");
-    if (!migratedSettings.has("discordWebhookUrl")) this.db.exec("ALTER TABLE settings ADD COLUMN discordWebhookUrl TEXT NOT NULL DEFAULT ''");
-    if (!migratedSettings.has("telemetryEnabled")) this.db.exec("ALTER TABLE settings ADD COLUMN telemetryEnabled INTEGER NOT NULL DEFAULT 0 CHECK(telemetryEnabled IN (0, 1))");
-    // Agents at once across every board; 0 means automatic (see machineAgentLimit in server/repo-limits.ts).
-    if (!migratedSettings.has("maxActiveAgents")) this.db.exec("ALTER TABLE settings ADD COLUMN maxActiveAgents INTEGER NOT NULL DEFAULT 0");
-    if (!migratedSettings.has("density")) this.db.exec("ALTER TABLE settings ADD COLUMN density TEXT NOT NULL DEFAULT 'default' CHECK(density IN ('compact', 'default', 'cozy'))");
-    const boardColumns = new Set((this.db.prepare("PRAGMA table_info(boards)").all() as { name: string }[]).map(column => column.name));
-    if (!boardColumns.has("staleReviewDays")) this.db.exec(`ALTER TABLE boards ADD COLUMN staleReviewDays INTEGER NOT NULL DEFAULT ${defaultStaleReviewDays}`);
-    if (!boardColumns.has("sharedCaches")) this.db.exec("ALTER TABLE boards ADD COLUMN sharedCaches TEXT NOT NULL DEFAULT '[]'");
-    if (!boardColumns.has("pushMainAfterMerge")) this.db.exec("ALTER TABLE boards ADD COLUMN pushMainAfterMerge INTEGER NOT NULL DEFAULT 0");
-    if (!boardColumns.has("autoPullRequestEnabled")) this.db.exec("ALTER TABLE boards ADD COLUMN autoPullRequestEnabled INTEGER NOT NULL DEFAULT 0");
-    if (!boardColumns.has("autoPullRequestEnabledAt")) this.db.exec("ALTER TABLE boards ADD COLUMN autoPullRequestEnabledAt TEXT");
-    if (!boardColumns.has("archived")) this.db.exec("ALTER TABLE boards ADD COLUMN archived INTEGER NOT NULL DEFAULT 0");
-    if (!boardColumns.has("icon")) this.db.exec("ALTER TABLE boards ADD COLUMN icon TEXT NOT NULL DEFAULT 'alice_smile'");
-    // The bakery icons are retired: each board moves to an Alice expression once, spread so boards keep telling apart.
-    if ((this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version < 4) {
-      const cases = retiredRepoIcons.map((icon, index) => `WHEN '${icon}' THEN '${repoIcons[index % repoIcons.length]}'`).join(" ");
-      this.db.exec(`UPDATE boards SET icon = CASE icon ${cases} ELSE '${repoIcons[0]}' END WHERE icon NOT IN (${repoIcons.map(icon => `'${icon}'`).join(", ")}); PRAGMA user_version = 4`);
-    }
-    if (!boardColumns.has("color")) this.db.exec("ALTER TABLE boards ADD COLUMN color TEXT NOT NULL DEFAULT 'violet'");
-    if (!boardColumns.has("remoteUrl")) this.db.exec("ALTER TABLE boards ADD COLUMN remoteUrl TEXT NOT NULL DEFAULT ''");
-    if (!boardColumns.has("autoReviewEnabled")) this.db.exec("ALTER TABLE boards ADD COLUMN autoReviewEnabled INTEGER NOT NULL DEFAULT 0");
-    if (!boardColumns.has("autoReviewEnabledAt")) this.db.exec("ALTER TABLE boards ADD COLUMN autoReviewEnabledAt TEXT");
-    if (!boardColumns.has("autoPickupEnabled")) this.db.exec("ALTER TABLE boards ADD COLUMN autoPickupEnabled INTEGER NOT NULL DEFAULT 0");
-    if (!boardColumns.has("pickupConcurrency")) this.db.exec("ALTER TABLE boards ADD COLUMN pickupConcurrency INTEGER NOT NULL DEFAULT 2");
-    if (!boardColumns.has("autoReviewConcurrency")) this.db.exec("ALTER TABLE boards ADD COLUMN autoReviewConcurrency INTEGER NOT NULL DEFAULT 1");
-    if (!boardColumns.has("autoReviewMaxFiles")) this.db.exec("ALTER TABLE boards ADD COLUMN autoReviewMaxFiles INTEGER NOT NULL DEFAULT 40");
-    if (!boardColumns.has("autoReviewMaxPatchChars")) this.db.exec("ALTER TABLE boards ADD COLUMN autoReviewMaxPatchChars INTEGER NOT NULL DEFAULT 100000");
-    if (!boardColumns.has("pickupDailyLimit")) this.db.exec("ALTER TABLE boards ADD COLUMN pickupDailyLimit INTEGER NOT NULL DEFAULT 6");
-    // Spend limits (daily starts, cost budget, review diff caps) apply only when this is on; see server/repo-limits.ts.
-    if (!boardColumns.has("limitsEnabled")) this.db.exec("ALTER TABLE boards ADD COLUMN limitsEnabled INTEGER NOT NULL DEFAULT 0");
-    // Auto-review no longer runs a verification command or merges by itself, so these settings are gone.
-    for (const gone of ["verificationCommand", "autoReviewMergeLimit"]) if (boardColumns.has(gone)) this.db.exec(`ALTER TABLE boards DROP COLUMN ${gone}`);
-    if (!boardColumns.has("autoPickupResetRunRowid")) this.db.exec("ALTER TABLE boards ADD COLUMN autoPickupResetRunRowid INTEGER NOT NULL DEFAULT 0");
-    if (!boardColumns.has("autoPickupEnabledAt")) this.db.exec("ALTER TABLE boards ADD COLUMN autoPickupEnabledAt TEXT");
-    if (!boardColumns.has("autoPickupError")) this.db.exec("ALTER TABLE boards ADD COLUMN autoPickupError TEXT NOT NULL DEFAULT ''");
-    if (!boardColumns.has("pickupCostBudget")) this.db.exec("ALTER TABLE boards ADD COLUMN pickupCostBudget REAL");
-    // A failed automatic run no longer pauses pickup: the card waits in Failed and the rest of the board carries on.
-    // Boards paused for one by an older version resume.
-    this.db.prepare("UPDATE boards SET autoPickupEnabled=1, autoPickupEnabledAt=COALESCE(autoPickupEnabledAt, ?), autoPickupError='' WHERE autoPickupEnabled=0 AND autoPickupError IN (?, ?)")
-      .run(now(), "An automatic run failed; inspect it before re-enabling pickup", "An automatic run failed; inspect and integrate its card before pickup resumes");
-    if (boardColumns.has("autoPickupResumeOnResolution")) this.db.exec("ALTER TABLE boards DROP COLUMN autoPickupResumeOnResolution");
-    if (!boardColumns.has("agentModels")) this.db.exec("ALTER TABLE boards ADD COLUMN agentModels TEXT NOT NULL DEFAULT '{}'");
-    if (!boardColumns.has("integration")) this.db.exec("ALTER TABLE boards ADD COLUMN integration TEXT NOT NULL DEFAULT 'local' CHECK(integration IN ('local', 'github-pr'))");
-    if (!boardColumns.has("integrationError")) this.db.exec("ALTER TABLE boards ADD COLUMN integrationError TEXT NOT NULL DEFAULT ''");
-    // integrationWarning: a sync problem Alice is riding out (a failed fetch it retries). integrationSyncedAt: last full sync.
-    if (!boardColumns.has("integrationWarning")) this.db.exec("ALTER TABLE boards ADD COLUMN integrationWarning TEXT NOT NULL DEFAULT ''");
-    if (!boardColumns.has("integrationSyncedAt")) this.db.exec("ALTER TABLE boards ADD COLUMN integrationSyncedAt TEXT");
-    // integrationChosen: the operator picked the mode, so detection never changes it. githubMainProtected: NULL until checked.
-    if (!boardColumns.has("integrationChosen")) this.db.exec("ALTER TABLE boards ADD COLUMN integrationChosen INTEGER NOT NULL DEFAULT 0");
-    if (!boardColumns.has("githubMainProtected")) this.db.exec("ALTER TABLE boards ADD COLUMN githubMainProtected INTEGER");
-    if (!boardColumns.has("integrationNote")) this.db.exec("ALTER TABLE boards ADD COLUMN integrationNote TEXT NOT NULL DEFAULT ''");
-
-    // Chats made before the picker move to the cheap chat default rather than the card-run model they used to share.
-    if (!chatColumns.has("model")) {
-      this.db.exec("ALTER TABLE chats ADD COLUMN model TEXT NOT NULL DEFAULT ''");
-      this.db.exec("ALTER TABLE chats ADD COLUMN thinking TEXT NOT NULL DEFAULT ''");
-      this.db.prepare("UPDATE chats SET model=?, thinking=?").run(defaultChatModel.model, defaultChatModel.thinking);
-    }
-
-    const runColumns = new Set((this.db.prepare("PRAGMA table_info(runs)").all() as { name: string }[]).map(column => column.name));
-    if (!runColumns.has("turns")) {
-      this.db.exec("ALTER TABLE runs ADD COLUMN turns INTEGER NOT NULL DEFAULT 0");
-      // Older transcripts lack event counts. Their highest visible activity marker is only an estimate.
-      const update = this.db.prepare("UPDATE runs SET turns=? WHERE id=?");
-      for (const row of this.db.prepare("SELECT id, output FROM runs").all() as { id: string; output: string }[]) {
-        let count = 0;
-        for (const match of row.output.matchAll(/(?:^|\n)Turn (\d+):/g)) count = Math.max(count, Number(match[1]));
-        update.run(count, row.id);
-      }
-    }
-    if (!runColumns.has("turnsIncomplete")) this.db.exec("ALTER TABLE runs ADD COLUMN turnsIncomplete INTEGER NOT NULL DEFAULT 1");
-    if (!runColumns.has("startedBy")) this.db.exec("ALTER TABLE runs ADD COLUMN startedBy TEXT NOT NULL DEFAULT 'manual'");
-    // Older runs did not record their agent; they keep an empty label rather than a guess.
-    if (!runColumns.has("agent")) this.db.exec("ALTER TABLE runs ADD COLUMN agent TEXT NOT NULL DEFAULT ''");
-    if (!runColumns.has("lastActivityAt")) this.db.exec("ALTER TABLE runs ADD COLUMN lastActivityAt TEXT");
-    // 1 when the run was handed a PR's CI failures; its result is pushed to the PR without a manual Approve.
-    if (!runColumns.has("cacheTasks")) {
-      this.db.exec("ALTER TABLE runs ADD COLUMN cacheTasks INTEGER NOT NULL DEFAULT 0");
-      this.db.exec("ALTER TABLE runs ADD COLUMN cacheHits INTEGER NOT NULL DEFAULT 0");
-      this.db.exec("ALTER TABLE runs ADD COLUMN cacheSavedMs INTEGER NOT NULL DEFAULT 0");
-    }
-    if (!runColumns.has("ciFix")) this.db.exec("ALTER TABLE runs ADD COLUMN ciFix INTEGER NOT NULL DEFAULT 0");
-    // Lets a Review tile say whether the next step is Approve or Accept findings without loading the diff.
-    if (!runColumns.has("changedFiles")) this.db.exec("ALTER TABLE runs ADD COLUMN changedFiles INTEGER");
-    // The agent's final message, kept apart from the transcript so the card can show it as markdown.
-    if (!runColumns.has("report")) {
-      this.db.exec("ALTER TABLE runs ADD COLUMN report TEXT");
-      const update = this.db.prepare("UPDATE runs SET report=? WHERE id=?");
-      for (const row of this.db.prepare("SELECT id, output FROM runs WHERE status!='running'").all() as { id: string; output: string }[])
-        update.run(reportFromOutput(row.output), row.id);
-    }
-    // Which kind of provider failure ended a run, so a retry can refuse to resume a session the provider rejects.
-    if (!runColumns.has("failureKind")) {
-      this.db.exec("ALTER TABLE runs ADD COLUMN failureKind TEXT");
-      const update = this.db.prepare("UPDATE runs SET failureKind=? WHERE id=?");
-      for (const row of this.db.prepare("SELECT id, error FROM runs WHERE status='failed' AND error LIKE '%Provider request failed%'").all() as { id: string; error: string }[])
-        update.run(classifyProviderFailure(row.error.slice(row.error.indexOf("Provider request failed"))), row.id);
-    }
-    // The failed run a fresh-session recovery run replaced. Later runs on the card resume the recovery run's session.
-    if (!runColumns.has("recoveryOf")) this.db.exec("ALTER TABLE runs ADD COLUMN recoveryOf TEXT");
-    // Lets the attempt after a run timeout check the session is still there before continuing it.
-    if (!runColumns.has("sessionFile")) this.db.exec("ALTER TABLE runs ADD COLUMN sessionFile TEXT");
-    if (!runColumns.has("retryScheduled")) this.db.exec("ALTER TABLE runs ADD COLUMN retryScheduled INTEGER NOT NULL DEFAULT 0");
-    if (!runColumns.has("stuck")) this.db.exec("ALTER TABLE runs ADD COLUMN stuck TEXT");
-    const jobColumns = new Set((this.db.prepare("PRAGMA table_info(auto_review_jobs)").all() as { name: string }[]).map(column => column.name));
-    if (!jobColumns.has("agent")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN agent TEXT NOT NULL DEFAULT ''");
-    if (!jobColumns.has("interruptions")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN interruptions INTEGER NOT NULL DEFAULT 0");
-    if (!jobColumns.has("changes")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN changes TEXT NOT NULL DEFAULT ''");
-    if (!jobColumns.has("requeued")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN requeued INTEGER NOT NULL DEFAULT 0");
-    if (!jobColumns.has("handoff")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN handoff TEXT NOT NULL DEFAULT ''");
-    if (!jobColumns.has("handoffPending")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN handoffPending INTEGER NOT NULL DEFAULT 0");
-    // Older attempts and reviews keep NULL usage so the UI shows "—" rather than an invented 0.
-    for (const [table, columns] of [["runs", runColumns], ["auto_review_jobs", jobColumns]] as const)
-      for (const definition of usageDefinitions.split(", "))
-        if (!columns.has(definition.split(" ")[0])) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${definition}`);
-    // Older job tables reject 'pull_request' (an agent approval that opened a PR) and 'approved' (an agent approval
-    // waiting for your Approve). SQLite cannot alter a CHECK, so rebuild the table from its current definition, which
-    // already lists every column added above, in order. Approvals used to be stored as needs_human with an
-    // "Agent approved: " prefix; those move to 'approved' in the same transaction.
-    const jobSchema = (this.db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='auto_review_jobs'").get() as { sql: string }).sql;
-    if (!jobSchema.includes("'approved'")) {
-      const rebuilt = jobSchema.replace(/^CREATE TABLE (?:"auto_review_jobs"|auto_review_jobs)/, "CREATE TABLE auto_review_jobs_new")
-        .replace(/CHECK\(state IN \('running','needs_human','merged'(?:,'pull_request')?\)\)/, "CHECK(state IN ('running','needs_human','approved','merged','pull_request'))");
-      if (!rebuilt.includes("'approved'") || !rebuilt.includes("auto_review_jobs_new")) throw new Error("Unrecognized auto_review_jobs schema; cannot add the approved state");
-      this.db.exec(`BEGIN IMMEDIATE;
-        ${rebuilt};
-        INSERT INTO auto_review_jobs_new SELECT * FROM auto_review_jobs;
-        DROP TABLE auto_review_jobs;
-        ALTER TABLE auto_review_jobs_new RENAME TO auto_review_jobs;
-        UPDATE auto_review_jobs SET state='approved', details=substr(details, 17) WHERE state='needs_human' AND substr(details, 1, 16)='Agent approved: ';
-        COMMIT;`);
-    }
-    // After any rebuild above, which drops the table's indexes. Card lookups total each card's review spend.
-    this.db.exec("CREATE INDEX IF NOT EXISTS auto_review_jobs_card ON auto_review_jobs(cardId)");
-    const approvalColumns = new Set((this.db.prepare("PRAGMA table_info(approvals)").all() as { name: string }[]).map(column => column.name));
-    if (!approvalColumns.has("preparedHead")) this.db.exec("ALTER TABLE approvals ADD COLUMN preparedHead TEXT");
-    if (!approvalColumns.has("merged")) this.db.exec("ALTER TABLE approvals ADD COLUMN merged INTEGER NOT NULL DEFAULT 0");
+    this.db.exec("PRAGMA journal_mode = WAL");
+    migrate(this.db);
     // Preserve old cards and runs. A stored repository path is never reinterpreted against today's cwd.
     // These boards existed before as card groups, so they keep auto-review off rather than taking the new-board default.
     for (const row of this.db.prepare("SELECT DISTINCT repo FROM cards WHERE repo NOT IN (SELECT repo FROM boards)").all() as { repo: string }[]) this.addRepo(row.repo, false);
@@ -1709,7 +1446,7 @@ export class Board {
       // Later runs resume the session the card's latest run used, which is a fresh one after a recovery or a narration-free retry.
       const latest = this.db.prepare("SELECT sessionId FROM runs WHERE cardId=? ORDER BY attempt DESC LIMIT 1").get(cardId) as { sessionId: string } | undefined;
       const id = randomUUID(), sessionId = freshSession || recoveryOf ? `alice-${cardId}-${attempt}` : latest?.sessionId ?? `alice-${cardId}`;
-      this.db.prepare("INSERT INTO runs(id, cardId, attempt, status, sessionId, startedAt, startedBy, recoveryOf, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, cost) VALUES (?, ?, ?, 'running', ?, ?, ?, ?, 0, 0, 0, 0, 0)").run(id, cardId, attempt, sessionId, now(), startedBy, recoveryOf);
+      this.db.prepare("INSERT INTO runs(id, cardId, attempt, status, sessionId, startedAt, startedBy, recoveryOf, turnsIncomplete, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, cost) VALUES (?, ?, ?, 'running', ?, ?, ?, ?, 0, 0, 0, 0, 0, 0)").run(id, cardId, attempt, sessionId, now(), startedBy, recoveryOf);
       // Any start, manual or automatic, uses up a waiting retry; the retry count stays until a run succeeds.
       this.db.prepare("UPDATE cards SET status='running', autoRetryAt=NULL, updatedAt=? WHERE id=?").run(now(), cardId);
       // Any run, however started, is the attempt a start waiting for a slot asked for; it must not start another later.

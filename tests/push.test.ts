@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { Board } from "../server/board.js";
 import { PushNotifications, type Notice, type Send } from "../server/push.js";
+import { preMigrationDatabase } from "./pre-migration.js";
 
 function fixture() {
   const dir = mkdtempSync(join(tmpdir(), "alice-push-")), repo = join(dir, "repo");
@@ -216,12 +217,14 @@ test("a running card that may be stuck notifies once, naming why", async () => {
 });
 
 test("an older push_seen table that rejects 'stuck' is rebuilt and keeps what it had seen", async () => {
-  const f = fixture();
+  const dir = mkdtempSync(join(tmpdir(), "alice-push-"));
   try {
-    const db = f.board.sqlite;
-    db.exec("DROP TABLE push_seen; CREATE TABLE push_seen (cardId TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('turn','failed')), PRIMARY KEY (cardId, kind)); INSERT INTO push_seen VALUES ('old', 'turn');");
-    new PushNotifications(f.board, db, f.dir, async () => {});
+    const path = join(dir, "board.sqlite"), old = preMigrationDatabase(path);
+    old.exec("DROP TABLE push_seen; CREATE TABLE push_seen (cardId TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('turn','failed')), PRIMARY KEY (cardId, kind)); INSERT INTO push_seen VALUES ('old', 'turn');");
+    old.close();
+    const board = new Board(path), db = board.sqlite;
     db.prepare("INSERT INTO push_seen (cardId, kind) VALUES ('new', 'stuck')").run();
     assert.deepEqual(db.prepare("SELECT cardId, kind FROM push_seen ORDER BY cardId").all().map(row => ({ ...row })), [{ cardId: "new", kind: "stuck" }, { cardId: "old", kind: "turn" }]);
-  } finally { f.close(); }
+    board.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

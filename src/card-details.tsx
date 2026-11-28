@@ -1051,7 +1051,8 @@ export function CardDetails({
                   </div>
                 )}
                 <CardHistory entries={history} />
-                {card?.idempotencyKey && (
+                {/* Keys the web app makes are only there to make retries safe; a key someone chose is worth showing. */}
+                {card?.idempotencyKey && card.source !== "ui" && (
                   <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                     <span>Idempotency key</span>
                     <code className="select-all break-all font-mono text-foreground">
@@ -1869,7 +1870,7 @@ function RunReport({
   followUpsPath: string;
   /** A card made from this card's plan already exists; a plan is turned into cards once per card. */
   planCreated: boolean;
-  /** Creates one Triage card per subtask, dependencies wired, in order; resolves false when any failed (a retry skips cards already made). */
+  /** Creates one Ready card per subtask, dependencies wired, in order; resolves false when any failed (a retry skips cards already made). */
   onCreatePlan: () => Promise<boolean>;
   /**
    * Makes follow-up `index` a Triage card (reusing `made` when it has one), then for Start moves it to Ready and for
@@ -2039,7 +2040,7 @@ function RunReport({
               >
                 {planMade || planCreated
                   ? "Cards already created from this card"
-                  : `Create ${plan.subtasks.length} Triage cards`}
+                  : `Create ${plan.subtasks.length} Ready cards`}
               </Button>
               {planFailed && (
                 <p className="mt-2 text-xs text-destructive">

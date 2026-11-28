@@ -309,6 +309,39 @@ test("repository boards expand home paths, inherit roots, and isolate cards", as
     assert.equal(closedBare.status, 200);
     assert.equal((await closedBare.json()).status, "done");
     assert.deepEqual((await request(`/stats?days=30`)).data.closeReasons, [{ reason: "superseded", count: 1 }, { reason: "", count: 1 }]);
+    // A card starts in Ready unless it is a follow-up or its caller asks for Triage.
+    const create = async (input: object) => { const { source, status } = (await request(`/boards/${first.id}/cards`, "POST", { title: "New", body: "", ...input })).data; return [source, status]; };
+    assert.deepEqual(await create({}), ["api", "triage"], "a caller that does not say who it is has not decided anything");
+    assert.deepEqual(await create({ idempotencyKey: "hermes:lane" }), ["hermes", "ready"]);
+    assert.deepEqual(await create({ origin: "ui" }), ["ui", "ready"]);
+    assert.deepEqual(await create({ source: "hermes" }), ["hermes", "ready"]);
+    assert.deepEqual(await create({ source: "follow-up", idempotencyKey: "follow-up:lane:0" }), ["follow-up", "triage"]);
+    assert.deepEqual(await create({ origin: "ui", triage: true }), ["ui", "triage"]);
+    assert.deepEqual(await create({ source: "cli", triage: false }), ["cli", "ready"]);
+    assert.match((await request(`/boards/${first.id}/cards`, "POST", { title: "Bad", body: "", triage: "yes" })).data.error, /triage must be true or false/);
+    // The new-card dialog uploads its files first, then one keyed create claims them; a replay returns the same card.
+    const stage = async (boardId: string, text: string) =>
+      (await (await fetch(`${url}/api/boards/${boardId}/uploads?name=notes.txt`, { method: "POST", headers: { "Content-Type": "text/plain" }, body: text })).json()).id as string;
+    const keyedFiles = { title: "With files", body: "", origin: "ui", idempotencyKey: "ui:files", uploads: [await stage(first.id, "notes")] };
+    const withFiles = await request(`/boards/${first.id}/cards`, "POST", keyedFiles);
+    assert.deepEqual([withFiles.status, withFiles.data.status], [201, "ready"], "a card made with its files starts in its lane");
+    const replay = await request(`/boards/${first.id}/cards`, "POST", keyedFiles);
+    assert.deepEqual([replay.status, replay.data.id, replay.data.status], [200, withFiles.data.id, "ready"], "a replay after a lost reply returns the first card and its lane");
+    const files = (await request(`/boards/${first.id}/cards/${withFiles.data.id}/attachments`)).data as { id: string; name: string; size: number }[];
+    assert.deepEqual(files.map(file => [file.name, file.size]), [["notes.txt", 5]]);
+    assert.equal(await (await fetch(`${url}/api/boards/${first.id}/cards/${withFiles.data.id}/attachments/${files[0].id}`)).text(), "notes");
+    // Naming an upload twice is refused without using it up, so the corrected create still gets the file.
+    const twice = await stage(first.id, "twice");
+    assert.match((await request(`/boards/${first.id}/cards`, "POST", { title: "Twice", body: "", uploads: [twice, twice] })).data.error, /more than once/);
+    const corrected = await request(`/boards/${first.id}/cards`, "POST", { title: "Corrected", body: "", uploads: [twice] });
+    assert.equal(corrected.status, 201);
+    assert.deepEqual((await request(`/boards/${first.id}/cards/${corrected.data.id}/attachments`)).data.map((file: { size: number }) => file.size), [5]);
+    // An upload is claimed once, only by a card on its own board, and a refused create makes no card.
+    assert.match((await request(`/boards/${first.id}/cards`, "POST", { title: "Reused", body: "", uploads: keyedFiles.uploads })).data.error, /not waiting on this board/);
+    assert.match((await request(`/boards/${second.id}/cards`, "POST", { title: "Elsewhere", body: "", uploads: [await stage(first.id, "x")] })).data.error, /not waiting on this board/);
+    assert.match((await request(`/boards/${first.id}/cards`, "POST", { title: "Bad uploads", body: "", uploads: "u1" })).data.error, /uploads must be an array/);
+    const titles = [...(await request(`/boards/${first.id}/cards`)).data, ...(await request(`/boards/${second.id}/cards`)).data].map((card: { title: string }) => card.title);
+    assert.deepEqual(titles.filter(title => ["Reused", "Elsewhere", "Bad uploads", "Twice"].includes(title)), []);
     assert.equal((await request(`/boards/${first.id}/cards`, "POST", { title: "Typed", body: "", origin: "ui" })).data.source, "ui");
     assert.equal((await request(`/boards/${first.id}/cards`, "POST", { title: "Agent", body: "", source: "hermes" })).data.source, "hermes");
     const followUp = (await request(`/boards/${first.id}/cards`, "POST", { title: "Follow-up", body: "", source: "follow-up", idempotencyKey: "follow-up:run:0" })).data;

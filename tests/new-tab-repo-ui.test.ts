@@ -4,8 +4,8 @@ import { chromium, type BrowserContext, type Page } from "playwright";
 import { createServer } from "vite";
 
 const boards = [
-  { id: "one", repo: "/tmp/one", autoCollapseEmptySwimlanes: false },
-  { id: "two", repo: "/tmp/two", autoCollapseEmptySwimlanes: false },
+  { id: "one", repo: "/tmp/one" },
+  { id: "two", repo: "/tmp/two" },
 ];
 
 async function openTab(context: BrowserContext, url: string): Promise<Page> {
@@ -18,7 +18,7 @@ async function openTab(context: BrowserContext, url: string): Promise<Page> {
 async function openRepo(page: Page, name: string) {
   const row = page.getByRole("button", { name, exact: true });
   if ((await row.getAttribute("aria-expanded")) !== "true") await row.click();
-  await row.locator("xpath=../..").getByRole("button", { name: "Kanban" }).click();
+  await row.locator("xpath=../..").getByRole("link", { name: "Kanban" }).click();
 }
 
 test("a new tab opens the repo last viewed in any tab", async () => {

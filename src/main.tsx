@@ -1,4 +1,5 @@
 import { BrandIcon } from "./brand-icon";
+import { WindowControls } from "./window-controls";
 import { sharedCaches } from "../shared/shared-caches.js";
 import { Fragment, useEffect, useRef, useState, type FormEvent } from "react";
 import {
@@ -49,17 +50,18 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { Button } from "./components/ui/button";
+import { SidebarItem } from "./components/ui/navigation";
 import { ConflictHotspots } from "./conflict-hotspots.js";
 import {
   Dialog,
   DialogContent,
   DialogDescription,
   DialogTitle,
-} from "./components/ui/dialog";
+} from "./dialog.js";
 import "highlight.js/styles/github-dark.css";
 import "./style.css";
-import { FilePicker, formatSize, uploadAttachment } from "./attachments.js";
-import { ago, api, date, listModels } from "./api.js";
+import { FilePicker, formatSize, stageUpload } from "./attachments.js";
+import { ago, api, date, listModels, newIdempotencyKey } from "./api.js";
 import { applyOrder, moveId } from "./model.js";
 import {
   agentPhases,
@@ -78,9 +80,6 @@ import { CardDetails } from "./card-details.js";
 import { PullRequests } from "./pull-requests.js";
 import { Visualizer } from "./visualizer/visualizer.js";
 import { ChatView } from "./chat.js";
-import { Sentinels, isSentinelJob } from "./sentinels.js";
-import { features } from "./build-features.js";
-import { featureOffMessage } from "./features.js";
 import { Statistics } from "./statistics.js";
 import { LocalMerges } from "./local-merges.js";
 import { RepoBadge } from "./repo-badge.js";
@@ -177,7 +176,14 @@ function ServerHost() {
       .then((status) => setHost(status.hostname ?? ""))
       .catch(() => {});
   }, []);
-  return <span data-testid="server-host">{host || "Alice"}</span>;
+  return (
+    <span
+      data-testid="server-host"
+      className="truncate text-[length:var(--text-sidebar-meta)] text-muted-foreground"
+    >
+      {host ? `${host} · v0.1` : "v0.1"}
+    </span>
+  );
 }
 
 /** Count of cards created outside this UI that the operator has not seen yet. */
@@ -356,25 +362,29 @@ function ChatUnreadBadge({
   );
 }
 
-/** Pull request screens and links need the feature in this build and a GitHub remote for `gh`. */
+/** A sidebar link's click: a plain click changes page in place, a modified one opens a tab as links do. */
+const navClick = (go: () => void) => (event: React.MouseEvent) => {
+  if (
+    event.button !== 0 ||
+    event.metaKey ||
+    event.ctrlKey ||
+    event.shiftKey ||
+    event.altKey
+  )
+    return;
+  event.preventDefault();
+  go();
+};
+/** A sidebar link's icon and label; a badge after it sits at the right. */
+const navLabel = (Icon: LucideIcon, label: string, size = 16) => (
+  <span className="flex items-center gap-2.5">
+    <Icon size={size} aria-hidden="true" />
+    {label}
+  </span>
+);
+/** Pull request screens and links need a GitHub remote for `gh`. */
 const supportsPullRequests = (board: { remoteUrl?: string }) =>
-  features.pullRequests && hasGithubRemote(board);
-const supportsSentinels = (board: { remoteUrl?: string }) =>
-  features.sentinels && hasGithubRemote(board);
-/** Sentinel jobs running or queued to start, shown beside the Sentinels entry. */
-function SentinelsBadge({ count }: { count: number }) {
-  const label = `${count} sentinel ${count === 1 ? "job" : "jobs"} in progress`;
-  return (
-    <span
-      data-sentinels-in-progress={count}
-      aria-label={label}
-      title={label}
-      className="ml-auto shrink-0 rounded-sm bg-primary/15 px-2 font-mono text-[length:var(--text-sidebar-meta)] text-primary"
-    >
-      {count}
-    </span>
-  );
-}
+  hasGithubRemote(board);
 
 function RemoteLink({ url }: { url: string }) {
   const remote = describeRemote(url);
@@ -646,7 +656,7 @@ function AgentModelFields({
       )}
       <Button
         type="submit"
-        variant="outline"
+        variant="secondary"
         className="mt-3"
         disabled={disabled || !changed}
       >
@@ -679,7 +689,7 @@ export function App() {
     }, 150);
   };
   const [repoPath, setRepoPath] = useState("");
-  const [iconDraft, setIconDraft] = useState<RepoIcon>("sprinkle_donut");
+  const [iconDraft, setIconDraft] = useState<RepoIcon>("alice_smile");
   const [colorDraft, setColorDraft] = useState<RepoColor>("violet");
   const [repoCheck, setRepoCheck] = useState<{
     path: string;
@@ -712,25 +722,16 @@ export function App() {
     if (initialRoute) return initialRoute.view;
     const saved = readTab("alice-view") ?? localStorage.getItem("alice-view");
     return saved === "board" ||
-      (saved === "pulls" && features.pullRequests) ||
+      saved === "pulls" ||
       saved === "visualizer" ||
       saved === "chat" ||
-      (saved === "sentinels" && features.sentinels) ||
       saved === "stats" ||
       saved === "logs" ||
       saved === "settings"
       ? saved
       : "today";
   });
-  const [reposCollapsed, setReposCollapsed] = useState(
-    () => localStorage.getItem("alice-repos-collapsed") === "true",
-  );
-  const toggleRepos = () => {
-    const next = !reposCollapsed;
-    setReposCollapsed(next);
-    localStorage.setItem("alice-repos-collapsed", String(next));
-  };
-  // Repos start collapsed except the open one; the user's toggles persist.
+  // Repos start collapsed except the open one; the user's toggles persist. Opening one closes the rest.
   const [repoOpen, setRepoOpen] = useState<Record<string, boolean>>(() => {
     try {
       return JSON.parse(localStorage.getItem("alice-repo-open") ?? "{}");
@@ -740,7 +741,12 @@ export function App() {
   });
   const toggleRepoOpen = (id: string, open: boolean) =>
     setRepoOpen((previous) => {
-      const next = { ...previous, [id]: !open };
+      const next = open
+        ? { ...previous, [id]: false }
+        : {
+            ...Object.fromEntries(boards.map((board) => [board.id, false])),
+            [id]: true,
+          };
       localStorage.setItem("alice-repo-open", JSON.stringify(next));
       return next;
     });
@@ -857,6 +863,25 @@ export function App() {
   const [palette, setPalette] = useState<{ open: boolean; cardId?: string }>({
     open: false,
   });
+  // The Windows desktop app has no menu bar, so the page takes Ctrl+, for Settings the way the macOS menu does.
+  useEffect(() => {
+    if (document.documentElement.dataset.desktop !== "windows") return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.key !== "," ||
+        !event.ctrlKey ||
+        event.altKey ||
+        event.shiftKey ||
+        location.pathname.startsWith("/settings")
+      )
+        return;
+      event.preventDefault();
+      history.pushState(null, "", "/settings/general");
+      dispatchEvent(new PopStateEvent("popstate"));
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (
@@ -1162,11 +1187,6 @@ export function App() {
     setView("visualizer");
     localStorage.setItem("alice-view", "visualizer");
   };
-  const openSentinels = (id: string) => {
-    openBoard(id);
-    setView("sentinels");
-    localStorage.setItem("alice-view", "sentinels");
-  };
   const openChat = (id: string) => {
     openBoard(id);
     setView("chat");
@@ -1447,7 +1467,7 @@ export function App() {
     if (!target.autoPickupEnabled) return;
     if (
       !(await confirmAction(
-        `Reset the ${target.pickupDailyLimit}-start rolling limit for ${target.repo}? This may start Ready cards immediately and spend model tokens. Earlier runs will remain in history.`,
+        `Reset the ${target.pickupDailyLimit}-start rolling limit for ${target.repo}? This may start Ready cards immediately and spend model tokens. Earlier runs stay in history.`,
       ))
     )
       return;
@@ -1518,9 +1538,7 @@ export function App() {
       setRepoPath("");
     });
   };
-  const active = cards.filter(
-    (item) => item.status === "running" && !isSentinelJob(item),
-  ).length;
+  const active = cards.filter((item) => item.status === "running").length;
   const needsYouCount = boards.reduce(
     (sum, item) =>
       sum +
@@ -1530,11 +1548,7 @@ export function App() {
       ),
     0,
   );
-  // Sentinel jobs have their own section; the kanban is for cards a person runs.
-  const visibleCards = filterCards(
-    cards.filter((item) => !isSentinelJob(item)),
-    query,
-  );
+  const visibleCards = filterCards(cards, query);
   const splitReview = currentBoard?.integration === "github-pr";
   // Bulk selection only covers cards the search leaves visible. Polling can
   // move cards out of the lane; only act on cards still there.
@@ -1827,7 +1841,7 @@ export function App() {
         id: "settings",
         label: "Open settings",
         icon: Settings2,
-        // The desktop app's menu has Cmd+, for this; the web app has no shortcut.
+        // The desktop app takes Cmd/Ctrl+, for this; the web app has no shortcut.
         keys: document.documentElement.dataset.desktop
           ? [modKey, ","]
           : undefined,
@@ -1866,7 +1880,7 @@ export function App() {
   })();
   if (!settings && !error) return null;
   return (
-    <div className="min-h-screen lg:flex">
+    <div className="min-h-[calc(100vh_-_var(--titlebar-h))] lg:flex">
       <UpdateNotice
         onOpenSettings={() => {
           setSettingsSection("updates");
@@ -1883,6 +1897,7 @@ export function App() {
         aria-hidden="true"
         className="desktop-titlebar"
       />
+      <WindowControls />
       <div ref={pageFadeVeil} aria-hidden="true" className="page-fade-veil" />
       <ConfirmHost />
       <ReadyCheckHost />
@@ -1899,7 +1914,7 @@ export function App() {
       <aside
         hidden={sidebarHidden}
         style={{ "--sidebar-w": `${sidebarWidth}px` } as React.CSSProperties}
-        className="relative flex flex-col border-b border-border bg-sidebar lg:sticky lg:top-0 lg:h-screen lg:w-[var(--sidebar-w)] lg:shrink-0 lg:border-r lg:border-b-0"
+        className="relative flex flex-col border-b border-border bg-sidebar lg:sticky lg:top-[var(--titlebar-h)] lg:h-[calc(100vh_-_var(--titlebar-h))] lg:w-[var(--sidebar-w)] lg:shrink-0 lg:border-r lg:border-b-0"
       >
         <div
           role="separator"
@@ -1914,8 +1929,11 @@ export function App() {
         />
         <div className="desktop-sidebar-head flex items-center gap-3 px-5 py-5">
           <BrandIcon />
-          <span className="text-[18px] font-semibold tracking-[-.04em]">
-            alice<span className="text-primary">.</span>
+          <span className="flex min-w-0 flex-col leading-tight">
+            <span className="text-[length:var(--text-sidebar)] font-medium">
+              Alice
+            </span>
+            <ServerHost />
           </span>
           <button
             aria-label="Hide sidebar"
@@ -1927,49 +1945,29 @@ export function App() {
           </button>
         </div>
         <div className="px-2 pt-1 lg:min-h-0 lg:flex-1 lg:overflow-y-auto">
-          <button
-            onClick={openToday}
-            className={`mb-4 flex w-full items-center gap-2.5 rounded-md px-3 py-1.5 text-left text-[length:var(--text-sidebar)] ${view === "today" ? "bg-accent/50 text-foreground" : "text-muted-foreground hover:bg-accent/30 hover:text-foreground"}`}
+          <SidebarItem
+            asChild
+            active={view === "today"}
+            count={needsYouCount > 0 ? needsYouCount : undefined}
+            className="mx-1 mt-1.5 mb-4"
           >
-            <Sun size={16} aria-hidden="true" />
-            <span className="text-[14px] font-medium text-foreground">
-              Today
-            </span>
-            {needsYouCount > 0 && (
-              <span className="ml-auto text-[length:var(--text-sidebar-meta)] tabular-nums text-muted-foreground">
-                {needsYouCount}
-              </span>
-            )}
-          </button>
-          <button
-            onClick={toggleRepos}
-            aria-expanded={!reposCollapsed}
-            aria-controls="sidebar-repositories"
-            className="mb-1 flex w-full items-center gap-1 rounded px-3 py-1 text-left text-[length:var(--text-sidebar)] text-muted-foreground/80 hover:text-foreground"
-          >
-            Repositories
-            {reposCollapsed ? (
-              <ChevronRight size={12} aria-hidden="true" className="ml-auto" />
-            ) : (
-              <ChevronDown size={12} aria-hidden="true" className="ml-auto" />
-            )}
-          </button>
-          <div id="sidebar-repositories" hidden={reposCollapsed}>
+            <a
+              href={formatRoute({ view: "today", boardId: null, cardId: null })}
+              onClick={navClick(openToday)}
+            >
+              {navLabel(Sun, "Today")}
+            </a>
+          </SidebarItem>
+          <div>
             {sortedBoards.map((item) => {
               const active = view === "board" && boardId === item.id;
               const pullsActive = view === "pulls" && boardId === item.id;
               const visualizerActive =
                 view === "visualizer" && boardId === item.id;
               const chatActive = view === "chat" && boardId === item.id;
-              const sentinelsActive =
-                view === "sentinels" && boardId === item.id;
               const open =
                 repoOpen[item.id] ??
-                (active ||
-                  pullsActive ||
-                  visualizerActive ||
-                  chatActive ||
-                  sentinelsActive);
+                (active || pullsActive || visualizerActive || chatActive);
               return (
                 <div
                   key={item.id}
@@ -2008,7 +2006,6 @@ export function App() {
                       className="flex w-full min-w-0 items-start gap-2.5 px-3 pb-0 pt-1.5 text-left text-[length:var(--text-sidebar)] text-muted-foreground hover:text-foreground"
                       title={item.repo}
                     >
-                      <RepoBadge board={item} />
                       <span className="truncate text-[14px] font-medium leading-4 text-foreground">
                         {repoName(item.repo)}
                       </span>
@@ -2021,7 +2018,7 @@ export function App() {
                     </button>
                     <ul
                       aria-label="Card counts"
-                      className="-mt-4 flex h-4 items-center gap-3 pb-0 pl-13.5 pr-3"
+                      className="mt-1 flex h-4 items-center gap-3 pb-0 pl-3 pr-3"
                     >
                       {sidebarCounts.map((group) => {
                         const Icon = group.icon;
@@ -2059,64 +2056,69 @@ export function App() {
                       })}
                     </ul>
                   </div>
-                  {open && (
-                    <button
-                      onClick={() => openBoard(item.id)}
-                      aria-current={active ? "page" : undefined}
-                      className={`ml-8 mt-0.5 flex w-[calc(100%-2rem)] items-center gap-2 rounded-md px-3 py-1.5 text-left text-[length:var(--text-sidebar)] ${active ? "bg-accent/50" : "text-muted-foreground hover:bg-accent/30 hover:text-foreground"}`}
-                    >
-                      <Kanban size={13} aria-hidden="true" /> Kanban
-                      {!!item.newCards && (
-                        <NewCardsBadge count={item.newCards} />
-                      )}
-                    </button>
-                  )}
-                  {open && supportsPullRequests(item) && (
-                    <button
-                      onClick={() => openPulls(item.id)}
-                      aria-current={pullsActive ? "page" : undefined}
-                      className={`ml-8 mt-0.5 flex w-[calc(100%-2rem)] items-center gap-2 rounded-md px-3 py-1.5 text-left text-[length:var(--text-sidebar)] ${pullsActive ? "bg-accent/50" : "text-muted-foreground hover:bg-accent/30 hover:text-foreground"}`}
-                    >
-                      <GitPullRequest size={13} aria-hidden="true" /> Pull
-                      requests
-                    </button>
-                  )}
-                  {open && (
-                    <button
-                      onClick={() => openVisualizer(item.id)}
-                      aria-current={visualizerActive ? "page" : undefined}
-                      className={`ml-8 mt-0.5 flex w-[calc(100%-2rem)] items-center gap-2 rounded-md px-3 py-1.5 text-left text-[length:var(--text-sidebar)] ${visualizerActive ? "bg-accent/50" : "text-muted-foreground hover:bg-accent/30 hover:text-foreground"}`}
-                    >
-                      <Workflow size={13} aria-hidden="true" /> Visualizer
-                    </button>
-                  )}
-                  {open && supportsSentinels(item) && (
-                    <button
-                      onClick={() => openSentinels(item.id)}
-                      aria-current={sentinelsActive ? "page" : undefined}
-                      className={`ml-8 mt-0.5 flex w-[calc(100%-2rem)] items-center gap-2 rounded-md px-3 py-1.5 text-left text-[length:var(--text-sidebar)] ${sentinelsActive ? "bg-accent/50" : "text-muted-foreground hover:bg-accent/30 hover:text-foreground"}`}
-                    >
-                      <ShieldCheck size={13} aria-hidden="true" /> Sentinels
-                      {!!item.sentinelsInProgress && (
-                        <SentinelsBadge count={item.sentinelsInProgress} />
-                      )}
-                    </button>
-                  )}
-                  {open && (
-                    <button
-                      onClick={() => openChat(item.id)}
-                      aria-current={chatActive ? "page" : undefined}
-                      className={`ml-8 mt-0.5 flex w-[calc(100%-2rem)] items-center gap-2 rounded-md px-3 py-1.5 text-left text-[length:var(--text-sidebar)] ${chatActive ? "bg-accent/50" : "text-muted-foreground hover:bg-accent/30 hover:text-foreground"}`}
-                    >
-                      <MessageSquare size={13} aria-hidden="true" /> Chat
-                      {!!item.chatUnread && (
-                        <ChatUnreadBadge
-                          count={item.chatUnread}
-                          className="ml-auto"
-                        />
-                      )}
-                    </button>
-                  )}
+                  <div className="repo-subnav ml-4" data-open={open}>
+                    <div>
+                      {/* Room for the pen circle, which the subnav's clip would cut. */}
+                      <div className="space-y-0.5 px-3 py-1.5">
+                        <SidebarItem asChild active={active}>
+                          <a
+                            href={formatRoute({
+                              view: "board",
+                              boardId: item.id,
+                              cardId: null,
+                            })}
+                            onClick={navClick(() => openBoard(item.id))}
+                          >
+                            {navLabel(Kanban, "Kanban", 13)}
+                            {!!item.newCards && (
+                              <NewCardsBadge count={item.newCards} />
+                            )}
+                          </a>
+                        </SidebarItem>
+                        {supportsPullRequests(item) && (
+                          <SidebarItem asChild active={pullsActive}>
+                            <a
+                              href={formatRoute({
+                                view: "pulls",
+                                boardId: item.id,
+                                cardId: null,
+                              })}
+                              onClick={navClick(() => openPulls(item.id))}
+                            >
+                              {navLabel(GitPullRequest, "Pull requests", 13)}
+                            </a>
+                          </SidebarItem>
+                        )}
+                        <SidebarItem asChild active={visualizerActive}>
+                          <a
+                            href={formatRoute({
+                              view: "visualizer",
+                              boardId: item.id,
+                              cardId: null,
+                            })}
+                            onClick={navClick(() => openVisualizer(item.id))}
+                          >
+                            {navLabel(Workflow, "Visualizer", 13)}
+                          </a>
+                        </SidebarItem>
+                        <SidebarItem asChild active={chatActive}>
+                          <a
+                            href={formatRoute({
+                              view: "chat",
+                              boardId: item.id,
+                              cardId: null,
+                            })}
+                            onClick={navClick(() => openChat(item.id))}
+                          >
+                            {navLabel(MessageSquare, "Chat", 13)}
+                            {!!item.chatUnread && (
+                              <ChatUnreadBadge count={item.chatUnread} />
+                            )}
+                          </a>
+                        </SidebarItem>
+                      </div>
+                    </div>
+                  </div>
                 </div>
               );
             })}
@@ -2135,7 +2137,7 @@ export function App() {
               />
             )}
             <Button
-              variant="ghost"
+              variant="text"
               className="mt-1 w-full justify-start text-[length:var(--text-sidebar)] font-normal text-muted-foreground hover:text-foreground"
               onClick={() => {
                 setError("");
@@ -2145,38 +2147,46 @@ export function App() {
               <Plus size={15} /> Add repository
             </Button>
           </div>
-          <button
-            onClick={() => openPage("stats")}
-            aria-current={view === "stats" ? "page" : undefined}
-            className={`mt-4 flex w-full items-center gap-2.5 rounded-md px-3 py-1.5 text-left text-[length:var(--text-sidebar)] ${view === "stats" ? "bg-accent/50 text-foreground" : "text-muted-foreground hover:bg-accent/30 hover:text-foreground"}`}
-          >
-            <BarChart3 size={16} aria-hidden="true" />
-            <span>Statistics</span>
-          </button>
-          <button
-            onClick={() => openPage("logs")}
-            aria-current={view === "logs" ? "page" : undefined}
-            className={`mt-0.5 flex w-full items-center gap-2.5 rounded-md px-3 py-1.5 text-left text-[length:var(--text-sidebar)] ${view === "logs" ? "bg-accent/50 text-foreground" : "text-muted-foreground hover:bg-accent/30 hover:text-foreground"}`}
-          >
-            <ScrollText size={16} aria-hidden="true" />
-            <span>Logs</span>
-          </button>
-          <button
-            onClick={() => {
-              setError("");
-              openPage("settings");
-            }}
-            aria-current={view === "settings" ? "page" : undefined}
-            className={`mt-0.5 flex w-full items-center gap-2.5 rounded-md px-3 py-1.5 text-left text-[length:var(--text-sidebar)] ${view === "settings" ? "bg-accent/50 text-foreground" : "text-muted-foreground hover:bg-accent/30 hover:text-foreground"}`}
-          >
-            <Settings2 size={16} aria-hidden="true" />
-            <span>Settings</span>
-          </button>
-        </div>
-        <div className="mt-auto hidden border-t border-border px-5 py-3 lg:block">
-          <div className="flex items-center gap-2 text-[length:var(--text-sidebar-meta)] text-muted-foreground">
-            <span className="size-1.5 rounded-full bg-status-review" />{" "}
-            <ServerHost /> <span className="ml-auto font-mono">v0.1</span>
+          <div className="mx-1 mt-4 mb-3 space-y-0.5">
+            <SidebarItem asChild active={view === "stats"}>
+              <a
+                href={formatRoute({
+                  view: "stats",
+                  boardId: null,
+                  cardId: null,
+                })}
+                onClick={navClick(() => openPage("stats"))}
+              >
+                {navLabel(BarChart3, "Statistics")}
+              </a>
+            </SidebarItem>
+            <SidebarItem asChild active={view === "logs"}>
+              <a
+                href={formatRoute({
+                  view: "logs",
+                  boardId: null,
+                  cardId: null,
+                })}
+                onClick={navClick(() => openPage("logs"))}
+              >
+                {navLabel(ScrollText, "Logs")}
+              </a>
+            </SidebarItem>
+            <SidebarItem asChild active={view === "settings"}>
+              <a
+                href={formatRoute({
+                  view: "settings",
+                  boardId: null,
+                  cardId: null,
+                })}
+                onClick={navClick(() => {
+                  setError("");
+                  openPage("settings");
+                })}
+              >
+                {navLabel(Settings2, "Settings")}
+              </a>
+            </SidebarItem>
           </div>
         </div>
       </aside>
@@ -2230,14 +2240,22 @@ export function App() {
                 }),
               );
             }}
-            onCapture={(board, title) =>
-              action(() =>
-                api(`/boards/${board.id}/cards`, {
+            onCapture={async (board, title, triage, idempotencyKey) => {
+              let created = null as Card | null;
+              const ok = await action(async () => {
+                created = await api<Card>(`/boards/${board.id}/cards`, {
                   method: "POST",
-                  body: JSON.stringify({ title, body: "", origin: "ui" }),
-                }),
-              )
-            }
+                  body: JSON.stringify({
+                    title,
+                    body: "",
+                    origin: "ui",
+                    triage,
+                    idempotencyKey,
+                  }),
+                });
+              });
+              return ok ? created : null;
+            }}
           />
         </main>
       )}
@@ -2313,22 +2331,6 @@ export function App() {
           />
         </main>
       )}
-      {view === "sentinels" &&
-        boardId &&
-        currentBoard &&
-        supportsSentinels(currentBoard) && (
-          <main className="page-fade min-w-0 flex-1">
-            <header className="border-b border-border px-6 py-6 lg:px-10">
-              <h1 className="text-[27px] font-semibold tracking-[-.05em]">
-                Sentinels
-              </h1>
-              <p className="mt-1 text-sm text-muted-foreground">
-                {currentBoard.repo}
-              </p>
-            </header>
-            <Sentinels boardId={boardId} onOpenCard={setSelected} />
-          </main>
-        )}
       {view === "chat" && boardId && currentBoard && (
         <main className="page-fade min-w-0 flex-1">
           <header className="border-b border-border px-6 py-6 lg:px-10">
@@ -2362,15 +2364,33 @@ export function App() {
           />
         </main>
       )}
+      {/* Outside the board's main, which is hidden on Today and other pages, so a failed action shows on them too.
+          Settings shows the error in its own form instead. */}
+      {error && view !== "settings" && (
+        <div
+          role="alert"
+          className="fixed bottom-6 right-6 z-50 flex max-w-md items-start gap-3 rounded-md border border-destructive/30 bg-background px-4 py-3 text-sm text-destructive shadow-lg"
+        >
+          <XCircle size={16} className="mt-0.5 shrink-0" />
+          <div className="min-w-0 break-words">
+            <strong className="block">Action failed</strong>
+            {error}
+          </div>
+          <button
+            className="ml-auto"
+            onClick={() => setError("")}
+            aria-label="Dismiss error"
+          >
+            ×
+          </button>
+        </div>
+      )}
       <main
         className="page-fade min-w-0 flex-1"
         hidden={
           view === "today" ||
           (view === "visualizer" && !!currentBoard) ||
           (view === "chat" && !!currentBoard) ||
-          (view === "sentinels" &&
-            !!currentBoard &&
-            supportsSentinels(currentBoard)) ||
           view === "stats" ||
           view === "logs" ||
           view === "settings" ||
@@ -2480,7 +2500,11 @@ export function App() {
                 </span>
               )}
             </div>
-            <Button disabled={!boardId} onClick={() => setCreating(true)}>
+            <Button
+              variant="main"
+              disabled={!boardId}
+              onClick={() => setCreating(true)}
+            >
               <Plus size={16} /> New card
             </Button>
           </div>
@@ -2533,39 +2557,6 @@ export function App() {
                 </option>
               ))}
             </select>
-            <label className="ml-auto flex cursor-pointer items-center gap-2">
-              <input
-                type="checkbox"
-                disabled={!currentBoard || busy}
-                checked={currentBoard?.autoCollapseEmptySwimlanes ?? false}
-                onChange={(event) => {
-                  const enabled = event.target.checked;
-                  if (!boardId) return;
-                  void action(async () => {
-                    const updated = await api<Board>(
-                      `/boards/${boardId}/settings`,
-                      {
-                        method: "PATCH",
-                        body: JSON.stringify({
-                          autoCollapseEmptySwimlanes: enabled,
-                        }),
-                      },
-                    );
-                    setBoards((previous) =>
-                      previous.map((item) =>
-                        item.id === updated.id ? updated : item,
-                      ),
-                    );
-                    setManualCollapse((previous) => ({
-                      ...previous,
-                      [updated.id]: {},
-                    }));
-                  });
-                }}
-                className="accent-primary"
-              />{" "}
-              Auto-collapse lanes without active cards
-            </label>
           </div>
           {currentBoard?.autoPickupEnabled && (
             <span className="text-primary">
@@ -2581,7 +2572,7 @@ export function App() {
                   : ""
               }
             >
-              Last 24h: {formatCost(currentBoard.cost24h ?? 0)}
+              Last 24 hours: {formatCost(currentBoard.cost24h ?? 0)}
               {currentBoard.limitsEnabled &&
                 typeof currentBoard.pickupCostBudget === "number" &&
                 ` of ${formatCost(currentBoard.pickupCostBudget)} budget`}
@@ -2628,9 +2619,9 @@ export function App() {
                 {formatCost(currentBoard.pickupCostBudget)} in the last 24
                 hours).
               </strong>{" "}
-              Pickup resumes as older spend leaves the 24-hour window, or raise
-              the budget in this repository's settings. Manual starts still
-              work.
+              Auto pickup starts again when older spend leaves the 24-hour
+              window. To start sooner, raise the budget in this repository's
+              settings. Manual starts still work.
             </div>
           )}
         {currentBoard?.autoPickupError && (
@@ -2641,7 +2632,7 @@ export function App() {
             <span>Auto pickup paused: {currentBoard.autoPickupError}.</span>
             <Button
               size="sm"
-              variant="outline"
+              variant="secondary"
               disabled={busy}
               onClick={() => {
                 const target = currentBoard;
@@ -2664,45 +2655,6 @@ export function App() {
             </Button>
           </div>
         )}
-        {!features.pullRequests &&
-          (currentBoard?.integrationConfigured === "github-pr" ||
-            (currentBoard?.githubMainProtected &&
-              !currentBoard.integrationChosen)) && (
-            <div
-              role="alert"
-              data-testid="pull-requests-off-notice"
-              className="mx-6 mt-5 flex items-center justify-between gap-4 rounded-md border border-status-interrupted/40 bg-status-interrupted/10 px-4 py-3 text-sm lg:mx-10"
-            >
-              <span className="min-w-0 break-words">
-                <strong>Approve is unavailable here:</strong>{" "}
-                {currentBoard.integrationConfigured === "github-pr"
-                  ? "this board is set to GitHub pull requests"
-                  : "main on GitHub only accepts pull requests"}
-                , and pull requests are turned off in this build, so Alice will
-                not merge into local main instead.{" "}
-                {featureOffMessage("pullRequests")} You can also keep Local
-                merge for this board.
-              </span>
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={busy}
-                onClick={() => {
-                  const target = currentBoard;
-                  void action(async () => {
-                    updateBoard(
-                      await api<Board>(`/boards/${target.id}/settings`, {
-                        method: "PATCH",
-                        body: JSON.stringify({ integration: "local" }),
-                      }),
-                    );
-                  });
-                }}
-              >
-                Keep Local merge
-              </Button>
-            </div>
-          )}
         {currentBoard?.integration === "github-pr" &&
           (currentBoard.integrationError ||
             currentBoard.integrationWarning) && (
@@ -2714,7 +2666,7 @@ export function App() {
                 <strong>
                   {currentBoard.integrationError
                     ? "GitHub sync stopped and auto pickup is waiting:"
-                    : "Can't reach GitHub right now; retrying every minute:"}
+                    : "Alice cannot reach GitHub and tries again every minute:"}
                 </strong>{" "}
                 {currentBoard.integrationError ||
                   currentBoard.integrationWarning}
@@ -2724,7 +2676,7 @@ export function App() {
               </span>
               <Button
                 size="sm"
-                variant="outline"
+                variant="secondary"
                 disabled={busy}
                 onClick={() => {
                   const target = currentBoard;
@@ -2741,25 +2693,6 @@ export function App() {
               </Button>
             </div>
           )}
-        {error && (
-          <div
-            role="alert"
-            className="fixed bottom-6 right-6 z-50 flex max-w-md items-start gap-3 rounded-md border border-destructive/30 bg-background px-4 py-3 text-sm text-destructive shadow-lg"
-          >
-            <XCircle size={16} className="mt-0.5 shrink-0" />
-            <div className="min-w-0 break-words">
-              <strong className="block">Action failed</strong>
-              {error}
-            </div>
-            <button
-              className="ml-auto"
-              onClick={() => setError("")}
-              aria-label="Dismiss error"
-            >
-              ×
-            </button>
-          </div>
-        )}
         {!selected && mergeConflicts.length > 0 && (
           <div
             role="alert"
@@ -2772,7 +2705,7 @@ export function App() {
               conflicts. The card worktrees are still available.
             </span>
             <Button
-              variant="outline"
+              variant="secondary"
               size="sm"
               onClick={() => setSelected(mergeConflicts[0].cardId)}
             >
@@ -2854,19 +2787,26 @@ export function App() {
                 : laneCards.find(needsYourReview)?.id;
               // Collapse state follows the whole lane so typing a search
               // doesn't fold or unfold lanes.
-              const idle = cards
-                .filter((c) => laneOf(c, splitReview) === column.id)
-                .every((c) => c.status === "done" || c.status === "archived");
+              const wholeLane = cards.filter(
+                (c) => laneOf(c, splitReview) === column.id,
+              );
+              const empty = wholeLane.length === 0;
+              const idle = wholeLane.every(
+                (c) => c.status === "done" || c.status === "archived",
+              );
               const override = boardId
                 ? manualCollapse[boardId]?.[column.id]
                 : undefined;
-              // Any lane can be collapsed by hand; only idle lanes
-              // collapse automatically.
-              const collapsed =
-                override ??
-                (idle &&
-                  (column.id === "archived" ||
-                    (currentBoard?.autoCollapseEmptySwimlanes ?? false)));
+              const droppable =
+                !!dragging?.targets.includes(column.status) &&
+                column.id === column.status;
+              // An empty lane is collapsed and can't be expanded, except that it
+              // opens as a drop zone while a card that can move there is held
+              // over it. A lane with only Done or archived cards starts
+              // collapsed, and any lane can be collapsed by hand.
+              const folded =
+                empty && !(droppable && dropLane === column.status);
+              const collapsed = folded || (!empty && (override ?? idle));
               const selecting =
                 selectingLane === column.id && laneCards.length > 0;
               const laneIds = laneCards.map((item) => item.id);
@@ -2876,9 +2816,6 @@ export function App() {
               const canSelect = laneCards.some(
                 (item) => dropTargets(item).length > 0,
               );
-              const droppable =
-                !!dragging?.targets.includes(column.status) &&
-                column.id === column.status;
               return (
                 <section
                   key={column.id}
@@ -2917,7 +2854,20 @@ export function App() {
                   }}
                   className={`${collapsed ? "flex w-12" : "w-[280px]"} lane-drop shrink-0 rounded-xl transition-opacity`}
                 >
-                  {collapsed ? (
+                  {folded ? (
+                    <div className="flex min-h-48 w-full flex-col items-center gap-3 rounded-xl border border-dashed border-border/60 px-2 py-3 text-sm text-muted-foreground">
+                      <span
+                        aria-hidden="true"
+                        className="lane-status-dot mt-7 size-2.5 shrink-0 rounded-full"
+                      />
+                      <h2 className="[writing-mode:vertical-rl]">
+                        {column.label}
+                      </h2>
+                      <span className="rounded bg-secondary px-1 font-mono text-xs">
+                        0
+                      </span>
+                    </div>
+                  ) : collapsed ? (
                     <button
                       type="button"
                       aria-label={`Expand ${column.label} lane`}
@@ -3053,13 +3003,14 @@ export function App() {
                           <div className="ml-auto flex gap-1">
                             <Button
                               size="sm"
-                              variant="ghost"
+                              variant="text"
                               disabled={busy}
                               onClick={stopSelecting}
                             >
                               Cancel
                             </Button>
                             <Button
+                              variant="main"
                               size="sm"
                               disabled={
                                 busy ||
@@ -3085,7 +3036,7 @@ export function App() {
                                       waiting={waitingOn(item, cards)}
                                     />
                                   )}
-                                  {features.pullRequests && item.prNumber && (
+                                  {item.prNumber && (
                                     <PullRequestBadge
                                       card={item}
                                       onOpen={
@@ -3130,7 +3081,7 @@ export function App() {
                                   {!!item.autoRetries && (
                                     <span
                                       data-testid="auto-retry"
-                                      title="Automatic pickup retries a run that failed on a temporary provider or network error, at most 3 times"
+                                      title="Auto pickup retries a run that failed on a temporary provider or network error, at most 3 times"
                                       className="flex items-center gap-1 rounded border border-status-interrupted/40 bg-status-interrupted/10 px-1.5 py-px text-[11px] leading-4 font-medium tabular-nums text-status-interrupted"
                                     >
                                       <RotateCcw size={10} aria-hidden />
@@ -3213,7 +3164,7 @@ export function App() {
                                   className="flex items-center gap-1"
                                   title={
                                     item.turnsIncomplete
-                                      ? "Estimated from older transcripts; may be inaccurate. New turns are counted exactly."
+                                      ? "Estimated from older transcripts, so it can be wrong. Alice counts new turns exactly."
                                       : "Completed Pi turns across all attempts"
                                   }
                                 >
@@ -3363,9 +3314,7 @@ export function App() {
                         })}
                         {laneCards.length === 0 && (
                           <div className="rounded-xl border border-dashed border-border/60 px-4 py-10 text-center text-xs text-muted-foreground">
-                            {query.trim()
-                              ? "No matching cards."
-                              : "Nothing here yet."}
+                            {query.trim() ? "No matching cards." : "Drop here."}
                           </div>
                         )}
                       </div>
@@ -3452,6 +3401,7 @@ export function App() {
           >
             <RepositoryPathInput value={repoPath} onChange={setRepoPath} />
             <Button
+              variant="main"
               disabled={
                 busy || repoCheck?.path !== repoPath || !!repoCheck.error
               }
@@ -3467,7 +3417,7 @@ export function App() {
                 Choose an icon and color for this repository.
               </p>
               <div
-                className="mt-4 grid grid-cols-8 gap-2"
+                className="mt-4 grid grid-cols-9 gap-2"
                 role="group"
                 aria-label="Repository icon"
               >
@@ -3492,8 +3442,8 @@ export function App() {
                     >
                       <img
                         src={`/icons/${name}.png`}
-                        width={20}
-                        height={20}
+                        width={26}
+                        height={26}
                         alt=""
                         className="object-contain"
                       />
@@ -3528,6 +3478,7 @@ export function App() {
                 )}
               </div>
               <Button
+                variant="main"
                 className="mt-5"
                 disabled={
                   busy ||
@@ -3600,7 +3551,7 @@ export function App() {
                 />
                 <Button
                   type="submit"
-                  variant="outline"
+                  variant="secondary"
                   disabled={
                     busy ||
                     remoteUrlDraft.trim() === (editingBoard.remoteUrl ?? "")
@@ -3616,66 +3567,59 @@ export function App() {
           {editingBoard && (
             <div className="mt-8 border-t border-border pt-5 text-sm">
               <div className="font-medium">Integration</div>
-              {!features.pullRequests && (
-                <p className="mt-2 text-xs text-muted-foreground">
-                  Approve merges the card into local main.
-                </p>
-              )}
-              {features.pullRequests && (
-                <p className="mt-2 text-xs text-muted-foreground">
-                  Local: Approve merges the card into local main. GitHub pull
-                  requests: Approve pushes alice/&lt;card&gt; and opens a PR
-                  with gh; the card is Done once the PR merges and the merge is
-                  on origin/main. Local main is then only fast-forwarded to
-                  origin/main. Needs gh signed in and a GitHub remote link. When
-                  a GitHub remote is set, Alice picks GitHub pull requests if
-                  main only accepts pull requests.
-                </p>
-              )}
-              {features.pullRequests && (
-                <label className="mt-4 block text-xs">
-                  Integration mode
-                  <select
-                    aria-label="Integration mode"
-                    value={editingBoard.integration ?? "local"}
-                    disabled={busy}
-                    onChange={(event) => {
-                      const integration = event.target.value;
-                      void action(async () => {
-                        const updated = await api<Board>(
-                          `/boards/${editingBoard.id}/settings`,
-                          {
-                            method: "PATCH",
-                            body: JSON.stringify({ integration }),
-                          },
-                        );
-                        setBoards((previous) =>
-                          previous.map((item) =>
-                            item.id === updated.id ? updated : item,
-                          ),
-                        );
-                        setEditingBoard(updated);
-                      });
-                    }}
-                    className="mt-2 block w-full rounded-md border border-border bg-background px-3 py-2 text-xs"
-                  >
-                    <option value="local">Local merge</option>
-                    <option value="github-pr">GitHub pull requests</option>
-                  </select>
-                </label>
-              )}
-              {features.pullRequests && editingBoard.integrationNote && (
+              <p className="mt-2 text-xs text-muted-foreground">
+                Local merge: Approve merges the card into local main. GitHub
+                pull requests: Approve pushes alice/&lt;card&gt; and opens a
+                pull request with gh. The card is Done when the pull request
+                merges and the merge is on origin/main. Alice then only
+                fast-forwards local main to origin/main. This mode needs gh
+                signed in and a GitHub remote link. If a GitHub remote is set
+                and main accepts only pull requests, Alice selects GitHub pull
+                requests.
+              </p>
+
+              <label className="mt-4 block text-xs">
+                Integration mode
+                <select
+                  aria-label="Integration mode"
+                  value={editingBoard.integration ?? "local"}
+                  disabled={busy}
+                  onChange={(event) => {
+                    const integration = event.target.value;
+                    void action(async () => {
+                      const updated = await api<Board>(
+                        `/boards/${editingBoard.id}/settings`,
+                        {
+                          method: "PATCH",
+                          body: JSON.stringify({ integration }),
+                        },
+                      );
+                      setBoards((previous) =>
+                        previous.map((item) =>
+                          item.id === updated.id ? updated : item,
+                        ),
+                      );
+                      setEditingBoard(updated);
+                    });
+                  }}
+                  className="mt-2 block w-full rounded-md border border-border bg-background px-3 py-2 text-xs"
+                >
+                  <option value="local">Local merge</option>
+                  <option value="github-pr">GitHub pull requests</option>
+                </select>
+              </label>
+
+              {editingBoard.integrationNote && (
                 <p className="mt-2 text-xs text-muted-foreground">
                   {editingBoard.integrationNote}
                 </p>
               )}
-              {features.pullRequests &&
-                editingBoard.githubMainProtected &&
+              {editingBoard.githubMainProtected &&
                 !editingBoard.integrationChosen &&
                 (editingBoard.integration ?? "local") === "local" && (
                   <Button
                     type="button"
-                    variant="outline"
+                    variant="secondary"
                     className="mt-2"
                     disabled={busy}
                     onClick={() =>
@@ -3699,7 +3643,7 @@ export function App() {
                     Keep Local merge
                   </Button>
                 )}
-              {features.pullRequests && editingBoard.integrationError && (
+              {editingBoard.integrationError && (
                 <p role="alert" className="mt-2 text-xs text-destructive">
                   {editingBoard.integrationError}
                 </p>
@@ -3790,8 +3734,8 @@ export function App() {
                 <span>
                   Days in Review before a card is stale
                   <span className="block text-muted-foreground">
-                    Stale cards get a mark on the board and a daily push digest.
-                    0 turns this off.
+                    Alice marks stale cards on the board and sends a daily push
+                    digest. Enter 0 to turn this off.
                   </span>
                 </span>
               </label>
@@ -3868,24 +3812,23 @@ export function App() {
                   <span>
                     Open pull requests automatically
                     <span className="block text-muted-foreground">
-                      Pushes the card branch and opens its pull request when a
-                      run reaches Review, without waiting for Approve. Only runs
-                      that finish after you turn this on are pushed. With
-                      auto-review on, the agent reviewer goes first: its
-                      approval opens the pull request, a card it sends back
-                      reruns, and a card it hands to a person (or that is out of
-                      reruns) gets a draft pull request with its findings.
+                      When a run reaches Review, Alice pushes the card branch
+                      and opens its pull request without waiting for Approve.
+                      This applies only to runs that finish after you turn it
+                      on. If unattended review is on, the agent reviewer goes
+                      first. Its approval opens the pull request, and a card it
+                      sends back runs again. A card it hands to a person, or a
+                      card with no reruns left, gets a draft pull request with
+                      its findings.
                     </span>
                   </span>
                 </label>
               )}
-              {features.pullRequests && (
-                <LocalMerges
-                  boardId={editingBoard.id}
-                  integration={editingBoard.integration ?? "local"}
-                  onChanged={refresh}
-                />
-              )}
+              <LocalMerges
+                boardId={editingBoard.id}
+                integration={editingBoard.integration ?? "local"}
+                onChanged={refresh}
+              />
             </div>
           )}
           {pickupBoard && (
@@ -3898,7 +3841,7 @@ export function App() {
               </p>
               <Button
                 className="mt-3"
-                variant={pickupBoard.limitsEnabled ? "outline" : "default"}
+                variant={pickupBoard.limitsEnabled ? "secondary" : "main"}
                 disabled={busy}
                 onClick={() =>
                   void action(async () => {
@@ -3990,7 +3933,7 @@ export function App() {
                     </label>
                     <Button
                       type="submit"
-                      variant="outline"
+                      variant="secondary"
                       size="sm"
                       disabled={
                         busy ||
@@ -4007,8 +3950,8 @@ export function App() {
                     {typeof pickupBoard.pickupCostBudget === "number"
                       ? ` of ${formatCost(pickupBoard.pickupCostBudget)}.`
                       : "."}{" "}
-                    Leave blank for no budget. At the budget, automatic pickup
-                    waits; running work and manual starts continue.
+                    Leave blank for no budget. When spend reaches the budget,
+                    auto pickup waits. Running work and manual starts continue.
                   </p>
                   {pickupBoard.autoPickupEnabled &&
                     pickupBoard.pickupDailyLimit > 0 &&
@@ -4016,7 +3959,7 @@ export function App() {
                       pickupBoard.pickupDailyLimit && (
                       <Button
                         className="mt-2"
-                        variant="outline"
+                        variant="secondary"
                         disabled={busy}
                         onClick={() => resetPickupLimit(pickupBoard)}
                       >
@@ -4122,12 +4065,12 @@ export function App() {
             <div className="mt-8 border-t border-border pt-5 text-sm">
               <div className="font-medium">Auto pickup</div>
               <p className="mt-2 text-xs text-muted-foreground">
-                Automatically start Ready cards in priority order, up to the
-                concurrency limit including manual runs. A failed card waits in
-                Failed; an interrupted run pauses pickup. Starting Pi may spend
-                model tokens. Turn on Limits above to cap daily starts and
-                spend. Turn off pickup to stop new starts; existing runs
-                continue.
+                Alice starts Ready cards in priority order, up to the concurrent
+                run limit. Manual runs count toward that limit. A failed card
+                waits in Failed, and an interrupted run pauses auto pickup. Each
+                run can spend model tokens. To cap daily starts and spend, turn
+                on Limits above. To stop new starts, turn off auto pickup. Runs
+                in progress continue.
               </p>
               <label className="mt-4 flex items-center gap-2 text-xs">
                 Concurrent runs{" "}
@@ -4162,14 +4105,14 @@ export function App() {
               </label>
               <Button
                 className="mt-3"
-                variant={pickupBoard.autoPickupEnabled ? "outline" : "default"}
+                variant={pickupBoard.autoPickupEnabled ? "secondary" : "main"}
                 disabled={busy}
                 onClick={async () => {
                   const enable = !pickupBoard.autoPickupEnabled;
                   if (
                     enable &&
                     !(await confirmAction(
-                      `Enable automatic Pi pickup for ${pickupBoard.repo}? Up to ${pickupBoard.pickupConcurrency} paid Pi runs can start without another click, ${!pickupBoard.limitsEnabled ? "with limits off (no daily start limit or budget)" : pickupBoard.pickupDailyLimit === 0 ? "with no daily start limit" : `up to ${pickupBoard.pickupDailyLimit} automatic starts per rolling 24 hours`}. Ready cards may start immediately.`,
+                      `Turn on auto pickup for ${pickupBoard.repo}? Up to ${pickupBoard.pickupConcurrency} paid Pi runs can start without another click, ${!pickupBoard.limitsEnabled ? "with limits off (no daily start limit or budget)" : pickupBoard.pickupDailyLimit === 0 ? "with no daily start limit" : `up to ${pickupBoard.pickupDailyLimit} automatic starts per rolling 24 hours`}. Ready cards may start immediately.`,
                     ))
                   )
                     return;
@@ -4189,8 +4132,8 @@ export function App() {
                 }}
               >
                 {pickupBoard.autoPickupEnabled
-                  ? "Disable auto pickup"
-                  : "Enable auto pickup"}
+                  ? "Turn off auto pickup"
+                  : "Turn on auto pickup"}
               </Button>
               {pickupBoard.autoPickupError && (
                 <p role="alert" className="mt-2 text-xs text-destructive">
@@ -4203,15 +4146,15 @@ export function App() {
             <div className="mt-8 border-t border-border pt-5 text-sm">
               <div className="font-medium">Unattended review</div>
               <p className="mt-2 text-xs text-muted-foreground">
-                A Pi reviewer with full tools inspects new Review cards in their
-                worktrees and runs the repository's checks itself. It can send a
-                card back to its implementer. When it approves, a pull-request
-                board opens the pull request; on a local board the card waits
-                for your Approve. Nothing merges into main without you. With
-                automatic pull requests on, a card the reviewer hands to a
-                person still gets a draft pull request with its findings, and
-                the reviewer never blocks it. Auto-review alone does not start
-                Ready cards; enable Auto pickup above.
+                A Pi reviewer with full tools checks new Review cards in their
+                worktrees and runs the repository's checks. It can send a card
+                back to its implementer. When it approves, a pull request board
+                opens the pull request, and a local board waits for your
+                Approve. Nothing merges into main without you. With automatic
+                pull requests on, a card the reviewer hands to a person still
+                gets a draft pull request with its findings. Unattended review
+                does not start Ready cards. To start them, turn on Auto pickup
+                above.
               </p>
               <label className="mt-3 flex items-center gap-2 text-xs">
                 Agent reviews at the same time
@@ -4245,14 +4188,14 @@ export function App() {
               </label>
               <Button
                 className="mt-3"
-                variant={editingBoard.autoReviewEnabled ? "outline" : "default"}
+                variant={editingBoard.autoReviewEnabled ? "secondary" : "main"}
                 disabled={busy}
                 onClick={async () => {
                   const enable = !editingBoard.autoReviewEnabled;
                   if (
                     enable &&
                     !(await confirmAction(
-                      `Enable agent review for ${editingBoard.repo}? This may spend model tokens. Only new reviews after enabling are eligible.`,
+                      `Turn on unattended review for ${editingBoard.repo}? This may spend model tokens. It reviews only runs that finish after you turn it on.`,
                     ))
                   )
                     return;
@@ -4267,12 +4210,12 @@ export function App() {
                 }}
               >
                 {editingBoard.autoReviewEnabled
-                  ? "Disable auto-review"
-                  : "Enable auto-review"}
+                  ? "Turn off unattended review"
+                  : "Turn on unattended review"}
               </Button>
               {editingBoard.autoReviewEnabled && (
                 <p className="mt-2 text-xs text-primary">
-                  Enabled since{" "}
+                  On since{" "}
                   {editingBoard.autoReviewEnabledAt &&
                     date(editingBoard.autoReviewEnabledAt)}
                   .
@@ -4285,9 +4228,10 @@ export function App() {
               <div className="font-medium">Pi models</div>
               <p className="mt-2 text-xs text-muted-foreground">
                 Overrides for this repository's Pi runs. Blank fields inherit
-                the global setting from Settings. Card retries sets a model for
-                a card's second and later attempts (after a failure, send-back
-                or CI fix); leave it blank to run every attempt on Card runs.
+                the global setting from Settings. Card retries sets the model
+                for a card's second and later attempts, after a failure,
+                send-back or CI fix. Leave it blank to use Card runs for every
+                attempt.
               </p>
               <AgentModelFields
                 key={`${editingBoard.id}-${JSON.stringify(editingBoard.agentModels)}`}
@@ -4323,7 +4267,7 @@ export function App() {
                 the repository again to restore them.
               </p>
               <Button
-                variant="destructive"
+                variant="main"
                 className="mt-4"
                 disabled={busy}
                 onClick={() => removeBoard(editingBoard)}
@@ -4353,28 +4297,60 @@ export function App() {
           <CardForm
             key={editing?.id ?? "new"}
             initial={editing ?? undefined}
-            onSubmit={({ files, ...value }) =>
-              action(async () => {
-                const owner = editing
-                  ? boards.find((item) => item.repo === editing.repo)?.id
-                  : boardId;
-                const saved = await api<Card>(
-                  `/boards/${owner}/cards${editing ? `/${editing.id}` : ""}`,
-                  {
-                    method: editing ? "PATCH" : "POST",
-                    body: JSON.stringify(
-                      editing ? value : { ...value, origin: "ui" },
-                    ),
-                  },
-                );
-                // The card exists first; its files stream up one by one after.
-                for (const file of files)
-                  await uploadAttachment(owner!, saved.id, file);
-                setCreating(false);
-                setEditing(null);
-                setSelected(saved.id);
-              })
-            }
+            autoPickup={!!currentBoard?.autoPickupEnabled}
+            onSubmit={async ({ files, triage, draft, ...value }) => {
+              // A failure goes back to the form, which shows it inside the dialog: the page's alert is hidden from
+              // screen readers while the dialog is open.
+              setBusy(true);
+              try {
+                if (editing) {
+                  const owner = boards.find(
+                    (item) => item.repo === editing.repo,
+                  )?.id;
+                  const saved = await api<Card>(
+                    `/boards/${owner}/cards/${editing.id}`,
+                    { method: "PATCH", body: JSON.stringify(value) },
+                  );
+                  setEditing(null);
+                  setSelected(saved.id);
+                  refresh();
+                  return;
+                }
+                // Files go up first and one keyed create makes the card with them, in its lane. No half-made card
+                // exists while uploads run, and a retry after a lost reply gets back the card the first try made.
+                const { key, uploaded, signal } = draft;
+                try {
+                  const uploads: string[] = [];
+                  for (const file of files) {
+                    if (!uploaded.has(file))
+                      uploaded.set(
+                        file,
+                        (await stageUpload(boardId!, file, signal)).id,
+                      );
+                    uploads.push(uploaded.get(file)!);
+                  }
+                  const created = await api<Card>(`/boards/${boardId}/cards`, {
+                    method: "POST",
+                    signal,
+                    body: JSON.stringify({
+                      ...value,
+                      origin: "ui",
+                      triage,
+                      idempotencyKey: key,
+                      uploads,
+                    }),
+                  });
+                  setCreating(false);
+                  setSelected(created.id);
+                  refresh();
+                } catch (error) {
+                  // Closing the dialog cancelled this create; its late result must not touch the next dialog.
+                  if (!signal.aborted) throw error;
+                }
+              } finally {
+                setBusy(false);
+              }
+            }}
             busy={busy}
           />
         </DialogContent>
@@ -4426,11 +4402,7 @@ export function App() {
         groups={paletteGroups}
       />
       <Dialog open={showShortcuts} onOpenChange={setShowShortcuts}>
-        <DialogContent
-          className="bg-card/80 backdrop-blur-md"
-          overlayClassName="bg-black/40"
-          aria-label="Keyboard shortcuts"
-        >
+        <DialogContent aria-label="Keyboard shortcuts">
           <DialogTitle className="text-lg font-semibold tracking-tight">
             Keyboard shortcuts
           </DialogTitle>
@@ -4646,7 +4618,7 @@ function ActivityBadge({
     return (
       <span
         data-testid="activity-badge"
-        title={`The run ${card.stuck}. Alice asked the agent to step back; check the attempt log, and stop the run if it keeps going in circles.`}
+        title={`The run ${card.stuck}. Alice told the agent to try a different approach. Check the attempt log, and stop the run if it repeats the same steps.`}
         className="flex items-center gap-1 rounded border border-status-interrupted/40 bg-status-interrupted/10 px-1.5 py-px text-[11px] leading-4 font-medium text-status-interrupted"
       >
         <Repeat size={10} aria-hidden />
@@ -4660,7 +4632,7 @@ function ActivityBadge({
   return (
     <span
       data-testid="activity-badge"
-      title="The agent has reported nothing for a while. A long command can be quiet; check the attempt log if it stays quiet."
+      title="The agent has not reported anything for a while. A long command can be quiet. If it stays quiet, check the attempt log."
       className="flex items-center gap-1 rounded border border-status-interrupted/40 bg-status-interrupted/10 px-1.5 py-px text-[11px] leading-4 font-medium text-status-interrupted"
     >
       <CirclePause size={10} aria-hidden />
@@ -4675,7 +4647,7 @@ function StaleBadge({ card }: { card: Card }) {
   return (
     <span
       data-testid="stale-badge"
-      title={`In Review for ${days} ${days === 1 ? "day" : "days"}, so main has likely moved on. Approve it, run it again on current main, or close it.`}
+      title={`In Review for ${days} ${days === 1 ? "day" : "days"}, so main has probably changed. Approve it, run it again on current main, or close it.`}
       className="flex items-center gap-1 rounded border border-status-interrupted/40 bg-status-interrupted/10 px-1.5 py-px text-[11px] leading-4 font-medium tabular-nums text-status-interrupted"
     >
       <CalendarClock size={10} aria-hidden />
@@ -4719,29 +4691,75 @@ const shortcutList: [string, string][] = [
   ["g l", "Go to Logs"],
   [`${modKey} K`, "Command palette"],
   [`${modKey} Enter`, "Create or save card in the form"],
-  ["?", "Show or hide this cheat sheet"],
+  ["?", "Show or hide keyboard shortcuts"],
 ];
+/** What one opening of the new-card dialog keeps across retries of Create. */
+type Draft = {
+  key: string;
+  /** The staged upload ID of each file already sent. */
+  uploaded: WeakMap<File, string>;
+  /** Aborted when the dialog closes. */
+  signal: AbortSignal;
+};
+
 function CardForm({
   onSubmit,
   busy,
   initial,
+  autoPickup,
 }: {
   onSubmit: (value: {
     title: string;
     body: string;
     priority: Priority;
     files: File[];
-  }) => void;
+    /** Start the new card in Triage instead of Ready. */
+    triage: boolean;
+    draft: Draft;
+  }) => Promise<unknown>;
   busy: boolean;
   initial?: Card;
+  autoPickup: boolean;
 }) {
   const [title, setTitle] = useState(initial?.title ?? "");
   const [body, setBody] = useState(initial?.body ?? "");
   const [priority, setPriority] = useState<Priority>(initial?.priority ?? 0);
   const [files, setFiles] = useState<File[]>([]);
+  const [triage, setTriage] = useState(false);
+  // One key and one upload per file for each time the dialog opens, however often Create is retried. Closing the
+  // dialog aborts what it still has in flight.
+  const [key] = useState(newIdempotencyKey);
+  const uploaded = useRef(new WeakMap<File, string>());
+  const open = useRef<AbortController | null>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    open.current = controller;
+    return () => controller.abort();
+  }, []);
+  // Cmd/Ctrl+Enter submits even while the button is disabled, so a ref refuses a second submit until the first settles:
+  // a duplicate create is a duplicate card, and with pickup on a duplicate paid run.
+  const pending = useRef(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [failure, setFailure] = useState("");
   function submit(event: FormEvent) {
     event.preventDefault();
-    onSubmit({ title, body, priority, files });
+    if (pending.current) return;
+    pending.current = true;
+    setSubmitting(true);
+    setFailure("");
+    const draft = {
+      key,
+      uploaded: uploaded.current,
+      signal: open.current!.signal,
+    };
+    void onSubmit({ title, body, priority, files, triage, draft })
+      .catch((error: unknown) =>
+        setFailure(error instanceof Error ? error.message : String(error)),
+      )
+      .finally(() => {
+        pending.current = false;
+        setSubmitting(false);
+      });
   }
   const input =
     "w-full rounded-md border border-border bg-background px-3 py-2.5 text-sm text-foreground outline-none placeholder:text-muted-foreground focus:border-primary";
@@ -4756,81 +4774,104 @@ function CardForm({
       }}
       className="mt-6 space-y-5"
     >
-      <label className="block text-xs font-medium">
-        Title
-        <input
-          required
-          maxLength={200}
-          value={title}
-          onChange={(e) => setTitle(e.target.value)}
-          placeholder="What needs doing?"
-          className={`mt-2 ${input}`}
-        />
-      </label>
-      <label className="block text-xs font-medium">
-        Description
-        <textarea
-          value={body}
-          maxLength={16000}
-          onChange={(e) => setBody(e.target.value)}
-          placeholder="Context, acceptance criteria, and anything the agent should know…"
-          rows={5}
-          className={`mt-2 resize-y ${input}`}
-        />
-      </label>
-      <label className="block text-xs font-medium">
-        Priority
-        <input
-          type="number"
-          min={PRIORITY_MIN}
-          max={PRIORITY_MAX}
-          step={1}
-          value={priority}
-          onChange={(e) => {
-            const next = parsePriorityInput(e.target.value);
-            if (next !== null) setPriority(next);
-          }}
-          className={`mt-2 ${input}`}
-        />
-      </label>
-      {!initial && (
-        <div className="text-xs font-medium">
-          Attachments
-          <div className="mt-2 flex flex-wrap items-center gap-2">
-            <FilePicker
-              onPick={(picked) =>
-                setFiles((previous) => [...previous, ...picked])
-              }
-            />
-            {files.map((file, index) => (
-              <span
-                key={index}
-                className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-1 font-normal"
-              >
-                {file.name} ({formatSize(file.size)})
-                <button
-                  type="button"
-                  aria-label={`Remove ${file.name}`}
-                  onClick={() =>
-                    setFiles((previous) =>
-                      previous.filter((_, i) => i !== index),
-                    )
-                  }
+      {/* Locked while submitting: the request already holds these values, so a change now would not be saved. */}
+      <fieldset disabled={submitting} className="min-w-0 space-y-5">
+        <label className="block text-xs font-medium">
+          Title
+          <input
+            required
+            maxLength={200}
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            placeholder="What needs doing?"
+            className={`mt-2 ${input}`}
+          />
+        </label>
+        <label className="block text-xs font-medium">
+          Description
+          <textarea
+            value={body}
+            maxLength={16000}
+            onChange={(e) => setBody(e.target.value)}
+            placeholder="Context, acceptance criteria, and anything the agent should know…"
+            rows={5}
+            className={`mt-2 resize-y ${input}`}
+          />
+        </label>
+        <label className="block text-xs font-medium">
+          Priority
+          <input
+            type="number"
+            min={PRIORITY_MIN}
+            max={PRIORITY_MAX}
+            step={1}
+            value={priority}
+            onChange={(e) => {
+              const next = parsePriorityInput(e.target.value);
+              if (next !== null) setPriority(next);
+            }}
+            className={`mt-2 ${input}`}
+          />
+        </label>
+        {!initial && (
+          <div className="text-xs font-medium">
+            Attachments
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <FilePicker
+                onPick={(picked) =>
+                  setFiles((previous) => [...previous, ...picked])
+                }
+              />
+              {files.map((file, index) => (
+                <span
+                  key={index}
+                  className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-1 font-normal"
                 >
-                  ×
-                </button>
-              </span>
-            ))}
+                  {file.name} ({formatSize(file.size)})
+                  <button
+                    type="button"
+                    aria-label={`Remove ${file.name}`}
+                    onClick={() =>
+                      setFiles((previous) =>
+                        previous.filter((_, i) => i !== index),
+                      )
+                    }
+                  >
+                    ×
+                  </button>
+                </span>
+              ))}
+            </div>
           </div>
-        </div>
+        )}
+        {!initial && (
+          <>
+            <label className="flex items-center gap-2 text-xs font-medium">
+              <input
+                type="checkbox"
+                className="accent-primary"
+                checked={triage}
+                onChange={(e) => setTriage(e.target.checked)}
+              />
+              Start in Triage
+            </label>
+            <p className="text-xs leading-5 text-muted-foreground">
+              {triage
+                ? "The card waits in Triage until you move it to Ready."
+                : autoPickup
+                  ? "The card starts in Ready, and auto pickup may start a run on it soon."
+                  : "The card starts in Ready. Creating a card does not start an agent."}
+            </p>
+          </>
+        )}
+      </fieldset>
+      {failure && (
+        <p role="alert" className="text-sm text-destructive">
+          {failure}
+        </p>
       )}
-      <p className="text-xs leading-5 text-muted-foreground">
-        This card uses the selected repository. New cards start in Triage. Move
-        one to Ready before starting a run. Creating or moving a card does not
-        start an agent.
-      </p>
       <div className="flex justify-end">
-        <Button disabled={busy} type="submit">
+        <Button variant="main" disabled={busy || submitting} type="submit">
           {initial ? "Save changes" : "Create card"} <Plus size={15} />
         </Button>
       </div>

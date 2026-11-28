@@ -44,7 +44,7 @@ async function fixture(boards: object[] = [board]) {
       data = ids.map(id => ({ ...cards.find(item => item.id === id), status: archive ? "archived" : "done" }));
     }
     else if (path === `/api/boards/${board.id}/cards/purge-attachments` && req.method === "POST") data = (input as { cardIds: string[] }).cardIds.map(cardId => ({ cardId, files: 2, bytes: 10 }));
-    else if (path === `/api/boards/${board.id}/cards` && req.method === "POST") data = { id: "new-card", ...(input as object), status: "triage" };
+    else if (path === `/api/boards/${board.id}/cards` && req.method === "POST") data = { id: "new-card", ...(input as object), status: (input as { triage?: boolean }).triage ? "triage" : "ready" };
     else if (/^\/api\/boards\/board-one\/cards\/card-(one|flagged)\/status$/.test(path) && req.method === "POST") data = { id: path.split("/")[5], status: (input as { status: string }).status };
     else if (path === `/api/boards/${board.id}/cards/card-one/close` && req.method === "POST") data = { ...cards[0], status: "done" };
     // card-one stands in for an older server without the check, which answers 404.
@@ -71,8 +71,6 @@ async function fixture(boards: object[] = [board]) {
       data = { ...cards[0], dependsOn: [other], blocked: true };
     }
     else if (/^\/api\/boards\/board-one\/cards\/card-one\/dependencies\/[\w-]+$/.test(path) && req.method === "DELETE") data = { ...cards[0], dependsOn: [], blocked: false };
-    else if (path === `/api/boards/${board.id}/sentinels`) data = [{ sentinel: { id: "sen-one", kind: "pr-health", enabled: true, intervalMs: 300000, nextRunAt: "2026-01-01T00:05:00Z" }, runs: [{ status: "succeeded", startedAt: "2026-01-01T00:00:00Z" }], jobs: [] }];
-    else if (path === "/api/sentinels/sen-one" && req.method === "PATCH") data = { id: "sen-one", kind: "pr-health", enabled: (input as { enabled: boolean }).enabled, nextRunAt: "2026-01-01T00:05:00Z" };
     else if (path === `/api/boards/${board.id}/conflicts`) data = [{ cardId: "card-one", details: "merge conflict" }];
     else if (path === `/api/boards/${board.id}/settings` && req.method === "PATCH") data = { ...board, ...(input as object) };
     else if (path === `/api/boards/${board.id}/auto-pickup/reset-limit` && req.method === "POST") data = { ...board, autoPickupStarts: 0, autoPickupNextAt: null };
@@ -93,15 +91,6 @@ async function fixture(boards: object[] = [board]) {
   const run = (...args: string[]) => runIn(undefined, ...args);
   return { requests, run, runIn, runAt, port, close: () => new Promise<void>(resolve => server.close(() => resolve())) };
 }
-
-test("lists sentinels and pauses and resumes one", async () => {
-  const f = await fixture();
-  try {
-    assert.match((await f.run("sentinels")).stdout, /sen-one\tpr-health\tenabled\tevery:300s.*succeeded/);
-    assert.match((await f.run("sentinel-pause", "sen-one")).stdout, /paused/);
-    assert.match((await f.run("sentinel-resume", "sen-one")).stdout, /enabled/);
-  } finally { await f.close(); }
-});
 
 test("ALICE_URL without a scheme falls back to HTTP when HTTPS does not answer", async () => {
   const f = await fixture();
@@ -154,12 +143,15 @@ test("card creation and status changes go through the API; Ready needs consent w
     assert.match((await f.run("cards", "--priority", "high")).stderr, /only valid with create/);
     const keyed = await f.run("create", "--title", "Scripted", "--key", "nightly-1");
     assert.equal(keyed.code, 0, keyed.stderr);
-    assert.equal(keyed.stdout, "new-card\ttriage\tpriority:normal\tScripted\n");
+    assert.equal(keyed.stdout, "new-card\tready\tpriority:normal\tScripted\n");
     assert.match((await f.run("cards", "--key", "nightly-1")).stderr, /only valid with create/);
     assert.match((await f.run("create", "--title", "Long", "--key", "k".repeat(201))).stderr, /1 to 200/);
     assert.equal((await f.run("create", "--title", "From Hermes", "--source", "hermes")).code, 0);
+    const unsure = await f.run("create", "--title", "Unsure", "--triage");
+    assert.equal(unsure.stdout, "new-card\ttriage\tpriority:normal\tUnsure\n");
     assert.match((await f.run("cards", "--source", "hermes")).stderr, /only valid with create or add/);
-    assert.deepEqual(f.requests.filter(r => r.method === "POST").map(r => r.input), [{ status: "ready" }, { title: "New task", body: "Do it safely", source: "cli" }, { status: "triage" }, { title: "Hotfix", body: "", source: "cli", priority: "urgent" }, { title: "Scripted", body: "", source: "cli", idempotencyKey: "nightly-1" }, { title: "From Hermes", body: "", source: "hermes" }]);
+    assert.match((await f.run("cards", "--triage")).stderr, /only valid with create or add/);
+    assert.deepEqual(f.requests.filter(r => r.method === "POST").map(r => r.input), [{ status: "ready" }, { title: "New task", body: "Do it safely", source: "cli" }, { status: "triage" }, { title: "Hotfix", body: "", source: "cli", priority: "urgent" }, { title: "Scripted", body: "", source: "cli", idempotencyKey: "nightly-1" }, { title: "From Hermes", body: "", source: "hermes" }, { title: "Unsure", body: "", source: "cli", triage: true }]);
   } finally { await f.close(); }
 });
 
@@ -202,7 +194,7 @@ test("ready lists a Triage card's flags and moves it only with --yes", async () 
   } finally { await f.close(); }
 });
 
-test("add captures a Triage card on the board for the current directory", async () => {
+test("add captures a card on the board for the current directory", async () => {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "alice-add-")));
   const alpha = join(root, "alpha"), beta = join(root, "beta"), elsewhere = join(root, "elsewhere");
   for (const dir of [join(alpha, "src"), beta, elsewhere]) mkdirSync(dir, { recursive: true });
@@ -210,18 +202,19 @@ test("add captures a Triage card on the board for the current directory", async 
   try {
     const added = await f.runIn(join(alpha, "src"), "add", "Fix", "the flaky test", "--priority", "high");
     assert.equal(added.code, 0, added.stderr);
-    assert.equal(added.stdout, "new-card\ttriage\tpriority:high\tFix the flaky test\n");
+    assert.equal(added.stdout, "new-card\tready\tpriority:high\tFix the flaky test\n");
     await f.runIn(beta, "add", "Beta idea");
     const ambiguous = await f.runIn(elsewhere, "add", "Lost idea");
     assert.notEqual(ambiguous.code, 0);
     assert.match(ambiguous.stderr, /More than one board/);
     assert.match((await f.runIn(alpha, "add")).stderr, /add requires a title/);
-    const chosen = await f.runIn(elsewhere, "add", "Chosen", "--board", alpha);
+    const chosen = await f.runIn(elsewhere, "add", "Chosen", "--board", alpha, "--triage");
     assert.equal(chosen.code, 0, chosen.stderr);
+    assert.equal(chosen.stdout, "new-card\ttriage\tpriority:normal\tChosen\n");
     assert.deepEqual(f.requests.filter(r => r.method === "POST").map(r => [r.path, r.input]), [
       ["/api/boards/board-one/cards", { title: "Fix the flaky test", body: "", source: "cli", priority: "high" }],
       ["/api/boards/board-two/cards", { title: "Beta idea", body: "", source: "cli" }],
-      ["/api/boards/board-one/cards", { title: "Chosen", body: "", source: "cli" }],
+      ["/api/boards/board-one/cards", { title: "Chosen", body: "", source: "cli", triage: true }],
     ]);
   } finally { await f.close(); rmSync(root, { recursive: true, force: true }); }
 });
@@ -569,7 +562,7 @@ test("doctor ends with INFO rows for the CLI's ALICE_* variables and the server'
     env: { ALICE_URL: "mochi", ALICE_DISCORD_WEBHOOK_URL: "https://discord.example/hook/secret", PATH: "/usr/bin" },
     origin: new URL("http://mochi:4317"), local: false,
     fetchBoards: async () => [],
-    fetchStatus: async () => ({ version: "1.2.3", hostname: "mochi", activeRuns: 2, draining: true, features: { sentinels: false, pullRequests: true } }),
+    fetchStatus: async () => ({ version: "1.2.3", hostname: "mochi", activeRuns: 2, draining: true }),
     fetchSettings: async () => ({ agentModels: { work: { model: "claude", thinking: "high" }, review: { model: "", thinking: "" } }, telemetryAvailable: true, telemetryEnabled: false, discordWebhookUrl: "https://discord.example/hook/secret" }),
     cliPath: "/opt/alice/scripts/alice.mjs",
   });
@@ -580,7 +573,6 @@ test("doctor ends with INFO rows for the CLI's ALICE_* variables and the server'
     "INFO\tenv ALICE_DISCORD_WEBHOOK_URL\tset (hidden)",
     "INFO\tenv ALICE_URL\tmochi",
     "INFO\tserver host\tmochi",
-    "INFO\tserver features\tsentinels off, pullRequests on",
     "INFO\tserver runs\t2 active, draining for an update",
     "INFO\tserver models\twork claude (high), review default",
     "INFO\tserver telemetry\toff",

@@ -14,24 +14,29 @@ import { parsePlan } from "../src/plan.js";
 import { defaultStaleReviewDays, validateStaleReviewDays } from "../src/stale-review.js";
 import { conflictHotspotCards, conflictHotspotDays, type ConflictHotspot } from "../src/model.js";
 import { classifyRuns, type RunKind } from "../src/run-kinds.js";
+<<<<<<< 3d217f439c14cfc510833bb9d262a1c1693ef04e
 import { repoColors, repoIcons, type RepoColor, type RepoIcon } from "../src/repo-appearance.js";
 import { parseTime, type StatsInput } from "./stats.js";
 import type { ActiveWork } from "./metrics.js";
+=======
+import { repoColors, repoIcons, retiredRepoIcons, type RepoColor, type RepoIcon } from "../src/repo-appearance.js";
+import type { StatsInput } from "./stats.js";
+>>>>>>> c828ce9a2b1a91d316b39a1b74a58b16226f2df4
 import type { Card, CardPriority, CardPullRequest, CardSource, CardStatus, ReviewAction, ReviewWait, Run, UsageFields } from "../shared/wire.js";
 export type { Card, CardPriority, CardPullRequest, CardSource, CardStatus, ReviewAction, ReviewWait, Run, UsageFields };
 export { reviewActionLabels } from "../shared/card-state.js";
-export type RepoBoard = { id: string; repo: string; icon: RepoIcon; color: RepoColor; remoteUrl: string; autoCollapseEmptySwimlanes: boolean; autoReviewEnabled: boolean; autoReviewEnabledAt: string | null; limitsEnabled: boolean; autoReviewConcurrency: number; autoReviewMaxFiles: number; autoReviewMaxPatchChars: number; autoPickupEnabled: boolean; pickupConcurrency: number; pickupDailyLimit: number; autoPickupStarts: number; autoPickupNextAt: string | null; autoPickupEnabledAt: string | null; autoPickupError: string; agentModels: BoardAgentModels; pickupCostBudget: number | null; cost24h: number; autoPickupBudgetReached: boolean; integration: IntegrationMode; integrationError: string; integrationWarning: string; integrationSyncedAt: string | null; integrationChosen: boolean; githubMainProtected: boolean | null; integrationNote: string; pushMainAfterMerge: boolean; autoPullRequestEnabled: boolean; autoPullRequestEnabledAt: string | null; sharedCaches: SharedCache[];
+export type RepoBoard = { id: string; repo: string; icon: RepoIcon; color: RepoColor; remoteUrl: string; autoReviewEnabled: boolean; autoReviewEnabledAt: string | null; limitsEnabled: boolean; autoReviewConcurrency: number; autoReviewMaxFiles: number; autoReviewMaxPatchChars: number; autoPickupEnabled: boolean; pickupConcurrency: number; pickupDailyLimit: number; autoPickupStarts: number; autoPickupNextAt: string | null; autoPickupEnabledAt: string | null; autoPickupError: string; agentModels: BoardAgentModels; pickupCostBudget: number | null; cost24h: number; autoPickupBudgetReached: boolean; integration: IntegrationMode; integrationError: string; integrationWarning: string; integrationSyncedAt: string | null; integrationChosen: boolean; githubMainProtected: boolean | null; integrationNote: string; pushMainAfterMerge: boolean; autoPullRequestEnabled: boolean; autoPullRequestEnabledAt: string | null; sharedCaches: SharedCache[];
   /** Days a card may sit in Review before the board marks it stale and the push digest lists it; 0 is off. */
   staleReviewDays: number };
 /** `local` merges into local main on Approve; `github-pr` opens a PR and waits for it to merge on GitHub. */
 export type IntegrationMode = "local" | "github-pr";
 export type AliceSettings = { confirmRunStart: boolean; notifyOnReview: boolean; cardDetailsLayout: "dialog" | "side"; theme: ThemeName; density: "compact" | "default" | "cozy"; showCardModels: boolean; agentModels: AgentModels; discordWebhookUrl: string; telemetryEnabled: boolean; maxActiveAgents: number };
-type BoardRow = { id: string; repo: string; icon: RepoIcon; color: RepoColor; remoteUrl: string; autoCollapseEmptySwimlanes: number; autoReviewEnabled: number; autoReviewEnabledAt: string | null; limitsEnabled: number; autoReviewConcurrency: number; autoReviewMaxFiles: number; autoReviewMaxPatchChars: number; autoPickupEnabled: number; pickupConcurrency: number; pickupDailyLimit: number; autoPickupResetRunRowid: number; autoPickupEnabledAt: string | null; autoPickupError: string; agentModels: string; pickupCostBudget: number | null; integration: IntegrationMode; integrationError: string; integrationWarning: string; integrationSyncedAt: string | null; integrationChosen: number; githubMainProtected: number | null; integrationNote: string; pushMainAfterMerge: number; autoPullRequestEnabled: number; autoPullRequestEnabledAt: string | null; sharedCaches: string; staleReviewDays: number };
+type BoardRow = { id: string; repo: string; icon: RepoIcon; color: RepoColor; remoteUrl: string; autoReviewEnabled: number; autoReviewEnabledAt: string | null; limitsEnabled: number; autoReviewConcurrency: number; autoReviewMaxFiles: number; autoReviewMaxPatchChars: number; autoPickupEnabled: number; pickupConcurrency: number; pickupDailyLimit: number; autoPickupResetRunRowid: number; autoPickupEnabledAt: string | null; autoPickupError: string; agentModels: string; pickupCostBudget: number | null; integration: IntegrationMode; integrationError: string; integrationWarning: string; integrationSyncedAt: string | null; integrationChosen: number; githubMainProtected: number | null; integrationNote: string; pushMainAfterMerge: number; autoPullRequestEnabled: number; autoPullRequestEnabledAt: string | null; sharedCaches: string; staleReviewDays: number };
 const toRepoBoard = (row: BoardRow, starts: string[], cost24h: number): RepoBoard => ({
   id: row.id, repo: row.repo, icon: row.icon, color: row.color, remoteUrl: row.remoteUrl,
   autoReviewEnabledAt: row.autoReviewEnabledAt, autoReviewConcurrency: row.autoReviewConcurrency, autoReviewMaxFiles: row.autoReviewMaxFiles, autoReviewMaxPatchChars: row.autoReviewMaxPatchChars, pickupConcurrency: row.pickupConcurrency,
   pickupDailyLimit: row.pickupDailyLimit, autoPickupEnabledAt: row.autoPickupEnabledAt, autoPickupError: row.autoPickupError,
-  autoCollapseEmptySwimlanes: row.autoCollapseEmptySwimlanes !== 0, pushMainAfterMerge: row.pushMainAfterMerge !== 0,
+  pushMainAfterMerge: row.pushMainAfterMerge !== 0,
   autoPullRequestEnabled: row.autoPullRequestEnabled !== 0, autoPullRequestEnabledAt: row.autoPullRequestEnabledAt,
   autoReviewEnabled: row.autoReviewEnabled !== 0, autoPickupEnabled: row.autoPickupEnabled !== 0,
   autoPickupStarts: starts.length, agentModels: parseBoardAgentModels(row.agentModels), sharedCaches: validateSharedCaches(JSON.parse(row.sharedCaches)),
@@ -63,6 +68,13 @@ export type CiFeedbackSource = "ci" | "push" | "commit" | "conflict" | "comment"
 /** Sources only Alice itself sets; API callers may not claim them. */
 const serverOnlySources = new Set(["manual", "plan", "sentinel", "pr-comment"]);
 /** A source from an API caller: a lower-case name of up to 40 letters, digits, dots, dashes or underscores. */
+/**
+ * Sources whose cards start in Triage: a follow-up is an agent's suggestion nobody has decided on, `api` is a caller that
+ * did not say who it is, and PR comments and sentinels came from outside. Cards from the board (`ui`), the CLI, an
+ * accepted plan or a named agent such as Hermes were already decided, so they start in Ready; auto pickup's limits still
+ * decide when they run.
+ */
+const undecidedSources = new Set(["api", "follow-up", "pr-comment", "sentinel"]);
 export function parseCardSource(value: unknown): CardSource | undefined {
   if (value === undefined || value === null) return undefined;
   if (typeof value !== "string" || !/^[a-z0-9][a-z0-9._-]{0,39}$/.test(value)) throw new Error("Source must be a lower-case name of up to 40 letters, digits, dots, dashes or underscores, such as hermes");
@@ -108,7 +120,7 @@ export { conflictHotspotCards, conflictHotspotDays, type ConflictHotspot };
 // Conflict events older than this are pruned; only the hotspot window reads them.
 const conflictEventRetentionDays = 30;
 export type ReviewComment = { id: string; cardId: string; runId: string; fingerprint: string; path: string; line: number; fileLine: number | null; kind: "add" | "remove" | "context"; code: string; body: string; state: "draft" | "requested"; createdAt: string };
-const boardFields = "id, repo, icon, color, remoteUrl, autoCollapseEmptySwimlanes, autoReviewEnabled, autoReviewEnabledAt, limitsEnabled, autoReviewConcurrency, autoReviewMaxFiles, autoReviewMaxPatchChars, autoPickupEnabled, pickupConcurrency, pickupDailyLimit, autoPickupResetRunRowid, autoPickupEnabledAt, autoPickupError, agentModels, pickupCostBudget, integration, integrationError, integrationWarning, integrationSyncedAt, integrationChosen, githubMainProtected, integrationNote, pushMainAfterMerge, autoPullRequestEnabled, autoPullRequestEnabledAt, sharedCaches, staleReviewDays";
+const boardFields = "id, repo, icon, color, remoteUrl, autoReviewEnabled, autoReviewEnabledAt, limitsEnabled, autoReviewConcurrency, autoReviewMaxFiles, autoReviewMaxPatchChars, autoPickupEnabled, pickupConcurrency, pickupDailyLimit, autoPickupResetRunRowid, autoPickupEnabledAt, autoPickupError, agentModels, pickupCostBudget, integration, integrationError, integrationWarning, integrationSyncedAt, integrationChosen, githubMainProtected, integrationNote, pushMainAfterMerge, autoPullRequestEnabled, autoPullRequestEnabledAt, sharedCaches, staleReviewDays";
 /** Where a card was created: the board's own UI, or anywhere else (CLI, chat, agents, GitHub, plans). */
 export type CardOrigin = "ui" | "api";
 const now = () => new Date().toISOString();
@@ -165,6 +177,12 @@ export function chatTitle(message: string): string {
 
 /** A run could not start because the repository already has as many runs as its auto-pickup concurrency allows. */
 export class RunLimitError extends Error {}
+/** A conditional change found the card in another status, or with other text, than the caller saw: someone changed it first. */
+export class CardChangedError extends Error {}
+/** Refuses the change when the caller expected the card in status `from` and it has moved on since. */
+function expectStatus(card: Card, from: CardStatus | undefined) {
+  if (from && card.status !== from) throw new CardChangedError(`This card is ${card.status} now, not ${from}, so nothing changed`);
+}
 
 export class Board {
   private db: DatabaseSync;
@@ -173,7 +191,7 @@ export class Board {
     this.db.exec(`PRAGMA journal_mode = WAL;
       CREATE TABLE IF NOT EXISTS cards (id TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL, repo TEXT NOT NULL, status TEXT NOT NULL, source TEXT NOT NULL, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0, unseen INTEGER NOT NULL DEFAULT 0);
       CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, cardId TEXT NOT NULL REFERENCES cards(id), attempt INTEGER NOT NULL, status TEXT NOT NULL, pid INTEGER, worktree TEXT, sessionId TEXT NOT NULL, output TEXT NOT NULL DEFAULT '', error TEXT, startedAt TEXT, finishedAt TEXT, turns INTEGER NOT NULL DEFAULT 0, turnsIncomplete INTEGER NOT NULL DEFAULT 0, startedBy TEXT NOT NULL DEFAULT 'manual', ${usageDefinitions}, UNIQUE(cardId, attempt));
-      CREATE TABLE IF NOT EXISTS boards (id TEXT PRIMARY KEY, repo TEXT NOT NULL UNIQUE, archived INTEGER NOT NULL DEFAULT 0, icon TEXT NOT NULL DEFAULT 'sprinkle_donut', color TEXT NOT NULL DEFAULT 'violet', remoteUrl TEXT NOT NULL DEFAULT '', autoCollapseEmptySwimlanes INTEGER NOT NULL DEFAULT 0, autoReviewEnabled INTEGER NOT NULL DEFAULT 0, autoReviewEnabledAt TEXT, autoPickupEnabled INTEGER NOT NULL DEFAULT 0, pickupConcurrency INTEGER NOT NULL DEFAULT 2, pickupDailyLimit INTEGER NOT NULL DEFAULT 6, autoPickupResetRunRowid INTEGER NOT NULL DEFAULT 0, autoPickupEnabledAt TEXT, autoPickupError TEXT NOT NULL DEFAULT '', agentModels TEXT NOT NULL DEFAULT '{}', pickupCostBudget REAL);
+      CREATE TABLE IF NOT EXISTS boards (id TEXT PRIMARY KEY, repo TEXT NOT NULL UNIQUE, archived INTEGER NOT NULL DEFAULT 0, icon TEXT NOT NULL DEFAULT 'alice_smile', color TEXT NOT NULL DEFAULT 'violet', remoteUrl TEXT NOT NULL DEFAULT '', autoReviewEnabled INTEGER NOT NULL DEFAULT 0, autoReviewEnabledAt TEXT, autoPickupEnabled INTEGER NOT NULL DEFAULT 0, pickupConcurrency INTEGER NOT NULL DEFAULT 2, pickupDailyLimit INTEGER NOT NULL DEFAULT 6, autoPickupResetRunRowid INTEGER NOT NULL DEFAULT 0, autoPickupEnabledAt TEXT, autoPickupError TEXT NOT NULL DEFAULT '', agentModels TEXT NOT NULL DEFAULT '{}', pickupCostBudget REAL);
       CREATE TABLE IF NOT EXISTS approvals (cardId TEXT PRIMARY KEY, runId TEXT NOT NULL, candidate TEXT NOT NULL, preparedHead TEXT, merged INTEGER NOT NULL DEFAULT 0);
       CREATE TABLE IF NOT EXISTS external_integrations (cardId TEXT PRIMARY KEY REFERENCES cards(id), runId TEXT NOT NULL REFERENCES runs(id), candidate TEXT NOT NULL, mergeCommit TEXT NOT NULL, integratedAt TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS queued_starts (cardId TEXT PRIMARY KEY REFERENCES cards(id), queuedAt TEXT NOT NULL);
@@ -300,10 +318,14 @@ export class Board {
     if (!boardColumns.has("autoPullRequestEnabled")) this.db.exec("ALTER TABLE boards ADD COLUMN autoPullRequestEnabled INTEGER NOT NULL DEFAULT 0");
     if (!boardColumns.has("autoPullRequestEnabledAt")) this.db.exec("ALTER TABLE boards ADD COLUMN autoPullRequestEnabledAt TEXT");
     if (!boardColumns.has("archived")) this.db.exec("ALTER TABLE boards ADD COLUMN archived INTEGER NOT NULL DEFAULT 0");
-    if (!boardColumns.has("icon")) this.db.exec("ALTER TABLE boards ADD COLUMN icon TEXT NOT NULL DEFAULT 'sprinkle_donut'");
+    if (!boardColumns.has("icon")) this.db.exec("ALTER TABLE boards ADD COLUMN icon TEXT NOT NULL DEFAULT 'alice_smile'");
+    // The bakery icons are retired: each board moves to an Alice expression once, spread so boards keep telling apart.
+    if ((this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version < 4) {
+      const cases = retiredRepoIcons.map((icon, index) => `WHEN '${icon}' THEN '${repoIcons[index % repoIcons.length]}'`).join(" ");
+      this.db.exec(`UPDATE boards SET icon = CASE icon ${cases} ELSE '${repoIcons[0]}' END WHERE icon NOT IN (${repoIcons.map(icon => `'${icon}'`).join(", ")}); PRAGMA user_version = 4`);
+    }
     if (!boardColumns.has("color")) this.db.exec("ALTER TABLE boards ADD COLUMN color TEXT NOT NULL DEFAULT 'violet'");
     if (!boardColumns.has("remoteUrl")) this.db.exec("ALTER TABLE boards ADD COLUMN remoteUrl TEXT NOT NULL DEFAULT ''");
-    if (!boardColumns.has("autoCollapseEmptySwimlanes")) this.db.exec("ALTER TABLE boards ADD COLUMN autoCollapseEmptySwimlanes INTEGER NOT NULL DEFAULT 0");
     if (!boardColumns.has("autoReviewEnabled")) this.db.exec("ALTER TABLE boards ADD COLUMN autoReviewEnabled INTEGER NOT NULL DEFAULT 0");
     if (!boardColumns.has("autoReviewEnabledAt")) this.db.exec("ALTER TABLE boards ADD COLUMN autoReviewEnabledAt TEXT");
     if (!boardColumns.has("autoPickupEnabled")) this.db.exec("ALTER TABLE boards ADD COLUMN autoPickupEnabled INTEGER NOT NULL DEFAULT 0");
@@ -422,7 +444,8 @@ export class Board {
     if (!approvalColumns.has("preparedHead")) this.db.exec("ALTER TABLE approvals ADD COLUMN preparedHead TEXT");
     if (!approvalColumns.has("merged")) this.db.exec("ALTER TABLE approvals ADD COLUMN merged INTEGER NOT NULL DEFAULT 0");
     // Preserve old cards and runs. A stored repository path is never reinterpreted against today's cwd.
-    for (const row of this.db.prepare("SELECT DISTINCT repo FROM cards WHERE repo NOT IN (SELECT repo FROM boards)").all() as { repo: string }[]) this.addRepo(row.repo);
+    // These boards existed before as card groups, so they keep auto-review off rather than taking the new-board default.
+    for (const row of this.db.prepare("SELECT DISTINCT repo FROM cards WHERE repo NOT IN (SELECT repo FROM boards)").all() as { repo: string }[]) this.addRepo(row.repo, false);
   }
   /** The database handle, for stores that keep their own tables beside the board's. */
   get sqlite(): DatabaseSync { return this.db; }
@@ -500,14 +523,15 @@ export class Board {
     const row = this.db.prepare(`SELECT ${boardFields} FROM boards WHERE id=? AND archived=0`).get(id) as BoardRow | undefined;
     return row && this.toBoard(row);
   }
-  addRepo(repo: string): RepoBoard {
+  addRepo(repo: string, autoReview = true): RepoBoard {
     const existing = this.db.prepare("SELECT id FROM boards WHERE repo=?").get(repo) as { id: string } | undefined;
     if (existing) {
       this.db.prepare("UPDATE boards SET archived=0 WHERE id=?").run(existing.id);
       return this.getBoard(existing.id)!;
     }
     const id = randomUUID();
-    this.db.prepare("INSERT INTO boards(id, repo) VALUES (?, ?)").run(id, repo);
+    // New boards start with auto-review on; the column default stays 0 so older rows are never flipped.
+    this.db.prepare("INSERT INTO boards(id, repo, icon, autoReviewEnabled, autoReviewEnabledAt) VALUES (?, ?, ?, ?, ?)").run(id, repo, repoIcons[0], autoReview ? 1 : 0, autoReview ? now() : null);
     return this.getBoard(id)!;
   }
   setAppearance(id: string, icon: string, color: string): RepoBoard {
@@ -762,11 +786,7 @@ export class Board {
     const row = this.db.prepare("SELECT agentModels FROM boards WHERE repo=?").get(repo) as { agentModels: string } | undefined;
     return resolveAgentModel(phase, row && parseBoardAgentModels(row.agentModels), this.getSettings().agentModels, attempt);
   }
-  setAutoCollapseEmptySwimlanes(id: string, enabled: boolean): RepoBoard {
-    if (!this.getBoard(id)) throw new Error("Board not found");
-    this.db.prepare("UPDATE boards SET autoCollapseEmptySwimlanes=? WHERE id=?").run(enabled ? 1 : 0, id);
-    return this.getBoard(id)!;
-  }
+
   /** Build caches card worktrees of this board share with the main checkout; see shared/shared-caches.ts. */
   setSharedCaches(id: string, sharedCaches: unknown): RepoBoard {
     if (!this.getBoard(id)) throw new Error("Board not found");
@@ -914,16 +934,14 @@ export class Board {
   }
 
   /**
-   * Why pickup must stop on this board. A failed run on its own is not a reason: its card waits in Failed like any
-   * other and the next Ready card starts. Only an authentication or billing refusal stops pickup, because every
+   * Why pickup must stop on this board. A failed or interrupted run on its own is not a reason: its card waits like
+   * any other and the next Ready card starts. Only an authentication or billing refusal stops pickup, because every
    * card would fail the same way until a person fixes the account.
    */
-  autoPickupBlocker(repoBoard: RepoBoard): { kind: "interrupted" | "account"; reason: string } | undefined {
-    if (this.db.prepare(`SELECT 1 FROM cards WHERE repo=? AND status='interrupted' LIMIT 1`).get(repoBoard.repo))
-      return { kind: "interrupted", reason: "An interrupted run needs inspection before automatic pickup" };
+  autoPickupBlocker(repoBoard: RepoBoard): string | undefined {
     if (this.db.prepare(`SELECT 1 FROM runs JOIN cards ON cards.id=runs.cardId WHERE cards.repo=? AND runs.startedBy='auto' AND runs.status='failed'
         AND runs.failureKind IN ('auth', 'billing') AND runs.startedAt>=? AND cards.status='failed' LIMIT 1`).get(repoBoard.repo, repoBoard.autoPickupEnabledAt ?? ""))
-      return { kind: "account", reason: "The provider refused an automatic run for authentication or billing; fix the account, then turn pickup back on" };
+      return "The provider refused an automatic run for authentication or billing; fix the account, then turn pickup back on";
     return undefined;
   }
   listAutoReviewCandidates(): { card: Card; run: Run; board: RepoBoard }[] {
@@ -1259,36 +1277,44 @@ export class Board {
     const row = this.db.prepare("SELECT id FROM cards WHERE repo=? AND idempotencyKey=?").get(repo, key) as { id: string } | undefined;
     return row && this.getCard(row.id);
   }
+  /** Cards made from run `runId`'s report follow-ups (key `follow-up:<runId>:<index>`), in any status including archived. */
+  listFollowUps(repo: string, runId: string): Card[] {
+    const prefix = `follow-up:${runId}:`;
+    // Only `<prefix><index>`: a key such as `follow-up:<runId>:other:0` is some other card's.
+    return (this.db.prepare(`SELECT id FROM cards WHERE repo=? AND substr(idempotencyKey, 1, ?)=?
+        AND substr(idempotencyKey, ? + 1) <> '' AND substr(idempotencyKey, ? + 1) NOT GLOB '*[^0-9]*'`)
+      .all(repo, prefix.length, prefix, prefix.length, prefix.length) as { id: string }[]).map(row => this.getCard(row.id)!);
+  }
   /** `dependsOn` lists cards on the same board that must be Done before this one starts. */
   createCard(input: { title: string; body: string; repo: string; idempotencyKey?: string | null; priority?: CardPriority; dependsOn?: string[]; origin?: CardOrigin;
     /** Defaults to what the key's prefix implies (see `sourceFromKey`), then `ui` or `api` by origin. */ source?: CardSource;
-    /** Makes the card Ready in the same transaction, with this reason in its history. */ ready?: string;
+    /** Starts the card in Triage whatever its source, for a card its author is unsure of. */ triage?: boolean;
     /** Runs inside the same transaction, after the card exists. If it throws, no card is made. */ inTransaction?: (card: Card) => void }): Card {
     const key = input.idempotencyKey ?? null;
     if (key !== null && (!key.trim() || key.length > 200)) throw new Error("Idempotency key must be 1 to 200 characters");
     const existing = key === null ? undefined : this.getCardByIdempotencyKey(input.repo, key);
     if (existing) return existing;
-    const id = randomUUID(), time = now();
+    const id = randomUUID(), time = now(), source = input.source ?? sourceFromKey(key) ?? (input.origin === "ui" ? "ui" : "api");
+    const ready = !input.triage && !undecidedSources.has(source);
     this.addRepo(input.repo);
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      this.db.prepare("INSERT INTO cards(id, title, body, repo, status, source, idempotencyKey, createdAt, updatedAt, priority, unseen) VALUES (?, ?, ?, ?, 'triage', ?, ?, ?, ?, ?, ?)")
-        .run(id, input.title, input.body, input.repo, input.source ?? sourceFromKey(key) ?? (input.origin === "ui" ? "ui" : "api"), key, time, time, parsePriority(input.priority ?? 0), input.origin === "ui" ? 0 : 1);
+      this.db.prepare("INSERT INTO cards(id, title, body, repo, status, source, idempotencyKey, createdAt, updatedAt, priority, unseen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        .run(id, input.title, input.body, input.repo, ready ? "ready" : "triage", source, key, time, time, parsePriority(input.priority ?? 0), input.origin === "ui" ? 0 : 1);
       for (const parent of new Set(input.dependsOn ?? [])) {
         this.checkDependency(this.getCard(id)!, parent);
         this.db.prepare("INSERT INTO card_dependencies(cardId, dependsOn) VALUES (?, ?)").run(id, parent);
       }
-      if (input.ready !== undefined) {
-        this.db.prepare("UPDATE cards SET status='ready', updatedAt=? WHERE id=?").run(now(), id);
-        this.explain(id, input.ready);
-      }
+      // Created in its lane, so there is no status change to record; a note says why it skipped Triage.
+      if (ready) this.noteCard(id, `Created in Ready: cards from ${source} skip Triage`);
       input.inTransaction?.(this.getCard(id)!);
       this.db.exec("COMMIT");
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
     return this.getCard(id)!;
   }
   /**
-   * Creates Triage cards from the plan in the card's latest run report and records their ids on the card.
+   * Creates Ready cards from the plan in the card's latest run report and records their ids on the card. Each waits on
+   * the subtasks it names, so pickup takes them in dependency order.
    * Each subtask has a stable idempotency key, so a retry after a partial failure reuses the cards already made.
    * A card whose plan was used once refuses a second set.
    */
@@ -1307,9 +1333,13 @@ export class Board {
     this.db.prepare("UPDATE cards SET createdCardIds=? WHERE id=?").run(JSON.stringify([...made.values()]), cardId);
     return this.getCard(cardId)!;
   }
-  updateCard(id: string, input: { title: string; body: string; repo: string; priority?: CardPriority }): Card {
+  updateCard(id: string, input: { title: string; body: string; repo: string; priority?: CardPriority; from?: CardStatus;
+    /** The text the caller based this edit on; the edit is refused if the card's text has changed since. */ checked?: { title: string; body: string } }): Card {
     const card = this.getCard(id);
     if (!card) throw new Error("Card not found");
+    expectStatus(card, input.from);
+    if (input.checked && (input.checked.title !== card.title || input.checked.body !== card.body))
+      throw new CardChangedError("This card's text changed since you checked it, so nothing changed");
     if (card.status === "running") throw new Error("Cannot edit a running card");
     if (input.repo !== card.repo) throw new Error("Cannot change a card's repository; create a card on the other board");
     this.db.prepare("UPDATE cards SET title=?, body=?, priority=?, updatedAt=? WHERE id=?").run(input.title, input.body, parsePriority(input.priority ?? card.priority), now(), id);
@@ -1335,9 +1365,10 @@ export class Board {
       return moved;
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
   }
-  setStatus(id: string, status: "triage" | "ready" | "done", reason?: string): Card {
+  setStatus(id: string, status: "triage" | "ready" | "done", reason?: string, from?: CardStatus): Card {
     const card = this.getCard(id);
     if (!card) throw new Error("Card not found");
+    expectStatus(card, from);
     if (card.status === "running" || card.status === "interrupted") throw new Error("Resolve the active or interrupted run first");
     if (card.status === "archived") throw new Error("Restore this archived card to Done first");
     if (this.getApproval(id)) throw new Error("Approval is in progress; retry Approve and merge into local main");
@@ -1354,9 +1385,10 @@ export class Board {
     return this.getCard(id)!;
   }
   // Drops a Triage, Ready, Failed or Review card to Done without merging. Runs, worktree and branch stay, so Reopen can bring it back.
-  closeReview(id: string, why: { reason?: CloseReason; note?: string } = {}): Card {
+  closeReview(id: string, why: { reason?: CloseReason; note?: string; from?: CardStatus } = {}): Card {
     const card = this.getCard(id);
     if (!card) throw new Error("Card not found");
+    expectStatus(card, why.from);
     if (!["triage", "ready", "failed", "review"].includes(card.status)) throw new Error("Only Triage, Ready, Failed and Review cards can be closed without merging");
     if (this.getApproval(id)) throw new Error("Approval is in progress; retry Approve and merge into local main");
     // The status change, its reason text and the picked reason land together or not at all.

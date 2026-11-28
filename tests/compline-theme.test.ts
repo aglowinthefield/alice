@@ -26,7 +26,7 @@ test("Settings switches between the preserved default and Compline after reload"
         }
         await route.fulfill({ json: { confirmRunStart: false, cardDetailsLayout: "dialog", theme } });
       } else if (path === "/api/boards") {
-        await route.fulfill({ json: [{ id: "board", repo: "/tmp/repo", autoCollapseEmptySwimlanes: false }] });
+        await route.fulfill({ json: [{ id: "board", repo: "/tmp/repo" }] });
       } else if (path === "/api/boards/board/cards") {
         await route.fulfill({ json: [{ id: "card", title: "Review card", body: "", repo: "/tmp/repo", source: "manual", status: "review", createdAt: "2026-01-01", updatedAt: "2026-01-01", turns: 1, turnsIncomplete: 0 }] });
       } else if (path === "/api/boards/board/conflicts" || path.endsWith("/comments") || path.endsWith("/history") || path.endsWith("/auto-review") || path.endsWith("/runs")) {
@@ -46,7 +46,7 @@ test("Settings switches between the preserved default and Compline after reload"
       }
     });
     await page.goto(new URL("/board/board", server.resolvedUrls!.local[0]).href);
-    await page.getByRole("button", { name: "Settings" }).click();
+    await page.getByRole("link", { name: "Settings" }).click();
     await page.getByRole("button", { name: "Appearance" }).click();
     const dialog = page.locator("main:visible");
     assert.equal(await dialog.getByRole("combobox", { name: "Theme" }).inputValue(), "default");
@@ -57,11 +57,11 @@ test("Settings switches between the preserved default and Compline after reload"
     await page.waitForFunction(() => document.documentElement.dataset.theme === "compline");
     assert.notEqual(background, "rgb(27, 30, 34)");
     assert.equal(await page.locator("body").evaluate((el) => getComputedStyle(el).backgroundColor), "rgb(27, 30, 34)");
-    assert.equal(await page.locator("aside").evaluate((el) => getComputedStyle(el).backgroundColor), "rgb(34, 38, 43)");
-    assert.notEqual(defaultSidebar, "rgb(34, 38, 43)");
+    assert.equal(await page.locator("aside").evaluate((el) => getComputedStyle(el).backgroundColor), "rgb(27, 30, 34)");
+    assert.notEqual(defaultSidebar, "rgb(27, 30, 34)");
     const colors = await Promise.all([
-      "--foreground", "--background", "--muted-foreground", "--muted",
-      "--primary-foreground", "--primary", "--diff-add-foreground", "--diff-add",
+      "--color-ink", "--color-paper", "--color-ink-muted", "--color-paper",
+      "--color-pen", "--color-paper", "--diff-add-foreground", "--diff-add",
       "--diff-remove-foreground", "--diff-remove",
     ].map((name) => page.locator("html").evaluate((element, property) => getComputedStyle(element).getPropertyValue(property).trim(), name)));
     const luminance = (hex: string) => [0, 2, 4]
@@ -95,7 +95,7 @@ test("Settings switches between the preserved default and Compline after reload"
     await page.getByRole("dialog").getByText("Review card").first().waitFor();
     await page.keyboard.press("Escape");
     await page.getByRole("dialog").waitFor({ state: "detached" });
-    await page.getByRole("button", { name: "Settings" }).click();
+    await page.getByRole("link", { name: "Settings" }).click();
     await page.getByRole("button", { name: "Appearance" }).click();
     assert.equal(await page.locator("main:visible").getByRole("combobox", { name: "Theme" }).inputValue(), "compline");
     assert.equal(await page.locator("main:visible").getByRole("radio", { name: "Dark" }).isChecked(), true);
@@ -123,7 +123,7 @@ test("Compline (match system) follows the system light/dark setting", async () =
       if (path === "/api/settings") {
         await route.fulfill({ json: { confirmRunStart: false, cardDetailsLayout: "dialog", theme: "compline-system" } });
       } else if (path === "/api/boards") {
-        await route.fulfill({ json: [{ id: "board", repo: "/tmp/repo", autoCollapseEmptySwimlanes: false }] });
+        await route.fulfill({ json: [{ id: "board", repo: "/tmp/repo" }] });
       } else if (path === "/api/status") {
         await route.fulfill({ json: { draining: false, activeRuns: 0 } });
       } else {
@@ -136,7 +136,7 @@ test("Compline (match system) follows the system light/dark setting", async () =
     await page.waitForFunction(() => document.documentElement.dataset.theme === "compline");
     await page.reload();
     assert.equal(await page.locator("html").getAttribute("data-theme"), "compline");
-    await page.getByRole("button", { name: "Settings" }).click();
+    await page.getByRole("link", { name: "Settings" }).click();
     await page.getByRole("button", { name: "Appearance" }).click();
     assert.equal(await page.locator("main:visible").getByRole("radio", { name: "System" }).isChecked(), true);
     await page.close();

@@ -70,6 +70,17 @@ test("approval commits reviewed work, reconciles with newer main, and only then 
   } finally { item.close(); }
 });
 
+test("approving a card leaves its undecided follow-ups in Triage, unchanged", () => {
+  const item = fixture();
+  try {
+    writeFileSync(join(item.worktree, "README.md"), "original\nreviewed\n");
+    const runId = item.board.listRuns(item.card.id)[0].id;
+    const followUp = item.board.createCard({ title: "Add an index", body: "Add an index", repo: item.repo, idempotencyKey: `follow-up:${runId}:0` });
+    assert.equal(item.approve(item.card).status, "done");
+    assert.deepEqual(item.board.getCard(followUp.id), followUp);
+  } finally { item.close(); }
+});
+
 test("a reviewed run that changed no files closes on Accept findings without touching Git", () => {
   const item = fixture("Research");
   try {

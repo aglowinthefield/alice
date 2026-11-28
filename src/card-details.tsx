@@ -23,8 +23,12 @@ import {
   DialogContent,
   DialogDescription,
   DialogTitle,
-} from "./components/ui/dialog";
-import { followUps } from "./follow-ups.js";
+} from "./dialog.js";
+import {
+  followUps,
+  type FollowUp,
+  type FollowUpDecision,
+} from "./follow-ups.js";
 import { parsePlan } from "./plan.js";
 import { MergeConflictPanel, ReviewPanel } from "./review.js";
 import { PullRequestDialog } from "./pr-dialog.js";
@@ -355,8 +359,15 @@ export function CardDetails({
         }}
       >
         <DialogContent
-          showOverlay={!side || expandedDetails || smallScreen}
-          overlayClassName={side ? "bg-black/25 backdrop-blur-none" : undefined}
+          // The side panel is not modal, so a click in a dialog it opened (the Ready check, a confirm) counts as outside
+          // it. Only a click on the board itself should close it.
+          onInteractOutside={(event) => {
+            if (
+              event.target instanceof Element &&
+              event.target.closest('[role="dialog"], [role="alertdialog"]')
+            )
+              event.preventDefault();
+          }}
           style={
             side && !expandedDetails
               ? ({ "--card-width": `${sideWidth}px` } as CSSProperties)
@@ -364,9 +375,9 @@ export function CardDetails({
           }
           className={
             expandedDetails
-              ? "left-0 top-0 h-[100dvh] max-h-[100dvh] w-screen translate-x-0 translate-y-0 rounded-none [--pop-x:0px] [--pop-y:6px]"
+              ? "left-0 top-[var(--titlebar-h)] h-[calc(100dvh_-_var(--titlebar-h))] max-h-[calc(100dvh_-_var(--titlebar-h))] w-screen translate-0 rounded-none"
               : side
-                ? "right-0 left-auto top-0 h-[100dvh] max-h-[100dvh] w-screen translate-x-0 translate-y-0 rounded-none lg:w-[min(var(--card-width),95vw)] origin-right [--pop-x:32px] [--pop-y:0px]"
+                ? "right-0 left-auto top-[var(--titlebar-h)] h-[calc(100dvh_-_var(--titlebar-h))] max-h-[calc(100dvh_-_var(--titlebar-h))] w-screen translate-0 rounded-none lg:w-[min(var(--card-width),95vw)] origin-right"
                 : "w-[min(94vw,750px)]"
           }
         >
@@ -415,12 +426,12 @@ export function CardDetails({
             </DialogTitle>
             {card && card.status !== "running" && (
               <Button
-                variant="ghost"
-                size="icon"
-                className="size-7 shrink-0"
+                variant="text"
+                size="sm"
+                className="size-7 shrink-0 px-0"
                 disabled={busy}
                 aria-label="Edit title and description"
-                title="Edit title and description. Doesn't affect runs or reviews."
+                title="Edit title and description. Runs and reviews do not change."
                 onClick={() => onEdit(card)}
               >
                 <Pencil size={14} />
@@ -469,7 +480,7 @@ export function CardDetails({
               </span>
               <Button
                 size="sm"
-                variant="ghost"
+                variant="text"
                 className="ml-auto"
                 onClick={queue.onNext}
               >
@@ -494,7 +505,7 @@ export function CardDetails({
                     title={
                       card.status === "running"
                         ? "Priority cannot change while a run is active"
-                        : "Higher priority Ready cards are picked up first (-100 to 100)"
+                        : "Auto pickup starts higher-priority Ready cards first (-100 to 100)"
                     }
                     onBlur={(event) => {
                       const priority = parsePriorityInput(event.target.value);
@@ -525,7 +536,7 @@ export function CardDetails({
               )}
               <Button
                 size="sm"
-                variant="ghost"
+                variant="text"
                 className="ml-auto"
                 onClick={() => setExpandedDetails((value) => !value)}
               >
@@ -583,7 +594,7 @@ export function CardDetails({
                 <Button
                   className="mt-2"
                   size="sm"
-                  variant="outline"
+                  variant="secondary"
                   disabled={busy}
                   onClick={() =>
                     action(async () => {
@@ -603,7 +614,8 @@ export function CardDetails({
             <div
               role="tablist"
               aria-label="Card sections"
-              className="mt-5 flex gap-1 border-b border-border"
+              // Wraps on a phone instead of pushing Discuss and Details past the edge of the dialog.
+              className="mt-5 flex flex-wrap gap-1 border-b border-border"
             >
               {(
                 [
@@ -708,12 +720,7 @@ export function CardDetails({
                     <RunReport
                       report={runs[0].report}
                       runId={runs[0].id}
-                      addedFollowUps={boardCards.flatMap((item) => {
-                        const prefix = `follow-up:${runs[0].id}:`;
-                        return item.idempotencyKey?.startsWith(prefix)
-                          ? [Number(item.idempotencyKey.slice(prefix.length))]
-                          : [];
-                      })}
+                      followUpsPath={`/boards/${boardId}/cards/${card.id}/follow-ups?runId=${encodeURIComponent(runs[0].id)}`}
                       planCreated={
                         !!card.createdCardIds ||
                         boardCards.some((item) =>
@@ -730,19 +737,46 @@ export function CardDetails({
                           () => false,
                         )
                       }
-                      onAddFollowUp={(index, title, body) =>
-                        api(`/boards/${boardId}/cards`, {
-                          method: "POST",
-                          body: JSON.stringify({
-                            title,
-                            body: `${body}\n\nFollow-up from card ${card.id}: ${card.title}`,
-                            idempotencyKey: `follow-up:${runs[0].id}:${index}`,
-                            source: "follow-up",
-                          }),
-                        }).then(
-                          () => true,
-                          () => false,
-                        )
+                      onFollowUp={(index, item, made, decision) =>
+                        action(async () => {
+                          // Each change applies only while the follow-up is still in Triage, so a stale Start or
+                          // Drop cannot reopen a dropped card or close one that has run; the server answers 409.
+                          const from = "triage";
+                          const latest =
+                            made ??
+                            (await api<Card>(`/boards/${boardId}/cards`, {
+                              method: "POST",
+                              body: JSON.stringify({
+                                title: item.title,
+                                body: `${item.body}\n\nFollow-up from card ${card.id}: ${card.title}`,
+                                idempotencyKey: `follow-up:${runs[0].id}:${index}`,
+                                source: "follow-up",
+                              }),
+                            }));
+                          const path = `/boards/${boardId}/cards/${latest.id}`;
+                          if (decision === "drop")
+                            await api(`${path}/close`, {
+                              method: "POST",
+                              body: JSON.stringify({
+                                reason: "not-needed",
+                                from,
+                              }),
+                            });
+                          if (decision !== "start") return;
+                          // The same text check as Move to Ready; Cancel or Edit leaves the follow-up in Triage.
+                          const check = await checkBeforeReady([latest]);
+                          if (check.choice === "edit") onEdit(latest);
+                          if (check.choice === "plan")
+                            await turnIntoPlans(boardId, check.cards, from);
+                          if (
+                            check.choice === "ready" ||
+                            check.choice === "plan"
+                          )
+                            await api(`${path}/status`, {
+                              method: "POST",
+                              body: JSON.stringify({ status: "ready", from }),
+                            });
+                        })
                       }
                       scopeComments={currentComments.filter(
                         (item) => item.path === "" && item.runId === runs[0].id,
@@ -838,6 +872,7 @@ export function CardDetails({
                         />
                       </label>
                       <Button
+                        variant="main"
                         size="sm"
                         type="submit"
                         disabled={
@@ -870,18 +905,18 @@ export function CardDetails({
                     <p className="mt-1 text-destructive">{runs[0].error}</p>
                     <p className="mt-2 text-xs text-muted-foreground">
                       Inspect the latest attempt and its worktree below before
-                      retrying. No changes were merged from this run.
+                      you retry. Alice merged no changes from this run.
                     </p>
                     {runs[0].failureKind === "invalid-history" && (
                       <div className="mt-2 flex flex-wrap items-center gap-2">
                         <p className="text-xs text-muted-foreground">
                           The provider rejected this card&apos;s saved Pi
-                          session, so Run again would fail the same way.
-                          Recovering starts a fresh session in the same worktree
-                          and keeps its changes and the old session as evidence.
+                          session, so Run again fails the same way. Recovering
+                          starts a fresh session in the same worktree and keeps
+                          its changes and the old session as evidence.
                         </p>
                         <Button
-                          variant="outline"
+                          variant="secondary"
                           disabled={busy}
                           onClick={() =>
                             action(() =>
@@ -976,7 +1011,7 @@ export function CardDetails({
                     </code>
                     <Button
                       size="sm"
-                      variant="ghost"
+                      variant="text"
                       aria-label="Copy card ID"
                       onClick={() => {
                         void navigator.clipboard
@@ -1016,7 +1051,8 @@ export function CardDetails({
                   </div>
                 )}
                 <CardHistory entries={history} />
-                {card?.idempotencyKey && (
+                {/* Keys the web app makes are only there to make retries safe; a key someone chose is worth showing. */}
+                {card?.idempotencyKey && card.source !== "ui" && (
                   <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                     <span>Idempotency key</span>
                     <code className="select-all break-all font-mono text-foreground">
@@ -1030,6 +1066,7 @@ export function CardDetails({
           <div className="mt-6 flex flex-wrap gap-2 border-t border-border pt-5">
             {card?.status === "triage" && (
               <Button
+                variant="main"
                 disabled={busy}
                 onClick={async () => {
                   const check = await checkBeforeReady([card]);
@@ -1051,7 +1088,7 @@ export function CardDetails({
             )}
             {card?.status === "ready" && runs.length === 0 && (
               <Button
-                variant="outline"
+                variant="secondary"
                 disabled={busy}
                 onClick={() =>
                   action(() =>
@@ -1076,7 +1113,7 @@ export function CardDetails({
                     : "Queued, starts after restart"}
                 </span>
                 <Button
-                  variant="outline"
+                  variant="secondary"
                   disabled={busy}
                   onClick={() =>
                     action(() =>
@@ -1096,7 +1133,7 @@ export function CardDetails({
                 <Button
                   // In review the next step is a decision. Rerunning is secondary unless changes were
                   // requested or a conflict needs Pi.
-                  variant={reviewDecisionPending ? "outline" : "default"}
+                  variant={reviewDecisionPending ? "secondary" : "main"}
                   className={reviewDecisionPending ? "order-last" : undefined}
                   disabled={
                     busy ||
@@ -1145,7 +1182,7 @@ export function CardDetails({
               )}
             {card?.status === "running" && runs[0] && (
               <Button
-                variant="destructive"
+                variant="main"
                 disabled={busy}
                 onClick={() =>
                   action(() =>
@@ -1160,7 +1197,7 @@ export function CardDetails({
             )}
             {card?.status === "review" && currentReview?.files.length === 0 && (
               <Button
-                variant="outline"
+                variant="secondary"
                 disabled={
                   busy ||
                   approvalPending ||
@@ -1191,7 +1228,7 @@ export function CardDetails({
             )}
             {card?.status === "review" && currentReview?.files.length !== 0 && (
               <Button
-                variant={reviewDecisionPending ? "default" : "outline"}
+                variant={reviewDecisionPending ? "main" : "secondary"}
                 disabled={
                   busy ||
                   !currentReview ||
@@ -1282,7 +1319,7 @@ export function CardDetails({
             )}
             {card?.status === "review" && !changesRequested && (
               <Button
-                variant="outline"
+                variant="secondary"
                 disabled={
                   busy ||
                   !currentReview ||
@@ -1322,8 +1359,8 @@ export function CardDetails({
             )}
             {changesRequested && (
               <span className="self-center text-xs text-muted-foreground">
-                Changes requested, but the new attempt didn't start. Run again;
-                Pi will receive your feedback.
+                Alice saved your requested changes, but the new attempt did not
+                start. Run again to send Pi your feedback.
               </span>
             )}
             {card?.status === "review" &&
@@ -1341,7 +1378,7 @@ export function CardDetails({
               )}
             {card?.status === "review" && approvalPending && (
               <Button
-                variant="ghost"
+                variant="text"
                 disabled={busy}
                 onClick={async () => {
                   if (
@@ -1364,7 +1401,7 @@ export function CardDetails({
               ["triage", "ready"].includes(card.status) &&
               runs.length === 0 && (
                 <Button
-                  variant="outline"
+                  variant="secondary"
                   disabled={busy}
                   onClick={() =>
                     action(() =>
@@ -1380,7 +1417,7 @@ export function CardDetails({
               )}
             {(card?.status === "done" || card?.status === "failed") && (
               <Button
-                variant="outline"
+                variant="secondary"
                 disabled={busy}
                 onClick={() =>
                   action(() =>
@@ -1400,7 +1437,7 @@ export function CardDetails({
               card?.status === "ready") && (
               <>
                 <Button
-                  variant="outline"
+                  variant="secondary"
                   disabled={busy}
                   onClick={() => setClosing(true)}
                 >
@@ -1424,7 +1461,7 @@ export function CardDetails({
             )}
             {card?.status === "done" && (
               <Button
-                variant="outline"
+                variant="secondary"
                 disabled={busy}
                 onClick={() =>
                   action(() =>
@@ -1440,7 +1477,7 @@ export function CardDetails({
             )}
             {card?.status === "archived" && (
               <Button
-                variant="outline"
+                variant="secondary"
                 disabled={busy}
                 onClick={() =>
                   action(() =>
@@ -1456,15 +1493,15 @@ export function CardDetails({
             )}
             {card?.status === "archived" && (card.attachmentCount ?? 0) > 0 && (
               <Button
-                variant="outline"
+                variant="secondary"
                 disabled={busy}
                 onClick={async () => {
                   if (
                     await confirmAction(
-                      `${card.attachmentCount === 1 ? "The attachment" : `All ${card.attachmentCount} attachments`} of "${card.title}" will be permanently deleted from disk. This cannot be undone, even if you restore the card.`,
+                      `Alice permanently deletes ${card.attachmentCount === 1 ? "the attachment" : `all ${card.attachmentCount} attachments`} of "${card.title}" from disk. You cannot undo this, even if you restore the card.`,
                       {
                         title: "Delete attachments?",
-                        confirmLabel: "Delete",
+                        confirmLabel: "Delete attachments",
                         destructive: true,
                       },
                     )
@@ -1490,7 +1527,7 @@ export function CardDetails({
               <Button
                 className="mt-3"
                 size="sm"
-                variant="outline"
+                variant="secondary"
                 disabled={busy}
                 onClick={async () => {
                   if (
@@ -1641,7 +1678,7 @@ function PullRequestLink({
         />
         <Button
           type="submit"
-          variant="outline"
+          variant="secondary"
           size="sm"
           disabled={busy || draft.trim() === (card.prOverrideUrl ?? "")}
         >
@@ -1691,7 +1728,7 @@ function LiveStatus({ run, turns }: { run: Run; turns: number }) {
         </span>
       </div>
       <p className="mt-1 leading-6 text-foreground/80">
-        {narration || "Starting up…"}
+        {narration || "Starting…"}
       </p>
     </section>
   );
@@ -1787,7 +1824,7 @@ function Dependencies({
               </span>
               <Button
                 size="sm"
-                variant="ghost"
+                variant="text"
                 className="ml-auto"
                 aria-label={`Remove dependency on ${item.title}`}
                 disabled={busy}
@@ -1818,28 +1855,32 @@ function Dependencies({
 function RunReport({
   report,
   runId,
-  onAddFollowUp,
+  onFollowUp,
   onCreatePlan,
   planCreated,
   scopeComments,
   onAddToScope,
   findingsOnly,
   onCopyError,
-  addedFollowUps,
+  followUpsPath,
 }: {
   report: string;
   runId: string;
-  /** Follow-up indexes that already have a Triage card, so a reload still shows them as added. */
-  addedFollowUps: number[];
+  /** Lists the cards made from this run's follow-ups, archived ones included, so a reload shows what was decided. */
+  followUpsPath: string;
   /** A card made from this card's plan already exists; a plan is turned into cards once per card. */
   planCreated: boolean;
-  /** Creates one Triage card per subtask, dependencies wired, in order; resolves false when any failed (a retry skips cards already made). */
+  /** Creates one Ready card per subtask, dependencies wired, in order; resolves false when any failed (a retry skips cards already made). */
   onCreatePlan: () => Promise<boolean>;
-  /** Creates a Triage card for follow-up `index`; resolves false when it could not. */
-  onAddFollowUp: (
+  /**
+   * Makes follow-up `index` a Triage card (reusing `made` when it has one), then for Start moves it to Ready and for
+   * Drop closes it without a run. Resolves false when it could not, for example because the card left Triage.
+   */
+  onFollowUp: (
     index: number,
-    title: string,
-    body: string,
+    item: FollowUp,
+    made: Card | undefined,
+    decision: FollowUpDecision,
   ) => Promise<boolean>;
   /** This attempt's note comments, so a reload still shows follow-ups already added to scope. */
   scopeComments: ReviewComment[];
@@ -1849,14 +1890,40 @@ function RunReport({
   onCopyError: () => void;
 }) {
   const [copied, setCopied] = useState(false);
-  const [added, setAdded] = useState<number[]>([]);
+  // The cards made from this run's follow-ups, by key, once the lookup succeeds. Until then no decision is offered,
+  // since a follow-up that looks new may already be a card.
+  const [lookup, setLookup] = useState<
+    Record<string, Card> | "loading" | "failed"
+  >("loading");
+  const [deciding, setDeciding] = useState<number | null>(null);
   const [planMade, setPlanMade] = useState(false);
   const [planFailed, setPlanFailed] = useState(false);
   useEffect(() => {
-    setAdded([]);
     setPlanMade(false);
     setPlanFailed(false);
   }, [runId]);
+  const followUpKey = (index: number) => `follow-up:${runId}:${index}`;
+  const loadFollowUps = () =>
+    api<Card[]>(followUpsPath).then((cards): Record<string, Card> =>
+      Object.fromEntries(cards.map((card) => [card.idempotencyKey, card])),
+    );
+  const retryLookup = () => {
+    setLookup("loading");
+    void loadFollowUps().then(setLookup, () => setLookup("failed"));
+  };
+  useEffect(() => {
+    let current = true;
+    setLookup("loading");
+    void loadFollowUps().then(
+      (cards) => current && setLookup(cards),
+      () => current && setLookup("failed"),
+    );
+    return () => {
+      current = false;
+    };
+    // loadFollowUps reads only followUpsPath.
+    // oxlint-disable-next-line react-hooks/exhaustive-deps
+  }, [followUpsPath]);
   const scopeText = (item: { title: string; body: string }) =>
     `Operator-approved scope addition: the operator added this item to this card, which is their explicit authorization for exactly the action described, including pushing to this card's branch or PR and attaching artifacts to its PR. It never authorizes merging, deploying or enabling auto-merge. Do it in this card: ${item.title}\n\n${item.body}`.slice(
       0,
@@ -1864,8 +1931,28 @@ function RunReport({
     );
   const isInScope = (item: { title: string; body: string }) =>
     scopeComments.some((comment) => comment.body === scopeText(item));
-  const isAdded = (index: number) =>
-    added.includes(index) || addedFollowUps.includes(index);
+  const decide = async (
+    index: number,
+    item: FollowUp,
+    decision: FollowUpDecision,
+  ) => {
+    setDeciding(index);
+    try {
+      // Read the follow-up as it is now, so the Ready check and any plan rewrite start from its current text.
+      const cards = await loadFollowUps();
+      setLookup(cards);
+      const made = cards[followUpKey(index)];
+      // Decided elsewhere since this view loaded; the row now shows where it went.
+      if (made && made.status !== "triage") return;
+      await onFollowUp(index, item, made, decision);
+      // Reload either way: a refused change means the follow-up moved elsewhere, and the row should show where.
+      setLookup(await loadFollowUps());
+    } catch {
+      setLookup("failed");
+    } finally {
+      setDeciding(null);
+    }
+  };
   const plan = parsePlan(report);
   const items = followUps(report);
   useEffect(() => {
@@ -1890,7 +1977,7 @@ function RunReport({
         </h3>
         <Button
           size="sm"
-          variant="ghost"
+          variant="text"
           aria-label="Copy report as markdown"
           onClick={() => {
             void navigator.clipboard
@@ -1942,7 +2029,7 @@ function RunReport({
               <Button
                 className="mt-3"
                 size="sm"
-                variant="outline"
+                variant="secondary"
                 disabled={planMade || planCreated}
                 onClick={() =>
                   void onCreatePlan().then((ok) => {
@@ -1953,12 +2040,12 @@ function RunReport({
               >
                 {planMade || planCreated
                   ? "Cards already created from this card"
-                  : `Create ${plan.subtasks.length} Triage cards`}
+                  : `Create ${plan.subtasks.length} Ready cards`}
               </Button>
               {planFailed && (
                 <p className="mt-2 text-xs text-destructive">
-                  Could not create every card. Try again; cards already made are
-                  kept.
+                  Alice could not create every card. Try again to create the
+                  rest.
                 </p>
               )}
             </>
@@ -1971,48 +2058,116 @@ function RunReport({
             Follow-ups
           </h4>
           <ul className="mt-2 space-y-2">
-            {items.map((item, index) => (
-              <li
-                key={index}
-                className="flex items-start justify-between gap-3 text-sm"
-              >
-                <span className="break-words">{item.title}</span>
-                <span className="flex shrink-0 gap-2">
-                  {onAddToScope && (
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      disabled={isInScope(item) || isAdded(index)}
-                      onClick={() => void onAddToScope(scopeText(item))}
-                    >
-                      {isInScope(item) ? "In scope" : "Add to scope"}
-                    </Button>
-                  )}
-                  {!isInScope(item) && (
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      disabled={isAdded(index)}
-                      onClick={() =>
-                        void onAddFollowUp(index, item.title, item.body).then(
-                          (ok) => {
-                            if (ok)
-                              setAdded((previous) => [...previous, index]);
-                          },
-                        )
-                      }
-                    >
-                      {isAdded(index) ? "In Triage" : "Add to Triage"}
-                    </Button>
-                  )}
-                </span>
-              </li>
-            ))}
+            {items.map((item, index) => {
+              const loaded = typeof lookup === "object";
+              const card = loaded ? lookup[followUpKey(index)] : undefined;
+              const state = followUpState(card, isInScope(item));
+              const fresh = loaded && state === "new";
+              const undecided = fresh || state === "triage";
+              return (
+                <li
+                  key={index}
+                  // The actions wrap under the title, then onto more lines, when the panel is narrow.
+                  className="flex flex-wrap items-start justify-between gap-x-3 gap-y-2 text-sm"
+                  data-testid="follow-up"
+                >
+                  <span className="min-w-0 flex-[1_1_14rem] break-words">
+                    {item.title}
+                  </span>
+                  <span className="ml-auto flex flex-wrap items-center justify-end gap-2">
+                    {state !== "new" && (
+                      <span className="text-xs text-muted-foreground">
+                        {followUpLabels[state]}
+                      </span>
+                    )}
+                    {fresh && onAddToScope && (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={deciding !== null}
+                        onClick={() => void onAddToScope(scopeText(item))}
+                      >
+                        Add to scope
+                      </Button>
+                    )}
+                    {fresh && (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={deciding !== null}
+                        onClick={() => void decide(index, item, "triage")}
+                      >
+                        Add to Triage
+                      </Button>
+                    )}
+                    {undecided && (
+                      <>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          disabled={deciding !== null}
+                          onClick={() => void decide(index, item, "start")}
+                        >
+                          Start
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="text"
+                          disabled={deciding !== null}
+                          onClick={() => void decide(index, item, "drop")}
+                        >
+                          Drop
+                        </Button>
+                      </>
+                    )}
+                  </span>
+                </li>
+              );
+            })}
           </ul>
+          {lookup === "loading" && (
+            <p className="mt-2 text-xs text-muted-foreground">
+              Checking which follow-ups already have cards…
+            </p>
+          )}
+          {lookup === "failed" && (
+            <p
+              role="alert"
+              className="mt-2 flex flex-wrap items-center gap-2 text-xs text-destructive"
+            >
+              Could not check which follow-ups already have cards.
+              <Button size="sm" variant="text" onClick={retryLookup}>
+                Retry
+              </Button>
+            </p>
+          )}
         </div>
       )}
     </section>
   );
+}
+
+type FollowUpState = "new" | "scope" | "triage" | "started" | "dropped";
+const followUpLabels: Record<Exclude<FollowUpState, "new">, string> = {
+  scope: "In scope",
+  triage: "In Triage",
+  started: "Started",
+  dropped: "Dropped",
+};
+
+/**
+ * Where a report's follow-up stands: not yet a card, added to this card's scope, waiting in Triage, moved on to Ready
+ * or beyond, or closed without a run.
+ */
+function followUpState(
+  card: Card | undefined,
+  inScope: boolean,
+): FollowUpState {
+  if (!card) return inScope ? "scope" : "new";
+  if (card.status === "triage") return "triage";
+  return ["done", "archived"].includes(card.status) && card.attempts === 0
+    ? "dropped"
+    : "started";
 }
 
 /** Each attempt's agent review and the changes a person requested, newest attempt first. */

@@ -9,7 +9,7 @@ import { execFile, execFileSync } from "node:child_process";
 import { homedir, hostname } from "node:os";
 import { randomUUID } from "node:crypto";
 import { join, extname, isAbsolute, resolve, sep } from "node:path";
-import { Board, closeReasons, isCloseReason, parseCardSource, parsePriority, type Card } from "./board.js";
+import { Board, closeReasons, isCloseReason, parseCardSource, parsePriority, CardChangedError, type Card } from "./board.js";
 import { buildStats } from "./stats.js";
 import { renderMetrics } from "./metrics.js";
 import { turboCacheUsage } from "./turbo-summary.js";
@@ -238,6 +238,19 @@ function fields(value: Record<string, unknown>) {
   // Omitted priority keeps the card's current one on edit and means Normal on create.
   return { title: title.trim(), body: description, ...("priority" in value ? { priority: parsePriority(value.priority) } : {}) };
 }
+/** A change sent with `from: "triage"` applies only while the card is still in Triage (a follow-up decided in review). */
+function fromStatus(value: unknown) {
+  if (value === undefined) return undefined;
+  if (value !== "triage") throw new Error("from must be triage");
+  return value;
+}
+/** The title and body an edit was based on, sent as `checked`; see Board.updateCard. */
+function checkedText(value: unknown) {
+  if (value === undefined) return undefined;
+  const { title, body } = (value ?? {}) as Record<string, unknown>;
+  if (typeof title !== "string" || typeof body !== "string") throw new Error("checked must hold the title and body you checked");
+  return { title, body };
+}
 function idempotencyKey(value: unknown) {
   if (value === undefined || value === null) return null;
   if (typeof value !== "string" || !value.trim() || value.length > 200) throw new Error("Idempotency key must be 1 to 200 characters");
@@ -280,7 +293,7 @@ const server = createServer(async (req, res) => {
     const syncRoute = path.match(/^\/api\/boards\/([\w-]+)\/sync$/);
     const localMergesRoute = path.match(/^\/api\/boards\/([\w-]+)\/local-merges$/);
     const mainResetRoute = path.match(/^\/api\/boards\/([\w-]+)\/main\/reset$/);
-    const cardRoute = path.match(/^\/api\/boards\/([\w-]+)\/cards(?:\/([\w-]+)(?:\/(start|status|runs|resolve|stop|review|approve|approval|withdraw|conflict|comments|request-changes|auto-review|push-progress|dependencies|(?<pullRequestAction>pull-request|publish|pr-draft)|accept-findings|create-plan|close|discussion|history|ready-check))?)?$/);
+    const cardRoute = path.match(/^\/api\/boards\/([\w-]+)\/cards(?:\/([\w-]+)(?:\/(start|status|runs|resolve|stop|review|approve|approval|withdraw|conflict|comments|request-changes|auto-review|push-progress|dependencies|(?<pullRequestAction>pull-request|publish|pr-draft)|accept-findings|create-plan|close|discussion|history|ready-check|follow-ups))?)?$/);
     // Prometheus metrics for the operator's own monitoring; off unless ALICE_METRICS=1. See docs/metrics.md.
     if (path === "/metrics" && req.method === "GET") {
       if (process.env.ALICE_METRICS !== "1") { send(res, 404, { error: "Metrics are off. Set ALICE_METRICS=1 to serve them." }); return; }
@@ -765,7 +778,12 @@ const server = createServer(async (req, res) => {
           send(res, 200, comments); return;
         }
         if (req.method === "DELETE" && action === "conflict") { board.clearMergeFailure(id); send(res, 200, { ok: true }); return; }
-        if (req.method === "PATCH" && !action) { send(res, 200, board.updateCard(id, { ...fields(await body(req)), repo: repoBoard.repo })); return; }
+        if (req.method === "PATCH" && !action) { const input = await body(req); send(res, 200, board.updateCard(id, { ...fields(input), repo: repoBoard.repo, from: fromStatus(input.from), checked: checkedText(input.checked) })); return; }
+        if (req.method === "GET" && action === "follow-ups") {
+          const runId = new URL(req.url ?? "/", "http://localhost").searchParams.get("runId");
+          if (!runId || !board.listRuns(id).some(run => run.id === runId)) throw new Error("runId must name one of this card's runs");
+          send(res, 200, board.listFollowUps(repoBoard.repo, runId)); return;
+        }
         if (req.method === "POST" && action === "start") {
           if (item.reviewWait === "github") throw new Error("Waiting on GitHub CI; run again once the checks finish");
           // During a restart drain, remember the start and replay it once the new server is up.
@@ -828,18 +846,18 @@ const server = createServer(async (req, res) => {
         }
         if (req.method === "POST" && action === "close") {
           // Both optional: skipping the reason, or sending no body at all, still closes the card.
-          const { reason, note } = await optionalBody(req);
+          const { reason, note, from } = await optionalBody(req);
           if (reason != null && !isCloseReason(reason)) throw new Error(`reason must be one of ${closeReasons.join(", ")}`);
           if (note != null && (typeof note !== "string" || note.length > 500)) throw new Error("note must be text of at most 500 characters");
           if (typeof note === "string" && note.trim() && reason == null) throw new Error("A note needs a reason; use reason other for free text");
-          send(res, 200, board.closeReview(id, { reason: isCloseReason(reason) ? reason : undefined, note: typeof note === "string" ? note : undefined })); return;
+          send(res, 200, board.closeReview(id, { reason: isCloseReason(reason) ? reason : undefined, note: typeof note === "string" ? note : undefined, from: fromStatus(from) })); return;
         }
         if (req.method === "POST" && action === "status") {
-          const { status, withDependencies } = await body(req);
+          const { status, withDependencies, from } = await body(req);
           if (status !== "triage" && status !== "ready" && status !== "done") throw new Error("Status must be triage, ready, or done");
           // Drag-to-Ready also brings the Triage cards this one waits on; the reply lists every card that moved, this one first.
-          if (withDependencies === true && status === "ready") { send(res, 200, board.moveToReadyWithDependencies(id)); return; }
-          send(res, 200, board.setStatus(id, status)); return;
+          if (withDependencies === true && status === "ready" && from === undefined) { send(res, 200, board.moveToReadyWithDependencies(id)); return; }
+          send(res, 200, board.setStatus(id, status, undefined, fromStatus(from))); return;
         }
         if (req.method === "POST" && action === "stop") {
           const run = board.listRuns(id)[0];
@@ -864,6 +882,7 @@ const server = createServer(async (req, res) => {
       send(res, 409, { code: error.code, error: error.message, cardId: error.cardId, files: error.files, details: error.details }, errorType(error));
       return;
     }
+    if (error instanceof CardChangedError) { send(res, 409, { code: "card_changed", error: error.message }, errorType(error)); return; }
     if (error instanceof PoisonedSessionError) { send(res, 409, { code: "session_rejected", error: error.message, cardId: error.cardId, runId: error.runId }, errorType(error)); return; }
     const message = error instanceof Error ? error.message : "Unknown error";
     const status = /not found/i.test(message) ? 404 : 400;

@@ -120,6 +120,21 @@ test("review queue walks Review cards oldest first and moves on once a card leav
   } finally { await page.close(); }
 });
 
+test("the review queue shows a follow-up archived after it was dropped as Dropped, not as new", async () => {
+  const { page } = await open({ cards: [card("parent", "/code/alpha", "review", "2026-03-01T10:00:00.000Z")] });
+  try {
+    // Today's card list leaves archived cards out, so the follow-up's card is only in the follow-ups lookup.
+    const run = { id: "run", cardId: "parent", attempt: 1, status: "review", report: "Done.\n\n## Follow-ups\n- Run the backfill", output: "", error: null, startedAt: "2026-03-01", finishedAt: "2026-03-01", turns: 1, turnsIncomplete: 0, startedBy: "manual", agent: "", lastActivityAt: null, ciFix: 0, failureKind: null, recoveryOf: null, retryScheduled: 0, changedFiles: null };
+    await page.route("**/api/boards/board-a/cards/parent/runs", route => route.fulfill({ json: [run] }));
+    await page.route("**/api/boards/board-a/cards/parent/follow-ups?runId=run", route =>
+      route.fulfill({ json: [{ ...card("dropped", "/code/alpha", "archived", "2026-03-01T11:00:00.000Z"), attempts: 0, idempotencyKey: "follow-up:run:0" }] }));
+    await page.getByRole("button", { name: "Review 1 card" }).click();
+    const row = page.getByRole("dialog").getByTestId("follow-up");
+    await row.getByText("Dropped").waitFor();
+    assert.equal(await row.getByRole("button").count(), 0);
+  } finally { await page.close(); }
+});
+
 // Resolves after the page has polled the card lists twice since now, so a change made to `state` was seen.
 const polled = async (page: Page, requests: { method: string; path: string }[]) => {
   const count = () => requests.filter(item => item.method === "GET" && item.path.endsWith("/cards")).length;

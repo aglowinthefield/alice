@@ -26,14 +26,16 @@ test("a follow-up added from a run report is created with source follow-up, and 
       "/api/boards/board/cards/card/pr-draft": { startedAt: 0, steps: [], fingerprint: null },
       "/api/status": { draining: false, activeRuns: 0 },
     };
-    const posts: unknown[] = [];
+    const posts: Record<string, unknown>[] = [];
     await page.route("**/api/**", async route => {
       const request = route.request(), path = new URL(request.url()).pathname;
+      const made = posts.map(input => ({ ...card, ...input, id: "made", status: "triage" }));
       if (request.method() === "POST" && path === "/api/boards/board/cards") {
         posts.push(request.postDataJSON());
         await route.fulfill({ status: 201, json: { ...card, id: "made", source: "follow-up" } });
         return;
       }
+      if (path === "/api/boards/board/cards/card/follow-ups") { await route.fulfill({ json: made }); return; }
       // A Done card's details may poll extra read-only endpoints; answer them empty.
       await route.fulfill({ json: path in data ? data[path] : [] });
     });
@@ -41,7 +43,7 @@ test("a follow-up added from a run report is created with source follow-up, and 
     await page.getByRole("button", { name: "Expand Done lane" }).click();
     await page.getByRole("button", { name: /Ship the importer/ }).first().click();
     await page.getByRole("button", { name: "Add to Triage" }).click();
-    await page.getByRole("button", { name: "In Triage" }).waitFor();
+    await page.getByText("In Triage").waitFor();
     assert.equal(posts.length, 1);
     assert.deepEqual(posts[0], { title: "Add an index on cards.repo", body: "Add an index on `cards.repo`\n\nFollow-up from card card: Ship the importer", idempotencyKey: "follow-up:run:0", source: "follow-up" });
     await page.getByRole("tab", { name: "Details" }).click();

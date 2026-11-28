@@ -242,7 +242,7 @@ export class GraphScene {
   private nodes = new Map<string, NodeObject>();
   private edges = new Map<string, EdgeObject>();
   private edgeList: GraphEdge[] = [];
-  /** The last `setGraph` input, so a refresh that changes nothing draws nothing. */
+  /** The last graph setGraph drew, so a card poll that changed nothing draws nothing. */
   private graphKey = "";
   /** The hovered node's dependency chain, or null when nothing is hovered. */
   private hovered: string | null = null;
@@ -373,8 +373,6 @@ export class GraphScene {
 
   /** Adds, updates and removes nodes and edges. Removed ones release their geometry, material and label. */
   setGraph(nodes: SceneNode[], edges: GraphEdge[]) {
-    // The Visualizer rebuilds its nodes on every render and clock tick; with reduced
-    // motion an unchanged graph must not cost a frame.
     const key = JSON.stringify([nodes, edges]);
     if (key === this.graphKey) return;
     this.graphKey = key;
@@ -550,7 +548,7 @@ export class GraphScene {
     title.style.textShadow = shadow;
     const activity = document.createElement("div");
     activity.className =
-      "mt-px font-mono text-[10.5px] leading-[1.3] whitespace-nowrap";
+      "mt-px font-mono text-[11px] leading-[1.3] whitespace-nowrap";
     activity.style.textShadow = shadow;
     label.append(title, activity);
     this.labels.appendChild(label);

@@ -16,7 +16,7 @@ import {
   DialogContent,
   DialogDescription,
   DialogTitle,
-} from "./components/ui/dialog.js";
+} from "./dialog.js";
 import type { Attachment } from "./model.js";
 
 const attachmentsUrl = (boardId: string, cardId: string) =>
@@ -57,8 +57,12 @@ export function formatSize(bytes: number): string {
 /** Asks before an attachment is deleted; resolves true only when the user picks Delete. */
 export function confirmDeleteAttachment(item: Attachment): Promise<boolean> {
   return confirmAction(
-    `"${item.name}" will be permanently deleted. This cannot be undone.`,
-    { title: "Delete attachment?", confirmLabel: "Delete", destructive: true },
+    `Alice permanently deletes "${item.name}". You cannot undo this.`,
+    {
+      title: "Delete attachment?",
+      confirmLabel: "Delete attachment",
+      destructive: true,
+    },
   );
 }
 
@@ -113,7 +117,6 @@ export function AttachmentLightbox({
             step(1);
           }
         }}
-        overlayClassName="bg-black/85"
         className="flex h-[92vh] w-[min(96vw,1400px)] flex-col gap-3 overflow-hidden p-4"
       >
         {item && (

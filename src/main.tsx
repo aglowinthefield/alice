@@ -1,10 +1,12 @@
 import { BrandIcon } from "./brand-icon";
-import { sharedCaches } from "../server/shared-caches.js";
+import { WindowControls } from "./window-controls";
+import { sharedCaches } from "../shared/shared-caches.js";
 import { Fragment, useEffect, useRef, useState, type FormEvent } from "react";
 import {
   Archive,
   CircleCheck,
   CirclePause,
+  Repeat,
   CircleX,
   Eye,
   Inbox,
@@ -19,6 +21,7 @@ import {
   GitMerge,
   GitPullRequest,
   Hourglass,
+  CalendarClock,
   Pencil,
   Plus,
   RotateCcw,
@@ -39,15 +42,22 @@ import {
   ShieldCheck,
   PanelLeftClose,
   PanelLeftOpen,
+  Play,
+  Palette,
+  FolderGit2,
+  Keyboard,
+  Coins,
   type LucideIcon,
 } from "lucide-react";
 import { Button } from "./components/ui/button";
+import { SidebarItem } from "./components/ui/navigation";
+import { ConflictHotspots } from "./conflict-hotspots.js";
 import {
   Dialog,
   DialogContent,
   DialogDescription,
   DialogTitle,
-} from "./components/ui/dialog";
+} from "./dialog.js";
 import "highlight.js/styles/github-dark.css";
 import "./style.css";
 import { FilePicker, formatSize, uploadAttachment } from "./attachments.js";
@@ -57,23 +67,29 @@ import {
   agentPhases,
   emptyAgentModels,
   thinkingLevels,
+  type AgentModel,
   type AgentModels,
   type AgentPhase,
+  type BoardAgentModels,
   type ThinkingLevel,
-} from "../server/agent-models.js";
+} from "../shared/agent-models.js";
 import { AgentBadge, reworkSummary } from "./attempts.js";
+import { reworkHeavy } from "./run-kinds.js";
 import { formatCost } from "./usage.js";
 import { CardDetails } from "./card-details.js";
 import { PullRequests } from "./pull-requests.js";
 import { Visualizer } from "./visualizer/visualizer.js";
 import { ChatView } from "./chat.js";
-import { Sentinels, isSentinelJob } from "./sentinels.js";
-import { features } from "./build-features.js";
-import { featureOffMessage } from "./features.js";
 import { Statistics } from "./statistics.js";
 import { LocalMerges } from "./local-merges.js";
 import { RepoBadge } from "./repo-badge.js";
-import { needsYouStatuses, reviewOrder, Today } from "./today.js";
+import { Today } from "./today.js";
+import {
+  defaultStaleReviewDays,
+  isStaleReview,
+  maxStaleReviewDays,
+  reviewAgeDays,
+} from "./stale-review.js";
 import { markdownToPlainText } from "./markdown.js";
 import {
   repoColors,
@@ -105,9 +121,12 @@ import {
   sharedDropTargets,
   readyCompanions,
   needsYourReview,
+  needsYouStatuses,
+  agentApproved,
   reviewActionText,
+  reviewOrder,
   reviewWaitText,
-  type BakerySettings,
+  type AliceSettings,
   type Board,
   type Card,
   type CountKey,
@@ -127,6 +146,18 @@ import { Logs } from "./logs.js";
 import { applyTheme } from "./apply-theme.js";
 import { UpdateNotice } from "./update-notice.js";
 import { ConfirmHost, confirmAction } from "./confirm.js";
+import {
+  CommandPalette,
+  modKey,
+  type PaletteGroup,
+  type PaletteItem,
+} from "./command-palette.js";
+import { themeNames, themes } from "./themes.js";
+import {
+  ReadyCheckHost,
+  checkBeforeReady,
+  turnIntoPlans,
+} from "./ready-check.js";
 
 // The database is authoritative. Storage only avoids a palette flash on repeat visits.
 // Case-insensitive match on title, description, or card ID prefix.
@@ -145,7 +176,14 @@ function ServerHost() {
       .then((status) => setHost(status.hostname ?? ""))
       .catch(() => {});
   }, []);
-  return <span data-testid="server-host">{host || "Bakery"}</span>;
+  return (
+    <span
+      data-testid="server-host"
+      className="truncate text-[length:var(--text-sidebar-meta)] text-muted-foreground"
+    >
+      {host ? `${host} · v0.1` : "v0.1"}
+    </span>
+  );
 }
 
 /** Count of cards created outside this UI that the operator has not seen yet. */
@@ -174,7 +212,7 @@ function filterCards(cards: Card[], query: string) {
 }
 
 // Per-tab state in sessionStorage survives a page reload, such as Vite reloading
-// after Bakery merges a card into its own checkout, without leaking into other tabs.
+// after Alice merges a card into its own checkout, without leaking into other tabs.
 function readTab(key: string) {
   try {
     return sessionStorage.getItem(key);
@@ -193,21 +231,21 @@ function writeTab(key: string, value: string | null) {
 }
 
 // Older servers send no density; anything unknown renders as Default.
-function applyDensity(value: BakerySettings["density"] | undefined) {
+function applyDensity(value: AliceSettings["density"] | undefined) {
   const density = value === "compact" || value === "cozy" ? value : "default";
   const root = document.documentElement;
   if (density === "default") delete root.dataset.density;
   else root.dataset.density = density;
   try {
-    localStorage.setItem("bakery-density", density);
+    localStorage.setItem("alice-density", density);
   } catch {
     // Private or full storage must not prevent settings from loading or saving.
   }
 }
 
-function cacheTheme(theme: BakerySettings["theme"]) {
+function cacheTheme(theme: AliceSettings["theme"]) {
   try {
-    localStorage.setItem("bakery-theme", theme);
+    localStorage.setItem("alice-theme", theme);
   } catch {
     // Private or full storage must not prevent settings from loading or saving.
   }
@@ -324,25 +362,29 @@ function ChatUnreadBadge({
   );
 }
 
-/** Pull request screens and links need the feature in this build and a GitHub remote for `gh`. */
+/** A sidebar link's click: a plain click changes page in place, a modified one opens a tab as links do. */
+const navClick = (go: () => void) => (event: React.MouseEvent) => {
+  if (
+    event.button !== 0 ||
+    event.metaKey ||
+    event.ctrlKey ||
+    event.shiftKey ||
+    event.altKey
+  )
+    return;
+  event.preventDefault();
+  go();
+};
+/** A sidebar link's icon and label; a badge after it sits at the right. */
+const navLabel = (Icon: LucideIcon, label: string, size = 16) => (
+  <span className="flex items-center gap-2.5">
+    <Icon size={size} aria-hidden="true" />
+    {label}
+  </span>
+);
+/** Pull request screens and links need a GitHub remote for `gh`. */
 const supportsPullRequests = (board: { remoteUrl?: string }) =>
-  features.pullRequests && hasGithubRemote(board);
-const supportsSentinels = (board: { remoteUrl?: string }) =>
-  features.sentinels && hasGithubRemote(board);
-/** Sentinel jobs running or queued to start, shown beside the Sentinels entry. */
-function SentinelsBadge({ count }: { count: number }) {
-  const label = `${count} sentinel ${count === 1 ? "job" : "jobs"} in progress`;
-  return (
-    <span
-      data-sentinels-in-progress={count}
-      aria-label={label}
-      title={label}
-      className="ml-auto shrink-0 rounded-sm bg-primary/15 px-2 font-mono text-[length:var(--text-sidebar-meta)] text-primary"
-    >
-      {count}
-    </span>
-  );
-}
+  hasGithubRemote(board);
 
 function RemoteLink({ url }: { url: string }) {
   const remote = describeRemote(url);
@@ -487,12 +529,26 @@ function RepositoryPathInput({
     </div>
   );
 }
-const phaseLabels: Record<AgentPhase, string> = {
+type ModelRow = AgentPhase | "retry";
+const phaseLabels: Record<ModelRow, string> = {
   work: "Card runs",
+  retry: "Card retries",
   conflict: "Conflict fixes",
   review: "Agent review",
   draft: "PR drafts",
 };
+const blankModel: AgentModel = { model: "", thinking: "" };
+// Trimmed, with an all-blank retry rung dropped, so it matches what the server stores.
+function normalizeModels(models: BoardAgentModels): BoardAgentModels {
+  const { retry, ...phases } = models;
+  const result: BoardAgentModels = { ...phases };
+  for (const phase of agentPhases)
+    result[phase] = { ...phases[phase], model: phases[phase].model.trim() };
+  const rung = retry && { ...retry, model: retry.model.trim() };
+  return rung && (rung.model || rung.thinking)
+    ? { ...result, retry: rung }
+    : result;
+}
 function AgentModelFields({
   scope,
   value,
@@ -501,10 +557,11 @@ function AgentModelFields({
   onSave,
 }: {
   scope: string;
-  value: AgentModels;
+  value: BoardAgentModels;
+  /** Set for a repository; also offers the retry rung of the model ladder. */
   inherited?: AgentModels;
   disabled: boolean;
-  onSave: (next: AgentModels) => void;
+  onSave: (next: BoardAgentModels) => void;
 }) {
   const [draft, setDraft] = useState(value);
   const [models, setModels] = useState<string[]>([]);
@@ -517,17 +574,29 @@ function AgentModelFields({
   };
   const inheritedLabel = (text: string) =>
     inherited ? `Global: ${text || "Pi default"}` : "Pi default";
-  const changed = JSON.stringify(draft) !== JSON.stringify(value);
+  const changed =
+    JSON.stringify(normalizeModels(draft)) !==
+    JSON.stringify(normalizeModels(value));
+  const rows: ModelRow[] = inherited
+    ? ["work", "retry", ...agentPhases.filter((phase) => phase !== "work")]
+    : [...agentPhases];
+  const field = (row: ModelRow) =>
+    row === "retry" ? (draft.retry ?? blankModel) : draft[row];
+  const placeholder = (row: ModelRow) =>
+    row === "retry"
+      ? "Off: retries use the Card runs model"
+      : inheritedLabel(inherited?.[row].model ?? "");
+  const inheritOption = (row: ModelRow) =>
+    row === "retry"
+      ? "Inherit (Card runs)"
+      : inherited
+        ? `Inherit (${inheritedLabel(inherited[row].thinking)})`
+        : "Inherit (Pi default)";
   return (
     <form
       onSubmit={(event) => {
         event.preventDefault();
-        onSave({
-          work: { ...draft.work, model: draft.work.model.trim() },
-          conflict: { ...draft.conflict, model: draft.conflict.model.trim() },
-          review: { ...draft.review, model: draft.review.model.trim() },
-          draft: { ...draft.draft, model: draft.draft.model.trim() },
-        });
+        onSave(normalizeModels(draft));
       }}
     >
       <datalist id={`${scope}-models`}>
@@ -535,35 +604,35 @@ function AgentModelFields({
           <option key={model} value={model} />
         ))}
       </datalist>
-      {agentPhases.map((phase) => (
+      {rows.map((row) => (
         <div
-          key={phase}
+          key={row}
           className="mt-3 grid grid-cols-[7rem_minmax(0,1fr)_auto] items-center gap-2 text-xs"
         >
-          <span>{phaseLabels[phase]}</span>
+          <span>{phaseLabels[row]}</span>
           <input
-            aria-label={`${phaseLabels[phase]} model`}
+            aria-label={`${phaseLabels[row]} model`}
             list={`${scope}-models`}
-            value={draft[phase].model}
+            value={field(row).model}
             onFocus={loadModels}
             onChange={(event) =>
               setDraft({
                 ...draft,
-                [phase]: { ...draft[phase], model: event.target.value },
+                [row]: { ...field(row), model: event.target.value },
               })
             }
             disabled={disabled}
-            placeholder={inheritedLabel(inherited?.[phase].model ?? "")}
+            placeholder={placeholder(row)}
             className="min-w-0 rounded-md border border-border bg-background px-3 py-2 font-mono text-xs"
           />
           <select
-            aria-label={`${phaseLabels[phase]} thinking`}
-            value={draft[phase].thinking}
+            aria-label={`${phaseLabels[row]} thinking`}
+            value={field(row).thinking}
             onChange={(event) =>
               setDraft({
                 ...draft,
-                [phase]: {
-                  ...draft[phase],
+                [row]: {
+                  ...field(row),
                   thinking: event.target.value as ThinkingLevel | "",
                 },
               })
@@ -571,11 +640,7 @@ function AgentModelFields({
             disabled={disabled}
             className="rounded-md border border-border bg-background px-2 py-1"
           >
-            <option value="">
-              {inherited
-                ? `Inherit (${inheritedLabel(inherited[phase].thinking)})`
-                : "Inherit (Pi default)"}
-            </option>
+            <option value="">{inheritOption(row)}</option>
             {thinkingLevels.map((level) => (
               <option key={level} value={level}>
                 {level}
@@ -591,7 +656,7 @@ function AgentModelFields({
       )}
       <Button
         type="submit"
-        variant="outline"
+        variant="secondary"
         className="mt-3"
         disabled={disabled || !changed}
       >
@@ -605,7 +670,7 @@ export function App() {
   const [initialRoute] = useState(() => parseRoute(location.pathname));
   const [boards, setBoards] = useState<Board[]>([]);
   const [boardId, setBoardId] = useState<string | null>(null);
-  const [settings, setSettings] = useState<BakerySettings | null>(null);
+  const [settings, setSettings] = useState<AliceSettings | null>(null);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>(
     () => initialRoute?.section ?? "general",
   );
@@ -624,7 +689,7 @@ export function App() {
     }, 150);
   };
   const [repoPath, setRepoPath] = useState("");
-  const [iconDraft, setIconDraft] = useState<RepoIcon>("sprinkle_donut");
+  const [iconDraft, setIconDraft] = useState<RepoIcon>("alice_smile");
   const [colorDraft, setColorDraft] = useState<RepoColor>("violet");
   const [repoCheck, setRepoCheck] = useState<{
     path: string;
@@ -655,43 +720,39 @@ export function App() {
   // Today is the landing page until you pick a board; the last choice persists.
   const [view, setView] = useState<RouteView>(() => {
     if (initialRoute) return initialRoute.view;
-    const saved = readTab("bakery-view") ?? localStorage.getItem("bakery-view");
+    const saved = readTab("alice-view") ?? localStorage.getItem("alice-view");
     return saved === "board" ||
-      (saved === "pulls" && features.pullRequests) ||
+      saved === "pulls" ||
       saved === "visualizer" ||
       saved === "chat" ||
-      (saved === "sentinels" && features.sentinels) ||
       saved === "stats" ||
       saved === "logs" ||
       saved === "settings"
       ? saved
       : "today";
   });
-  const [reposCollapsed, setReposCollapsed] = useState(
-    () => localStorage.getItem("bakery-repos-collapsed") === "true",
-  );
-  const toggleRepos = () => {
-    const next = !reposCollapsed;
-    setReposCollapsed(next);
-    localStorage.setItem("bakery-repos-collapsed", String(next));
-  };
-  // Repos start collapsed except the open one; the user's toggles persist.
+  // Repos start collapsed except the open one; the user's toggles persist. Opening one closes the rest.
   const [repoOpen, setRepoOpen] = useState<Record<string, boolean>>(() => {
     try {
-      return JSON.parse(localStorage.getItem("bakery-repo-open") ?? "{}");
+      return JSON.parse(localStorage.getItem("alice-repo-open") ?? "{}");
     } catch {
       return {};
     }
   });
   const toggleRepoOpen = (id: string, open: boolean) =>
     setRepoOpen((previous) => {
-      const next = { ...previous, [id]: !open };
-      localStorage.setItem("bakery-repo-open", JSON.stringify(next));
+      const next = open
+        ? { ...previous, [id]: false }
+        : {
+            ...Object.fromEntries(boards.map((board) => [board.id, false])),
+            [id]: true,
+          };
+      localStorage.setItem("alice-repo-open", JSON.stringify(next));
       return next;
     });
   const [repoOrder, setRepoOrder] = useState<string[]>(() => {
     try {
-      return JSON.parse(localStorage.getItem("bakery-repo-order") ?? "[]");
+      return JSON.parse(localStorage.getItem("alice-repo-order") ?? "[]");
     } catch {
       return [];
     }
@@ -703,7 +764,7 @@ export function App() {
     if (dragRepo && dragRepo !== before) {
       const next = moveId(sortedBoards, dragRepo, before);
       setRepoOrder(next);
-      localStorage.setItem("bakery-repo-order", JSON.stringify(next));
+      localStorage.setItem("alice-repo-order", JSON.stringify(next));
     }
     setDragRepo(null);
     setDropRepo(null);
@@ -711,19 +772,16 @@ export function App() {
   const [sidebarWidth, setSidebarWidth] = useState(() =>
     Math.min(
       480,
-      Math.max(
-        180,
-        Number(localStorage.getItem("bakery-sidebar-width")) || 228,
-      ),
+      Math.max(180, Number(localStorage.getItem("alice-sidebar-width")) || 228),
     ),
   );
   const [sidebarHidden, setSidebarHidden] = useState(
-    () => localStorage.getItem("bakery-sidebar-hidden") === "true",
+    () => localStorage.getItem("alice-sidebar-hidden") === "true",
   );
   const toggleSidebar = () => {
     const next = !sidebarHidden;
     setSidebarHidden(next);
-    localStorage.setItem("bakery-sidebar-hidden", String(next));
+    localStorage.setItem("alice-sidebar-hidden", String(next));
   };
   const startSidebarResize = (event: React.PointerEvent) => {
     event.preventDefault();
@@ -737,7 +795,7 @@ export function App() {
     const up = () => {
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
-      localStorage.setItem("bakery-sidebar-width", String(width));
+      localStorage.setItem("alice-sidebar-width", String(width));
     };
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
@@ -745,12 +803,12 @@ export function App() {
   const [allCards, setAllCards] = useState<Card[]>([]);
   const [since] = useState(
     () =>
-      localStorage.getItem("bakery-last-visit") ??
+      localStorage.getItem("alice-last-visit") ??
       new Date(Date.now() - 86_400_000).toISOString(),
   );
   useEffect(() => {
     try {
-      localStorage.setItem("bakery-last-visit", new Date().toISOString());
+      localStorage.setItem("alice-last-visit", new Date().toISOString());
     } catch {
       // Without storage, "since your last visit" falls back to the last 24 hours.
     }
@@ -760,7 +818,7 @@ export function App() {
   const [query, setQuery] = useState("");
   const [cardSort, setCardSort] = useState<CardSort>(() => {
     try {
-      const saved = localStorage.getItem("bakery-card-sort");
+      const saved = localStorage.getItem("alice-card-sort");
       return isCardSort(saved) ? saved : "priority";
     } catch {
       return "priority";
@@ -768,7 +826,7 @@ export function App() {
   });
   useEffect(() => {
     try {
-      localStorage.setItem("bakery-card-sort", cardSort);
+      localStorage.setItem("alice-card-sort", cardSort);
     } catch {
       // Private or full storage must not break the board.
     }
@@ -800,6 +858,51 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
   const [showShortcuts, setShowShortcuts] = useState(false);
+  // The palette opens over anything, inputs and dialogs included. It remembers the card tile that had focus so
+  // Move to Ready and Start act on it.
+  const [palette, setPalette] = useState<{ open: boolean; cardId?: string }>({
+    open: false,
+  });
+  // The Windows desktop app has no menu bar, so the page takes Ctrl+, for Settings the way the macOS menu does.
+  useEffect(() => {
+    if (document.documentElement.dataset.desktop !== "windows") return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.key !== "," ||
+        !event.ctrlKey ||
+        event.altKey ||
+        event.shiftKey ||
+        location.pathname.startsWith("/settings")
+      )
+        return;
+      event.preventDefault();
+      history.pushState(null, "", "/settings/general");
+      dispatchEvent(new PopStateEvent("popstate"));
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.key.toLowerCase() !== "k" ||
+        !(event.metaKey || event.ctrlKey) ||
+        event.altKey ||
+        event.shiftKey
+      )
+        return;
+      event.preventDefault();
+      const tile = (
+        document.activeElement as HTMLElement | null
+      )?.closest<HTMLElement>("[data-card-id]");
+      setPalette((current) => ({
+        open: !current.open,
+        cardId: tile?.dataset.cardId,
+      }));
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
   const shortcutState = useRef({
     canCreate: false,
     open: (_view: RouteView) => {},
@@ -904,7 +1007,7 @@ export function App() {
   const [selected, setSelected] = useState<string | null>(null);
   // The card this tab had open before a reload; reopened once the first poll finds it.
   const restoreCard = useRef(
-    initialRoute ? initialRoute.cardId : readTab("bakery-card"),
+    initialRoute ? initialRoute.cardId : readTab("alice-card"),
   );
   const routeReady = useRef(false);
   const firstSync = useRef(true);
@@ -912,14 +1015,14 @@ export function App() {
   const [routeTick, setRouteTick] = useState(0);
   useEffect(() => {
     if (selected === null && restoreCard.current) return;
-    writeTab("bakery-card", selected);
+    writeTab("alice-card", selected);
   }, [selected]);
   const reopenCard = (scope: Card[]) => {
     const id = restoreCard.current;
     if (!id) return;
     restoreCard.current = null;
     if (scope.some((item) => item.id === id)) setSelected(id);
-    else writeTab("bakery-card", null);
+    else writeTab("alice-card", null);
   };
   const [remoteUrlDraft, setRemoteUrlDraft] = useState("");
   const [budgetDraft, setBudgetDraft] = useState("");
@@ -957,9 +1060,9 @@ export function App() {
         setBoards(items);
         setBoardId(
           items.find((item) => item.id === initialRoute?.boardId)?.id ??
-            items.find((item) => item.id === readTab("bakery-board"))?.id ??
+            items.find((item) => item.id === readTab("alice-board"))?.id ??
             items.find(
-              (item) => item.id === localStorage.getItem("bakery-board"),
+              (item) => item.id === localStorage.getItem("alice-board"),
             )?.id ??
             items[0]?.id ??
             null,
@@ -968,7 +1071,7 @@ export function App() {
         setRouteTick((n) => n + 1);
       })
       .catch((err) => setError(String(err)));
-    void api<BakerySettings>("/settings")
+    void api<AliceSettings>("/settings")
       .then((next) => {
         applyTheme(next.theme);
         cacheTheme(next.theme);
@@ -982,8 +1085,8 @@ export function App() {
     const remember = () => {
       if (document.visibilityState !== "visible") return;
       try {
-        localStorage.setItem("bakery-view", view);
-        if (boardId) localStorage.setItem("bakery-board", boardId);
+        localStorage.setItem("alice-view", view);
+        if (boardId) localStorage.setItem("alice-board", boardId);
       } catch {
         // Without storage, a new tab opens Today and the first repo.
       }
@@ -997,8 +1100,8 @@ export function App() {
     };
   }, [view, boardId]);
   useEffect(() => {
-    writeTab("bakery-view", view);
-    if (boardId) writeTab("bakery-board", boardId);
+    writeTab("alice-view", view);
+    if (boardId) writeTab("alice-board", boardId);
   }, [view, boardId]);
   // Keep the URL in step with the screen so the browser's back/forward buttons walk between screens.
   useEffect(() => {
@@ -1053,11 +1156,11 @@ export function App() {
   const refresh = () => setRefreshKey((value) => value + 1);
   const openBoard = (id: string) => {
     setView("board");
-    localStorage.setItem("bakery-view", "board");
+    localStorage.setItem("alice-view", "board");
     restoreCard.current = null;
     if (boardId === id) return;
     setBoardId(id);
-    localStorage.setItem("bakery-board", id);
+    localStorage.setItem("alice-board", id);
     setSelected(null);
     setCards([]);
     setMergeConflicts([]);
@@ -1077,32 +1180,27 @@ export function App() {
     setPullHighlight(highlight);
     openBoard(id);
     setView("pulls");
-    localStorage.setItem("bakery-view", "pulls");
+    localStorage.setItem("alice-view", "pulls");
   };
   const openVisualizer = (id: string) => {
     openBoard(id);
     setView("visualizer");
-    localStorage.setItem("bakery-view", "visualizer");
-  };
-  const openSentinels = (id: string) => {
-    openBoard(id);
-    setView("sentinels");
-    localStorage.setItem("bakery-view", "sentinels");
+    localStorage.setItem("alice-view", "visualizer");
   };
   const openChat = (id: string) => {
     openBoard(id);
     setView("chat");
-    localStorage.setItem("bakery-view", "chat");
+    localStorage.setItem("alice-view", "chat");
   };
   const openPage = (page: "stats" | "logs" | "settings") => {
     setView(page);
-    localStorage.setItem("bakery-view", page);
+    localStorage.setItem("alice-view", page);
     restoreCard.current = null;
     setSelected(null);
   };
   const openToday = () => {
     setView("today");
-    localStorage.setItem("bakery-view", "today");
+    localStorage.setItem("alice-view", "today");
     restoreCard.current = null;
     setSelected(null);
   };
@@ -1318,7 +1416,7 @@ export function App() {
       editing?.id === updated.id ? updated : editing,
     );
   };
-  const saveSettings = (patch: Partial<BakerySettings>) => {
+  const saveSettings = (patch: Partial<AliceSettings>) => {
     if (!settings) return;
     const previous = settings;
     setSettings({ ...settings, ...patch });
@@ -1326,7 +1424,7 @@ export function App() {
     if (patch.density) applyDensity(patch.density);
     void action(async () => {
       try {
-        const saved = await api<BakerySettings>("/settings", {
+        const saved = await api<AliceSettings>("/settings", {
           method: "PATCH",
           body: JSON.stringify(patch),
         });
@@ -1369,7 +1467,7 @@ export function App() {
     if (!target.autoPickupEnabled) return;
     if (
       !(await confirmAction(
-        `Reset the ${target.pickupDailyLimit}-start rolling limit for ${target.repo}? This may start Ready cards immediately and spend model tokens. Earlier runs will remain in history.`,
+        `Reset the ${target.pickupDailyLimit}-start rolling limit for ${target.repo}? This may start Ready cards immediately and spend model tokens. Earlier runs stay in history.`,
       ))
     )
       return;
@@ -1430,8 +1528,8 @@ export function App() {
       if (boardId === item.id) {
         const next = remaining[0]?.id ?? null;
         setBoardId(next);
-        if (next) localStorage.setItem("bakery-board", next);
-        else localStorage.removeItem("bakery-board");
+        if (next) localStorage.setItem("alice-board", next);
+        else localStorage.removeItem("alice-board");
         setSelected(null);
         setCards([]);
         setMergeConflicts([]);
@@ -1440,9 +1538,7 @@ export function App() {
       setRepoPath("");
     });
   };
-  const active = cards.filter(
-    (item) => item.status === "running" && !isSentinelJob(item),
-  ).length;
+  const active = cards.filter((item) => item.status === "running").length;
   const needsYouCount = boards.reduce(
     (sum, item) =>
       sum +
@@ -1452,11 +1548,7 @@ export function App() {
       ),
     0,
   );
-  // Sentinel jobs have their own section; the kanban is for cards a person runs.
-  const visibleCards = filterCards(
-    cards.filter((item) => !isSentinelJob(item)),
-    query,
-  );
+  const visibleCards = filterCards(cards, query);
   const splitReview = currentBoard?.integration === "github-pr";
   // Bulk selection only covers cards the search leaves visible. Polling can
   // move cards out of the lane; only act on cards still there.
@@ -1474,6 +1566,17 @@ export function App() {
       if (!next.delete(id)) next.add(id);
       return next;
     });
+  // Flags Triage cards that may churn before they move to Ready; Edit opens the first flagged one instead, and Turn into
+  // a plan rewrites the wide ones as planning cards before the move.
+  const readyAfterCheck = async (moving: Card[]) => {
+    const check = await checkBeforeReady(moving);
+    if (check.choice === "edit") setEditing(check.card);
+    if (check.choice === "plan")
+      return (
+        !!boardId && (await action(() => turnIntoPlans(boardId, check.cards)))
+      );
+    return check.choice === "ready";
+  };
   const moveSelected = async () => {
     if (
       !boardId ||
@@ -1484,6 +1587,7 @@ export function App() {
     const to = bulkTarget as Status;
     const path = `/boards/${boardId}/cards`;
     const ids = selectedCards.map((item) => item.id);
+    if (to === "ready" && !(await readyAfterCheck(selectedCards))) return;
     if (
       to === "running" &&
       settings?.confirmRunStart &&
@@ -1510,13 +1614,19 @@ export function App() {
     });
   };
   // Each drop calls the same endpoint as the matching button in the card's details.
-  const moveCard = async (card: Card, to: Status, along: Card[] = []) => {
-    if (!boardId || !dropTargets(card).includes(to)) return;
-    const path = `/boards/${boardId}/cards`;
+  const moveCard = async (
+    card: Card,
+    to: Status,
+    along: Card[] = [],
+    board = boardId,
+  ) => {
+    if (!board || !dropTargets(card).includes(to)) return;
+    const path = `/boards/${board}/cards`;
+    if (to === "ready" && !(await readyAfterCheck([card, ...along]))) return;
     if (to === "ready" && along.length > 0) {
       const total = along.length + 1;
       if (
-        currentBoard?.autoPickupEnabled &&
+        boards.find((item) => item.id === board)?.autoPickupEnabled &&
         settings?.confirmRunStart &&
         !(await confirmAction(
           `Move ${total} cards to Ready ("${card.title}" and the ${along.length} ${along.length === 1 ? "card" : "cards"} it waits on)? Auto pickup is on, so they may start and use paid model tokens. Cards that wait on others start after them.`,
@@ -1573,9 +1683,204 @@ export function App() {
       [boardId]: { ...previous[boardId], [lane]: !collapsed },
     }));
   };
+  // Commands for the palette. Card actions use the same moves as dragging, on the focused or open card when
+  // there is one, otherwise through a list of the cards that can make that move.
+  const paletteGroups = ((): PaletteGroup[] => {
+    if (!palette.open) return [];
+    const ownBoard = (item: Card) =>
+      view === "today"
+        ? boards.find((board) => board.repo === item.repo)?.id
+        : boardId;
+    const target =
+      scopeCards.find((item) => item.id === palette.cardId) ?? card;
+    const lane = (item: Card) =>
+      columns.find((column) => column.status === item.status)?.label ?? "";
+    const cardMove = (
+      id: string,
+      label: string,
+      icon: LucideIcon,
+      to: Status,
+      placeholder: string,
+    ): PaletteItem[] => {
+      const run = (item: Card) =>
+        void moveCard(
+          item,
+          to,
+          to === "ready" ? readyCompanions(item, scopeCards) : [],
+          ownBoard(item),
+        );
+      if (target && dropTargets(target).includes(to))
+        return [
+          { id, label, icon, detail: target.title, run: () => run(target) },
+        ];
+      const eligible = scopeCards.filter((item) =>
+        dropTargets(item).includes(to),
+      );
+      if (!eligible.length) return [];
+      return [
+        {
+          id,
+          label: `${label}…`,
+          icon,
+          page: {
+            placeholder,
+            items: eligible.map((item) => ({
+              id: `${id}-${item.id}`,
+              label: item.title,
+              detail: lane(item),
+              keywords: item.id,
+              run: () => run(item),
+            })),
+          },
+        },
+      ];
+    };
+    const goTo: PaletteItem[] = [
+      {
+        id: "go-today",
+        label: "Go to Today",
+        icon: Sun,
+        keys: ["g", "t"],
+        run: openToday,
+      },
+      ...(boardId
+        ? [
+            {
+              id: "go-board",
+              label: "Go to Board",
+              icon: Kanban,
+              keys: ["g", "b"],
+              run: () => openBoard(boardId),
+            },
+          ]
+        : []),
+      ...(boardId && currentBoard && supportsPullRequests(currentBoard)
+        ? [
+            {
+              id: "go-pulls",
+              label: "Go to Pull requests",
+              icon: GitPullRequest,
+              keys: ["g", "p"],
+              run: () => openPulls(boardId),
+            },
+          ]
+        : []),
+      {
+        id: "go-stats",
+        label: "Go to Statistics",
+        icon: BarChart3,
+        keys: ["g", "s"],
+        run: () => openPage("stats"),
+      },
+      {
+        id: "go-logs",
+        label: "Go to Logs",
+        icon: ScrollText,
+        keys: ["g", "l"],
+        run: () => openPage("logs"),
+      },
+    ];
+    const commands: PaletteItem[] = [
+      ...(boardId
+        ? [
+            {
+              id: "new-card",
+              label: "New card",
+              icon: Plus,
+              keys: ["n"],
+              run: () => {
+                if (view !== "board" && view !== "today") openBoard(boardId);
+                setCreating(true);
+              },
+            },
+          ]
+        : []),
+      ...cardMove(
+        "ready",
+        "Move to Ready",
+        ListTodo,
+        "ready",
+        "Move which card to Ready?",
+      ),
+      ...cardMove("start", "Start", Play, "running", "Start which card?"),
+      ...(boards.length > 1
+        ? [
+            {
+              id: "board",
+              label: "Switch board…",
+              icon: FolderGit2,
+              page: {
+                placeholder: "Switch to which board?",
+                items: boards.map((item) => ({
+                  id: `board-${item.id}`,
+                  label: repoName(item.repo),
+                  detail: item.repo,
+                  keywords: item.repo,
+                  current: item.id === boardId,
+                  run: () => openBoard(item.id),
+                })),
+              },
+            },
+          ]
+        : []),
+      {
+        id: "theme",
+        label: "Switch theme…",
+        icon: Palette,
+        page: {
+          placeholder: "Switch to which theme?",
+          items: themeNames.map((name) => ({
+            id: `theme-${name}`,
+            label: themes[name].label,
+            current: name === settings?.theme,
+            run: () => saveSettings({ theme: name }),
+          })),
+        },
+      },
+      {
+        id: "settings",
+        label: "Open settings",
+        icon: Settings2,
+        // The desktop app takes Cmd/Ctrl+, for this; the web app has no shortcut.
+        keys: document.documentElement.dataset.desktop
+          ? [modKey, ","]
+          : undefined,
+        run: () => openPage("settings"),
+      },
+      ...goTo,
+      {
+        id: "shortcuts",
+        label: "Show keyboard shortcuts",
+        icon: Keyboard,
+        keys: ["?"],
+        run: () => setShowShortcuts(true),
+      },
+    ];
+    const openCard = (item: Card) => {
+      if (view !== "board" && view !== "today" && boardId) openBoard(boardId);
+      setSelected(item.id);
+    };
+    return [
+      { heading: "Commands", items: commands },
+      {
+        heading: "Cards",
+        whenSearching: true,
+        items: scopeCards.map((item) => ({
+          id: `card-${item.id}`,
+          label: item.title,
+          detail:
+            view === "today"
+              ? `${lane(item)} · ${repoName(item.repo)}`
+              : lane(item),
+          keywords: item.id,
+          run: () => openCard(item),
+        })),
+      },
+    ];
+  })();
   if (!settings && !error) return null;
   return (
-    <div className="min-h-screen lg:flex">
+    <div className="min-h-[calc(100vh_-_var(--titlebar-h))] lg:flex">
       <UpdateNotice
         onOpenSettings={() => {
           setSettingsSection("updates");
@@ -1592,8 +1897,10 @@ export function App() {
         aria-hidden="true"
         className="desktop-titlebar"
       />
+      <WindowControls />
       <div ref={pageFadeVeil} aria-hidden="true" className="page-fade-veil" />
       <ConfirmHost />
+      <ReadyCheckHost />
       {sidebarHidden && (
         <button
           aria-label="Show sidebar"
@@ -1607,7 +1914,7 @@ export function App() {
       <aside
         hidden={sidebarHidden}
         style={{ "--sidebar-w": `${sidebarWidth}px` } as React.CSSProperties}
-        className="relative flex flex-col border-b border-border bg-sidebar lg:sticky lg:top-0 lg:h-screen lg:w-[var(--sidebar-w)] lg:shrink-0 lg:border-r lg:border-b-0"
+        className="relative flex flex-col border-b border-border bg-sidebar lg:sticky lg:top-[var(--titlebar-h)] lg:h-[calc(100vh_-_var(--titlebar-h))] lg:w-[var(--sidebar-w)] lg:shrink-0 lg:border-r lg:border-b-0"
       >
         <div
           role="separator"
@@ -1616,14 +1923,17 @@ export function App() {
           onPointerDown={startSidebarResize}
           onDoubleClick={() => {
             setSidebarWidth(228);
-            localStorage.setItem("bakery-sidebar-width", "228");
+            localStorage.setItem("alice-sidebar-width", "228");
           }}
           className="absolute -right-1 top-0 z-20 hidden h-full w-2 cursor-col-resize hover:bg-primary/30 lg:block"
         />
         <div className="desktop-sidebar-head flex items-center gap-3 px-5 py-5">
           <BrandIcon />
-          <span className="text-[18px] font-semibold tracking-[-.04em]">
-            bakery<span className="text-primary">.</span>
+          <span className="flex min-w-0 flex-col leading-tight">
+            <span className="text-[length:var(--text-sidebar)] font-medium">
+              Alice
+            </span>
+            <ServerHost />
           </span>
           <button
             aria-label="Hide sidebar"
@@ -1635,49 +1945,29 @@ export function App() {
           </button>
         </div>
         <div className="px-2 pt-1 lg:min-h-0 lg:flex-1 lg:overflow-y-auto">
-          <button
-            onClick={openToday}
-            className={`mb-4 flex w-full items-center gap-2.5 rounded-md px-3 py-1.5 text-left text-[length:var(--text-sidebar)] ${view === "today" ? "bg-accent/50 text-foreground" : "text-muted-foreground hover:bg-accent/30 hover:text-foreground"}`}
+          <SidebarItem
+            asChild
+            active={view === "today"}
+            count={needsYouCount > 0 ? needsYouCount : undefined}
+            className="mx-1 mt-1.5 mb-4"
           >
-            <Sun size={16} aria-hidden="true" />
-            <span className="text-[14px] font-medium text-foreground">
-              Today
-            </span>
-            {needsYouCount > 0 && (
-              <span className="ml-auto text-[length:var(--text-sidebar-meta)] tabular-nums text-muted-foreground">
-                {needsYouCount}
-              </span>
-            )}
-          </button>
-          <button
-            onClick={toggleRepos}
-            aria-expanded={!reposCollapsed}
-            aria-controls="sidebar-repositories"
-            className="mb-1 flex w-full items-center gap-1 rounded px-3 py-1 text-left text-[length:var(--text-sidebar)] text-muted-foreground/80 hover:text-foreground"
-          >
-            Repositories
-            {reposCollapsed ? (
-              <ChevronRight size={12} aria-hidden="true" className="ml-auto" />
-            ) : (
-              <ChevronDown size={12} aria-hidden="true" className="ml-auto" />
-            )}
-          </button>
-          <div id="sidebar-repositories" hidden={reposCollapsed}>
+            <a
+              href={formatRoute({ view: "today", boardId: null, cardId: null })}
+              onClick={navClick(openToday)}
+            >
+              {navLabel(Sun, "Today")}
+            </a>
+          </SidebarItem>
+          <div>
             {sortedBoards.map((item) => {
               const active = view === "board" && boardId === item.id;
               const pullsActive = view === "pulls" && boardId === item.id;
               const visualizerActive =
                 view === "visualizer" && boardId === item.id;
               const chatActive = view === "chat" && boardId === item.id;
-              const sentinelsActive =
-                view === "sentinels" && boardId === item.id;
               const open =
                 repoOpen[item.id] ??
-                (active ||
-                  pullsActive ||
-                  visualizerActive ||
-                  chatActive ||
-                  sentinelsActive);
+                (active || pullsActive || visualizerActive || chatActive);
               return (
                 <div
                   key={item.id}
@@ -1716,7 +2006,6 @@ export function App() {
                       className="flex w-full min-w-0 items-start gap-2.5 px-3 pb-0 pt-1.5 text-left text-[length:var(--text-sidebar)] text-muted-foreground hover:text-foreground"
                       title={item.repo}
                     >
-                      <RepoBadge board={item} />
                       <span className="truncate text-[14px] font-medium leading-4 text-foreground">
                         {repoName(item.repo)}
                       </span>
@@ -1729,7 +2018,7 @@ export function App() {
                     </button>
                     <ul
                       aria-label="Card counts"
-                      className="-mt-4 flex h-4 items-center gap-3 pb-0 pl-13.5 pr-3"
+                      className="mt-1 flex h-4 items-center gap-3 pb-0 pl-3 pr-3"
                     >
                       {sidebarCounts.map((group) => {
                         const Icon = group.icon;
@@ -1767,64 +2056,69 @@ export function App() {
                       })}
                     </ul>
                   </div>
-                  {open && (
-                    <button
-                      onClick={() => openBoard(item.id)}
-                      aria-current={active ? "page" : undefined}
-                      className={`ml-8 mt-0.5 flex w-[calc(100%-2rem)] items-center gap-2 rounded-md px-3 py-1.5 text-left text-[length:var(--text-sidebar)] ${active ? "bg-accent/50" : "text-muted-foreground hover:bg-accent/30 hover:text-foreground"}`}
-                    >
-                      <Kanban size={13} aria-hidden="true" /> Kanban
-                      {!!item.newCards && (
-                        <NewCardsBadge count={item.newCards} />
-                      )}
-                    </button>
-                  )}
-                  {open && supportsPullRequests(item) && (
-                    <button
-                      onClick={() => openPulls(item.id)}
-                      aria-current={pullsActive ? "page" : undefined}
-                      className={`ml-8 mt-0.5 flex w-[calc(100%-2rem)] items-center gap-2 rounded-md px-3 py-1.5 text-left text-[length:var(--text-sidebar)] ${pullsActive ? "bg-accent/50" : "text-muted-foreground hover:bg-accent/30 hover:text-foreground"}`}
-                    >
-                      <GitPullRequest size={13} aria-hidden="true" /> Pull
-                      requests
-                    </button>
-                  )}
-                  {open && (
-                    <button
-                      onClick={() => openVisualizer(item.id)}
-                      aria-current={visualizerActive ? "page" : undefined}
-                      className={`ml-8 mt-0.5 flex w-[calc(100%-2rem)] items-center gap-2 rounded-md px-3 py-1.5 text-left text-[length:var(--text-sidebar)] ${visualizerActive ? "bg-accent/50" : "text-muted-foreground hover:bg-accent/30 hover:text-foreground"}`}
-                    >
-                      <Workflow size={13} aria-hidden="true" /> Visualizer
-                    </button>
-                  )}
-                  {open && supportsSentinels(item) && (
-                    <button
-                      onClick={() => openSentinels(item.id)}
-                      aria-current={sentinelsActive ? "page" : undefined}
-                      className={`ml-8 mt-0.5 flex w-[calc(100%-2rem)] items-center gap-2 rounded-md px-3 py-1.5 text-left text-[length:var(--text-sidebar)] ${sentinelsActive ? "bg-accent/50" : "text-muted-foreground hover:bg-accent/30 hover:text-foreground"}`}
-                    >
-                      <ShieldCheck size={13} aria-hidden="true" /> Sentinels
-                      {!!item.sentinelsInProgress && (
-                        <SentinelsBadge count={item.sentinelsInProgress} />
-                      )}
-                    </button>
-                  )}
-                  {open && (
-                    <button
-                      onClick={() => openChat(item.id)}
-                      aria-current={chatActive ? "page" : undefined}
-                      className={`ml-8 mt-0.5 flex w-[calc(100%-2rem)] items-center gap-2 rounded-md px-3 py-1.5 text-left text-[length:var(--text-sidebar)] ${chatActive ? "bg-accent/50" : "text-muted-foreground hover:bg-accent/30 hover:text-foreground"}`}
-                    >
-                      <MessageSquare size={13} aria-hidden="true" /> Chat
-                      {!!item.chatUnread && (
-                        <ChatUnreadBadge
-                          count={item.chatUnread}
-                          className="ml-auto"
-                        />
-                      )}
-                    </button>
-                  )}
+                  <div className="repo-subnav ml-4" data-open={open}>
+                    <div>
+                      {/* Room for the pen circle, which the subnav's clip would cut. */}
+                      <div className="space-y-0.5 px-3 py-1.5">
+                        <SidebarItem asChild active={active}>
+                          <a
+                            href={formatRoute({
+                              view: "board",
+                              boardId: item.id,
+                              cardId: null,
+                            })}
+                            onClick={navClick(() => openBoard(item.id))}
+                          >
+                            {navLabel(Kanban, "Kanban", 13)}
+                            {!!item.newCards && (
+                              <NewCardsBadge count={item.newCards} />
+                            )}
+                          </a>
+                        </SidebarItem>
+                        {supportsPullRequests(item) && (
+                          <SidebarItem asChild active={pullsActive}>
+                            <a
+                              href={formatRoute({
+                                view: "pulls",
+                                boardId: item.id,
+                                cardId: null,
+                              })}
+                              onClick={navClick(() => openPulls(item.id))}
+                            >
+                              {navLabel(GitPullRequest, "Pull requests", 13)}
+                            </a>
+                          </SidebarItem>
+                        )}
+                        <SidebarItem asChild active={visualizerActive}>
+                          <a
+                            href={formatRoute({
+                              view: "visualizer",
+                              boardId: item.id,
+                              cardId: null,
+                            })}
+                            onClick={navClick(() => openVisualizer(item.id))}
+                          >
+                            {navLabel(Workflow, "Visualizer", 13)}
+                          </a>
+                        </SidebarItem>
+                        <SidebarItem asChild active={chatActive}>
+                          <a
+                            href={formatRoute({
+                              view: "chat",
+                              boardId: item.id,
+                              cardId: null,
+                            })}
+                            onClick={navClick(() => openChat(item.id))}
+                          >
+                            {navLabel(MessageSquare, "Chat", 13)}
+                            {!!item.chatUnread && (
+                              <ChatUnreadBadge count={item.chatUnread} />
+                            )}
+                          </a>
+                        </SidebarItem>
+                      </div>
+                    </div>
+                  </div>
                 </div>
               );
             })}
@@ -1843,7 +2137,7 @@ export function App() {
               />
             )}
             <Button
-              variant="ghost"
+              variant="text"
               className="mt-1 w-full justify-start text-[length:var(--text-sidebar)] font-normal text-muted-foreground hover:text-foreground"
               onClick={() => {
                 setError("");
@@ -1853,38 +2147,46 @@ export function App() {
               <Plus size={15} /> Add repository
             </Button>
           </div>
-          <button
-            onClick={() => openPage("stats")}
-            aria-current={view === "stats" ? "page" : undefined}
-            className={`mt-4 flex w-full items-center gap-2.5 rounded-md px-3 py-1.5 text-left text-[length:var(--text-sidebar)] ${view === "stats" ? "bg-accent/50 text-foreground" : "text-muted-foreground hover:bg-accent/30 hover:text-foreground"}`}
-          >
-            <BarChart3 size={16} aria-hidden="true" />
-            <span>Statistics</span>
-          </button>
-          <button
-            onClick={() => openPage("logs")}
-            aria-current={view === "logs" ? "page" : undefined}
-            className={`mt-0.5 flex w-full items-center gap-2.5 rounded-md px-3 py-1.5 text-left text-[length:var(--text-sidebar)] ${view === "logs" ? "bg-accent/50 text-foreground" : "text-muted-foreground hover:bg-accent/30 hover:text-foreground"}`}
-          >
-            <ScrollText size={16} aria-hidden="true" />
-            <span>Logs</span>
-          </button>
-          <button
-            onClick={() => {
-              setError("");
-              openPage("settings");
-            }}
-            aria-current={view === "settings" ? "page" : undefined}
-            className={`mt-0.5 flex w-full items-center gap-2.5 rounded-md px-3 py-1.5 text-left text-[length:var(--text-sidebar)] ${view === "settings" ? "bg-accent/50 text-foreground" : "text-muted-foreground hover:bg-accent/30 hover:text-foreground"}`}
-          >
-            <Settings2 size={16} aria-hidden="true" />
-            <span>Settings</span>
-          </button>
-        </div>
-        <div className="mt-auto hidden border-t border-border px-5 py-3 lg:block">
-          <div className="flex items-center gap-2 text-[length:var(--text-sidebar-meta)] text-muted-foreground">
-            <span className="size-1.5 rounded-full bg-status-review" />{" "}
-            <ServerHost /> <span className="ml-auto font-mono">v0.1</span>
+          <div className="mx-1 mt-4 mb-3 space-y-0.5">
+            <SidebarItem asChild active={view === "stats"}>
+              <a
+                href={formatRoute({
+                  view: "stats",
+                  boardId: null,
+                  cardId: null,
+                })}
+                onClick={navClick(() => openPage("stats"))}
+              >
+                {navLabel(BarChart3, "Statistics")}
+              </a>
+            </SidebarItem>
+            <SidebarItem asChild active={view === "logs"}>
+              <a
+                href={formatRoute({
+                  view: "logs",
+                  boardId: null,
+                  cardId: null,
+                })}
+                onClick={navClick(() => openPage("logs"))}
+              >
+                {navLabel(ScrollText, "Logs")}
+              </a>
+            </SidebarItem>
+            <SidebarItem asChild active={view === "settings"}>
+              <a
+                href={formatRoute({
+                  view: "settings",
+                  boardId: null,
+                  cardId: null,
+                })}
+                onClick={navClick(() => {
+                  setError("");
+                  openPage("settings");
+                })}
+              >
+                {navLabel(Settings2, "Settings")}
+              </a>
+            </SidebarItem>
           </div>
         </div>
       </aside>
@@ -1899,6 +2201,44 @@ export function App() {
               const queue = reviewOrder(allCards).map((item) => item.id);
               setReviewQueue(queue);
               setSelected(queue[0] ?? null);
+            }}
+            onApprove={(item) => {
+              setReviewQueue([item.id]);
+              setSelected(item.id);
+            }}
+            onRunAgain={async (item) => {
+              const target = boards.find((entry) => entry.repo === item.repo);
+              if (
+                !target ||
+                (settings?.confirmRunStart &&
+                  !(await confirmAction(
+                    `Start Pi on "${item.title}" on current main? This run may use paid model tokens and can edit its Git worktree.`,
+                  )))
+              )
+                return;
+              void action(() =>
+                api(`/boards/${target.id}/cards/${item.id}/start`, {
+                  method: "POST",
+                  body: JSON.stringify({ currentMain: true }),
+                }),
+              );
+            }}
+            onClose={async (item) => {
+              const target = boards.find((entry) => entry.repo === item.repo);
+              if (
+                !target ||
+                !(await confirmAction(
+                  `Close "${item.title}" without merging? Its worktree and branch stay, and Reopen brings it back.`,
+                  { confirmLabel: "Close without merging" },
+                ))
+              )
+                return;
+              void action(() =>
+                api(`/boards/${target.id}/cards/${item.id}/close`, {
+                  method: "POST",
+                  body: "{}",
+                }),
+              );
             }}
             onCapture={(board, title) =>
               action(() =>
@@ -1983,22 +2323,6 @@ export function App() {
           />
         </main>
       )}
-      {view === "sentinels" &&
-        boardId &&
-        currentBoard &&
-        supportsSentinels(currentBoard) && (
-          <main className="page-fade min-w-0 flex-1">
-            <header className="border-b border-border px-6 py-6 lg:px-10">
-              <h1 className="text-[27px] font-semibold tracking-[-.05em]">
-                Sentinels
-              </h1>
-              <p className="mt-1 text-sm text-muted-foreground">
-                {currentBoard.repo}
-              </p>
-            </header>
-            <Sentinels boardId={boardId} onOpenCard={setSelected} />
-          </main>
-        )}
       {view === "chat" && boardId && currentBoard && (
         <main className="page-fade min-w-0 flex-1">
           <header className="border-b border-border px-6 py-6 lg:px-10">
@@ -2038,9 +2362,6 @@ export function App() {
           view === "today" ||
           (view === "visualizer" && !!currentBoard) ||
           (view === "chat" && !!currentBoard) ||
-          (view === "sentinels" &&
-            !!currentBoard &&
-            supportsSentinels(currentBoard)) ||
           view === "stats" ||
           view === "logs" ||
           view === "settings" ||
@@ -2089,7 +2410,7 @@ export function App() {
                 >
                   {currentBoard.integration === "github-pr"
                     ? "Approve opens a GitHub pull request. The card is Done once the PR merges."
-                    : "Approve merges into local main. Bakery does not push to the remote."}
+                    : "Approve merges into local main. Alice does not push to the remote."}
                 </span>
                 {currentBoard.integration === "github-pr" ? (
                   <GitPullRequest size={13} aria-hidden="true" />
@@ -2150,7 +2471,11 @@ export function App() {
                 </span>
               )}
             </div>
-            <Button disabled={!boardId} onClick={() => setCreating(true)}>
+            <Button
+              variant="main"
+              disabled={!boardId}
+              onClick={() => setCreating(true)}
+            >
               <Plus size={16} /> New card
             </Button>
           </div>
@@ -2203,39 +2528,6 @@ export function App() {
                 </option>
               ))}
             </select>
-            <label className="ml-auto flex cursor-pointer items-center gap-2">
-              <input
-                type="checkbox"
-                disabled={!currentBoard || busy}
-                checked={currentBoard?.autoCollapseEmptySwimlanes ?? false}
-                onChange={(event) => {
-                  const enabled = event.target.checked;
-                  if (!boardId) return;
-                  void action(async () => {
-                    const updated = await api<Board>(
-                      `/boards/${boardId}/settings`,
-                      {
-                        method: "PATCH",
-                        body: JSON.stringify({
-                          autoCollapseEmptySwimlanes: enabled,
-                        }),
-                      },
-                    );
-                    setBoards((previous) =>
-                      previous.map((item) =>
-                        item.id === updated.id ? updated : item,
-                      ),
-                    );
-                    setManualCollapse((previous) => ({
-                      ...previous,
-                      [updated.id]: {},
-                    }));
-                  });
-                }}
-                className="accent-primary"
-              />{" "}
-              Auto-collapse lanes without active cards
-            </label>
           </div>
           {currentBoard?.autoPickupEnabled && (
             <span className="text-primary">
@@ -2251,8 +2543,9 @@ export function App() {
                   : ""
               }
             >
-              Last 24h: {formatCost(currentBoard.cost24h ?? 0)}
-              {typeof currentBoard.pickupCostBudget === "number" &&
+              Last 24 hours: {formatCost(currentBoard.cost24h ?? 0)}
+              {currentBoard.limitsEnabled &&
+                typeof currentBoard.pickupCostBudget === "number" &&
                 ` of ${formatCost(currentBoard.pickupCostBudget)} budget`}
             </span>
           )}
@@ -2261,6 +2554,7 @@ export function App() {
           </span>
         </div>
         {currentBoard?.autoPickupEnabled &&
+          currentBoard.limitsEnabled &&
           currentBoard.pickupDailyLimit > 0 &&
           currentBoard.autoPickupStarts >= currentBoard.pickupDailyLimit && (
             <div
@@ -2296,9 +2590,9 @@ export function App() {
                 {formatCost(currentBoard.pickupCostBudget)} in the last 24
                 hours).
               </strong>{" "}
-              Pickup resumes as older spend leaves the 24-hour window, or raise
-              the budget in this repository's settings. Manual starts still
-              work.
+              Auto pickup starts again when older spend leaves the 24-hour
+              window. To start sooner, raise the budget in this repository's
+              settings. Manual starts still work.
             </div>
           )}
         {currentBoard?.autoPickupError && (
@@ -2309,7 +2603,7 @@ export function App() {
             <span>Auto pickup paused: {currentBoard.autoPickupError}.</span>
             <Button
               size="sm"
-              variant="outline"
+              variant="secondary"
               disabled={busy}
               onClick={() => {
                 const target = currentBoard;
@@ -2332,45 +2626,6 @@ export function App() {
             </Button>
           </div>
         )}
-        {!features.pullRequests &&
-          (currentBoard?.integrationConfigured === "github-pr" ||
-            (currentBoard?.githubMainProtected &&
-              !currentBoard.integrationChosen)) && (
-            <div
-              role="alert"
-              data-testid="pull-requests-off-notice"
-              className="mx-6 mt-5 flex items-center justify-between gap-4 rounded-md border border-status-interrupted/40 bg-status-interrupted/10 px-4 py-3 text-sm lg:mx-10"
-            >
-              <span className="min-w-0 break-words">
-                <strong>Approve is unavailable here:</strong>{" "}
-                {currentBoard.integrationConfigured === "github-pr"
-                  ? "this board is set to GitHub pull requests"
-                  : "main on GitHub only accepts pull requests"}
-                , and pull requests are turned off in this build, so Bakery will
-                not merge into local main instead.{" "}
-                {featureOffMessage("pullRequests")} You can also keep Local
-                merge for this board.
-              </span>
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={busy}
-                onClick={() => {
-                  const target = currentBoard;
-                  void action(async () => {
-                    updateBoard(
-                      await api<Board>(`/boards/${target.id}/settings`, {
-                        method: "PATCH",
-                        body: JSON.stringify({ integration: "local" }),
-                      }),
-                    );
-                  });
-                }}
-              >
-                Keep Local merge
-              </Button>
-            </div>
-          )}
         {currentBoard?.integration === "github-pr" &&
           (currentBoard.integrationError ||
             currentBoard.integrationWarning) && (
@@ -2382,7 +2637,7 @@ export function App() {
                 <strong>
                   {currentBoard.integrationError
                     ? "GitHub sync stopped and auto pickup is waiting:"
-                    : "Can't reach GitHub right now; retrying every minute:"}
+                    : "Alice cannot reach GitHub and tries again every minute:"}
                 </strong>{" "}
                 {currentBoard.integrationError ||
                   currentBoard.integrationWarning}
@@ -2392,7 +2647,7 @@ export function App() {
               </span>
               <Button
                 size="sm"
-                variant="outline"
+                variant="secondary"
                 disabled={busy}
                 onClick={() => {
                   const target = currentBoard;
@@ -2440,13 +2695,35 @@ export function App() {
               conflicts. The card worktrees are still available.
             </span>
             <Button
-              variant="outline"
+              variant="secondary"
               size="sm"
               onClick={() => setSelected(mergeConflicts[0].cardId)}
             >
               View conflicts
             </Button>
           </div>
+        )}
+        {!selected && currentBoard && view === "board" && (
+          <ConflictHotspots
+            key={currentBoard.id}
+            hotspots={currentBoard.conflictHotspots ?? []}
+            busy={busy}
+            onDismiss={(file) => {
+              const target = currentBoard;
+              void action(async () => {
+                await api(`/boards/${target.id}/conflict-hotspots/dismiss`, {
+                  method: "POST",
+                  body: JSON.stringify({ file }),
+                });
+                updateBoard({
+                  ...target,
+                  conflictHotspots: (target.conflictHotspots ?? []).filter(
+                    (item) => item.file !== file,
+                  ),
+                });
+              });
+            }}
+          />
         )}
         {moveNotice && (
           <div
@@ -2500,19 +2777,26 @@ export function App() {
                 : laneCards.find(needsYourReview)?.id;
               // Collapse state follows the whole lane so typing a search
               // doesn't fold or unfold lanes.
-              const idle = cards
-                .filter((c) => laneOf(c, splitReview) === column.id)
-                .every((c) => c.status === "done" || c.status === "archived");
+              const wholeLane = cards.filter(
+                (c) => laneOf(c, splitReview) === column.id,
+              );
+              const empty = wholeLane.length === 0;
+              const idle = wholeLane.every(
+                (c) => c.status === "done" || c.status === "archived",
+              );
               const override = boardId
                 ? manualCollapse[boardId]?.[column.id]
                 : undefined;
-              // Any lane can be collapsed by hand; only idle lanes
-              // collapse automatically.
-              const collapsed =
-                override ??
-                (idle &&
-                  (column.id === "archived" ||
-                    (currentBoard?.autoCollapseEmptySwimlanes ?? false)));
+              const droppable =
+                !!dragging?.targets.includes(column.status) &&
+                column.id === column.status;
+              // An empty lane is collapsed and can't be expanded, except that it
+              // opens as a drop zone while a card that can move there is held
+              // over it. A lane with only Done or archived cards starts
+              // collapsed, and any lane can be collapsed by hand.
+              const folded =
+                empty && !(droppable && dropLane === column.status);
+              const collapsed = folded || (!empty && (override ?? idle));
               const selecting =
                 selectingLane === column.id && laneCards.length > 0;
               const laneIds = laneCards.map((item) => item.id);
@@ -2522,9 +2806,6 @@ export function App() {
               const canSelect = laneCards.some(
                 (item) => dropTargets(item).length > 0,
               );
-              const droppable =
-                !!dragging?.targets.includes(column.status) &&
-                column.id === column.status;
               return (
                 <section
                   key={column.id}
@@ -2563,7 +2844,20 @@ export function App() {
                   }}
                   className={`${collapsed ? "flex w-12" : "w-[280px]"} lane-drop shrink-0 rounded-xl transition-opacity`}
                 >
-                  {collapsed ? (
+                  {folded ? (
+                    <div className="flex min-h-48 w-full flex-col items-center gap-3 rounded-xl border border-dashed border-border/60 px-2 py-3 text-sm text-muted-foreground">
+                      <span
+                        aria-hidden="true"
+                        className="lane-status-dot mt-7 size-2.5 shrink-0 rounded-full"
+                      />
+                      <h2 className="[writing-mode:vertical-rl]">
+                        {column.label}
+                      </h2>
+                      <span className="rounded bg-secondary px-1 font-mono text-xs">
+                        0
+                      </span>
+                    </div>
+                  ) : collapsed ? (
                     <button
                       type="button"
                       aria-label={`Expand ${column.label} lane`}
@@ -2699,13 +2993,14 @@ export function App() {
                           <div className="ml-auto flex gap-1">
                             <Button
                               size="sm"
-                              variant="ghost"
+                              variant="text"
                               disabled={busy}
                               onClick={stopSelecting}
                             >
                               Cancel
                             </Button>
                             <Button
+                              variant="main"
                               size="sm"
                               disabled={
                                 busy ||
@@ -2731,7 +3026,7 @@ export function App() {
                                       waiting={waitingOn(item, cards)}
                                     />
                                   )}
-                                  {features.pullRequests && item.prNumber && (
+                                  {item.prNumber && (
                                     <PullRequestBadge
                                       card={item}
                                       onOpen={
@@ -2757,12 +3052,17 @@ export function App() {
                                     card={item}
                                     activity={activity}
                                   />
+                                  {isStaleReview(
+                                    item,
+                                    currentBoard?.staleReviewDays ??
+                                      defaultStaleReviewDays,
+                                  ) && <StaleBadge card={item} />}
                                   {item.status === "failed" &&
                                     item.failureSummary && (
                                       <span
                                         data-testid="failure-summary"
                                         title="Why the latest attempt failed. Open the card for the full error."
-                                        className="flex items-center gap-1 rounded border border-status-failed/40 bg-status-failed/10 px-2 py-0.5 text-[10px] font-medium text-status-failed"
+                                        className="flex items-center gap-1 rounded border border-status-failed/40 bg-status-failed/10 px-2 py-0.5 text-[11px] font-medium text-status-failed"
                                       >
                                         <CircleX size={10} aria-hidden />
                                         {item.failureSummary}
@@ -2771,7 +3071,7 @@ export function App() {
                                   {!!item.autoRetries && (
                                     <span
                                       data-testid="auto-retry"
-                                      title="Automatic pickup retries a run that failed on a temporary provider or network error, at most 3 times"
+                                      title="Auto pickup retries a run that failed on a temporary provider or network error, at most 3 times"
                                       className="flex items-center gap-1 rounded border border-status-interrupted/40 bg-status-interrupted/10 px-1.5 py-px text-[11px] leading-4 font-medium tabular-nums text-status-interrupted"
                                     >
                                       <RotateCcw size={10} aria-hidden />
@@ -2854,7 +3154,7 @@ export function App() {
                                   className="flex items-center gap-1"
                                   title={
                                     item.turnsIncomplete
-                                      ? "Estimated from older transcripts; may be inaccurate. New turns are counted exactly."
+                                      ? "Estimated from older transcripts, so it can be wrong. Alice counts new turns exactly."
                                       : "Completed Pi turns across all attempts"
                                   }
                                 >
@@ -2866,6 +3166,21 @@ export function App() {
                                     : item.turns}
                                 </span>
                                 <span className="flex items-center gap-2">
+                                  {reworkHeavy(item) && (
+                                    <span
+                                      data-testid="rework-cost"
+                                      title={`Rework cost ${formatCost(item.reworkCost)} of ${formatCost(item.cost)}: runs after the first attempt`}
+                                      className="flex items-center gap-1 text-status-interrupted"
+                                    >
+                                      <Coins size={10} aria-hidden />
+                                      {Math.round(
+                                        ((item.reworkCost ?? 0) /
+                                          (item.cost ?? 1)) *
+                                          100,
+                                      )}
+                                      % rework
+                                    </span>
+                                  )}
                                   {(item.priority ?? 0) !== 0 && (
                                     <PriorityNumber priority={item.priority} />
                                   )}
@@ -2918,6 +3233,7 @@ export function App() {
                               }}
                               onDragEnd={endDrag}
                               data-card-tile={item.status}
+                              data-card-id={item.id}
                               data-new={newCardIds.has(item.id) || undefined}
                               data-stripe={
                                 needsYourReview(item)
@@ -2957,7 +3273,7 @@ export function App() {
                                 <div
                                   role="separator"
                                   aria-label="Your turn"
-                                  className="flex items-center gap-2 px-1 text-[10px] font-semibold uppercase tracking-[.14em] text-foreground"
+                                  className="flex items-center gap-2 px-1 text-[11px] font-semibold uppercase tracking-[.14em] text-foreground"
                                 >
                                   Your turn
                                   <span className="h-px flex-1 bg-status-review" />
@@ -2974,7 +3290,7 @@ export function App() {
                               <div
                                 role="separator"
                                 aria-label="Not your turn yet"
-                                className="flex items-center gap-2 px-1 pt-2 text-[10px] font-semibold uppercase tracking-[.14em] text-muted-foreground"
+                                className="flex items-center gap-2 px-1 pt-2 text-[11px] font-semibold uppercase tracking-[.14em] text-muted-foreground"
                               >
                                 Not your turn yet
                                 <span className="h-px flex-1 bg-border" />
@@ -2988,9 +3304,7 @@ export function App() {
                         })}
                         {laneCards.length === 0 && (
                           <div className="rounded-xl border border-dashed border-border/60 px-4 py-10 text-center text-xs text-muted-foreground">
-                            {query.trim()
-                              ? "No matching cards."
-                              : "Nothing here yet."}
+                            {query.trim() ? "No matching cards." : "Drop here."}
                           </div>
                         )}
                       </div>
@@ -3077,6 +3391,7 @@ export function App() {
           >
             <RepositoryPathInput value={repoPath} onChange={setRepoPath} />
             <Button
+              variant="main"
               disabled={
                 busy || repoCheck?.path !== repoPath || !!repoCheck.error
               }
@@ -3092,7 +3407,7 @@ export function App() {
                 Choose an icon and color for this repository.
               </p>
               <div
-                className="mt-4 grid grid-cols-8 gap-2"
+                className="mt-4 grid grid-cols-9 gap-2"
                 role="group"
                 aria-label="Repository icon"
               >
@@ -3117,8 +3432,8 @@ export function App() {
                     >
                       <img
                         src={`/icons/${name}.png`}
-                        width={20}
-                        height={20}
+                        width={26}
+                        height={26}
                         alt=""
                         className="object-contain"
                       />
@@ -3153,6 +3468,7 @@ export function App() {
                 )}
               </div>
               <Button
+                variant="main"
                 className="mt-5"
                 disabled={
                   busy ||
@@ -3210,7 +3526,7 @@ export function App() {
               <div className="text-sm font-medium">Remote repository</div>
               <p className="mt-1 text-xs text-muted-foreground">
                 Optional link to the remote this repository tracks, such as its
-                GitHub page. It appears below the board heading. Bakery never
+                GitHub page. It appears below the board heading. Alice never
                 pushes to it.
               </p>
               <div className="mt-4 flex gap-2">
@@ -3225,7 +3541,7 @@ export function App() {
                 />
                 <Button
                   type="submit"
-                  variant="outline"
+                  variant="secondary"
                   disabled={
                     busy ||
                     remoteUrlDraft.trim() === (editingBoard.remoteUrl ?? "")
@@ -3241,66 +3557,59 @@ export function App() {
           {editingBoard && (
             <div className="mt-8 border-t border-border pt-5 text-sm">
               <div className="font-medium">Integration</div>
-              {!features.pullRequests && (
-                <p className="mt-2 text-xs text-muted-foreground">
-                  Approve merges the card into local main.
-                </p>
-              )}
-              {features.pullRequests && (
-                <p className="mt-2 text-xs text-muted-foreground">
-                  Local: Approve merges the card into local main. GitHub pull
-                  requests: Approve pushes bakery/&lt;card&gt; and opens a PR
-                  with gh; the card is Done once the PR merges and the merge is
-                  on origin/main. Local main is then only fast-forwarded to
-                  origin/main. Needs gh signed in and a GitHub remote link. When
-                  a GitHub remote is set, Bakery picks GitHub pull requests if
-                  main only accepts pull requests.
-                </p>
-              )}
-              {features.pullRequests && (
-                <label className="mt-4 block text-xs">
-                  Integration mode
-                  <select
-                    aria-label="Integration mode"
-                    value={editingBoard.integration ?? "local"}
-                    disabled={busy}
-                    onChange={(event) => {
-                      const integration = event.target.value;
-                      void action(async () => {
-                        const updated = await api<Board>(
-                          `/boards/${editingBoard.id}/settings`,
-                          {
-                            method: "PATCH",
-                            body: JSON.stringify({ integration }),
-                          },
-                        );
-                        setBoards((previous) =>
-                          previous.map((item) =>
-                            item.id === updated.id ? updated : item,
-                          ),
-                        );
-                        setEditingBoard(updated);
-                      });
-                    }}
-                    className="mt-2 block w-full rounded-md border border-border bg-background px-3 py-2 text-xs"
-                  >
-                    <option value="local">Local merge</option>
-                    <option value="github-pr">GitHub pull requests</option>
-                  </select>
-                </label>
-              )}
-              {features.pullRequests && editingBoard.integrationNote && (
+              <p className="mt-2 text-xs text-muted-foreground">
+                Local merge: Approve merges the card into local main. GitHub
+                pull requests: Approve pushes alice/&lt;card&gt; and opens a
+                pull request with gh. The card is Done when the pull request
+                merges and the merge is on origin/main. Alice then only
+                fast-forwards local main to origin/main. This mode needs gh
+                signed in and a GitHub remote link. If a GitHub remote is set
+                and main accepts only pull requests, Alice selects GitHub pull
+                requests.
+              </p>
+
+              <label className="mt-4 block text-xs">
+                Integration mode
+                <select
+                  aria-label="Integration mode"
+                  value={editingBoard.integration ?? "local"}
+                  disabled={busy}
+                  onChange={(event) => {
+                    const integration = event.target.value;
+                    void action(async () => {
+                      const updated = await api<Board>(
+                        `/boards/${editingBoard.id}/settings`,
+                        {
+                          method: "PATCH",
+                          body: JSON.stringify({ integration }),
+                        },
+                      );
+                      setBoards((previous) =>
+                        previous.map((item) =>
+                          item.id === updated.id ? updated : item,
+                        ),
+                      );
+                      setEditingBoard(updated);
+                    });
+                  }}
+                  className="mt-2 block w-full rounded-md border border-border bg-background px-3 py-2 text-xs"
+                >
+                  <option value="local">Local merge</option>
+                  <option value="github-pr">GitHub pull requests</option>
+                </select>
+              </label>
+
+              {editingBoard.integrationNote && (
                 <p className="mt-2 text-xs text-muted-foreground">
                   {editingBoard.integrationNote}
                 </p>
               )}
-              {features.pullRequests &&
-                editingBoard.githubMainProtected &&
+              {editingBoard.githubMainProtected &&
                 !editingBoard.integrationChosen &&
                 (editingBoard.integration ?? "local") === "local" && (
                   <Button
                     type="button"
-                    variant="outline"
+                    variant="secondary"
                     className="mt-2"
                     disabled={busy}
                     onClick={() =>
@@ -3324,7 +3633,7 @@ export function App() {
                     Keep Local merge
                   </Button>
                 )}
-              {features.pullRequests && editingBoard.integrationError && (
+              {editingBoard.integrationError && (
                 <p role="alert" className="mt-2 text-xs text-destructive">
                   {editingBoard.integrationError}
                 </p>
@@ -3367,6 +3676,59 @@ export function App() {
                   </span>
                 </label>
               )}
+              <label className="mt-4 flex items-start gap-2 text-xs">
+                <input
+                  key={`${editingBoard.id}-${editingBoard.staleReviewDays}`}
+                  type="number"
+                  inputMode="numeric"
+                  min={0}
+                  max={maxStaleReviewDays}
+                  aria-label="Days in Review before a card is stale"
+                  defaultValue={
+                    editingBoard.staleReviewDays ?? defaultStaleReviewDays
+                  }
+                  disabled={busy}
+                  onBlur={(event) => {
+                    const staleReviewDays = Number(event.target.value);
+                    const current =
+                      editingBoard.staleReviewDays ?? defaultStaleReviewDays;
+                    if (
+                      event.target.value.trim() === "" ||
+                      !Number.isSafeInteger(staleReviewDays) ||
+                      staleReviewDays < 0 ||
+                      staleReviewDays > maxStaleReviewDays ||
+                      staleReviewDays === current
+                    ) {
+                      event.target.value = String(current);
+                      return;
+                    }
+                    void action(async () => {
+                      const updated = await api<Board>(
+                        `/boards/${editingBoard.id}/settings`,
+                        {
+                          method: "PATCH",
+                          body: JSON.stringify({ staleReviewDays }),
+                        },
+                      );
+                      setBoards((previous) =>
+                        previous.map((item) =>
+                          item.id === updated.id ? updated : item,
+                        ),
+                      );
+                      setEditingBoard(updated);
+                    });
+                  }}
+                  step={1}
+                  className="w-16 rounded-md border border-border bg-background px-2 py-1 tabular-nums"
+                />
+                <span>
+                  Days in Review before a card is stale
+                  <span className="block text-muted-foreground">
+                    Alice marks stale cards on the board and sends a daily push
+                    digest. Enter 0 to turn this off.
+                  </span>
+                </span>
+              </label>
               {Object.entries(sharedCaches).map(([name, cache]) => (
                 <label
                   key={name}
@@ -3440,21 +3802,252 @@ export function App() {
                   <span>
                     Open pull requests automatically
                     <span className="block text-muted-foreground">
-                      Pushes the card branch and opens its pull request when a
-                      run reaches Review, without waiting for Approve. Only runs
-                      that finish after you turn this on are pushed. With
-                      auto-review on, the agent reviewer&apos;s approval opens
-                      it instead.
+                      When a run reaches Review, Alice pushes the card branch
+                      and opens its pull request without waiting for Approve.
+                      This applies only to runs that finish after you turn it
+                      on. If unattended review is on, the agent reviewer goes
+                      first. Its approval opens the pull request, and a card it
+                      sends back runs again. A card it hands to a person, or a
+                      card with no reruns left, gets a draft pull request with
+                      its findings.
                     </span>
                   </span>
                 </label>
               )}
-              {features.pullRequests && (
-                <LocalMerges
-                  boardId={editingBoard.id}
-                  integration={editingBoard.integration ?? "local"}
-                  onChanged={refresh}
-                />
+              <LocalMerges
+                boardId={editingBoard.id}
+                integration={editingBoard.integration ?? "local"}
+                onChanged={refresh}
+              />
+            </div>
+          )}
+          {pickupBoard && (
+            <div className="mt-8 border-t border-border pt-5 text-sm">
+              <div className="font-medium">Limits</div>
+              <p className="mt-2 text-xs text-muted-foreground">
+                {pickupBoard.limitsEnabled
+                  ? "On: the daily start limit, the daily cost budget and the agent reviewer's diff caps below apply."
+                  : "Off: no daily start limit, cost budget or review diff caps. Concurrency and loop guards (send-back, CI-fix and retry caps) always apply."}
+              </p>
+              <Button
+                className="mt-3"
+                variant={pickupBoard.limitsEnabled ? "secondary" : "main"}
+                disabled={busy}
+                onClick={() =>
+                  void action(async () => {
+                    updateBoard(
+                      await api<Board>(`/boards/${pickupBoard.id}/settings`, {
+                        method: "PATCH",
+                        body: JSON.stringify({
+                          limitsEnabled: !pickupBoard.limitsEnabled,
+                        }),
+                      }),
+                    );
+                  })
+                }
+              >
+                {pickupBoard.limitsEnabled
+                  ? "Turn limits off"
+                  : "Turn limits on"}
+              </Button>
+              {pickupBoard.limitsEnabled && (
+                <>
+                  <label className="mt-3 flex items-center gap-2 text-xs">
+                    Automatic starts per 24 hours{" "}
+                    <select
+                      aria-label="Auto pickup daily start limit"
+                      value={pickupBoard.pickupDailyLimit}
+                      disabled={busy}
+                      onChange={async (event) => {
+                        const limit = Number(event.target.value);
+                        if (
+                          (limit === 0 ||
+                            limit > pickupBoard.pickupDailyLimit) &&
+                          pickupBoard.autoPickupEnabled &&
+                          !(await confirmAction(
+                            `Raise automatic starts to ${limit === 0 ? "no limit" : `${limit} per 24 hours`} for ${pickupBoard.repo}? Ready cards may start immediately and spend model tokens.`,
+                          ))
+                        )
+                          return;
+                        void action(async () => {
+                          const updated = await api<Board>(
+                            `/boards/${pickupBoard.id}/settings`,
+                            {
+                              method: "PATCH",
+                              body: JSON.stringify({
+                                autoPickupEnabled:
+                                  pickupBoard.autoPickupEnabled,
+                                pickupConcurrency:
+                                  pickupBoard.pickupConcurrency,
+                                pickupDailyLimit: limit,
+                              }),
+                            },
+                          );
+                          updateBoard(updated);
+                        });
+                      }}
+                      className="rounded-md border border-border bg-background px-2 py-1"
+                    >
+                      <option value={0}>No limit</option>
+                      {Array.from({ length: 99 }, (_, index) => index + 1).map(
+                        (limit) => (
+                          <option key={limit} value={limit}>
+                            {limit}
+                          </option>
+                        ),
+                      )}
+                    </select>
+                  </label>
+                  <p className="mt-2 text-xs text-muted-foreground">
+                    {pickupBoard.pickupDailyLimit === 0
+                      ? `${pickupBoard.autoPickupStarts} starts in the rolling day (no limit).`
+                      : `${pickupBoard.autoPickupStarts} / ${pickupBoard.pickupDailyLimit} starts in the rolling day.`}
+                    {pickupBoard.autoPickupNextAt &&
+                      ` Next slot around ${date(pickupBoard.autoPickupNextAt)}.`}
+                  </p>
+                  <form
+                    className="mt-3 flex flex-wrap items-center gap-2 text-xs"
+                    onSubmit={(event) => saveCostBudget(event, pickupBoard)}
+                  >
+                    <label className="flex items-center gap-2">
+                      Daily cost budget (USD){" "}
+                      <input
+                        aria-label="Auto pickup daily cost budget"
+                        inputMode="decimal"
+                        placeholder="Off"
+                        value={budgetDraft}
+                        disabled={busy}
+                        onChange={(event) => setBudgetDraft(event.target.value)}
+                        className="w-24 rounded-md border border-border bg-background px-2 py-1"
+                      />
+                    </label>
+                    <Button
+                      type="submit"
+                      variant="secondary"
+                      size="sm"
+                      disabled={
+                        busy ||
+                        budgetDraft.trim() ===
+                          (savedBudget === null ? "" : String(savedBudget))
+                      }
+                    >
+                      Save budget
+                    </Button>
+                  </form>
+                  <p className="mt-2 text-xs text-muted-foreground">
+                    {formatCost(pickupBoard.cost24h ?? 0)} spent in the last 24
+                    hours
+                    {typeof pickupBoard.pickupCostBudget === "number"
+                      ? ` of ${formatCost(pickupBoard.pickupCostBudget)}.`
+                      : "."}{" "}
+                    Leave blank for no budget. When spend reaches the budget,
+                    auto pickup waits. Running work and manual starts continue.
+                  </p>
+                  {pickupBoard.autoPickupEnabled &&
+                    pickupBoard.pickupDailyLimit > 0 &&
+                    pickupBoard.autoPickupStarts >=
+                      pickupBoard.pickupDailyLimit && (
+                      <Button
+                        className="mt-2"
+                        variant="secondary"
+                        disabled={busy}
+                        onClick={() => resetPickupLimit(pickupBoard)}
+                      >
+                        Reset start limit
+                      </Button>
+                    )}
+                  <label className="mt-3 flex items-center gap-2 text-xs">
+                    Largest diff the agent reviewer takes (files)
+                    <input
+                      type="number"
+                      min={0}
+                      step={1}
+                      aria-label="Largest diff the agent reviewer takes (files)"
+                      key={`autoReviewMaxFiles-${pickupBoard.id}-${pickupBoard.autoReviewMaxFiles ?? 40}`}
+                      defaultValue={pickupBoard.autoReviewMaxFiles ?? 40}
+                      disabled={busy}
+                      onBlur={(event) => {
+                        const value = Number(event.target.value);
+                        if (
+                          event.target.value.trim() === "" ||
+                          !Number.isSafeInteger(value) ||
+                          value < 0 ||
+                          value === (pickupBoard.autoReviewMaxFiles ?? 40)
+                        ) {
+                          event.target.value = String(
+                            pickupBoard.autoReviewMaxFiles ?? 40,
+                          );
+                          return;
+                        }
+                        void action(async () => {
+                          updateBoard(
+                            await api<Board>(
+                              `/boards/${pickupBoard.id}/settings`,
+                              {
+                                method: "PATCH",
+                                body: JSON.stringify({
+                                  autoReviewMaxFiles: value,
+                                }),
+                              },
+                            ),
+                          );
+                        });
+                      }}
+                      className="w-28 rounded-md border border-border bg-background px-2 py-1"
+                    />
+                    <span className="text-muted-foreground">
+                      Changed files; 0 means no limit. Larger diffs go to a
+                      person.
+                    </span>
+                  </label>
+                  <label className="mt-3 flex items-center gap-2 text-xs">
+                    Largest diff the agent reviewer takes (characters)
+                    <input
+                      type="number"
+                      min={0}
+                      step={1}
+                      aria-label="Largest diff the agent reviewer takes (characters)"
+                      key={`autoReviewMaxPatchChars-${pickupBoard.id}-${pickupBoard.autoReviewMaxPatchChars ?? 100000}`}
+                      defaultValue={
+                        pickupBoard.autoReviewMaxPatchChars ?? 100000
+                      }
+                      disabled={busy}
+                      onBlur={(event) => {
+                        const value = Number(event.target.value);
+                        if (
+                          event.target.value.trim() === "" ||
+                          !Number.isSafeInteger(value) ||
+                          value < 0 ||
+                          value ===
+                            (pickupBoard.autoReviewMaxPatchChars ?? 100000)
+                        ) {
+                          event.target.value = String(
+                            pickupBoard.autoReviewMaxPatchChars ?? 100000,
+                          );
+                          return;
+                        }
+                        void action(async () => {
+                          updateBoard(
+                            await api<Board>(
+                              `/boards/${pickupBoard.id}/settings`,
+                              {
+                                method: "PATCH",
+                                body: JSON.stringify({
+                                  autoReviewMaxPatchChars: value,
+                                }),
+                              },
+                            ),
+                          );
+                        });
+                      }}
+                      className="w-28 rounded-md border border-border bg-background px-2 py-1"
+                    />
+                    <span className="text-muted-foreground">
+                      Patch characters; 0 means no limit. Larger diffs go to a
+                      person.
+                    </span>
+                  </label>
+                </>
               )}
             </div>
           )}
@@ -3462,13 +4055,12 @@ export function App() {
             <div className="mt-8 border-t border-border pt-5 text-sm">
               <div className="font-medium">Auto pickup</div>
               <p className="mt-2 text-xs text-muted-foreground">
-                Automatically start Ready cards in creation order, up to the
-                concurrency limit including manual runs. The configurable
-                rolling start limit and the optional daily cost budget protect
-                against unbounded paid runs. A failed automatic run or
-                interrupted run pauses pickup. Starting Pi may spend model
-                tokens. Turn off pickup to stop new starts; existing runs
-                continue.
+                Alice starts Ready cards in priority order, up to the concurrent
+                run limit. Manual runs count toward that limit. A failed card
+                waits in Failed, and an interrupted run pauses auto pickup. Each
+                run can spend model tokens. To cap daily starts and spend, turn
+                on Limits above. To stop new starts, turn off auto pickup. Runs
+                in progress continue.
               </p>
               <label className="mt-4 flex items-center gap-2 text-xs">
                 Concurrent runs{" "}
@@ -3501,117 +4093,16 @@ export function App() {
                   ))}
                 </select>
               </label>
-              <label className="mt-3 flex items-center gap-2 text-xs">
-                Automatic starts per 24 hours{" "}
-                <select
-                  aria-label="Auto pickup daily start limit"
-                  value={pickupBoard.pickupDailyLimit}
-                  disabled={busy}
-                  onChange={async (event) => {
-                    const limit = Number(event.target.value);
-                    if (
-                      (limit === 0 || limit > pickupBoard.pickupDailyLimit) &&
-                      pickupBoard.autoPickupEnabled &&
-                      !(await confirmAction(
-                        `Raise automatic starts to ${limit === 0 ? "no limit" : `${limit} per 24 hours`} for ${pickupBoard.repo}? Ready cards may start immediately and spend model tokens.`,
-                      ))
-                    )
-                      return;
-                    void action(async () => {
-                      const updated = await api<Board>(
-                        `/boards/${pickupBoard.id}/settings`,
-                        {
-                          method: "PATCH",
-                          body: JSON.stringify({
-                            autoPickupEnabled: pickupBoard.autoPickupEnabled,
-                            pickupConcurrency: pickupBoard.pickupConcurrency,
-                            pickupDailyLimit: limit,
-                          }),
-                        },
-                      );
-                      updateBoard(updated);
-                    });
-                  }}
-                  className="rounded-md border border-border bg-background px-2 py-1"
-                >
-                  <option value={0}>No limit</option>
-                  {Array.from({ length: 99 }, (_, index) => index + 1).map(
-                    (limit) => (
-                      <option key={limit} value={limit}>
-                        {limit}
-                      </option>
-                    ),
-                  )}
-                </select>
-              </label>
-              <p className="mt-2 text-xs text-muted-foreground">
-                {pickupBoard.pickupDailyLimit === 0
-                  ? `${pickupBoard.autoPickupStarts} starts in the rolling day (no limit).`
-                  : `${pickupBoard.autoPickupStarts} / ${pickupBoard.pickupDailyLimit} starts in the rolling day.`}
-                {pickupBoard.autoPickupNextAt &&
-                  ` Next slot around ${date(pickupBoard.autoPickupNextAt)}.`}
-              </p>
-              <form
-                className="mt-3 flex flex-wrap items-center gap-2 text-xs"
-                onSubmit={(event) => saveCostBudget(event, pickupBoard)}
-              >
-                <label className="flex items-center gap-2">
-                  Daily cost budget (USD){" "}
-                  <input
-                    aria-label="Auto pickup daily cost budget"
-                    inputMode="decimal"
-                    placeholder="Off"
-                    value={budgetDraft}
-                    disabled={busy}
-                    onChange={(event) => setBudgetDraft(event.target.value)}
-                    className="w-24 rounded-md border border-border bg-background px-2 py-1"
-                  />
-                </label>
-                <Button
-                  type="submit"
-                  variant="outline"
-                  size="sm"
-                  disabled={
-                    busy ||
-                    budgetDraft.trim() ===
-                      (savedBudget === null ? "" : String(savedBudget))
-                  }
-                >
-                  Save budget
-                </Button>
-              </form>
-              <p className="mt-2 text-xs text-muted-foreground">
-                {formatCost(pickupBoard.cost24h ?? 0)} spent in the last 24
-                hours
-                {typeof pickupBoard.pickupCostBudget === "number"
-                  ? ` of ${formatCost(pickupBoard.pickupCostBudget)}.`
-                  : "."}{" "}
-                Leave blank for no budget. At the budget, automatic pickup
-                waits; running work and manual starts continue.
-              </p>
-              {pickupBoard.autoPickupEnabled &&
-                pickupBoard.pickupDailyLimit > 0 &&
-                pickupBoard.autoPickupStarts >=
-                  pickupBoard.pickupDailyLimit && (
-                  <Button
-                    className="mt-2"
-                    variant="outline"
-                    disabled={busy}
-                    onClick={() => resetPickupLimit(pickupBoard)}
-                  >
-                    Reset start limit
-                  </Button>
-                )}
               <Button
                 className="mt-3"
-                variant={pickupBoard.autoPickupEnabled ? "outline" : "default"}
+                variant={pickupBoard.autoPickupEnabled ? "secondary" : "main"}
                 disabled={busy}
                 onClick={async () => {
                   const enable = !pickupBoard.autoPickupEnabled;
                   if (
                     enable &&
                     !(await confirmAction(
-                      `Enable automatic Pi pickup for ${pickupBoard.repo}? Up to ${pickupBoard.pickupConcurrency} paid Pi runs can start without another click, ${pickupBoard.pickupDailyLimit === 0 ? "with no daily start limit" : `up to ${pickupBoard.pickupDailyLimit} automatic starts per rolling 24 hours`}. Ready cards may start immediately.`,
+                      `Turn on auto pickup for ${pickupBoard.repo}? Up to ${pickupBoard.pickupConcurrency} paid Pi runs can start without another click, ${!pickupBoard.limitsEnabled ? "with limits off (no daily start limit or budget)" : pickupBoard.pickupDailyLimit === 0 ? "with no daily start limit" : `up to ${pickupBoard.pickupDailyLimit} automatic starts per rolling 24 hours`}. Ready cards may start immediately.`,
                     ))
                   )
                     return;
@@ -3631,8 +4122,8 @@ export function App() {
                 }}
               >
                 {pickupBoard.autoPickupEnabled
-                  ? "Disable auto pickup"
-                  : "Enable auto pickup"}
+                  ? "Turn off auto pickup"
+                  : "Turn on auto pickup"}
               </Button>
               {pickupBoard.autoPickupError && (
                 <p role="alert" className="mt-2 text-xs text-destructive">
@@ -3645,12 +4136,14 @@ export function App() {
             <div className="mt-8 border-t border-border pt-5 text-sm">
               <div className="font-medium">Unattended review</div>
               <p className="mt-2 text-xs text-muted-foreground">
-                A Pi reviewer with full tools inspects new Review cards in their
-                worktrees and runs the repository's checks itself. It can send a
-                card back to its implementer. When it approves, a pull-request
-                board opens the pull request; on a local board the card waits
-                for your Approve. Nothing merges into main without you.
-                Auto-review alone does not start Ready cards; enable Auto pickup
+                A Pi reviewer with full tools checks new Review cards in their
+                worktrees and runs the repository's checks. It can send a card
+                back to its implementer. When it approves, a pull request board
+                opens the pull request, and a local board waits for your
+                Approve. Nothing merges into main without you. With automatic
+                pull requests on, a card the reviewer hands to a person still
+                gets a draft pull request with its findings. Unattended review
+                does not start Ready cards. To start them, turn on Auto pickup
                 above.
               </p>
               <label className="mt-3 flex items-center gap-2 text-xs">
@@ -3683,101 +4176,16 @@ export function App() {
                   ))}
                 </select>
               </label>
-              <label className="mt-3 flex items-center gap-2 text-xs">
-                Largest diff the agent reviewer takes (files)
-                <input
-                  type="number"
-                  min={0}
-                  step={1}
-                  aria-label="Largest diff the agent reviewer takes (files)"
-                  key={`autoReviewMaxFiles-${editingBoard.id}-${editingBoard.autoReviewMaxFiles ?? 40}`}
-                  defaultValue={editingBoard.autoReviewMaxFiles ?? 40}
-                  disabled={busy}
-                  onBlur={(event) => {
-                    const value = Number(event.target.value);
-                    if (
-                      event.target.value.trim() === "" ||
-                      !Number.isSafeInteger(value) ||
-                      value < 0 ||
-                      value === (editingBoard.autoReviewMaxFiles ?? 40)
-                    ) {
-                      event.target.value = String(
-                        editingBoard.autoReviewMaxFiles ?? 40,
-                      );
-                      return;
-                    }
-                    void action(async () => {
-                      updateBoard(
-                        await api<Board>(
-                          `/boards/${editingBoard.id}/settings`,
-                          {
-                            method: "PATCH",
-                            body: JSON.stringify({ autoReviewMaxFiles: value }),
-                          },
-                        ),
-                      );
-                    });
-                  }}
-                  className="w-28 rounded-md border border-border bg-background px-2 py-1"
-                />
-                <span className="text-muted-foreground">
-                  Changed files; 0 means no limit. Larger diffs go to a person.
-                </span>
-              </label>
-              <label className="mt-3 flex items-center gap-2 text-xs">
-                Largest diff the agent reviewer takes (characters)
-                <input
-                  type="number"
-                  min={0}
-                  step={1}
-                  aria-label="Largest diff the agent reviewer takes (characters)"
-                  key={`autoReviewMaxPatchChars-${editingBoard.id}-${editingBoard.autoReviewMaxPatchChars ?? 100000}`}
-                  defaultValue={editingBoard.autoReviewMaxPatchChars ?? 100000}
-                  disabled={busy}
-                  onBlur={(event) => {
-                    const value = Number(event.target.value);
-                    if (
-                      event.target.value.trim() === "" ||
-                      !Number.isSafeInteger(value) ||
-                      value < 0 ||
-                      value === (editingBoard.autoReviewMaxPatchChars ?? 100000)
-                    ) {
-                      event.target.value = String(
-                        editingBoard.autoReviewMaxPatchChars ?? 100000,
-                      );
-                      return;
-                    }
-                    void action(async () => {
-                      updateBoard(
-                        await api<Board>(
-                          `/boards/${editingBoard.id}/settings`,
-                          {
-                            method: "PATCH",
-                            body: JSON.stringify({
-                              autoReviewMaxPatchChars: value,
-                            }),
-                          },
-                        ),
-                      );
-                    });
-                  }}
-                  className="w-28 rounded-md border border-border bg-background px-2 py-1"
-                />
-                <span className="text-muted-foreground">
-                  Patch characters; 0 means no limit. Larger diffs go to a
-                  person.
-                </span>
-              </label>
               <Button
                 className="mt-3"
-                variant={editingBoard.autoReviewEnabled ? "outline" : "default"}
+                variant={editingBoard.autoReviewEnabled ? "secondary" : "main"}
                 disabled={busy}
                 onClick={async () => {
                   const enable = !editingBoard.autoReviewEnabled;
                   if (
                     enable &&
                     !(await confirmAction(
-                      `Enable agent review for ${editingBoard.repo}? This may spend model tokens. Only new reviews after enabling are eligible.`,
+                      `Turn on unattended review for ${editingBoard.repo}? This may spend model tokens. It reviews only runs that finish after you turn it on.`,
                     ))
                   )
                     return;
@@ -3792,12 +4200,12 @@ export function App() {
                 }}
               >
                 {editingBoard.autoReviewEnabled
-                  ? "Disable auto-review"
-                  : "Enable auto-review"}
+                  ? "Turn off unattended review"
+                  : "Turn on unattended review"}
               </Button>
               {editingBoard.autoReviewEnabled && (
                 <p className="mt-2 text-xs text-primary">
-                  Enabled since{" "}
+                  On since{" "}
                   {editingBoard.autoReviewEnabledAt &&
                     date(editingBoard.autoReviewEnabledAt)}
                   .
@@ -3810,7 +4218,10 @@ export function App() {
               <div className="font-medium">Pi models</div>
               <p className="mt-2 text-xs text-muted-foreground">
                 Overrides for this repository's Pi runs. Blank fields inherit
-                the global setting from Settings.
+                the global setting from Settings. Card retries sets the model
+                for a card's second and later attempts, after a failure,
+                send-back or CI fix. Leave it blank to use Card runs for every
+                attempt.
               </p>
               <AgentModelFields
                 key={`${editingBoard.id}-${JSON.stringify(editingBoard.agentModels)}`}
@@ -3846,12 +4257,12 @@ export function App() {
                 the repository again to restore them.
               </p>
               <Button
-                variant="destructive"
+                variant="main"
                 className="mt-4"
                 disabled={busy}
                 onClick={() => removeBoard(editingBoard)}
               >
-                Remove repository from Bakery
+                Remove repository from Alice
               </Button>
             </div>
           )}
@@ -3909,7 +4320,7 @@ export function App() {
           className="fixed right-3 bottom-3 z-40 rounded-md border bg-card/60 px-3 py-2 text-xs backdrop-blur-md"
         >
           <div className="mb-1 text-muted-foreground">
-            <kbd className="rounded border bg-muted px-1 font-mono text-[10px]">
+            <kbd className="rounded border bg-muted px-1 font-mono text-[11px]">
               g
             </kbd>{" "}
             then…
@@ -3920,7 +4331,7 @@ export function App() {
               .map(([keys, label]) => (
                 <Fragment key={keys}>
                   <dt>
-                    <kbd className="rounded border bg-muted px-1 font-mono text-[10px]">
+                    <kbd className="rounded border bg-muted px-1 font-mono text-[11px]">
                       {keys.slice(2)}
                     </kbd>
                   </dt>
@@ -3937,18 +4348,19 @@ export function App() {
           className="fixed right-3 bottom-3 z-40 flex items-center gap-1.5 rounded-md border bg-card/60 px-2 py-1 text-xs text-muted-foreground opacity-60 backdrop-blur-md transition-opacity hover:opacity-100"
         >
           Press
-          <kbd className="rounded border bg-muted px-1 font-mono text-[10px]">
+          <kbd className="rounded border bg-muted px-1 font-mono text-[11px]">
             ?
           </kbd>
           for shortcuts
         </button>
       )}
+      <CommandPalette
+        open={palette.open}
+        onOpenChange={(open) => setPalette((current) => ({ ...current, open }))}
+        groups={paletteGroups}
+      />
       <Dialog open={showShortcuts} onOpenChange={setShowShortcuts}>
-        <DialogContent
-          className="bg-card/80 backdrop-blur-md"
-          overlayClassName="bg-black/40"
-          aria-label="Keyboard shortcuts"
-        >
+        <DialogContent aria-label="Keyboard shortcuts">
           <DialogTitle className="text-lg font-semibold tracking-tight">
             Keyboard shortcuts
           </DialogTitle>
@@ -4097,7 +4509,7 @@ function OriginMainBadge({ state }: { state: "pushed" | "local" }) {
     </span>
   );
 }
-/** Says a Review card is your turn, who has it if not, or how long a running agent has been quiet. */
+/** Says a Review card is your turn, who has it if not, or that a running agent may be stuck or has been quiet. */
 function ActivityBadge({
   card,
   activity,
@@ -4129,6 +4541,18 @@ function ActivityBadge({
         {reviewWaitText(card)}
       </span>
     );
+  // An agent approval only waits for your Approve, so it reads quieter than a hand-off with a finding.
+  if (agentApproved(card))
+    return (
+      <span
+        data-testid="activity-badge"
+        title="The agent reviewer approved this attempt; Approve merges it"
+        className="flex items-center gap-1 rounded border border-status-review px-1.5 py-px text-[11px] leading-4 font-medium text-foreground"
+      >
+        <ShieldCheck size={10} aria-hidden />
+        {reviewActionText(card)}
+      </span>
+    );
   if (needsYourReview(card))
     return (
       <span
@@ -4138,12 +4562,25 @@ function ActivityBadge({
             ? "The run changed no files; accept its findings to finish the card"
             : card.reviewAction === "pr_ready"
               ? "The run's changes are ready for you to review and approve"
-              : "Ready for your review"
+              : card.reviewAction === "needs_you"
+                ? "The agent reviewer left this attempt for you; see its Reviews tab"
+                : "Ready for your review"
         }
         className="flex items-center gap-1 rounded border border-status-review bg-status-review px-1.5 py-px text-[11px] leading-4 font-semibold text-background"
       >
         <Eye size={10} aria-hidden />
         {reviewActionText(card) || "Your turn"}
+      </span>
+    );
+  if (card.status === "running" && card.stuck)
+    return (
+      <span
+        data-testid="activity-badge"
+        title={`The run ${card.stuck}. Alice told the agent to try a different approach. Check the attempt log, and stop the run if it repeats the same steps.`}
+        className="flex items-center gap-1 rounded border border-status-interrupted/40 bg-status-interrupted/10 px-1.5 py-px text-[11px] leading-4 font-medium text-status-interrupted"
+      >
+        <Repeat size={10} aria-hidden />
+        May be stuck
       </span>
     );
   if (activity !== "quiet" || !card.lastActivityAt) return null;
@@ -4153,11 +4590,26 @@ function ActivityBadge({
   return (
     <span
       data-testid="activity-badge"
-      title="The agent has reported nothing for a while. A long command can be quiet; check the attempt log if it stays quiet."
+      title="The agent has not reported anything for a while. A long command can be quiet. If it stays quiet, check the attempt log."
       className="flex items-center gap-1 rounded border border-status-interrupted/40 bg-status-interrupted/10 px-1.5 py-px text-[11px] leading-4 font-medium text-status-interrupted"
     >
       <CirclePause size={10} aria-hidden />
       Quiet {minutes}m
+    </span>
+  );
+}
+
+/** A Review card that has sat past its board's threshold, so its work has likely drifted from main. */
+function StaleBadge({ card }: { card: Card }) {
+  const days = reviewAgeDays(card) ?? 0;
+  return (
+    <span
+      data-testid="stale-badge"
+      title={`In Review for ${days} ${days === 1 ? "day" : "days"}, so main has probably changed. Approve it, run it again on current main, or close it.`}
+      className="flex items-center gap-1 rounded border border-status-interrupted/40 bg-status-interrupted/10 px-1.5 py-px text-[11px] leading-4 font-medium tabular-nums text-status-interrupted"
+    >
+      <CalendarClock size={10} aria-hidden />
+      Stale {days}d
     </span>
   );
 }
@@ -4195,8 +4647,9 @@ const shortcutList: [string, string][] = [
   ["g p", "Go to Pull requests"],
   ["g s", "Go to Statistics"],
   ["g l", "Go to Logs"],
-  ["⌘ Enter", "Create or save card in the form"],
-  ["?", "Show or hide this cheat sheet"],
+  [`${modKey} K`, "Command palette"],
+  [`${modKey} Enter`, "Create or save card in the form"],
+  ["?", "Show or hide keyboard shortcuts"],
 ];
 function CardForm({
   onSubmit,
@@ -4307,7 +4760,7 @@ function CardForm({
         start an agent.
       </p>
       <div className="flex justify-end">
-        <Button disabled={busy} type="submit">
+        <Button variant="main" disabled={busy} type="submit">
           {initial ? "Save changes" : "Create card"} <Plus size={15} />
         </Button>
       </div>

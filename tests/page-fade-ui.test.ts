@@ -16,7 +16,7 @@ before(async () => {
 after(async () => { await browser?.close(); await server?.close(); });
 
 const settings = { confirmRunStart: false, notifyOnReview: false, cardDetailsLayout: "dialog", theme: "default" };
-const boards = ["a", "b"].map(id => ({ id, repo: `/tmp/${id}`, remoteUrl: `https://github.com/o/${id}.git`, autoCollapseEmptySwimlanes: false }));
+const boards = ["a", "b"].map(id => ({ id, repo: `/tmp/${id}`, remoteUrl: `https://github.com/o/${id}.git` }));
 const card = { id: "c1", title: "Open card", body: "", repo: "/tmp/a", source: "manual", status: "triage", createdAt: "2026-01-01", updatedAt: "2026-01-01", turns: 0, turnsIncomplete: 0 };
 
 type Spy = { fades: number; opacities: string[]; pageAnimations: number };
@@ -96,6 +96,17 @@ test("prefers-reduced-motion starts no fade", async () => {
     await page.getByRole("navigation", { name: "Settings categories" }).waitFor();
     assert.equal(await fades(page), 0);
   } finally { await page.close(); }
+});
+
+test("a dialog and its overlay animate in only when motion is allowed", async () => {
+  for (const [motion, expected] of [["no-preference", ["house-fade", "house-pop"]], ["reduce", ["none", "none"]]] as const) {
+    const page = await open(motion);
+    try {
+      await page.getByRole("button", { name: /Open card/ }).click();
+      const names = await page.locator("[data-slot=dialog-content]").evaluate(el => [getComputedStyle(el.previousElementSibling!).animationName, getComputedStyle(el).animationName]);
+      assert.deepEqual(names, expected, motion);
+    } finally { await page.close(); }
+  }
 });
 
 test("navigation uses no View Transition, and its pseudo-elements cannot animate", async () => {

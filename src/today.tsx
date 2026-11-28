@@ -1,44 +1,83 @@
 import { useState, type FormEvent, type ReactNode } from "react";
 import { Eye } from "lucide-react";
+import { Badge } from "./components/ui/badge";
 import { Button } from "./components/ui/button";
+import { ListRow } from "./components/ui/card";
+import {
+  Bubble,
+  Display,
+  EmptyState,
+  Figure,
+  SmallPrint,
+} from "./components/ui/drawn";
+import { Input, Select } from "./components/ui/input";
+import { Circled } from "./components/ui/pen-mark";
+import { cn } from "./lib/utils";
 import { date } from "./api.js";
 import { formatCost } from "./usage.js";
-import { RepoBadge } from "./repo-badge.js";
 import { repoName } from "./repo-appearance.js";
 import {
-  needsYourReview,
+  needsYouLabels,
+  reviewOrder,
   reviewWaitText,
+  statusTone,
+  todaySections,
   type Board,
   type Card,
-  type Status,
 } from "./model.js";
+import {
+  defaultStaleReviewDays,
+  isStaleReview,
+  reviewAgeDays,
+} from "./stale-review.js";
+import aliceLine from "./alice-line.png";
 
-// What each status asks of you. Statuses not listed (Triage, Ready, Archived) stay on their boards.
-const needsYou: Partial<Record<Status, string>> = {
-  review: "Review",
-  failed: "Failed",
-  interrupted: "Interrupted",
-};
-export const needsYouStatuses = Object.keys(needsYou) as Status[];
-const oldestFirst = (a: Card, b: Card) =>
-  a.updatedAt.localeCompare(b.updatedAt);
-
-/**
- * Review cards in the order the queue walks them: the longest-waiting first. Cards an agent, CI or GitHub
- * still has are left out until they need you.
- */
-export const reviewOrder = (cards: Card[]) =>
-  cards.filter(needsYourReview).sort(oldestFirst);
+/** Review cards past their board's stale threshold, oldest first: what the daily push digest lists. */
+export const staleReviewCards = (
+  cards: Card[],
+  boards: Board[],
+  now = Date.now(),
+) =>
+  cards
+    .filter((card) => {
+      const board = boards.find((item) => item.repo === card.repo);
+      return (
+        !!board &&
+        isStaleReview(
+          card,
+          board.staleReviewDays ?? defaultStaleReviewDays,
+          now,
+        )
+      );
+    })
+    .sort((a, b) => (a.reviewSince ?? "").localeCompare(b.reviewSince ?? ""));
 
 type Props = {
   boards: Board[];
   cards: Card[];
-  /** When you last opened Bakery. Cards finished after it count as new. */
+  /** When you last opened Alice. Cards finished after it count as new. */
   since: string;
   onOpen: (card: Card) => void;
   onReview: () => void;
+  /** Opens the card's review, where Approve is. */
+  onApprove: (card: Card) => void;
+  /** Starts a run that first brings the card's work up to date with main. */
+  onRunAgain: (card: Card) => void;
+  onClose: (card: Card) => void;
   onCapture: (board: Board, title: string) => Promise<boolean>;
 };
+
+// Alice and her bubble stand to the right once the page is wide enough that they cover nothing; the column leaves them room.
+const wide = "@min-[64rem]:block";
+const column =
+  "relative z-10 w-full max-w-[640px] @min-[64rem]:w-[min(640px,calc(100%-300px))]";
+
+/** A card's short name for Alice to say: its leading ID (SIL-912, gh-6638/t1) or its quoted title. */
+const shortName = (card: Card) =>
+  /^[A-Za-z]+-\d+(\/t\d+)?(?=[:\s]|$)/.exec(card.title)?.[0] ??
+  `“${card.title.length > 40 ? `${card.title.slice(0, 39)}…` : card.title}”`;
+
+const days = (count: number) => `${count} ${count === 1 ? "day" : "days"}`;
 
 export function Today({
   boards,
@@ -46,72 +85,107 @@ export function Today({
   since,
   onOpen,
   onReview,
+  onApprove,
+  onRunAgain,
+  onClose,
   onCapture,
 }: Props) {
-  const attention = cards
-    .filter(
-      (card) =>
-        card.status in needsYou &&
-        (card.status !== "review" || needsYourReview(card)),
-    )
-    .sort(
-      (a, b) =>
-        needsYouStatuses.indexOf(a.status) -
-          needsYouStatuses.indexOf(b.status) || oldestFirst(a, b),
-    );
-  const running = cards.filter(
-    (card) =>
-      card.status === "running" ||
-      (card.status === "review" && card.reviewWait),
+  const stale = staleReviewCards(cards, boards);
+  const { attention, approved, running, finished } = todaySections(
+    cards,
+    since,
   );
-  const finished = cards
-    .filter((card) => card.status === "done" && card.updatedAt > since)
-    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   const reviews = reviewOrder(cards).length;
   const spent = boards.reduce((sum, board) => sum + (board.cost24h ?? 0), 0);
+  const today = new Date();
+  const oldest = stale[0];
   return (
-    <div className="mx-auto max-w-3xl px-6 py-10 lg:px-10">
-      <div className="mb-2 text-sm text-muted-foreground">
-        {new Date().toLocaleDateString([], {
-          weekday: "long",
-          month: "long",
-          day: "numeric",
-        })}
-      </div>
-      <h1 className="text-[27px] font-semibold tracking-[-.05em]">Today</h1>
+    <div className="@container relative min-h-[calc(100vh_-_var(--titlebar-h))] overflow-hidden px-6 py-10 lg:pl-14">
+      <Figure
+        src={aliceLine}
+        label="Alice"
+        fade={["left"]}
+        className={cn(
+          "absolute top-8 -right-24 hidden h-[840px] w-[500px]",
+          wide,
+        )}
+      />
+      <SmallPrint>
+        {today.toLocaleDateString("en", { weekday: "short" })}{" "}
+        {today.toLocaleDateString("en-CA")}
+      </SmallPrint>
+      <Display className="mt-2">Today</Display>
       <p
         role="status"
         aria-label="Since your last visit"
-        className="mt-1 text-sm text-muted-foreground"
+        className="small-print mt-3 flex flex-wrap gap-x-6 gap-y-1 text-ink-muted"
       >
-        {finished.length} merged · {attention.length} need you ·{" "}
-        {formatCost(spent)} in the last 24h
+        <span>
+          <b className="text-ink">{finished.length}</b> merged
+        </span>
+        <span>
+          <b className="text-ink">{attention.length}</b> need you
+        </span>
+        <span>
+          <b className="text-ink">{formatCost(spent)}</b> last 24h
+        </span>
       </p>
+      {oldest && (
+        <Bubble
+          className={cn("absolute top-10 right-[300px] hidden w-[330px]", wide)}
+        >
+          {shortName(oldest)} has waited {days(reviewAgeDays(oldest) ?? 0)}.
+          <br />
+          Approve it, or close it?
+        </Bubble>
+      )}
       <Capture boards={boards} onCapture={onCapture} />
-      <Section title="Needs you">
-        {attention.length === 0 && (
-          <p className="text-sm text-muted-foreground">
-            All caught up. Nothing needs you.
-          </p>
-        )}
+      {stale.length > 0 && (
+        <Section title="Stale in review" count={stale.length}>
+          <ul className="bg-paper">
+            {stale.map((card, index) => (
+              <StaleRow
+                key={card.id}
+                card={card}
+                oldest={index === 0}
+                threshold={
+                  boards.find((item) => item.repo === card.repo)
+                    ?.staleReviewDays ?? defaultStaleReviewDays
+                }
+                onOpen={onOpen}
+                onApprove={onApprove}
+                onRunAgain={onRunAgain}
+                onClose={onClose}
+              />
+            ))}
+          </ul>
+        </Section>
+      )}
+      <Section title="Needs you" count={attention.length}>
         {reviews > 0 && (
-          <Button className="mb-3" onClick={onReview}>
-            <Eye size={15} /> Review {reviews}{" "}
+          <Button className="mt-2 mb-1" onClick={onReview}>
+            <Eye aria-hidden /> Review {reviews}{" "}
             {reviews === 1 ? "card" : "cards"}
           </Button>
         )}
+        {attention.length === 0 && (
+          <EmptyState mark="tick">Nothing needs you.</EmptyState>
+        )}
         <CardList
           cards={attention}
-          boards={boards}
           onOpen={onOpen}
-          label={(card) => needsYou[card.status] ?? card.status}
+          label={(card) => needsYouLabels[card.status] ?? card.status}
         />
       </Section>
+      {approved.length > 0 && (
+        <Section title="Agent approved" count={approved.length}>
+          <CardList cards={approved} onOpen={onOpen} label={() => "Approve"} />
+        </Section>
+      )}
       {running.length > 0 && (
-        <Section title="In progress">
+        <Section title="In progress" count={running.length}>
           <CardList
             cards={running}
-            boards={boards}
             onOpen={onOpen}
             label={(card) =>
               card.reviewWait ? reviewWaitText(card) : "Started"
@@ -120,71 +194,154 @@ export function Today({
         </Section>
       )}
       {finished.length > 0 && (
-        <Section title="Finished since your last visit">
-          <CardList
-            cards={finished}
-            boards={boards}
-            onOpen={onOpen}
-            label={() => "Done"}
-          />
+        <Section title="Finished since your last visit" count={finished.length}>
+          <CardList cards={finished} onOpen={onOpen} label={() => "Done"} />
         </Section>
       )}
     </div>
   );
 }
 
-function Section({ title, children }: { title: string; children: ReactNode }) {
+/** A small-print heading ruled across to its tally. */
+function Section({
+  title,
+  count,
+  children,
+}: {
+  title: string;
+  count: number;
+  children: ReactNode;
+}) {
   const id = `today-${title.toLowerCase().replace(/\W+/g, "-")}`;
   return (
-    <section aria-labelledby={id} className="mt-10">
-      <h2 id={id} className="mb-3 text-sm font-semibold text-muted-foreground">
-        {title}
-      </h2>
+    <section aria-labelledby={id} className={cn(column, "mt-9")}>
+      <div className="small-print mb-1 flex items-center gap-3">
+        <h2 id={id}>{title}</h2>
+        <i aria-hidden="true" className="flex-1 border-t border-ink" />
+        <span>{count}</span>
+      </div>
       {children}
     </section>
   );
 }
 
+/** The row's title opens the card. */
+function OpenTitle({ card, onOpen }: { card: Card; onOpen: Props["onOpen"] }) {
+  return (
+    <button
+      onClick={() => onOpen(card)}
+      className="cursor-pointer text-left hover:underline"
+    >
+      {card.title}
+    </button>
+  );
+}
+
 function CardList({
   cards,
-  boards,
   onOpen,
   label,
 }: {
   cards: Card[];
-  boards: Board[];
-  onOpen: (card: Card) => void;
+  onOpen: Props["onOpen"];
   label: (card: Card) => string;
 }) {
   if (!cards.length) return null;
   return (
-    <ul className="divide-y divide-border rounded-xl border border-border bg-card">
-      {cards.map((card) => {
-        const board = boards.find((item) => item.repo === card.repo);
-        return (
-          <li key={card.id}>
-            <button
-              onClick={() => onOpen(card)}
-              className="flex w-full items-center gap-3 px-4 py-3 text-left hover:bg-accent/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              {board && <RepoBadge board={board} size={14} />}
-              <span className="min-w-0 flex-1">
-                <span className="block truncate text-sm font-medium">
-                  {card.title}
-                </span>
-                <span className="block truncate text-xs text-muted-foreground">
-                  {repoName(card.repo)} · {label(card)} {date(card.updatedAt)}
-                </span>
+    <ul className="bg-paper">
+      {cards.map((card) => (
+        <li key={card.id}>
+          <ListRow
+            title={<OpenTitle card={card} onOpen={onOpen} />}
+            meta={
+              <span className="flex flex-wrap items-center gap-x-1.5">
+                {repoName(card.repo)} ·
+                <Badge
+                  tone={statusTone[card.status]}
+                  hollow={card.status === "running"}
+                >
+                  {label(card)}
+                </Badge>
+                {date(card.updatedAt)}
               </span>
-            </button>
-          </li>
-        );
-      })}
+            }
+          />
+        </li>
+      ))}
     </ul>
   );
 }
 
-const captureKey = "bakery-capture-board";
+function StaleRow({
+  card,
+  oldest,
+  threshold,
+  onOpen,
+  onApprove,
+  onRunAgain,
+  onClose,
+}: {
+  card: Card;
+  /** The oldest card gets the pen circle round its age; Alice's bubble names it. */
+  oldest: boolean;
+  threshold: number;
+} & Pick<Props, "onOpen" | "onApprove" | "onRunAgain" | "onClose">) {
+  const age = reviewAgeDays(card) ?? 0;
+  // Approve and a new run wait while an agent, CI or GitHub still has the card; Close never does.
+  const waiting = card.reviewWait ? reviewWaitText(card) : "";
+  return (
+    <li>
+      <ListRow
+        // A pen star marks a card twice past its board's stale threshold.
+        starred={age >= threshold * 2}
+        title={<OpenTitle card={card} onOpen={onOpen} />}
+        meta={
+          <>
+            {repoName(card.repo)} ·{" "}
+            <Circled on={oldest}>
+              <b className="text-ink">{age}d</b>
+            </Circled>{" "}
+            in review{waiting && ` · ${waiting}`}
+          </>
+        }
+        actions={
+          <>
+            <Button
+              variant="row"
+              size="sm"
+              disabled={!!waiting}
+              title={waiting || "Open the review to approve it"}
+              onClick={() => onApprove(card)}
+            >
+              Approve
+            </Button>
+            <Button
+              size="sm"
+              disabled={!!waiting}
+              title={
+                waiting ||
+                "Start a run that brings the work up to date with main first"
+              }
+              onClick={() => onRunAgain(card)}
+            >
+              Run again on current main
+            </Button>
+            <Button
+              variant="text"
+              size="sm"
+              title="Close without merging"
+              onClick={() => onClose(card)}
+            >
+              Close
+            </Button>
+          </>
+        }
+      />
+    </li>
+  );
+}
+
+const captureKey = "alice-capture-board";
 
 function Capture({
   boards,
@@ -209,9 +366,9 @@ function Capture({
     setAdded(`Added to ${repoName(board.repo)} Triage`);
   };
   return (
-    <form onSubmit={submit} className="mt-8">
+    <form onSubmit={submit} className={cn(column, "mt-7")}>
       <div className="flex gap-2">
-        <input
+        <Input
           aria-label="Capture a card"
           placeholder="What needs doing?"
           value={title}
@@ -219,28 +376,30 @@ function Capture({
             setTitle(event.target.value);
             setAdded("");
           }}
-          className="h-9 min-w-0 flex-1 rounded-md border border-input bg-background px-3 text-sm placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         />
-        <select
+        <Select
           aria-label="Repository"
           value={board.id}
           onChange={(event) => {
             setBoardId(event.target.value);
             localStorage.setItem(captureKey, event.target.value);
           }}
-          className="h-9 rounded-md border border-input bg-background px-2 text-sm text-foreground"
+          className="w-40 shrink-0"
         >
           {boards.map((item) => (
             <option key={item.id} value={item.id}>
               {repoName(item.repo)}
             </option>
           ))}
-        </select>
-        <Button type="submit" disabled={!title.trim()}>
+        </Select>
+        <Button variant="main" type="submit" disabled={!title.trim()}>
           Add
         </Button>
       </div>
-      <p role="status" className="mt-2 min-h-4 text-xs text-muted-foreground">
+      <p
+        role="status"
+        className="absolute top-full left-0 mt-1 text-xs text-ink-muted"
+      >
         {added}
       </p>
     </form>

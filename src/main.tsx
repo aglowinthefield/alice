@@ -61,8 +61,8 @@ import {
 import "highlight.js/styles/github-dark.css";
 import "./style.css";
 import { FilePicker, formatSize, stageUpload } from "./attachments.js";
-import { ago, api, date, listModels, newIdempotencyKey } from "./api.js";
-import { applyOrder, moveId } from "./model.js";
+import { ago, api, CardDraft, date, listModels, type Created } from "./api.js";
+import { applyOrder, laneName, moveId } from "./model.js";
 import {
   agentPhases,
   emptyAgentModels,
@@ -2240,19 +2240,10 @@ export function App() {
                 }),
               );
             }}
-            onCapture={async (board, title, triage, idempotencyKey) => {
-              let created = null as Card | null;
+            onCapture={async (attempt) => {
+              let created = null as Created | null;
               const ok = await action(async () => {
-                created = await api<Card>(`/boards/${board.id}/cards`, {
-                  method: "POST",
-                  body: JSON.stringify({
-                    title,
-                    body: "",
-                    origin: "ui",
-                    triage,
-                    idempotencyKey,
-                  }),
-                });
+                created = await attempt();
               });
               return ok ? created : null;
             }}
@@ -4318,30 +4309,23 @@ export function App() {
                 }
                 // Files go up first and one keyed create makes the card with them, in its lane. No half-made card
                 // exists while uploads run, and a retry after a lost reply gets back the card the first try made.
-                const { key, uploaded, signal } = draft;
+                const { cards, signal } = draft;
                 try {
-                  const uploads: string[] = [];
-                  for (const file of files) {
-                    if (!uploaded.has(file))
-                      uploaded.set(
-                        file,
-                        (await stageUpload(boardId!, file, signal)).id,
-                      );
-                    uploads.push(uploaded.get(file)!);
-                  }
-                  const created = await api<Card>(`/boards/${boardId}/cards`, {
-                    method: "POST",
+                  // The board is read now, not when the dialog opened: browser Back can change it while it is open.
+                  const { card, earlier } = await cards.create(
+                    boardId!,
+                    { ...value, triage, files },
                     signal,
-                    body: JSON.stringify({
-                      ...value,
-                      origin: "ui",
-                      triage,
-                      idempotencyKey: key,
-                      uploads,
-                    }),
-                  });
+                  );
+                  if (earlier) {
+                    // The draft was edited after a lost reply, and the try before the edits made a card. The dialog
+                    // stays open with the edits.
+                    refresh();
+                    // The status is where the card is now: pickup may have started it since.
+                    return `"${card.title}" was created before your edits and is in ${laneName(card.status)} now. Create card again to add this draft as another card.`;
+                  }
                   setCreating(false);
-                  setSelected(created.id);
+                  setSelected(card.id);
                   refresh();
                 } catch (error) {
                   // Closing the dialog cancelled this create; its late result must not touch the next dialog.
@@ -4695,9 +4679,8 @@ const shortcutList: [string, string][] = [
 ];
 /** What one opening of the new-card dialog keeps across retries of Create. */
 type Draft = {
-  key: string;
-  /** The staged upload ID of each file already sent. */
-  uploaded: WeakMap<File, string>;
+  /** Uploads each file once per board and keys the create (see `CardDraft`). */
+  cards: CardDraft;
   /** Aborted when the dialog closes. */
   signal: AbortSignal;
 };
@@ -4708,6 +4691,7 @@ function CardForm({
   initial,
   autoPickup,
 }: {
+  /** Resolves with a note to show in the still-open form, such as which card an earlier try made. */
   onSubmit: (value: {
     title: string;
     body: string;
@@ -4716,7 +4700,7 @@ function CardForm({
     /** Start the new card in Triage instead of Ready. */
     triage: boolean;
     draft: Draft;
-  }) => Promise<unknown>;
+  }) => Promise<string | void>;
   busy: boolean;
   initial?: Card;
   autoPickup: boolean;
@@ -4726,10 +4710,9 @@ function CardForm({
   const [priority, setPriority] = useState<Priority>(initial?.priority ?? 0);
   const [files, setFiles] = useState<File[]>([]);
   const [triage, setTriage] = useState(false);
-  // One key and one upload per file for each time the dialog opens, however often Create is retried. Closing the
+  // One create and one upload per file for each time the dialog opens, however often Create is retried. Closing the
   // dialog aborts what it still has in flight.
-  const [key] = useState(newIdempotencyKey);
-  const uploaded = useRef(new WeakMap<File, string>());
+  const [cards] = useState(() => new CardDraft(stageUpload));
   const open = useRef<AbortController | null>(null);
   useEffect(() => {
     const controller = new AbortController();
@@ -4741,18 +4724,17 @@ function CardForm({
   const pending = useRef(false);
   const [submitting, setSubmitting] = useState(false);
   const [failure, setFailure] = useState("");
+  const [note, setNote] = useState("");
   function submit(event: FormEvent) {
     event.preventDefault();
     if (pending.current) return;
     pending.current = true;
     setSubmitting(true);
     setFailure("");
-    const draft = {
-      key,
-      uploaded: uploaded.current,
-      signal: open.current!.signal,
-    };
+    setNote("");
+    const draft = { cards, signal: open.current!.signal };
     void onSubmit({ title, body, priority, files, triage, draft })
+      .then((note) => setNote(note ?? ""))
       .catch((error: unknown) =>
         setFailure(error instanceof Error ? error.message : String(error)),
       )
@@ -4868,6 +4850,11 @@ function CardForm({
       {failure && (
         <p role="alert" className="text-sm text-destructive">
           {failure}
+        </p>
+      )}
+      {note && (
+        <p role="status" className="text-sm">
+          {note}
         </p>
       )}
       <div className="flex justify-end">

@@ -47,7 +47,7 @@ export function initialPiStreamState(): PiStreamState {
 }
 
 // Keep Pi's error text so the card shows why the provider call failed; cap it so one line cannot flood the transcript.
-export function providerFailure(error: unknown): string {
+function providerFailure(error: unknown): string {
   const text = typeof error === "string" ? error.trim() : "";
   const status = text.match(/\b[45]\d{2}\b/)?.[0];
   return `Provider request failed${status ? ` (HTTP ${status})` : ""}${text ? `: ${text.slice(0, 1000)}` : ""}`;

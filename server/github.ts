@@ -51,14 +51,14 @@ function run(bin: string, args: string[], cwd?: string, timeout = 60_000): Promi
     });
   });
 }
-export const git = async (repo: string, ...args: string[]) => (await run("git", ["-C", repo, ...args])).stdout.trim();
+const git = async (repo: string, ...args: string[]) => (await run("git", ["-C", repo, ...args])).stdout.trim();
 async function isAncestor(repo: string, ancestor: string, descendant: string): Promise<boolean> {
   try { await run("git", ["-C", repo, "merge-base", "--is-ancestor", ancestor, descendant]); return true; }
   catch (error) { if ((error as { exitCode?: unknown }).exitCode === 1) return false; throw error; }
 }
 
 /** Throws the reason `gh` cannot be used: not installed, or `gh auth status` fails. */
-export async function checkGh(ghBin: string): Promise<void> {
+async function checkGh(ghBin: string): Promise<void> {
   try { await run(ghBin, ["--version"], undefined, 15_000); }
   catch (error) { throw new Error(`GitHub CLI unavailable: ${(error as Error).message}`); }
   try { await run(ghBin, ["auth", "status", "--hostname", "github.com"], undefined, 15_000); }
@@ -105,7 +105,7 @@ const checkName = (check: Check) => check.context ?? [check.workflowName, check.
  * The newest run of each check. The rollup keeps every run on the head commit, so a check that was
  * cancelled and rerun, or that failed and then passed, appears more than once; only the newest counts.
  */
-export function latestChecks(pr: Pick<PullRequest, "statusCheckRollup">): Check[] {
+function latestChecks(pr: Pick<PullRequest, "statusCheckRollup">): Check[] {
   const latest = new Map<string, Check>();
   (pr.statusCheckRollup ?? []).forEach((check, index) => {
     const key = checkName(check) || `#${index}`, seen = latest.get(key);
@@ -129,7 +129,7 @@ export function fixableFailures(pr: Pick<PullRequest, "statusCheckRollup">): Che
 }
 
 /** GitHub Actions job id from a check's details link, when the check is an Actions job. */
-export function actionsJobId(check: Check): string | undefined {
+function actionsJobId(check: Check): string | undefined {
   return (check.detailsUrl || check.targetUrl || "").match(/\/actions\/runs\/\d+\/job\/(\d+)/)?.[1];
 }
 
@@ -182,14 +182,14 @@ const prCommentsQuery = `query($owner: String!, $name: String!, $number: Int!) {
 } } }`;
 
 /** The reaction Topiary leaves on a `/topiary` comment it has read. GitHub's set has no pie; eyes says "seen". */
-export const acknowledgedReaction = "eyes";
+const acknowledgedReaction = "eyes";
 
 /** How gh reports a missing or rejected sign-in on any command. */
 const signedOut = /HTTP 401|Bad credentials|not logged in|gh auth login/i;
 /** How long a passing `check()` is reused. `gh auth status` calls GitHub's API, which costs most of a second. */
 const checkTtlMs = 10 * 60_000;
 /** A gh call failed because gh is signed out. Board sync lets it through instead of filing it on one card. */
-export class GhSignedOutError extends Error {}
+class GhSignedOutError extends Error {}
 
 export class GitHub {
   private checkedAt = 0;
@@ -313,7 +313,7 @@ export function postPullRequestComment(github: GitHub, repo: string, number: num
 }
 
 /** Runs a reaction; one that fails is logged, never blocking the work it acknowledges. */
-export async function acknowledge(react: () => Promise<void>, what: string): Promise<void> {
+async function acknowledge(react: () => Promise<void>, what: string): Promise<void> {
   try { await react(); }
   catch (error) { console.error(`Could not react to ${what}: ${error instanceof Error ? error.message : String(error)}`); }
 }

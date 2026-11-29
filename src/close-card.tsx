@@ -15,7 +15,7 @@ export const closeReasonLabels = {
   superseded: "Superseded",
   other: "Other",
 } as const;
-export type CloseReason = keyof typeof closeReasonLabels;
+type CloseReason = keyof typeof closeReasonLabels;
 export type CloseChoice = { reason?: CloseReason; note?: string };
 
 /**

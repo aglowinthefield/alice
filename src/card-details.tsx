@@ -11,7 +11,7 @@ import {
 import { api } from "./api.js";
 import { AgentBadge, AttemptList, CostBadge } from "./attempts.js";
 import { CardHistory, type CardHistoryEntry } from "./card-history.js";
-import { CardAttachments } from "./attachments.js";
+import { CardAttachments, RunAttachments } from "./attachments.js";
 import { DiscussionPanel } from "./discussion.js";
 import { CardLinks, Markdown } from "./markdown-view.js";
 import { formatRoute } from "./route.js";
@@ -1074,6 +1074,22 @@ export function CardDetails({
                 )}
               </>
             )}
+            {tab === "reviews" &&
+              card?.status === "review" &&
+              runs[0]?.status === "review" && (
+                <RunAttachments
+                  key={runs[0].id}
+                  boardId={boardId}
+                  cardId={card.id}
+                  count={card.attachmentCount ?? 0}
+                  runId={runs[0].id}
+                  report={runs[0].report ?? null}
+                  onError={(message) => {
+                    setError(message);
+                    onError(message);
+                  }}
+                />
+              )}
             {tab === "reviews" && reviewEntries.length > 0 && (
               <ReviewHistory
                 entries={reviewEntries}

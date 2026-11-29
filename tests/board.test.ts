@@ -742,3 +742,28 @@ test("the four old priority levels move to their numeric values once", () => {
   migrated.updateCard(ids[0], { title: "p-1", body: "", repo, priority: 1 });
   assert.equal(new Board(path).getCard(ids[0])?.priority, 1, "a later start does not migrate again");
 });
+
+test("a card counts the agent reviewer's send-backs only while its board has auto-review on", () => {
+  const dir = mkdtempSync(join(tmpdir(), "topiary-test-"));
+  const board = new Board(join(dir, "board.sqlite"));
+  try {
+    const repoBoard = board.addRepo(dir);
+    const card = board.createCard({ title: "Send me back", body: "", repo: dir });
+    board.setStatus(card.id, "ready");
+    assert.equal(board.getCard(card.id)!.reviewerSendBacks, 0);
+    const review = (changes?: { path: string; comment: string }[]) => {
+      const run = board.claim(card.id);
+      board.finish(run.id, "review");
+      board.beginAutoReview(card.id, run.id);
+      board.finishAutoReview(run.id, "needs_human", changes ? "Sent back to the implementer: fix it" : "Needs you", "f".repeat(64), changes);
+    };
+    review([{ path: "a.ts", comment: "fix" }]);
+    review();
+    assert.equal(board.getCard(card.id)!.reviewerSendBacks, 1, "a hand-off without changes is not a send-back");
+    assert.equal(board.reviewerSendBacks(card.id), 1);
+    board.setAutoReview(repoBoard.id, false);
+    assert.equal(board.getCard(card.id)!.reviewerSendBacks, null);
+    assert.equal(board.listCards(dir)[0].reviewerSendBacks, null);
+    assert.equal(board.reviewerSendBacks(card.id), 1, "the loop guard still counts with auto-review off");
+  } finally { board.close(); rmSync(dir, { recursive: true, force: true }); }
+});

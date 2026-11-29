@@ -1,8 +1,15 @@
 import { useEffect, useRef, useState } from "react";
-import { ChevronDown, ChevronRight, Clock3 } from "lucide-react";
+import { ChevronDown, ChevronRight, Clock3, CornerUpLeft } from "lucide-react";
 import { date } from "./api.js";
 import { Button } from "./components/ui/button.js";
-import type { Card, Run } from "./model.js";
+import {
+  atSendBackLimit,
+  maxReviewerSendBacks,
+  sendBackText,
+  type AutoReviewJob,
+  type Card,
+  type Run,
+} from "./model.js";
 import { costByKind, runKindLabels } from "./run-kinds.js";
 import { formatCost, usageTitle, type UsageFields } from "./usage.js";
 
@@ -32,6 +39,45 @@ export function reworkSummary(
   card: Pick<Card, "attempts" | "reviewRounds">,
 ): string {
   return `${plural(card.attempts, "attempt")} · ${plural(card.reviewRounds, "review round")} (Request changes)`;
+}
+
+/**
+ * How many times the agent reviewer sent the card back, out of the limit before it hands the card to you. With the
+ * card's review jobs (card details) the hover lists the reviewer's reasons, oldest first.
+ */
+export function SendBackBadge({
+  card,
+  jobs,
+}: {
+  card: Pick<Card, "status" | "reviewerSendBacks">;
+  jobs?: AutoReviewJob[];
+}) {
+  const text = sendBackText(card);
+  if (!text) return null;
+  const atLimit = atSendBackLimit(card);
+  const finished = card.status === "done" || card.status === "archived";
+  const reasons = (jobs ?? [])
+    .filter((job) => job.changes)
+    .sort((a, b) => a.startedAt.localeCompare(b.startedAt))
+    .map(
+      (job, index) =>
+        `${index + 1}. ${job.details.replace(/^Sent back to the implementer: /, "")}`,
+    );
+  const limit = finished
+    ? ""
+    : atLimit
+      ? " The agent still reviews the next attempt and can approve it, but if it asks for changes again, the card comes to you."
+      : ` After ${maxReviewerSendBacks} send-backs, the reviewer's next request for changes comes to you.`;
+  return (
+    <span
+      data-testid="send-back-count"
+      title={`The agent reviewer sent this card back to its implementer.${limit}\n${reasons.length ? reasons.join("\n") : "Open the card for the reviewer's reasons."}`}
+      className={`flex items-center gap-1 rounded border px-1.5 py-px text-[11px] leading-4 font-medium tabular-nums ${atLimit ? "border-status-review/50 bg-status-review/10 text-status-review" : "border-status-interrupted/40 bg-status-interrupted/10 text-status-interrupted"}`}
+    >
+      <CornerUpLeft size={10} aria-hidden />
+      {text}
+    </span>
+  );
 }
 
 // Shows which provider/model ran a phase, e.g. "Run: anthropic/claude-sonnet-4-5".

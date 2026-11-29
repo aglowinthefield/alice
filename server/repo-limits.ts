@@ -1,4 +1,5 @@
 import { availableParallelism } from "node:os";
+import { maxReviewerSendBacks } from "../shared/card-state.js";
 
 /**
  * Every limit on what a board may start, decided here. Call sites ask; they do not compare numbers themselves.
@@ -13,8 +14,8 @@ import { availableParallelism } from "node:os";
 
 /** Loop guards. Each stops one kind of automatic repeat; a person takes over after it. */
 export const loopGuards = {
-  /** Times the agent reviewer sends a card back to its implementer. */
-  reviewerSendBacks: 2,
+  /** Times the agent reviewer sends a card back to its implementer. The UI shows it, so it lives in shared/. */
+  reviewerSendBacks: maxReviewerSendBacks,
   /** Refused commit or pre-push hooks sent back to the agent in a row. */
   hookSendBacks: 2,
   /** Runs Topiary starts to fix a card's failing CI. */

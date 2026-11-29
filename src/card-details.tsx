@@ -11,7 +11,12 @@ import {
   Square,
 } from "lucide-react";
 import { api } from "./api.js";
-import { AgentBadge, AttemptList, CostBadge } from "./attempts.js";
+import {
+  AgentBadge,
+  AttemptList,
+  CostBadge,
+  SendBackBadge,
+} from "./attempts.js";
 import { CardHistory, type CardHistoryEntry } from "./card-history.js";
 import { CardAttachments } from "./attachments.js";
 import { DiscussionPanel } from "./discussion.js";
@@ -554,7 +559,7 @@ export function CardDetails({
               </Button>
             )}
           </div>
-          <DialogDescription className="mt-1 flex items-center gap-2 text-xs text-muted-foreground">
+          <DialogDescription className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
             <span className="rounded bg-primary/10 capitalize px-2 py-1 text-primary">
               {card?.status}
             </span>{" "}
@@ -578,6 +583,7 @@ export function CardDetails({
                   {reviewActionLabels[card.reviewAction]}
                 </span>
               )}
+            {card && <SendBackBadge card={card} jobs={autoJobs} />}
             <span title={card?.repo}>
               {card?.repo.split("/").filter(Boolean).pop()}
             </span>

@@ -90,8 +90,9 @@ function worktreeProblem(facts: WorktreeFacts, repo: string, worktree: string, c
  * What auto-review needs of a diff: the changed paths and, when asked, the patch's size. No patches are held and no size cap applies.
  * `work` names the reviewed run and its tree. `git add -A` leaves out untracked files Git ignores, so build output does not
  * change it; every tracked file counts, ignored or not. Unlike `fingerprint`, it ignores where local main is.
+ * `base` (see `Integration.ownBase`, empty when Git cannot tell) and `tree` are kept with a hand-off for `onlyMainMoved` later.
  */
-export type ReviewSummary = { fingerprint: string; work: string; paths: string[]; patchChars: number | null; unsupported: boolean };
+export type ReviewSummary = { fingerprint: string; work: string; paths: string[]; patchChars: number | null; unsupported: boolean; base: string; tree: string };
 export type ReviewDiff = { fingerprint: string; files: { path: string; patch: string }[] };
 export class IntegrationConflictError extends Error {
   readonly code = "merge_conflict";
@@ -438,8 +439,34 @@ export class Integration {
 
   /** Changed paths, and the patch size when `measureChars`, without the diff viewer's 200-file and 2 MB caps. */
   reviewSummary(card: Card, measureChars: boolean): ReviewSummary {
-    const { fingerprint, work, paths, patchChars, unsupported } = this.snapshot(card, false, { measureChars });
-    return { fingerprint, work, paths, patchChars, unsupported };
+    const { fingerprint, work, paths, patchChars, unsupported, tree } = this.snapshot(card, false, { measureChars });
+    let base = "";
+    try { base = this.ownBase(card); } catch { /* No main to compare with later, so the review is never reused. */ }
+    return { fingerprint, work, paths, patchChars, unsupported, base, tree };
+  }
+
+  /**
+   * The card's merge base with the main Topiary brings it up to date with (see `updateDependent`): origin/main on a
+   * pull-request board, local main otherwise. Local main can lag origin/main there and would hide that main moved.
+   */
+  private ownBase(card: Card): string {
+    const ref = this.board.integrationFor(card.repo) === "github-pr" ? "refs/remotes/origin/main" : "refs/heads/main";
+    return git(this.reviewedRun(card, false).worktree, "merge-base", ref, "HEAD");
+  }
+
+  /**
+   * Whether the card differs from `reviewed` (a `ReviewSummary`'s base and tree) only by main moving under it: its
+   * merge base moved, and the reviewed tree carried onto the new one by a clean three-way merge is the current tree.
+   * Any edit to the card's own changes, whitespace included, fails this, and so does a merge Git cannot make cleanly.
+   */
+  onlyMainMoved(card: Card, reviewed: { base: string; tree: string }): { fingerprint: string; onlyMainMoved: boolean } {
+    const { fingerprint, tree } = this.snapshot(card, false), base = this.ownBase(card);
+    if (!reviewed.base || base === reviewed.base) return { fingerprint, onlyMainMoved: false };
+    let carried = "";
+    // Exit 1 is a conflict, and a reviewed tree Git has since pruned fails too; either way it is not only main.
+    try { carried = gitCommand(this.reviewedRun(card, false).worktree, ["merge-tree", "--write-tree", `--merge-base=${reviewed.base}`, base, reviewed.tree]).split("\n")[0]; }
+    catch { /* See above. */ }
+    return { fingerprint, onlyMainMoved: carried === tree };
   }
 
   /** Notes how many files the card's reviewed run changes, so Review tiles can say Approve or Accept findings. Best effort. */
@@ -632,7 +659,7 @@ export class Integration {
       }
       this.board.clearMergeFailure(card.id);
       const requeued = this.board.requeueAutoReview(card.id, run.id);
-      return result("updated", `Brought up to date with ${mainName} (${main.slice(0, 12)}) ${after}${ownCommits ? ", with a merge commit on the card branch" : ""}.${requeued ? " Agent review runs again on the result." : " Refresh the diff to review it against the new main."}`);
+      return result("updated", `Brought up to date with ${mainName} (${main.slice(0, 12)}) ${after}${ownCommits ? ", with a merge commit on the card branch" : ""}.${requeued ? " Agent review is queued again on the result." : " Refresh the diff to review it against the new main."}`);
     } finally { rmSync(temp, { recursive: true, force: true }); }
   }
 

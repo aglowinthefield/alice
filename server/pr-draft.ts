@@ -126,7 +126,7 @@ export function draftPrompt(card: Card, run: Run, rules: PullRequestRules, patch
 }
 
 /** The agent's {title, body}. Tolerates a ```json fence, since the draft is shown for editing, not trusted. */
-function parseDraftReply(stream: string): { title: string; body: string } {
+export function parseDraftReply(stream: string): { title: string; body: string } {
   let text: string;
   try { text = settledReply(stream, { toolUse: true }); }
   catch (error) { throw new Error(`The drafting agent did not finish: ${(error as Error).message}`); }

@@ -159,7 +159,9 @@ function runPi(piBin: string, prompt: string, cwd: string, models: string[], onP
   // AGENTS.md would only add startup time. Extensions stay on: the Anthropic OAuth and multi-pass plugins are extensions.
   const args = ["--print", "--mode", "json", "--no-session", "--no-tools", "--no-mcp", "--no-skills", "--no-context-files", "--thinking", "low", ...models, "--", prompt];
   return new Promise((resolve, reject) => {
-    const child = spawn(...command(piBin, args), { cwd, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, IMPRESSION_SESSION: "off" } });
+    // Detached on POSIX so Pi leads its own process group, which killTree signals: a helper Pi started that holds the
+    // output pipes is stopped too, even after Pi has exited, so `close` fires.
+    const child = spawn(...command(piBin, args), { cwd, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, IMPRESSION_SESSION: "off" }, detached: process.platform !== "win32" });
     let stdout = "", stderr = "", exceeded = false, replaced = false, escalation: ReturnType<typeof setTimeout> | undefined;
     // Stops Pi and its children, then forces them if Pi has not exited in time. The promise settles on `close`, once Pi is gone.
     const stop = () => {

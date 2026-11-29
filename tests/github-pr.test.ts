@@ -1168,6 +1168,49 @@ test("github-pr: CI fix runs retry a start that failed, stop at the limit, and l
   } finally { f.cleanup(); }
 });
 
+test("github-pr: a CI fix the operator stops after an output block during a sync is not restarted, and its failures wait for a manual run", async () => {
+  const f = fixture();
+  const prompts = join(f.dir, "prompts"), once = join(f.dir, "once");
+  const blocked = JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage: "This request was blocked as it seems to violate Anthropic's Terms of Service restrictions on reverse engineering or duplicating model outputs." } });
+  // The first fix call is blocked by the provider and waits for Stop; any later call records its prompt and settles.
+  const fixPi = join(f.dir, "pi-fix");
+  writeFileSync(fixPi, `#!/bin/sh\nfor last; do :; done\nif [ -f '${once}' ]; then printf '%s\\n---\\n' "$last" >> '${prompts}'; printf '%s\\n' '{"type":"agent_settled","aborted":false}'; exit 0; fi\ntouch '${once}'\nprintf '%s\\n' '${blocked.replace(/'/g, "'\\''")}'\nexec sleep 30\n`);
+  chmodSync(fixPi, 0o755);
+  const worker = new Worker(f.board, f.data, fixPi);
+  const started: string[] = [];
+  let midSync = async () => {};
+  // The sync lists its Review cards first, then asks GitHub for their PRs; the Stop lands in between.
+  const github = Object.assign(Object.create(f.github) as GitHub, { listPullRequests: async (repo: string) => { await midSync(); return f.github.listPullRequests(repo); } });
+  const sync = new GitHubSync(f.board, f.data, github, undefined, 60_000, card => { started.push(card.id); return worker.start(card, "manual", "to fix failing CI on the pull request"); });
+  try {
+    const card = await reviewedCard(f);
+    await approve(f, card.id);
+    const [pr] = f.prs();
+    const pushed = git(f.origin, "rev-parse", `refs/heads/topiary/${card.id}`);
+    const done = new Date(Date.now() - 1000).toISOString();
+    f.setPrs([{ ...pr, headRefOid: pushed, statusCheckRollup: [{ name: "lint", workflowName: "CI", status: "COMPLETED", conclusion: "FAILURE", startedAt: done, completedAt: done, detailsUrl: "https://ci.example/lint" }] }]);
+    midSync = async () => {
+      midSync = async () => {};
+      f.board.recordCiFailure(card.id, pushed, "FAILED lint: SENTINEL_CI_FAILURE");
+      const fix = worker.start(f.board.getCard(card.id)!, "manual", "to fix failing CI on the pull request");
+      await waitFor(() => f.board.getRun(fix.id)!.output.includes("Provider request failed"));
+      worker.stop(fix.id);
+      await waitFor(() => f.board.getRun(fix.id)!.status !== "running");
+    };
+    await sync.syncBoard(f.repoBoard.id);
+    assert.deepEqual(started, [], "the sync's Review snapshot does not restart the stopped fix");
+    assert.equal(f.board.listRuns(card.id).length, 2);
+    assert.equal(f.board.getCard(card.id)!.status, "failed");
+    assert.equal(f.board.getCard(card.id)!.failureSummary, "Stopped by hand");
+    assert.match(f.board.getCiFeedback(card.id)?.failures ?? "", /SENTINEL_CI_FAILURE/);
+    await sync.syncBoard(f.repoBoard.id);
+    assert.deepEqual(started, [], "a Failed card's PR starts no runs");
+    const manual = worker.start(f.board.getCard(card.id)!);
+    await waitFor(() => f.board.getRun(manual.id)!.status !== "running");
+    assert.match(readFileSync(prompts, "utf8"), /SENTINEL_CI_FAILURE/, "the operator's run gets the failures the stopped fix took");
+  } finally { f.cleanup(); }
+});
+
 test("github-pr: conflicts from CI-fix merges and PR conflict repairs count toward one hotspot under the file's real name", async () => {
   const f = fixture();
   // Every card writes its own line to a file whose name Git quotes in newline output ("notes \\303\\274.md").

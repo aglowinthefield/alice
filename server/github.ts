@@ -688,9 +688,13 @@ export class GitHubSync {
       return true;
     }
   }
+  /**
+   * The fix run starts once the sync gets to it, and only if the card is still in Review: a card that left Review
+   * meanwhile (the operator stopped a fix run, say) is a person's, and any failures it kept wait for the run they start.
+   */
   private startRework(card: Card): { rework: () => unknown } {
     const rework = this.rework!;
-    return { rework: () => rework(this.board.getCard(card.id)!) };
+    return { rework: () => { const fresh = this.board.getCard(card.id); return fresh?.status === "review" ? rework(fresh) : undefined; } };
   }
   /**
    * Removes a Done card's worktree and branch. A squash merge leaves the branch unmerged by Git ancestry, so

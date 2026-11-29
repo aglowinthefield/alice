@@ -61,4 +61,5 @@ anthropic    claude-sonnet-4-5         200K     64K      yes       yes
 `;
   assert.deepEqual(parseModelList(output), ["anthropic/claude-sonnet-4-5", "openai-codex/gpt-5.5"]);
   assert.deepEqual(parseModelList(""), []);
+  assert.deepEqual(parseModelList("No models available. Use /login or set an API key environment variable.\n"), [], "Pi's sentence for no provider is not a model");
 });

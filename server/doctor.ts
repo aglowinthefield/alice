@@ -4,24 +4,27 @@ import { execFile } from "node:child_process";
 import { accessSync, constants, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { parseModelList } from "../shared/agent-models.ts";
 import type { DoctorCheck } from "../shared/wire.ts";
 import { dataDir } from "./data-dir.ts";
 import { windowsTerminalAlias } from "./platform.ts";
+import { addEnvSecrets, redact } from "./secrets.ts";
 
-type Result = { ok: boolean; missing?: boolean; hint?: string; output: string };
+/** `output` is stdout then stderr; both have known secrets redacted, since checks show them in the browser and in bug reports. */
+type Result = { ok: boolean; missing?: boolean; hint?: string; output: string; stdout: string };
 type RunOptions = { timeout?: number; env?: NodeJS.ProcessEnv; cwd?: string };
 
 /** Runs a command without blocking the server. Bare names like `pi` are npm `.cmd` shims on Windows, which only a shell can run. */
 export function run(bin: string, args: string[], { timeout = 20_000, env = process.env, cwd }: RunOptions = {}): Promise<Result> {
   const win = process.platform === "win32";
   return new Promise(resolve => execFile(bin, args, { encoding: "utf8", timeout, cwd, maxBuffer: 4_000_000, shell: win, env: { ...env, GH_PROMPT_DISABLED: "1", GIT_TERMINAL_PROMPT: "0" } }, (error, stdout, stderr) => {
-    const output = `${stdout ?? ""}${stderr ?? ""}`.trim();
+    const out = redact(stdout ?? ""), output = `${out}${redact(stderr ?? "")}`.trim();
     const code = (error as NodeJS.ErrnoException | null)?.code;
     // execvp reports EACCES instead of ENOENT for a missing binary when a PATH directory is unreadable.
-    if (code === "EACCES") resolve({ missing: true, ok: false, output, hint: "not found or not executable" });
-    else if (code === "ENOENT" || (win && error && /not recognized/.test(output))) resolve({ missing: true, ok: false, output });
-    else if (error && typeof code !== "number") resolve({ ok: false, output: output || error.message });
-    else resolve({ ok: !error, output });
+    if (code === "EACCES") resolve({ missing: true, ok: false, output, stdout: out, hint: "not found or not executable" });
+    else if (code === "ENOENT" || (win && error && /not recognized/.test(output))) resolve({ missing: true, ok: false, output, stdout: out });
+    else if (error && typeof code !== "number") resolve({ ok: false, output: output || redact(error.message), stdout: out });
+    else resolve({ ok: !error, output, stdout: out });
   }));
 }
 
@@ -63,8 +66,7 @@ async function piChecks(env: NodeJS.ProcessEnv): Promise<DoctorCheck[]> {
   if (!version.ok) return [version.missing ? { status: "fail", name: "pi", detail: `${bin} ${version.hint ?? "not found"}`, fix: "Install Pi from https://pi.dev, or set TOPIARY_PI_BIN to its path" }
     : { status: "fail", name: "pi", detail: `${bin} --version failed: ${firstLine(version.output)}`, fix: `Run \`${bin} --version\` in a terminal to see the error, then reinstall Pi from https://pi.dev if it persists` }];
   const list = await run(bin, ["--list-models"], { timeout: 60_000, env });
-  // Same table shape the server parses: a "provider model ..." header, then one model per line.
-  const models = list.ok ? list.output.split("\n").map(line => line.trim().split(/\s+/)).filter(([provider, model]) => provider && model && provider !== "provider") : [];
+  const models = list.ok ? parseModelList(list.stdout) : [];
   const signIn = `sign in with \`/login\` in \`${bin}\`, or set a provider API key such as ANTHROPIC_API_KEY`;
   return [
     { status: "pass", name: "pi", detail: `${bin} ${firstLine(version.output)}` },
@@ -106,6 +108,7 @@ function dataDirCheck(env: NodeJS.ProcessEnv): DoctorCheck {
 
 /** The tool and data directory checks, run side by side. `boards` decides whether a missing gh fails or warns. */
 export async function machineChecks(env: NodeJS.ProcessEnv, boards: { integration?: string; repo: string }[] | null): Promise<DoctorCheck[]> {
+  addEnvSecrets(env);
   const [git, pi, wt, gh] = await Promise.all([gitChecks(env), piChecks(env), wtCheck(env), ghCheck(env, boards)]);
   return [nodeCheck(), ...git, ...pi, wt, gh, dataDirCheck(env)];
 }

@@ -74,3 +74,12 @@ test("Pi that exits with an error names the command to run for each failing step
   assert.match(models?.detail ?? "", /--list-models failed: no provider configured/);
   assert.match(models?.fix ?? "", /--list-models` in a terminal.*`\/login`/);
 });
+
+test("Pi that lists no models but exits 0 fails the models check", { skip: process.platform === "win32" && "fake Pi is a shell script" }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), "topiary-doctor-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const checks = await machineChecks({ ...bareEnv(dir), TOPIARY_PI_BIN: fakePi(dir, "echo 1.7.0", "echo 'No models available. Use /login or set an API key environment variable.'") }, []);
+  const models = checks.find(check => check.name === "pi models");
+  assert.equal(models?.status, "fail");
+  assert.match(models?.fix ?? "", /`\/login`/);
+});

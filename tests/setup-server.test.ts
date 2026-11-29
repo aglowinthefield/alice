@@ -36,7 +36,10 @@ function fakeTool(dir: string, name: string, calls: string, answer: string) {
   return path;
 }
 
-test("setup's routes: requests share one doctor run on fake tools, and the repository check reports a missing first commit", { skip: process.platform === "win32" && "the fake tools are shell scripts" }, async t => {
+const skip = { skip: process.platform === "win32" && "the fake tools are shell scripts" };
+
+/** Starts a server whose Pi, gh and Worktrunk are fake tools with the given answers. */
+async function startServer(t: import("node:test").TestContext, answers: { pi: string; gh: string; wt: string }, env: NodeJS.ProcessEnv = {}) {
   const home = mkdtempSync(join(tmpdir(), "topiary-setup-server-"));
   const bin = join(home, "bin"), calls = join(home, "calls.txt");
   mkdirSync(bin);
@@ -49,9 +52,10 @@ test("setup's routes: requests share one doctor run on fake tools, and the repos
     env: {
       ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, USERPROFILE: home, TOPIARY_DATA_DIR: join(home, "data"), TOPIARY_PORT: String(port),
       GIT_CONFIG_GLOBAL: gitconfig, GIT_CONFIG_NOSYSTEM: "1",
-      TOPIARY_PI_BIN: fakeTool(bin, "pi", calls, `case "$1" in --version) echo 1.7.0 ;; *) printf 'provider model\\nacme small\\n' ;; esac`),
-      TOPIARY_GH_BIN: fakeTool(bin, "gh", calls, "echo signed in"),
-      TOPIARY_WT_BIN: fakeTool(bin, "wt", calls, "echo wt v0.81.0"),
+      TOPIARY_PI_BIN: fakeTool(bin, "pi", calls, answers.pi),
+      TOPIARY_GH_BIN: fakeTool(bin, "gh", calls, answers.gh),
+      TOPIARY_WT_BIN: fakeTool(bin, "wt", calls, answers.wt),
+      ...env,
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -60,7 +64,13 @@ test("setup's routes: requests share one doctor run on fake tools, and the repos
   t.after(() => { child.kill(); rmSync(home, { recursive: true, force: true }); });
   const url = `http://127.0.0.1:${port}`;
   await started(url, child, () => output);
+  return { url, home, calls, gitconfig };
+}
 
+const working = { pi: `case "$1" in --version) echo 1.7.0 ;; *) printf 'provider model\\nacme small\\n' ;; esac`, gh: "echo signed in", wt: "echo wt v0.81.0" };
+
+test("setup's routes: requests share one doctor run on fake tools, and the repository check reports a missing first commit", skip, async t => {
+  const { url, home, calls, gitconfig } = await startServer(t, working);
   const answers = await Promise.all(Array.from({ length: 5 }, () => fetch(`${url}/api/doctor`).then(res => res.json())));
   for (const answer of answers) assert.deepEqual(answer, answers[0], "every request gets the same run's checks");
   assert.deepEqual(answers[0].map((check: { name: string; status: string }) => [check.name, check.status]), [
@@ -76,4 +86,14 @@ test("setup's routes: requests share one doctor run on fake tools, and the repos
   assert.equal((await root()).hasCommit, false, "a fresh git init has nothing to run from");
   execFileSync("git", ["-C", repo, "commit", "-q", "--allow-empty", "-m", "First commit"], { env: { ...process.env, GIT_CONFIG_GLOBAL: gitconfig } });
   assert.equal((await root()).hasCommit, true);
+});
+
+test("a provider key that Pi prints in its error never reaches the browser", skip, async t => {
+  const key = "sk-ant-api03-setup-test-secret-0123456789";
+  const { url } = await startServer(t, { ...working, pi: `case "$1" in --version) echo 1.7.0 ;; *) echo "401 invalid x-api-key $ANTHROPIC_API_KEY" >&2; exit 1 ;; esac` }, { ANTHROPIC_API_KEY: key });
+  const body = await (await fetch(`${url}/api/doctor`)).text();
+  const models = JSON.parse(body).find((check: { name: string }) => check.name === "pi models");
+  assert.equal(models.status, "fail");
+  assert.match(models.detail, /invalid x-api-key \[redacted\]/, "the error still shows, with the key hidden");
+  assert.ok(!body.includes(key), "the key is nowhere in the response");
 });

@@ -696,6 +696,7 @@ export function App() {
   const [repoPath, setRepoPath] = useState("");
   const [iconDraft, setIconDraft] = useState<RepoIcon>(repoIcons[0]);
   const [colorDraft, setColorDraft] = useState<RepoColor>("violet");
+  const [repoRetry, setRepoRetry] = useState(0);
   const [repoCheck, setRepoCheck] = useState<{
     path: string;
     error?: string;
@@ -716,7 +717,7 @@ export function App() {
             hasCommit === false
               ? {
                   path: repoPath,
-                  error: `${root} has no commits yet, and cards run from the latest one. Make the first commit there, for example with: git -C ${root} commit --allow-empty -m "First commit"`,
+                  error: `${root} has no commits yet, and cards run from the latest one. In a terminal inside that repository, make the first commit, for example with git commit --allow-empty -m "First commit", then check again.`,
                 }
               : { path: repoPath },
           );
@@ -729,7 +730,14 @@ export function App() {
       current = false;
       clearTimeout(timer);
     };
-  }, [repoPath, addingRepo, editingBoard, boardsLoaded, boards.length]);
+  }, [
+    repoPath,
+    repoRetry,
+    addingRepo,
+    editingBoard,
+    boardsLoaded,
+    boards.length,
+  ]);
   const [cards, setCards] = useState<Card[]>([]);
   /** The board whose cards `cards` holds; null until its first fetch lands, so an unloaded board is not shown as empty. */
   const [loadedBoard, setLoadedBoard] = useState<string | null>(null);
@@ -1230,8 +1238,17 @@ export function App() {
     let timer: ReturnType<typeof setTimeout>;
     const poll = async () => {
       try {
-        if (view === "today") {
+        // Any board list that arrives settles whether setup shows, even after the first load failed.
+        const listBoards = async () => {
           const nextBoards = await api<Board[]>("/boards");
+          if (current) {
+            setBoards(unlessSame(nextBoards));
+            setBoardsLoaded(true);
+          }
+          return nextBoards;
+        };
+        if (view === "today") {
+          const nextBoards = await listBoards();
           const [next, ...conflicts] = await Promise.all([
             api<Card[]>("/cards"),
             ...nextBoards.map((item) =>
@@ -1243,11 +1260,13 @@ export function App() {
           setMergeConflicts(
             unlessSame((conflicts as MergeConflict[][]).flat()),
           );
-          setBoards(unlessSame(nextBoards));
           reopenCard(next as Card[]);
           return;
         }
-        if (!boardId) return;
+        if (!boardId) {
+          await listBoards();
+          return;
+        }
         const [next, conflicts, nextBoards] = await Promise.all([
           api<Card[]>(`/boards/${boardId}/cards`),
           api<MergeConflict[]>(`/boards/${boardId}/conflicts`),
@@ -1258,6 +1277,7 @@ export function App() {
         setLoadedBoard(boardId);
         setMergeConflicts(unlessSame(conflicts));
         setBoards(unlessSame(nextBoards));
+        setBoardsLoaded(true);
         reopenCard(next);
       } catch (err) {
         if (current) setError(String(err));
@@ -1561,9 +1581,20 @@ export function App() {
   const repositoryForm = (label: string, saved: (item: Board) => void) => (
     <>
       {repoCheck?.path === repoPath && repoCheck.error && (
-        <p role="alert" className="mt-3 text-sm text-destructive">
-          {repoCheck.error}
-        </p>
+        <div className="mt-3 flex items-start gap-3">
+          <p role="alert" className="text-sm text-destructive">
+            {repoCheck.error}
+          </p>
+          {/* After a fix outside Topiary (a first commit, a created folder), the same path can pass. */}
+          <Button
+            type="button"
+            variant="text"
+            className="shrink-0"
+            onClick={() => setRepoRetry((n) => n + 1)}
+          >
+            Check again
+          </Button>
+        </div>
       )}
       <form
         className="mt-5 flex gap-2"

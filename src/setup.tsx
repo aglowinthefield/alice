@@ -209,8 +209,8 @@ export function Setup({
               {sampleCard.body}
             </p>
             <p className="mt-2 text-sm">
-              {sampleCost}. It waits in Triage, and runs only once you move it
-              to Ready and start it.
+              {sampleCost}. It waits in Triage. Moving it to Ready can start a
+              paid run right away if the board's auto pickup is on.
             </p>
           </div>
           <div className="mt-3 flex items-center gap-2">

@@ -132,11 +132,16 @@ export function piModelArgs(choice: AgentModel): string[] {
 }
 
 /** Parses `pi --list-models` table output into provider/model strings. */
+// Only rows under the table's header count: with no provider configured, Pi exits 0 and prints a sentence instead
+// ("No models available. Use /login ...").
 export function parseModelList(output: string): string[] {
   const models = new Set<string>();
+  let table = false;
   for (const line of output.split("\n")) {
     const [provider, model] = line.trim().split(/\s+/);
+    if (provider === "provider" && model === "model") table = true;
     if (
+      !table ||
       !provider ||
       !model ||
       (provider === "provider" && model === "model") ||

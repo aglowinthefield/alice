@@ -37,11 +37,14 @@ type Options = {
   doctorAfter?: Promise<void>;
   /** The boards the server lists once the first one is added. */
   boardsAfterAdd?: unknown[];
-  repositoryRoot?: unknown;
+  /** The repository check's answer, read at each request. */
+  repositoryRoot?: () => unknown;
+  /** How many board-list requests fail before the server answers. */
+  failedBoardLists?: number;
 };
 
 /** Opens Topiary with no boards. Returns the page and the requests it sent, so a test can check what was created. */
-async function open({ colorScheme = "light", width = 1440, path: start = "/", doctorAfter, boardsAfterAdd = [board], repositoryRoot = { root: board.repo, hasCommit: true } }: Options = {}) {
+async function open({ colorScheme = "light", width = 1440, path: start = "/", doctorAfter, boardsAfterAdd = [board], repositoryRoot = () => ({ root: board.repo, hasCommit: true }), failedBoardLists = 0 }: Options = {}) {
   const page = await browser.newPage({ viewport: { width, height: 1000 }, colorScheme });
   const posts: { path: string; body: unknown }[] = [];
   let boards: unknown[] = [];
@@ -53,11 +56,12 @@ async function open({ colorScheme = "light", width = 1440, path: start = "/", do
       if (path === "/api/boards/board/cards") { await route.fulfill({ status: 201, json: { id: "first", title: "Fix typos in the README", body: "", repo: board.repo, source: "manual", status: "triage", priority: 0, createdAt: "2026-01-01", updatedAt: "2026-01-01", turns: 0, turnsIncomplete: 0, attempts: 0, reviewRounds: 0, runAgent: "", reviewAgent: "" } }); return; }
     }
     if (path === "/api/doctor" && doctorAfter) await doctorAfter;
+    if (path === "/api/boards" && failedBoardLists > 0) { failedBoardLists--; await route.fulfill({ status: 500, json: { error: "Server busy" } }); return; }
     const data: Record<string, unknown> = {
       "/api/boards": boards,
       "/api/settings": { confirmRunStart: false, cardDetailsLayout: "dialog", theme: "default-system" },
       "/api/doctor": checks,
-      "/api/repository-root": repositoryRoot,
+      "/api/repository-root": repositoryRoot(),
     };
     await route.fulfill({ json: path in data ? data[path] : [] });
   });
@@ -111,15 +115,37 @@ test("Add repository in the sidebar opens setup while there are no boards", asyn
   } finally { await page.close(); }
 });
 
-test("a repository with no commits is refused with how to make the first one", async () => {
-  const { page, posts } = await open({ repositoryRoot: { root: board.repo, hasCommit: false } });
+test("a repository with no commits is refused with how to make the first one, and passes once it has one", async () => {
+  const root = "/home/new/code/my widgets";
+  let committed = false;
+  const { page, posts } = await open({ repositoryRoot: () => ({ root, hasCommit: committed }) });
   try {
-    await page.getByRole("combobox").fill("~/code/widgets");
+    await page.getByRole("combobox").fill("~/code/my widgets");
     const alert = page.getByRole("alert").filter({ hasText: "no commits yet" });
     await alert.waitFor();
-    assert.match(await alert.innerText(), /git -C \/home\/new\/code\/widgets commit --allow-empty -m "First commit"/);
-    assert.equal(await page.getByRole("region", { name: "Repository" }).getByRole("button", { name: "Add", exact: true }).isDisabled(), true);
+    const text = await alert.innerText();
+    assert.match(text, /^\/home\/new\/code\/my widgets has no commits yet/);
+    assert.match(text, /inside that repository.*git commit --allow-empty -m "First commit"/);
+    assert.doesNotMatch(text, /git -C/, "no command carries the unquoted path");
+    const repository = page.getByRole("region", { name: "Repository" });
+    const add = repository.getByRole("button", { name: "Add", exact: true });
+    assert.equal(await add.isDisabled(), true);
+    await shoot(page, "setup-no-commit");
+    committed = true;
+    await repository.getByRole("button", { name: "Check again" }).click();
+    await alert.waitFor({ state: "detached" });
+    assert.equal(await add.isEnabled(), true, "the same path passes once the commit exists");
     assert.equal(posts.length, 0);
+  } finally { await page.close(); }
+});
+
+test("setup opens once the board list loads, even when the first request failed", async () => {
+  const { page } = await open({ failedBoardLists: 1 });
+  try {
+    await page.getByRole("heading", { name: "Set up" }).waitFor();
+    await page.getByRole("button", { name: "Add repository" }).click();
+    await page.getByRole("combobox").waitFor();
+    assert.equal(await page.getByRole("dialog").count(), 0);
   } finally { await page.close(); }
 });
 
@@ -128,7 +154,7 @@ test("adding a repository from setup offers the sample card with its cost, and C
   try {
     await page.getByRole("heading", { name: "Set up" }).waitFor();
     await addRepository(page);
-    assert.match(await page.getByText(/About \$0\.10 to \$0\.50/).innerText(), /waits in Triage/);
+    assert.match(await page.getByText(/About \$0\.10 to \$0\.50/).innerText(), /waits in Triage\. Moving it to Ready can start a paid run right away if the board's auto pickup is on/);
     assert.deepEqual(posts.find(item => item.path === "/api/boards")?.body, { repo: "~/code/widgets" });
     await shoot(page, "setup-first-card-dark");
     await page.getByRole("button", { name: "Create card" }).click();

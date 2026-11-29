@@ -1,4 +1,5 @@
 import { availableParallelism } from "node:os";
+import { runTimeoutMinutes } from "../shared/run-limits.js";
 
 /**
  * Every limit on what a board may start, decided here. Call sites ask; they do not compare numbers themselves.
@@ -6,7 +7,8 @@ import { availableParallelism } from "node:os";
  * - Loop guards stop automatic repair loops (send-backs, CI fixes, retries). They always apply: without them a
  *   failure can repeat forever.
  * - Capacity is how many runs and agent reviews a board runs at once. It always applies.
- * - Spend limits (daily automatic starts, daily cost budget, the largest diff the agent reviewer takes) apply only
+ * - The run time limit stops one run after the board's set minutes. It always applies.
+ * - Spend limits (daily automatic starts, daily cost budget, per-run cost limit, the largest diff the agent reviewer takes) apply only
  *   when the board's Limits switch is on. It is off by default, so a development board runs unthrottled; the stored
  *   values are kept for when it is turned on.
  */
@@ -25,8 +27,6 @@ export const loopGuards = {
   autoPullRequestPushes: 3,
   /** Minutes before each automatic retry of a temporary provider failure; one entry per retry. */
   autoRetryDelaysMinutes: [1, 5, 15],
-  /** A run is stopped after this long. */
-  runTimeoutMinutes: 60,
 } as const;
 
 /** A board's stored limit settings. Spend limits use 0 or null for "none". */
@@ -36,14 +36,30 @@ export type LimitSettings = {
   autoReviewConcurrency: number;
   pickupDailyLimit: number;
   pickupCostBudget: number | null;
+  runCostLimit: number | null;
+  runTimeoutMinutes: number;
   autoReviewMaxFiles: number;
   autoReviewMaxPatchChars: number;
 };
 
 /** The spend limits in force: the stored ones when Limits is on, none when it is off. */
-export function spendLimits(board: LimitSettings): { dailyStarts: number; costBudget: number | null; reviewMaxFiles: number; reviewMaxPatchChars: number } {
-  if (!board.limitsEnabled) return { dailyStarts: 0, costBudget: null, reviewMaxFiles: 0, reviewMaxPatchChars: 0 };
-  return { dailyStarts: board.pickupDailyLimit, costBudget: board.pickupCostBudget, reviewMaxFiles: board.autoReviewMaxFiles, reviewMaxPatchChars: board.autoReviewMaxPatchChars };
+export function spendLimits(board: LimitSettings): { dailyStarts: number; costBudget: number | null; runCost: number | null; reviewMaxFiles: number; reviewMaxPatchChars: number } {
+  if (!board.limitsEnabled) return { dailyStarts: 0, costBudget: null, runCost: null, reviewMaxFiles: 0, reviewMaxPatchChars: 0 };
+  return { dailyStarts: board.pickupDailyLimit, costBudget: board.pickupCostBudget, runCost: board.runCostLimit, reviewMaxFiles: board.autoReviewMaxFiles, reviewMaxPatchChars: board.autoReviewMaxPatchChars };
+}
+
+/** The limits one run starts with: its time limit always, its cost limit only when Limits is on. A board-less repo gets the defaults. */
+export function runLimits(board: LimitSettings | undefined): { timeoutMinutes: number; costLimit: number | null } {
+  return { timeoutMinutes: board?.runTimeoutMinutes ?? runTimeoutMinutes.default, costLimit: board ? spendLimits(board).runCost : null };
+}
+
+/**
+ * Whether a run's spend so far is over its cost limit. `spent` is a running float sum of Pi's per-message costs, so
+ * $0.10 + $0.20 comes to 0.30000000000000004; a millionth of a cent of slack absorbs that and still catches any real
+ * overage, which Pi reports in at least that much.
+ */
+export function runCostExceeded(costLimit: number | null, spent: number): boolean {
+  return costLimit !== null && spent - costLimit > 1e-8;
 }
 
 /** Whether the daily start limit is used up, given the automatic starts in the last 24 hours. */

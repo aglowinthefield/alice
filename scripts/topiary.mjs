@@ -143,7 +143,10 @@ const usageText = item => typeof item.cost !== "number" ? "—"
 
 const imageTypes = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp" };
 
-/** Streams one local file to the card's attachment route. Fails with the file's path when it is missing or not a regular file. */
+/**
+ * Streams one local file to the card's attachment route. Fails with the file's path when it is missing or not a regular file.
+ * Inside a work run, Topiary sets TOPIARY_RUN_ID, and the server records the file as that run's when the run is this card's.
+ */
 async function uploadAttachment(origin, base, file) {
   const path = resolve(file);
   let info;
@@ -154,7 +157,8 @@ async function uploadAttachment(origin, base, file) {
   const type = imageTypes[extname(path).toLowerCase()] ?? "application/octet-stream";
   let response;
   try {
-    response = await fetch(new URL(`${base}?name=${encodeURIComponent(basename(path))}`, origin), {
+    const run = process.env.TOPIARY_RUN_ID ? `&run=${encodeURIComponent(process.env.TOPIARY_RUN_ID)}` : "";
+    response = await fetch(new URL(`${base}?name=${encodeURIComponent(basename(path))}${run}`, origin), {
       method: "POST", headers: { "Content-Type": type, "Content-Length": String(info.size) },
       body: Readable.toWeb(createReadStream(path)), duplex: "half",
     });

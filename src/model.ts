@@ -310,6 +310,8 @@ export type Attachment = {
   type: string;
   size: number;
   createdAt: string;
+  /** The run whose agent saved the file with `topiary attach`; null for a person's uploads. */
+  runId: string | null;
 };
 
 /** One message in a card's Discuss chat; "error" is a failed agent reply. */

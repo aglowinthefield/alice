@@ -595,7 +595,8 @@ const server = createServer(async (req, res) => {
       staged.add({ id, repo: repoBoard.repo, name, type, size });
       send(res, 201, { id, name, type, size }); return;
     }
-    // Attachments stream as the raw request body (name in ?name=, type in Content-Type), never through JSON.
+    // Attachments stream as the raw request body (name in ?name=, type in Content-Type), never through JSON. A work agent's
+    // `topiary attach` adds ?run= from TOPIARY_RUN_ID so the Review tab can show that run's own files.
     const attachmentRoute = path.match(/^\/api\/boards\/([\w-]+)\/cards\/([\w-]+)\/attachments(?:\/([\w-]+))?$/);
     if (attachmentRoute) {
       const repoBoard = board.getBoard(attachmentRoute[1]), card = board.getCard(attachmentRoute[2]);
@@ -604,8 +605,9 @@ const server = createServer(async (req, res) => {
       if (!attachmentId && req.method === "GET") { send(res, 200, board.listAttachments(card.id)); return; }
       if (!attachmentId && req.method === "POST") {
         const { name: cleanName, type } = uploadMeta(req), id = randomUUID();
+        const runId = new URL(req.url ?? "/", "http://localhost").searchParams.get("run");
         const size = await storeUpload(req, attachmentPath(dataDir, { cardId: card.id, id, name: cleanName }));
-        try { send(res, 201, board.addAttachment({ id, cardId: card.id, name: cleanName, type, size })); }
+        try { send(res, 201, board.addAttachment({ id, cardId: card.id, name: cleanName, type, size, runId })); }
         catch (error) { removeAttachmentFiles(dataDir, { cardId: card.id, id }); throw error; }
         return;
       }

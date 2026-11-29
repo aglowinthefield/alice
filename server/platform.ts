@@ -1,4 +1,6 @@
-import { execFileSync, spawnSync, type ChildProcess } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
+// A .ts specifier: scripts/doctor.mjs and scripts/cli-tui.mjs load this file with Node's type stripping, which keeps specifiers as written.
+import { execFileSync, spawnSync } from "./blocking.ts";
 import { existsSync, readFileSync } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
 
@@ -78,7 +80,7 @@ export function worktrunkVersion(
   if (!wtBin) return undefined;
   if (platform === "win32" && /^WindowsApps$/i.test(basename(dirname(findOnWindows(wtBin, env) ?? "")))) return undefined;
   try {
-    const out = execFileSync(...command(wtBin, ["--version"], platform, env), { encoding: "utf8", env, stdio: ["ignore", "pipe", "ignore"], timeout: 5000 }).trim();
+    const out = execFileSync("platform.worktrunkVersion.wt", ...command(wtBin, ["--version"], platform, env), { encoding: "utf8", env, stdio: ["ignore", "pipe", "ignore"], timeout: 5000 }).trim();
     return /^wt v\d/.test(out) ? out.split("\n")[0] : undefined;
   } catch {
     return undefined;
@@ -122,6 +124,7 @@ export function posixShell(
  */
 function windowsDescendants(root: number): number[] {
   const table = spawnSync(
+    "platform.windowsDescendants.powershell",
     "powershell",
     [
       "-NoProfile",
@@ -153,7 +156,7 @@ function windowsDescendants(root: number): number[] {
 export function killWindowsTree(pid: number): void {
   const victims = [...windowsDescendants(pid), pid];
   for (const victim of victims)
-    spawnSync("taskkill", ["/pid", String(victim), "/F"], {
+    spawnSync("platform.killWindowsTree.taskkill", "taskkill", ["/pid", String(victim), "/F"], {
       stdio: "ignore",
       windowsHide: true,
     });

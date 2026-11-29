@@ -96,6 +96,37 @@
           }
         ]
       }
+    },
+    {
+      "files": [
+        "server/**"
+      ],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "paths": [
+              {
+                "name": "node:child_process",
+                "importNames": [
+                  "execFileSync",
+                  "spawnSync",
+                  "execSync"
+                ],
+                "message": "Import these from ./blocking.js, which times each call by call site for /metrics."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": [
+        "server/blocking.ts"
+      ],
+      "rules": {
+        "no-restricted-imports": "off"
+      }
     }
   ]
 }

@@ -1,4 +1,5 @@
-import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { execFileSync } from "./blocking.js";
 import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -12,9 +13,9 @@ import { githubRepo } from "./github-url.js";
 import { commitIdentityArgs } from "./git-identity.js";
 import { behindOriginMessage, compareWithOriginMain, fetchOriginBestEffort, hasOrigin, syncMainWithOrigin } from "./origin.js";
 
-function gitCommand(repo: string, args: string[], index?: string, raw = false, maxBuffer = 8 * 1024 * 1024): string {
+function gitCommand(site: string, repo: string, args: string[], index?: string, raw = false, maxBuffer = 8 * 1024 * 1024): string {
   try {
-    const output = execFileSync("git", ["-C", repo, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: index ? { ...process.env, GIT_INDEX_FILE: index } : process.env, maxBuffer });
+    const output = execFileSync(site, "git", ["-C", repo, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: index ? { ...process.env, GIT_INDEX_FILE: index } : process.env, maxBuffer });
     return raw ? output : output.trim();
   } catch (error) {
     const result = error as { stderr?: Buffer; stdout?: Buffer };
@@ -23,7 +24,7 @@ function gitCommand(repo: string, args: string[], index?: string, raw = false, m
     throw new Error(`${operation} failed: ${detail.slice(0, 4000)}`);
   }
 }
-function git(repo: string, ...args: string[]): string { return gitCommand(repo, args); }
+function git(site: string, repo: string, ...args: string[]): string { return gitCommand(site, repo, args); }
 /**
  * `gitCommand` without blocking the event loop, for work that runs on a timer. Under load one git call can take
  * seconds, and a synchronous one stalls every request the server is handling meanwhile.
@@ -99,9 +100,9 @@ export class IntegrationConflictError extends Error {
     super("Changes conflict with current main");
   }
 }
-function clean(repo: string) { return git(repo, "status", "--porcelain") === ""; }
-function hasCommit(repo: string, rev: string) {
-  try { execFileSync("git", ["-C", repo, "rev-parse", "--verify", "--quiet", `${rev}^{commit}`], { stdio: "ignore" }); return true; }
+function clean(site: string, repo: string) { return git(site, repo, "status", "--porcelain") === ""; }
+function hasCommit(site: string, repo: string, rev: string) {
+  try { execFileSync(site, "git", ["-C", repo, "rev-parse", "--verify", "--quiet", `${rev}^{commit}`], { stdio: "ignore" }); return true; }
   catch { return false; }
 }
 /** A Done card Topiary merged into local main, offered as "Publish as PR". `blocker` says why it cannot be published. */
@@ -111,15 +112,15 @@ export type MainRecovery = { tip: string; originMain: string; recoveryBranch: st
 /** Why a locally merged card's candidate cannot become a PR as it is, or "". */
 function publishBlocker(repo: string, card: Card, candidate: string): string {
   if (card.prOverrideUrl) return `Linked to ${card.prOverrideUrl}; Topiary only pushes topiary/${card.id}`;
-  if (!hasCommit(repo, candidate)) return `The approved commit ${candidate.slice(0, 12)} is no longer in the repository`;
+  if (!hasCommit("integration.publishBlocker.has-commit", repo, candidate)) return `The approved commit ${candidate.slice(0, 12)} is no longer in the repository`;
   // The candidate was built on local main. Other local merges under it would ride along in this PR.
-  const merges = git(repo, "rev-list", "--merges", `refs/remotes/origin/main..${candidate}`).split("\n").filter(Boolean);
-  if (merges.length) return `topiary/${card.id} includes ${merges.length} merge commit${merges.length === 1 ? "" : "s"} from local main that origin/main lacks (${git(repo, "log", "-1", "--format=%s", merges[0])}), which would land in this pull request. Rebase the card branch onto origin/main yourself, then publish`;
+  const merges = git("integration.publishBlocker.rev-list", repo, "rev-list", "--merges", `refs/remotes/origin/main..${candidate}`).split("\n").filter(Boolean);
+  if (merges.length) return `topiary/${card.id} includes ${merges.length} merge commit${merges.length === 1 ? "" : "s"} from local main that origin/main lacks (${git("integration.publishBlocker.log", repo, "log", "-1", "--format=%s", merges[0])}), which would land in this pull request. Rebase the card branch onto origin/main yourself, then publish`;
   return "";
 }
-function isAncestor(repo: string, ancestor: string, descendant: string) {
+function isAncestor(site: string, repo: string, ancestor: string, descendant: string) {
   try {
-    execFileSync("git", ["-C", repo, "merge-base", "--is-ancestor", ancestor, descendant], { stdio: "ignore" });
+    execFileSync(site, "git", ["-C", repo, "merge-base", "--is-ancestor", ancestor, descendant], { stdio: "ignore" });
     return true;
   } catch (error) {
     if ((error as { status?: number }).status === 1) return false;
@@ -135,24 +136,24 @@ function isAncestor(repo: string, ancestor: string, descendant: string) {
  */
 function remoteBranchState(repo: string, branch: string, candidate: string, resolve: string | null): "push" | "on-origin" | "diverged" {
   const remote = `refs/remotes/origin/${branch}`;
-  if (!hasCommit(repo, remote) || isAncestor(repo, remote, candidate)) return "push";
-  if (isAncestor(repo, candidate, remote)) return "on-origin";
+  if (!hasCommit("integration.remoteBranchState.has-commit", repo, remote) || isAncestor("integration.remoteBranchState.fast-forward", repo, remote, candidate)) return "push";
+  if (isAncestor("integration.remoteBranchState.on-origin", repo, candidate, remote)) return "on-origin";
   if (resolve === null) return "diverged";
-  const theirs = Number(git(repo, "rev-list", "--count", `${candidate}..${remote}`));
-  const ours = Number(git(repo, "rev-list", "--count", `${remote}..${candidate}`));
-  const latest = git(repo, "log", "-1", "--format=%h %s (%an)", remote);
+  const theirs = Number(git("integration.remoteBranchState.count-theirs", repo, "rev-list", "--count", `${candidate}..${remote}`));
+  const ours = Number(git("integration.remoteBranchState.count-ours", repo, "rev-list", "--count", `${remote}..${candidate}`));
+  const latest = git("integration.remoteBranchState.log", repo, "log", "-1", "--format=%h %s (%an)", remote);
   throw new Error(`${branch} on origin has ${theirs} commit${theirs === 1 ? "" : "s"} this card lacks (latest: ${latest}), and the card has ${ours} that origin lacks. Someone pushed to the pull request; Topiary will not overwrite it. ${resolve}`);
 }
 
 /** Why the card worktree cannot take an automatic merge of `origin/<branch>`, or "" when it is safe to try. */
 function mergeBlocker(worktree: string, branch: string): string {
-  const gitPath = (name: string) => resolve(worktree, git(worktree, "rev-parse", "--git-path", name));
+  const gitPath = (name: string) => resolve(worktree, git("integration.mergeBlocker.git-path", worktree, "rev-parse", "--git-path", name));
   for (const [name, what] of [["MERGE_HEAD", "a merge"], ["rebase-merge", "a rebase"], ["rebase-apply", "a rebase"], ["CHERRY_PICK_HEAD", "a cherry-pick"], ["REVERT_HEAD", "a revert"]] as const)
     if (existsSync(gitPath(name))) return `the card worktree is in the middle of ${what}`;
   let head = "";
-  try { head = git(worktree, "symbolic-ref", "--quiet", "--short", "HEAD"); } catch { /* Detached HEAD. */ }
+  try { head = git("integration.mergeBlocker.symbolic-ref", worktree, "symbolic-ref", "--quiet", "--short", "HEAD"); } catch { /* Detached HEAD. */ }
   if (head !== branch) return `the card worktree is ${head ? `on branch ${head}` : "in detached HEAD"}, not ${branch}`;
-  if (!clean(worktree)) return "the card worktree has uncommitted changes";
+  if (!clean("integration.mergeBlocker.status", worktree)) return "the card worktree has uncommitted changes";
   return "";
 }
 
@@ -164,19 +165,19 @@ function mergeBlocker(worktree: string, branch: string): string {
  */
 function mergeRemoteBranch(worktree: string, branch: string, scratch = false): { merged: number; head: string } {
   const remote = `refs/remotes/origin/${branch}`;
-  const theirs = Number(git(worktree, "rev-list", "--count", `HEAD..${remote}`)), ours = Number(git(worktree, "rev-list", "--count", `${remote}..HEAD`));
+  const theirs = Number(git("integration.mergeRemoteBranch.count-theirs", worktree, "rev-list", "--count", `HEAD..${remote}`)), ours = Number(git("integration.mergeRemoteBranch.count-ours", worktree, "rev-list", "--count", `${remote}..HEAD`));
   const blocker = scratch ? "" : mergeBlocker(worktree, branch);
   if (blocker) throw new Error(`${branch} on origin has ${theirs} commit${theirs === 1 ? "" : "s"} this card lacks, and the card has ${ours} that origin lacks, but Topiary could not merge them: ${blocker}. Nothing was changed or pushed. Fix that in ${worktree}, then approve again`);
   try {
-    git(worktree, ...commitIdentityArgs(worktree), "merge", "--no-edit", "--no-ff", "-m", `Merge origin/${branch} into ${branch}`, remote);
+    git("integration.mergeRemoteBranch.merge", worktree, ...commitIdentityArgs(worktree), "merge", "--no-edit", "--no-ff", "-m", `Merge origin/${branch} into ${branch}`, remote);
   } catch (error) {
     let files = "";
-    try { files = git(worktree, "diff", "--name-only", "--diff-filter=U").split("\n").filter(Boolean).join(", "); } catch { /* Not mid-merge. */ }
-    try { git(worktree, "merge", "--abort"); } catch { /* Nothing in progress. */ }
+    try { files = git("integration.mergeRemoteBranch.diff", worktree, "diff", "--name-only", "--diff-filter=U").split("\n").filter(Boolean).join(", "); } catch { /* Not mid-merge. */ }
+    try { git("integration.mergeRemoteBranch.merge-abort", worktree, "merge", "--abort"); } catch { /* Nothing in progress. */ }
     const detail = error instanceof Error ? error.message.slice(0, 500) : String(error);
     throw new Error(`${branch} on origin has ${theirs} commit${theirs === 1 ? "" : "s"} this card lacks, and the card has ${ours} that origin lacks. Merging them ${files ? `conflicts in ${files}` : `failed (${detail})`}. Topiary aborted the merge and changed nothing; nothing was pushed. ${scratch ? `Reconcile origin/${branch} with the approved commit yourself, then publish again` : `Merge origin/${branch} into ${worktree} yourself and resolve the conflict, then approve again`}`);
   }
-  return { merged: theirs, head: git(worktree, "rev-parse", "HEAD") };
+  return { merged: theirs, head: git("integration.mergeRemoteBranch.rev-parse", worktree, "rev-parse", "HEAD") };
 }
 
 // The title is user text. It reaches Git only as an argv entry, never through a shell.
@@ -331,9 +332,9 @@ export class Integration {
   private location(card: Card, allowFailed = false) {
     const found = this.reviewedRun(card, allowFailed), { repo, worktree } = found;
     const problem = worktreeProblem({
-      repoTop: git(repo, ...worktreeArgs.top), worktreeTop: git(worktree, ...worktreeArgs.top),
-      repoCommon: git(repo, ...worktreeArgs.common), worktreeCommon: git(worktree, ...worktreeArgs.common),
-      branch: git(worktree, ...worktreeArgs.branch), unmerged: git(worktree, ...worktreeArgs.unmerged),
+      repoTop: git("integration.location.repo-top", repo, ...worktreeArgs.top), worktreeTop: git("integration.location.worktree-top", worktree, ...worktreeArgs.top),
+      repoCommon: git("integration.location.repo-common", repo, ...worktreeArgs.common), worktreeCommon: git("integration.location.worktree-common", worktree, ...worktreeArgs.common),
+      branch: git("integration.location.branch", worktree, ...worktreeArgs.branch), unmerged: git("integration.location.unmerged", worktree, ...worktreeArgs.unmerged),
     }, repo, worktree, card.id);
     if (problem) throw new Error(problem);
     return found;
@@ -354,37 +355,37 @@ export class Integration {
     const { repo, worktree, run } = this.location(card);
     // The fingerprint keys on the merge base, not the branch tip: committing the reviewed work (as opening a PR
     // does) moves HEAD without changing the tree, and must not mark the loaded diff stale.
-    const main = git(repo, "rev-parse", "main"), branch = git(worktree, "rev-parse", "HEAD");
-    const base = git(worktree, "merge-base", main, branch);
+    const main = git("integration.snapshot.main", repo, "rev-parse", "main"), branch = git("integration.snapshot.head", worktree, "rev-parse", "HEAD");
+    const base = git("integration.snapshot.merge-base", worktree, "merge-base", main, branch);
     const temp = mkdtempSync(join(tmpdir(), "topiary-review-"));
     try {
       const index = join(temp, "index");
       // Seed from the worktree's own index: its stat cache lets `add -A` rehash only changed files.
       // A fresh read-tree makes git rehash the whole tree (about 0.5s on a 3 GB worktree).
       try {
-        const source = resolve(worktree, git(worktree, "rev-parse", "--git-path", "index"));
+        const source = resolve(worktree, git("integration.snapshot.index-path", worktree, "rev-parse", "--git-path", "index"));
         copyFileSync(source, index);
         // Git decides whether an entry is "racily clean" by comparing file times with the index file's own
         // time, so the copy must keep the original's, or a same-second edit could be missed.
         const { atime, mtime } = statSync(source);
         utimesSync(index, atime, mtime);
       }
-      catch { gitCommand(worktree, ["read-tree", "HEAD"], index); }
-      gitCommand(worktree, ["add", "-A"], index);
-      const tree = gitCommand(worktree, ["write-tree"], index);
+      catch { gitCommand("integration.snapshot.read-tree", worktree, ["read-tree", "HEAD"], index); }
+      gitCommand("integration.snapshot.add", worktree, ["add", "-A"], index);
+      const tree = gitCommand("integration.snapshot.write-tree", worktree, ["write-tree"], index);
       const fingerprint = createHash("sha256").update(JSON.stringify({ run: run.id, main, base, tree })).digest("hex");
       const work = `${run.id}:${tree}`;
       if (!includeFiles && !summary) return { fingerprint, work, tree, main, files: [] as ReviewDiff["files"], paths: [] as string[], patchChars: null as number | null, unsupported: false };
-      const paths = gitCommand(worktree, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", base, tree], undefined, true).split("\0").filter(Boolean);
+      const paths = gitCommand("integration.snapshot.diff-names", worktree, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", base, tree], undefined, true).split("\0").filter(Boolean);
       if (summary) {
         let patchChars: number | null = null;
         // A diff too big for the buffer counts as infinitely large, so a board's size limit still catches it.
         if (summary.measureChars && paths.length) {
-          try { patchChars = gitCommand(worktree, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color", base, tree], undefined, true, 512 * 1024 * 1024).length; }
+          try { patchChars = gitCommand("integration.snapshot.diff-size", worktree, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color", base, tree], undefined, true, 512 * 1024 * 1024).length; }
           catch { patchChars = Number.POSITIVE_INFINITY; }
         }
         // Binary files, symlinks and submodules need a person; modes and numstat show them without reading patches.
-        const raw = paths.length ? gitCommand(worktree, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--raw", "--numstat", "--no-color", base, tree], undefined, true, 64 * 1024 * 1024) : "";
+        const raw = paths.length ? gitCommand("integration.snapshot.diff-stat", worktree, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--raw", "--numstat", "--no-color", base, tree], undefined, true, 64 * 1024 * 1024) : "";
         const unsupported = /^:(120000|160000) |^:\d+ (120000|160000) |^-\t-\t/m.test(raw);
         return { fingerprint, work, tree, main, files: [] as ReviewDiff["files"], paths, patchChars, unsupported };
       }
@@ -392,8 +393,8 @@ export class Integration {
       // One diff for every file, split at each header, instead of one git process per file. Git lists files
       // and emits patches in the same path order; if the counts ever disagree, fall back to per-file diffs.
       const diffArgs = ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color", base, tree];
-      const patches = gitCommand(worktree, diffArgs, undefined, true).split(/^(?=diff --git )/m).filter(Boolean);
-      const files = paths.map((path, i) => ({ path, patch: patches.length === paths.length ? patches[i].trim() : gitCommand(worktree, [...diffArgs, "--", path]) }));
+      const patches = gitCommand("integration.snapshot.diff-patches", worktree, diffArgs, undefined, true).split(/^(?=diff --git )/m).filter(Boolean);
+      const files = paths.map((path, i) => ({ path, patch: patches.length === paths.length ? patches[i].trim() : gitCommand("integration.snapshot.diff-file", worktree, [...diffArgs, "--", path]) }));
       if (files.reduce((size, file) => size + file.patch.length, 0) > 2_000_000) throw new Error("Review diff exceeds 2 MB; inspect the worktree outside Topiary");
       return { fingerprint, work, tree, main, files, paths, patchChars: null as number | null, unsupported: false };
     } finally { rmSync(temp, { recursive: true, force: true }); }
@@ -403,7 +404,7 @@ export class Integration {
   // before approval starts so it fails early and clearly instead of as a raw "merge failed" after verification.
   localConflicts(card: Card): string[] {
     const { repo, worktree } = this.location(card);
-    const fields = gitCommand(repo, ["status", "--porcelain", "-z", "--untracked-files=all"], undefined, true).split("\0");
+    const fields = gitCommand("integration.localConflicts.status", repo, ["status", "--porcelain", "-z", "--untracked-files=all"], undefined, true).split("\0");
     const dirty: string[] = [];
     for (let i = 0; i < fields.length; i++) {
       const entry = fields[i];
@@ -413,8 +414,8 @@ export class Integration {
     }
     if (!dirty.length) return [];
     const { tree } = this.snapshot(card, false);
-    const base = git(worktree, "merge-base", git(repo, "rev-parse", "main"), git(worktree, "rev-parse", "HEAD"));
-    const changed = gitCommand(worktree, ["diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", base, tree], undefined, true).split("\0").filter(Boolean);
+    const base = git("integration.localConflicts.merge-base", worktree, "merge-base", git("integration.localConflicts.main", repo, "rev-parse", "main"), git("integration.localConflicts.head", worktree, "rev-parse", "HEAD"));
+    const changed = gitCommand("integration.localConflicts.diff", worktree, ["diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", base, tree], undefined, true).split("\0").filter(Boolean);
     const overlaps = (a: string, b: string) => a === b || a.startsWith(b.endsWith("/") ? b : b + "/") || b.startsWith(a.endsWith("/") ? a : a + "/");
     return [...new Set(dirty.filter(path => changed.some(file => overlaps(path, file))))];
   }
@@ -432,7 +433,7 @@ export class Integration {
   workChanges(card: Card, before: string, after: string): string[] {
     const [run, from] = before.split(":"), [nextRun, to] = after.split(":");
     if (run !== nextRun || !from || !to) return [];
-    try { return gitCommand(this.location(card).worktree, ["diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", from, to], undefined, true).split("\0").filter(Boolean); }
+    try { return gitCommand("integration.workChanges.diff", this.location(card).worktree, ["diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", from, to], undefined, true).split("\0").filter(Boolean); }
     catch { return []; }
   }
 
@@ -615,20 +616,20 @@ export class Integration {
       if (busy()) return defer();
       const cardRef = `topiary/${card.id}`, ref = `refs/heads/${cardRef}`;
       const newHead = ownCommits
-        ? git(worktree, ...commitIdentityArgs(worktree), "commit-tree", branch.tree, "-p", head, "-p", main, "-m", `Merge ${mainName} into ${cardRef}`, "-m", `${parent.title} (${parent.id}) merged; Topiary brought this card up to date.`)
+        ? git("integration.updateDependent.commit-tree", worktree, ...commitIdentityArgs(worktree), "commit-tree", branch.tree, "-p", head, "-p", main, "-m", `Merge ${mainName} into ${cardRef}`, "-m", `${parent.title} (${parent.id}) merged; Topiary brought this card up to date.`)
         : main;
-      git(worktree, "update-ref", "-m", `topiary: update onto ${mainName} ${after}`, ref, newHead, head);
-      try { gitCommand(worktree, ["read-tree", "-m", "-u", work, merged.tree], index); }
+      git("integration.updateDependent.update-ref", worktree, "update-ref", "-m", `topiary: update onto ${mainName} ${after}`, ref, newHead, head);
+      try { gitCommand("integration.updateDependent.read-tree", worktree, ["read-tree", "-m", "-u", work, merged.tree], index); }
       catch (error) {
-        git(worktree, "update-ref", ref, head, newHead);
+        git("integration.updateDependent.update-ref-undo", worktree, "update-ref", ref, head, newHead);
         throw error;
       }
       // The branch moved under the real index. Point it at the new commit, so the card's work stays unstaged as before,
       // or at the merged staged changes when some were staged. A refresh after `read-tree` only updates file stats.
-      if (staged === headTree) git(worktree, "reset", "-q");
+      if (staged === headTree) git("integration.updateDependent.reset", worktree, "reset", "-q");
       else {
-        git(worktree, "read-tree", stagedMerge.tree);
-        try { git(worktree, "update-index", "-q", "--refresh"); } catch { /* Exit 1 only lists files that differ from the index. */ }
+        git("integration.updateDependent.read-tree-staged", worktree, "read-tree", stagedMerge.tree);
+        try { git("integration.updateDependent.update-index", worktree, "update-index", "-q", "--refresh"); } catch { /* Exit 1 only lists files that differ from the index. */ }
       }
       this.board.clearMergeFailure(card.id);
       const requeued = this.board.requeueAutoReview(card.id, run.id);
@@ -639,7 +640,7 @@ export class Integration {
   withdraw(card: Card): Card {
     const approval = this.board.getApproval(card.id);
     if (card.status !== "review" || !approval) throw new Error("No pending approval to withdraw");
-    if (approval.preparedHead && isAncestor(card.repo, approval.preparedHead, "main")) throw new Error("This approval reached main; inspect it before withdrawing");
+    if (approval.preparedHead && isAncestor("integration.withdraw.is-ancestor", card.repo, approval.preparedHead, "main")) throw new Error("This approval reached main; inspect it before withdrawing");
     this.board.cancelApproval(card.id, approval.runId, true);
     return this.board.getCard(card.id)!;
   }
@@ -689,7 +690,7 @@ export class Integration {
       const candidate = this.commitReviewed(card, worktree, inspected.tree);
       step("Fetching origin");
       await fetchOrigin(repo);
-      if (!git(repo, "rev-list", "refs/remotes/origin/main.." + candidate)) throw new Error("This card has no commits that are not already on origin/main");
+      if (!git("integration.openPullRequest.rev-list", repo, "rev-list", "refs/remotes/origin/main.." + candidate)) throw new Error("This card has no commits that are not already on origin/main");
       const state = remoteBranchState(repo, branch, candidate, null);
       if (state === "diverged") {
         step(`Merging origin/${branch} into the card worktree`);
@@ -699,7 +700,7 @@ export class Integration {
       if (state === "on-origin") {
         // Origin is ahead with nothing of ours missing: catch the worktree up so the next attempt builds on it.
         step(`Fast-forwarding the card worktree to origin/${branch}`);
-        git(worktree, "merge", "--ff-only", "--quiet", `refs/remotes/origin/${branch}`);
+        git("integration.openPullRequest.merge", worktree, "merge", "--ff-only", "--quiet", `refs/remotes/origin/${branch}`);
       } else {
         const checked = passed === candidate;
         step(checked ? `Pushing ${branch} (its pre-push hook already passed when the run reached Review)` : `Pushing ${branch} (the repository's pre-push hooks run first)`);
@@ -752,8 +753,8 @@ export class Integration {
         throw new CommitHookError(message, message.slice("commit failed: ".length));
       }
     }
-    if (!clean(worktree)) throw new Error("The card worktree has uncommitted changes after Topiary committed it; a hook may have changed files");
-    const candidate = git(worktree, "rev-parse", "HEAD");
+    if (!clean("integration.checkHooks.status", worktree)) throw new Error("The card worktree has uncommitted changes after Topiary committed it; a hook may have changed files");
+    const candidate = git("integration.checkHooks.rev-parse", worktree, "rev-parse", "HEAD");
     step("Running the pre-push hook on that commit (git push --dry-run, nothing is pushed)");
     try { await pushBranch(worktree, `${candidate}:refs/heads/topiary/${card.id}`, () => {}, { flags: ["--dry-run"], signal }); }
     catch (error) {
@@ -797,8 +798,8 @@ export class Integration {
     await fetchOrigin(repo);
     const cards: LocalMerge[] = [];
     for (const { card, candidate } of this.board.listLocalMerges(repo)) {
-      if (hasCommit(repo, candidate) && isAncestor(repo, candidate, "refs/remotes/origin/main")) continue;
-      cards.push({ card, candidate, commits: hasCommit(repo, candidate) ? Number(git(repo, "rev-list", "--count", `refs/remotes/origin/main..${candidate}`)) : 0, blocker: publishBlocker(repo, card, candidate) });
+      if (hasCommit("integration.localMerges.has-commit", repo, candidate) && isAncestor("integration.localMerges.is-ancestor", repo, candidate, "refs/remotes/origin/main")) continue;
+      cards.push({ card, candidate, commits: hasCommit("integration.localMerges.has-commit-to-count", repo, candidate) ? Number(git("integration.localMerges.rev-list", repo, "rev-list", "--count", `refs/remotes/origin/main..${candidate}`)) : 0, blocker: publishBlocker(repo, card, candidate) });
     }
     return { cards, main: this.mainRecovery(repo) };
   }
@@ -826,7 +827,7 @@ export class Integration {
       const { candidate } = merge;
       const blocker = publishBlocker(repo, card, candidate);
       if (blocker) throw new Error(blocker);
-      if (isAncestor(repo, candidate, "refs/remotes/origin/main")) throw new Error("This card's approved work is already on origin/main; there is nothing to publish");
+      if (isAncestor("integration.publishLocalMerge.is-ancestor", repo, candidate, "refs/remotes/origin/main")) throw new Error("This card's approved work is already on origin/main; there is nothing to publish");
       const branch = `topiary/${card.id}`;
       const state = remoteBranchState(repo, branch, candidate, null);
       let toPush = candidate;
@@ -836,7 +837,7 @@ export class Integration {
         step(`Merging origin/${branch} into the approved commit`);
         const scratch = mkdtempSync(join(tmpdir(), "topiary-publish-merge-"));
         try {
-          git(repo, "worktree", "add", "--detach", scratch, candidate);
+          git("integration.publishLocalMerge.worktree-add", repo, "worktree", "add", "--detach", scratch, candidate);
           ({ merged, head: toPush } = mergeRemoteBranch(scratch, branch, true));
           step(`Pushing ${branch} (the repository's pre-push hooks run first)`);
           try { await push(scratch, `${toPush}:refs/heads/${branch}`); }
@@ -846,7 +847,7 @@ export class Integration {
             throw error;
           }
         } finally {
-          try { git(repo, "worktree", "remove", "--force", scratch); } catch { rmSync(scratch, { recursive: true, force: true }); }
+          try { git("integration.publishLocalMerge.worktree-remove", repo, "worktree", "remove", "--force", scratch); } catch { rmSync(scratch, { recursive: true, force: true }); }
         }
       } else if (state === "push") {
         step(`Pushing ${branch} (the repository's pre-push hooks run first)`);
@@ -866,24 +867,24 @@ export class Integration {
    */
   mainRecovery(repo: string): MainRecovery | null {
     let head = "";
-    try { head = git(repo, "symbolic-ref", "--quiet", "--short", "HEAD"); } catch { /* Detached HEAD. */ }
-    if (!hasCommit(repo, "refs/remotes/origin/main") || !hasCommit(repo, "refs/heads/main")) return null;
-    const tip = git(repo, "rev-parse", "refs/heads/main"), originMain = git(repo, "rev-parse", "refs/remotes/origin/main");
-    const local = git(repo, "rev-list", "--first-parent", `${originMain}..${tip}`).split("\n").filter(Boolean);
+    try { head = git("integration.mainRecovery.symbolic-ref", repo, "symbolic-ref", "--quiet", "--short", "HEAD"); } catch { /* Detached HEAD. */ }
+    if (!hasCommit("integration.mainRecovery.has-origin-main", repo, "refs/remotes/origin/main") || !hasCommit("integration.mainRecovery.has-main", repo, "refs/heads/main")) return null;
+    const tip = git("integration.mainRecovery.main", repo, "rev-parse", "refs/heads/main"), originMain = git("integration.mainRecovery.origin-main", repo, "rev-parse", "refs/remotes/origin/main");
+    const local = git("integration.mainRecovery.local-commits", repo, "rev-list", "--first-parent", `${originMain}..${tip}`).split("\n").filter(Boolean);
     if (!local.length) return null;
     const recovery = { tip, originMain, recoveryBranch: `topiary-recovery/${tip.slice(0, 12)}`, localCommits: local.length };
     const refuse = (reason: string): MainRecovery => ({ ...recovery, resettable: false, reason });
     if (head !== "main") return refuse(`The repository root is ${head ? `on branch ${head}` : "in detached HEAD"}, not main`);
-    const dirty = git(repo, "status", "--porcelain", "--untracked-files=no");
+    const dirty = git("integration.mainRecovery.status", repo, "status", "--porcelain", "--untracked-files=no");
     if (dirty) return refuse("Local main has uncommitted changes");
     for (const commit of local) {
-      const [, ...parents] = git(repo, "rev-list", "--parents", "-n", "1", commit).split(" ");
-      const id = git(repo, "log", "-1", "--format=%B", commit).match(/^Card: ([\w-]+)$/m)?.[1];
-      const subject = git(repo, "log", "-1", "--format=%s", commit);
+      const [, ...parents] = git("integration.mainRecovery.parents", repo, "rev-list", "--parents", "-n", "1", commit).split(" ");
+      const id = git("integration.mainRecovery.message", repo, "log", "-1", "--format=%B", commit).match(/^Card: ([\w-]+)$/m)?.[1];
+      const subject = git("integration.mainRecovery.subject", repo, "log", "-1", "--format=%s", commit);
       if (parents.length < 2 || !id || !subject.startsWith("Merge card: ")) return refuse(`Local main has commit ${commit.slice(0, 12)} (${subject}) that is not a Topiary card merge`);
       const card = this.board.getCard(id);
       if (card?.locallyMerged) return refuse(`${card.title} (${id}) is still merged only into local main; publish it as a pull request first`);
-      const onOrigin = (ref: string) => hasCommit(repo, ref) && parents.slice(1).every(parent => isAncestor(repo, parent, ref));
+      const onOrigin = (ref: string) => hasCommit("integration.mainRecovery.has-commit", repo, ref) && parents.slice(1).every(parent => isAncestor("integration.mainRecovery.is-ancestor", repo, parent, ref));
       if (!onOrigin(`refs/remotes/origin/topiary/${id}`) && !onOrigin("refs/remotes/origin/main")) return refuse(`Card ${id}'s merged work is not on origin yet; publish it as a pull request first`);
     }
     return { ...recovery, resettable: true, reason: "" };
@@ -901,24 +902,24 @@ export class Integration {
     if (recovery.tip !== confirmedTip) throw new Error("Local main moved since you confirmed; review it again before resetting");
     if (!recovery.resettable) throw new Error(recovery.reason);
     const branch = `refs/heads/${recovery.recoveryBranch}`;
-    if (hasCommit(repo, branch)) {
-      if (git(repo, "rev-parse", branch) !== recovery.tip) throw new Error(`${recovery.recoveryBranch} already exists at another commit`);
-    } else git(repo, "branch", recovery.recoveryBranch, recovery.tip);
-    git(repo, "reset", "--keep", recovery.originMain);
+    if (hasCommit("integration.resetLocalMain.has-commit", repo, branch)) {
+      if (git("integration.resetLocalMain.rev-parse", repo, "rev-parse", branch) !== recovery.tip) throw new Error(`${recovery.recoveryBranch} already exists at another commit`);
+    } else git("integration.resetLocalMain.branch", repo, "branch", recovery.recoveryBranch, recovery.tip);
+    git("integration.resetLocalMain.reset", repo, "reset", "--keep", recovery.originMain);
     return this.mainRecovery(repo);
   }
 
   /** Commits the reviewed worktree on the card branch, if it has uncommitted changes, and returns the commit. */
   private commitReviewed(card: Card, worktree: string, reviewedTree: string): string {
-    git(worktree, "add", "-A");
-    if (git(worktree, "write-tree") !== reviewedTree) throw new Error("Worktree changed since review; refresh the diff before approving");
-    if (git(worktree, "diff", "--cached", "--name-only")) {
-      git(worktree, "diff", "--cached", "--check");
-      git(worktree, ...commitIdentityArgs(worktree), "commit", "-m", `Topiary card: ${card.title.slice(0, 70)}`);
+    git("integration.commitReviewed.add", worktree, "add", "-A");
+    if (git("integration.commitReviewed.write-tree", worktree, "write-tree") !== reviewedTree) throw new Error("Worktree changed since review; refresh the diff before approving");
+    if (git("integration.commitReviewed.diff-names", worktree, "diff", "--cached", "--name-only")) {
+      git("integration.commitReviewed.diff-check", worktree, "diff", "--cached", "--check");
+      git("integration.commitReviewed.commit", worktree, ...commitIdentityArgs(worktree), "commit", "-m", `Topiary card: ${card.title.slice(0, 70)}`);
     }
-    if (!clean(worktree)) throw new Error("Card worktree changed while committing; inspect it and retry");
-    const candidate = git(worktree, "rev-parse", "HEAD");
-    if (git(worktree, "rev-parse", "HEAD^{tree}") !== reviewedTree) throw new Error("Committed work changed since review; refresh the diff before approving");
+    if (!clean("integration.commitReviewed.status", worktree)) throw new Error("Card worktree changed while committing; inspect it and retry");
+    const candidate = git("integration.commitReviewed.head", worktree, "rev-parse", "HEAD");
+    if (git("integration.commitReviewed.tree", worktree, "rev-parse", "HEAD^{tree}") !== reviewedTree) throw new Error("Committed work changed since review; refresh the diff before approving");
     return candidate;
   }
 
@@ -960,7 +961,7 @@ export class Integration {
     this.afterMerge(card.id);
     if (!this.board.boardForRepo(card.repo)?.pushMainAfterMerge) return done;
     try {
-      execFileSync("git", ["-C", repo, "push", "origin", "main"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 120_000 });
+      execFileSync("integration.completeAndPush.push", "git", ["-C", repo, "push", "origin", "main"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 120_000 });
       this.board.noteCard(card.id, "Pushed main to origin after the merge");
     } catch (error) {
       const detail = (error as { stderr?: string }).stderr?.trim() || (error instanceof Error ? error.message : String(error));
@@ -978,10 +979,10 @@ export class Integration {
     if (job?.state === "running") throw new Error("Agent review is in progress; wait for its result");
     if (this.board.hasRequestedChanges(card.id, run.id)) throw new Error("Changes requested; review a new attempt before approving");
     if (this.board.hasDraftReviewComments(card.id, run.id)) throw new Error("Submit or remove draft review comments before approving");
-    if (git(repo, "symbolic-ref", "--short", "HEAD") !== "main") throw new Error("Check out main at the repository root before approving");
+    if (git("integration.approve.symbolic-ref", repo, "symbolic-ref", "--short", "HEAD") !== "main") throw new Error("Check out main at the repository root before approving");
     const pending = this.board.getApproval(card.id);
-    if (!(pending?.preparedHead && isAncestor(repo, pending.preparedHead, "main"))) this.requireMainCurrent(repo);
-    const localStatus = gitCommand(repo, ["status", "--porcelain", "-z", "--untracked-files=all"], undefined, true);
+    if (!(pending?.preparedHead && isAncestor("integration.approve.pending-merged", repo, pending.preparedHead, "main"))) this.requireMainCurrent(repo);
+    const localStatus = gitCommand("integration.approve.main-status", repo, ["status", "--porcelain", "-z", "--untracked-files=all"], undefined, true);
     const blocked = this.localConflicts(card);
     if (blocked.length) throw new Error(`Uncommitted changes on main would be overwritten: ${blocked.slice(0, 10).join(", ")}${blocked.length > 10 ? ", …" : ""}. Commit or stash them at ${repo}, then approve again`);
     const inspected = this.snapshot(card, false);
@@ -989,32 +990,32 @@ export class Integration {
 
     let approved = this.board.getApproval(card.id);
     if (approved) {
-      if (approved.runId !== run.id || git(worktree, "rev-parse", "HEAD") !== approved.candidate || !clean(worktree)) throw new Error("Card worktree changed after approval; inspect it before retrying");
+      if (approved.runId !== run.id || git("integration.approve.head", worktree, "rev-parse", "HEAD") !== approved.candidate || !clean("integration.approve.clean", worktree)) throw new Error("Card worktree changed after approval; inspect it before retrying");
     } else {
       const candidate = this.commitReviewed(card, worktree, inspected.tree);
       // A card must contribute a commit, not merely close an unchanged run.
-      if (!git(repo, "rev-list", "main.." + candidate)) throw new Error("This card has no unmerged commits to approve");
+      if (!git("integration.approve.rev-list", repo, "rev-list", "main.." + candidate)) throw new Error("This card has no unmerged commits to approve");
       approved = this.board.recordApproval(card.id, run.id, candidate);
     }
 
-    if (approved.preparedHead && isAncestor(repo, approved.preparedHead, "main")) {
-      if (git(repo, "rev-parse", "main") !== approved.preparedHead) throw new Error("Main changed after Topiary merged this card; inspect the result before closing it");
+    if (approved.preparedHead && isAncestor("integration.approve.approved-merged", repo, approved.preparedHead, "main")) {
+      if (git("integration.approve.main-merged", repo, "rev-parse", "main") !== approved.preparedHead) throw new Error("Main changed after Topiary merged this card; inspect the result before closing it");
       return this.delivered("merge", this.completeAndPush(card, run.id, approved.candidate, repo));
     }
-    if (isAncestor(repo, approved.candidate, "main")) throw new Error("Card branch was merged outside Topiary; inspect main before closing this card");
-    const base = git(repo, "rev-parse", "main");
+    if (isAncestor("integration.approve.candidate-merged", repo, approved.candidate, "main")) throw new Error("Card branch was merged outside Topiary; inspect main before closing this card");
+    const base = git("integration.approve.main", repo, "rev-parse", "main");
     if (base !== inspected.main) throw new Error("Main changed since review; refresh the diff before approving");
     const directory = join(this.dataDir, "integrations");
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     const scratch = mkdtempSync(join(directory, `${card.id}-`));
     try {
-      git(repo, "worktree", "add", "--detach", scratch, base);
+      git("integration.approve.worktree-add", repo, "worktree", "add", "--detach", scratch, base);
       try {
-        git(scratch, ...commitIdentityArgs(scratch), "merge", "--no-ff", "--no-edit", ...mergeMessage(card, `topiary/${card.id}`), approved.candidate);
+        git("integration.approve.merge", scratch, ...commitIdentityArgs(scratch), "merge", "--no-ff", "--no-edit", ...mergeMessage(card, `topiary/${card.id}`), approved.candidate);
       } catch (error) {
         // No integration was published. Read the scratch index before removing it so the UI can name the conflicts.
         let files: string[] = [];
-        try { files = [...new Set(git(scratch, "ls-files", "-u", "-z").split("\0").filter(Boolean).map(entry => entry.slice(entry.indexOf("\t") + 1)))]; }
+        try { files = [...new Set(git("integration.approve.ls-files", scratch, "ls-files", "-u", "-z").split("\0").filter(Boolean).map(entry => entry.slice(entry.indexOf("\t") + 1)))]; }
         catch { /* Keep the original Git failure if the scratch index cannot be read. */ }
         this.board.cancelApproval(card.id, run.id);
         if (files.length) {
@@ -1024,16 +1025,16 @@ export class Integration {
         }
         throw error;
       }
-      const merged = git(scratch, "rev-parse", "HEAD");
-      git(repo, "diff", "--check", base, merged);
-      if (git(repo, "rev-parse", "main") !== base || gitCommand(repo, ["status", "--porcelain", "-z", "--untracked-files=all"], undefined, true) !== localStatus) throw new Error("Main or its local changes changed during approval; retry before merging");
+      const merged = git("integration.approve.merged-head", scratch, "rev-parse", "HEAD");
+      git("integration.approve.diff", repo, "diff", "--check", base, merged);
+      if (git("integration.approve.main-recheck", repo, "rev-parse", "main") !== base || gitCommand("integration.approve.main-status-recheck", repo, ["status", "--porcelain", "-z", "--untracked-files=all"], undefined, true) !== localStatus) throw new Error("Main or its local changes changed during approval; retry before merging");
       this.board.recordPreparedMerge(card.id, run.id, approved.candidate, merged);
-      git(repo, "merge", "--no-overwrite-ignore", "--ff-only", merged);
+      git("integration.approve.fast-forward", repo, "merge", "--no-overwrite-ignore", "--ff-only", merged);
       // Git refuses to overwrite local changes; unrelated edits may remain after the fast-forward.
       return this.delivered("merge", this.completeAndPush(card, run.id, approved.candidate, repo));
     } finally {
       // Only remove Topiary's temporary integration checkout. Keep the card worktree on every failure.
-      try { git(repo, "worktree", "remove", "--force", scratch); } catch { /* Keep the original error; the scratch path is recoverable. */ }
+      try { git("integration.approve.worktree-remove", repo, "worktree", "remove", "--force", scratch); } catch { /* Keep the original error; the scratch path is recoverable. */ }
     }
   }
 }

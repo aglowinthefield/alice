@@ -1,4 +1,5 @@
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
+import { execFileSync } from "./blocking.js";
 import { command, killTree } from "./platform.js";
 import { Board, RunLimitError, type Attachment, type Card, type RepoBoard, type Run } from "./board.js";
 import { agentsInStream, settledReply, usageInStream } from "./agent.js";
@@ -226,7 +227,7 @@ export class AutoReview {
       const pullRequests = this.board.integrationFor(card.repo) === "github-pr";
       const attachments: Attachment[] = this.board.listAttachments(card.id);
       const evidence: ReviewEvidence = { report: run.report, files: attachments.map(item => ({ path: attachmentPath(this.integration.dataDir, item), name: item.name, type: item.type })) };
-      const prompt = reviewerPrompt(card, promptDiff(diff.paths, execFileSync("git", ["-C", run.worktree, "merge-base", "main", "HEAD"], { encoding: "utf8" }).trim()), evidence, pullRequests);
+      const prompt = reviewerPrompt(card, promptDiff(diff.paths, execFileSync("auto-review.process.merge-base", "git", ["-C", run.worktree, "merge-base", "main", "HEAD"], { encoding: "utf8" }).trim()), evidence, pullRequests);
       this.board.setAutoReviewProgress(run.id, "The reviewer agent is reading the diff and running checks…");
       let verdict: ReviewerVerdict;
       try {

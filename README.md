@@ -1,6 +1,6 @@
 # Topiary
 
-<img src="docs/images/topiary.png" alt="Topiary" width="160" align="right" />
+<img src="docs/images/topiary.png" alt="Topiary" width="96" align="right" />
 
 A local kanban board that hands coding tasks to [Pi](https://pi.dev) agents, one Git worktree per card. Nothing reaches your `main` branch until you approve it.
 
@@ -10,6 +10,7 @@ A local kanban board that hands coding tasks to [Pi](https://pi.dev) agents, one
 - [Problems it solves](#problems-it-solves)
 - [Topiary and Hermes](#topiary-and-hermes)
 - [How to use](#how-to-use)
+- [Platforms](#platforms)
 - [A tour](#a-tour)
 - [What's next](#whats-next)
 - [Contributing](#contributing)
@@ -97,9 +98,15 @@ From a terminal, `npm run topiary -- add fix the flaky login test` captures a ca
 
 Everything else (the card lifecycle, dependencies, the visualizer, GitHub pull request mode, automation, the full CLI, hosting on another machine) is in the [reference](docs/reference.md).
 
-## Desktop client
+## Platforms
 
-The [Tauri desktop client](docs/desktop.md) connects to an existing Topiary server without Electron or a bundled backend. Run `npm run desktop:dev` after installing the Tauri platform prerequisites. See the desktop guide for server access, builds, tests, and current platform limits.
+| Part | Runs on | Status |
+| --- | --- | --- |
+| Server, web board and CLI | macOS, Linux, Windows | Supported. Windows has no `topiary service` command yet; see the [reference](docs/reference.md#running-as-a-service). |
+| [Desktop client](docs/desktop.md) | macOS, Linux, Windows | Preview. Build it yourself; v1 has no signed installers, notarization or automatic updates. |
+| [iOS client](ios/README.md) | iOS | Preview. Build it from Xcode. Release signing and App Store distribution are out of scope for v1. |
+
+Both clients connect to a Topiary server you already run. The Tauri desktop client has no Electron or bundled backend: run `npm run desktop:dev` after installing the Tauri platform prerequisites, and see the desktop guide for server access, builds, tests and platform limits.
 
 ## A tour
 

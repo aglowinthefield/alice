@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
+import { isManualStop } from "./failure-summary.js";
 
 /**
  * Opt-in usage telemetry: counters only, sent as OTLP/HTTP JSON metrics to TOPIARY_TELEMETRY_ENDPOINT.
@@ -185,5 +186,5 @@ export class Telemetry {
 export function runOutcome(run: { status: string; error: string | null }): "topiary.runs.finished" | "topiary.runs.failed" | "topiary.runs.stopped" | null {
   if (run.status === "review") return "topiary.runs.finished";
   if (run.status !== "failed") return null;
-  return /Topiary sent SIGTERM: manual stop/.test(run.error ?? "") ? "topiary.runs.stopped" : "topiary.runs.failed";
+  return isManualStop(run.error) ? "topiary.runs.stopped" : "topiary.runs.failed";
 }

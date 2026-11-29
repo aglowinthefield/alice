@@ -1,17 +1,24 @@
 // Keep the persisted choices in one place for the API and the picker.
-// Topiary's expressions: plain, cross and worried brows, each with a closed, smiling and open mouth.
+// Pixel trees and wild plants. The first is Topiary's default mark and a new board's icon.
 export const repoIcons = [
-  "topiary_smile",
-  "topiary_calm",
-  "topiary_surprised",
-  "topiary_stern",
-  "topiary_smirk",
-  "topiary_huh",
-  "topiary_worried",
-  "topiary_wry",
-  "topiary_gasp",
+  "juniper",
+  "cypress",
+  "cedar",
+  "black_pine",
+  "douglas_fir",
+  "fir",
+  "larch",
+  "scots_pine",
+  "spruce",
+  "yew",
+  "arnica",
+  "buckhorn_plantain",
+  "chamomile",
+  "dandelion",
+  "stinging_nettle",
+  "valerian",
 ] as const;
-/** The pastry icons boards used before, oldest first. Their images stay in public/icons for links in old PR comments. */
+/** Icons boards used before, oldest first: the pastries, then Topiary's expressions. Their images stay in public/icons for links in old PR comments. */
 export const retiredRepoIcons = [
   "sprinkle_donut",
   "baguette",
@@ -29,6 +36,15 @@ export const retiredRepoIcons = [
   "jam_jar",
   "milk_bottle",
   "wheat_bundle",
+  "topiary_smile",
+  "topiary_calm",
+  "topiary_surprised",
+  "topiary_stern",
+  "topiary_smirk",
+  "topiary_huh",
+  "topiary_worried",
+  "topiary_wry",
+  "topiary_gasp",
 ] as const;
 export type RepoIcon = (typeof repoIcons)[number];
 

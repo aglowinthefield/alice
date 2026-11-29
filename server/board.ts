@@ -114,7 +114,10 @@ export type AutoReviewJob = { cardId: string; runId: string; state: "running" | 
   /** JSON list of the indexes into `humanChecks` a person has ticked for this run. */
   humanChecksTicked: string;
   /** Goes up on every saved tick and whenever a review replaces the list, so a save sent for an older one is refused. */
-  humanChecksRevision: number } & UsageFields;
+  humanChecksRevision: number;
+  /** The merge base with main and the Git tree a send-back reviewed, so the next review can diff what changed since; empty otherwise. */
+  reviewedBase: string;
+  reviewedTree: string } & UsageFields;
 export type MergeFailure = { cardId: string; files: string[]; details: string };
 export { conflictHotspotDays, type ConflictHotspot };
 // Conflict events older than this are pruned; only the hotspot window reads them.
@@ -422,6 +425,8 @@ export class Board {
     if (!jobColumns.has("humanChecksRevision")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN humanChecksRevision INTEGER NOT NULL DEFAULT 0");
     if (!jobColumns.has("handoff")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN handoff TEXT NOT NULL DEFAULT ''");
     if (!jobColumns.has("handoffPending")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN handoffPending INTEGER NOT NULL DEFAULT 0");
+    if (!jobColumns.has("reviewedBase")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN reviewedBase TEXT NOT NULL DEFAULT ''");
+    if (!jobColumns.has("reviewedTree")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN reviewedTree TEXT NOT NULL DEFAULT ''");
     // Older attempts and reviews keep NULL usage so the UI shows "—" rather than an invented 0.
     for (const [table, columns] of [["runs", runColumns], ["auto_review_jobs", jobColumns]] as const)
       for (const definition of usageDefinitions.split(", "))
@@ -1120,9 +1125,9 @@ export class Board {
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
   }
   finishAutoReview(runId: string, state: "needs_human" | "approved" | "merged" | "pull_request", details: string, fingerprint = "", changes?: { path: string; line?: number; comment: string }[], handoff = "",
-    { humanChecks }: { humanChecks?: string[] } = {}): void {
-    this.db.prepare("UPDATE auto_review_jobs SET state=?, details=?, fingerprint=?, finishedAt=?, changes=?, handoff=?, humanChecks=?, humanChecksTicked='', humanChecksRevision=humanChecksRevision+1 WHERE runId=? AND state='running'")
-      .run(state, details.slice(0, 4000), fingerprint, now(), changes ? JSON.stringify(changes) : "", handoff, humanChecks?.length ? JSON.stringify(humanChecks) : "", runId);
+    { humanChecks, reviewed }: { humanChecks?: string[]; reviewed?: { base: string; tree: string } } = {}): void {
+    this.db.prepare("UPDATE auto_review_jobs SET state=?, details=?, fingerprint=?, finishedAt=?, changes=?, handoff=?, humanChecks=?, humanChecksTicked='', humanChecksRevision=humanChecksRevision+1, reviewedBase=?, reviewedTree=? WHERE runId=? AND state='running'")
+      .run(state, details.slice(0, 4000), fingerprint, now(), changes ? JSON.stringify(changes) : "", handoff, humanChecks?.length ? JSON.stringify(humanChecks) : "", reviewed?.base ?? "", reviewed?.tree ?? "", runId);
   }
   /** Ticks or unticks one of the checks the agent reviewer left for a person on this run. Ticks belong to the run. */
   tickHumanCheck(cardId: string, runId: string, revision: number, index: number, ticked: boolean): AutoReviewJob {

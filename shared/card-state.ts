@@ -67,7 +67,7 @@ export function cardActivity(
 }
 
 /** A dependency is finished once it is Done or archived. */
-export const isFinished = (status: CardStatus) =>
+const isFinished = (status: CardStatus) =>
   status === "done" || status === "archived";
 
 /**

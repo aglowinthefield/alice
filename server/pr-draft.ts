@@ -125,7 +125,7 @@ export function draftPrompt(card: Card, run: Run, rules: PullRequestRules, patch
 }
 
 /** The agent's {title, body}. Tolerates a ```json fence, since the draft is shown for editing, not trusted. */
-export function parseDraftReply(stream: string): { title: string; body: string } {
+function parseDraftReply(stream: string): { title: string; body: string } {
   let text: string;
   try { text = settledReply(stream, { toolUse: true }); }
   catch (error) { throw new Error(`The drafting agent did not finish: ${(error as Error).message}`); }
@@ -140,7 +140,7 @@ export function parseDraftReply(stream: string): { title: string; body: string }
 }
 
 /** One line for a Pi JSON event worth showing the operator, or "" for the rest. */
-export function progressLine(line: string): string {
+function progressLine(line: string): string {
   let event: { type?: string; toolName?: string; args?: { path?: string }; message?: { role?: string } };
   try { event = JSON.parse(line); } catch { return ""; }
   if (event.type === "tool_execution_start") return `Reading ${event.args?.path ?? event.toolName ?? "a file"}`;

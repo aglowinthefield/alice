@@ -9,7 +9,7 @@ import { execFile, execFileSync } from "node:child_process";
 import { homedir, hostname } from "node:os";
 import { randomUUID } from "node:crypto";
 import { join, extname, isAbsolute, resolve, sep } from "node:path";
-import { Board, StaleChecklistError, closeReasons, isCloseReason, parseCardSource, parsePriority, CardChangedError, type Card } from "./board.js";
+import { Board, RunLimitError, StaleChecklistError, closeReasons, isCloseReason, parseCardSource, parsePriority, CardChangedError, type Card } from "./board.js";
 import { buildStats } from "./stats.js";
 import { renderMetrics } from "./metrics.js";
 import { turboCacheUsage } from "./turbo-summary.js";
@@ -477,6 +477,9 @@ const server = createServer(async (req, res) => {
       const repoBoard = board.getBoard(settingsRoute[1]);
       if (!repoBoard) { send(res, 404, { error: "Board not found" }); return; }
       const input = await body(req);
+      // Checked before any handler, so the marker never rides along with another setting and is silently dropped.
+      if ("autoPickupToggle" in input && (input.autoPickupToggle !== true || !("autoPickupEnabled" in input)))
+        throw new Error("autoPickupToggle must be true and sent with autoPickupEnabled");
       if ("icon" in input || "color" in input) {
         if (Object.keys(input).some(key => key !== "icon" && key !== "color")) throw new Error("Update appearance separately from other board settings");
         if (typeof input.icon !== "string" || typeof input.color !== "string") throw new Error("Specify icon and color together");
@@ -501,11 +504,21 @@ const server = createServer(async (req, res) => {
         send(res, 200, detected ?? updated); return;
       }
       if ("autoPickupEnabled" in input || "pickupConcurrency" in input || "pickupDailyLimit" in input || "pickupCostBudget" in input) {
-        if (typeof input.autoPickupEnabled !== "boolean" || !Number.isSafeInteger(input.pickupConcurrency) ||
+        // A limit change sends only that limit, so a stale toggle cannot restart pickup that paused itself. Older
+        // clients resent the toggle they last polled with every limit, so the toggle travels with limits only when the
+        // caller marks it as meant (`bakery-cli pickup on|off --limit`).
+        const limits = "pickupConcurrency" in input || "pickupDailyLimit" in input || "pickupCostBudget" in input;
+        if (Object.keys(input).some(key => !["autoPickupEnabled", "autoPickupToggle", "pickupConcurrency", "pickupDailyLimit", "pickupCostBudget"].includes(key)))
+          throw new Error("Update auto-pickup separately from other board settings");
+        if ("autoPickupEnabled" in input && limits && input.autoPickupToggle !== true)
+          throw new Error("Send autoPickupEnabled on its own, or with autoPickupToggle: true to change limits with the toggle; a limit change alone leaves pickup on or off");
+        if (("autoPickupEnabled" in input && typeof input.autoPickupEnabled !== "boolean") ||
+          ("pickupConcurrency" in input && !Number.isSafeInteger(input.pickupConcurrency)) ||
           ("pickupDailyLimit" in input && !Number.isSafeInteger(input.pickupDailyLimit)) ||
           ("pickupCostBudget" in input && input.pickupCostBudget !== null && typeof input.pickupCostBudget !== "number"))
-          throw new Error("Specify autoPickupEnabled and pickupConcurrency together, with an optional integer pickupDailyLimit and an optional pickupCostBudget (USD or null for off)");
-        send(res, 200, board.setAutoPickup(repoBoard.id, input.autoPickupEnabled, Number(input.pickupConcurrency),
+          throw new Error("Specify any of a boolean autoPickupEnabled, an integer pickupConcurrency, an integer pickupDailyLimit and a pickupCostBudget (USD or null for off)");
+        send(res, 200, board.setAutoPickup(repoBoard.id, input.autoPickupEnabled as boolean | undefined,
+          "pickupConcurrency" in input ? Number(input.pickupConcurrency) : undefined,
           "pickupDailyLimit" in input ? Number(input.pickupDailyLimit) : undefined,
           "pickupCostBudget" in input ? input.pickupCostBudget as number | null : undefined)); return;
       }
@@ -595,7 +608,8 @@ const server = createServer(async (req, res) => {
       staged.add({ id, repo: repoBoard.repo, name, type, size });
       send(res, 201, { id, name, type, size }); return;
     }
-    // Attachments stream as the raw request body (name in ?name=, type in Content-Type), never through JSON.
+    // Attachments stream as the raw request body (name in ?name=, type in Content-Type), never through JSON. A work agent's
+    // `topiary attach` adds ?run= from TOPIARY_RUN_ID so the Review tab can show that run's own files.
     const attachmentRoute = path.match(/^\/api\/boards\/([\w-]+)\/cards\/([\w-]+)\/attachments(?:\/([\w-]+))?$/);
     if (attachmentRoute) {
       const repoBoard = board.getBoard(attachmentRoute[1]), card = board.getCard(attachmentRoute[2]);
@@ -604,8 +618,9 @@ const server = createServer(async (req, res) => {
       if (!attachmentId && req.method === "GET") { send(res, 200, board.listAttachments(card.id)); return; }
       if (!attachmentId && req.method === "POST") {
         const { name: cleanName, type } = uploadMeta(req), id = randomUUID();
+        const runId = new URL(req.url ?? "/", "http://localhost").searchParams.get("run");
         const size = await storeUpload(req, attachmentPath(dataDir, { cardId: card.id, id, name: cleanName }));
-        try { send(res, 201, board.addAttachment({ id, cardId: card.id, name: cleanName, type, size })); }
+        try { send(res, 201, board.addAttachment({ id, cardId: card.id, name: cleanName, type, size, runId })); }
         catch (error) { removeAttachmentFiles(dataDir, { cardId: card.id, id }); throw error; }
         return;
       }
@@ -807,8 +822,14 @@ const server = createServer(async (req, res) => {
           else {
             try { worker.start(board.getCard(id)!, "manual", "", undefined, true); }
             catch (error) {
-              const message = error instanceof Error ? error.message : String(error);
-              board.noteCard(id, `Changes are requested, but Topiary could not start the new attempt: ${message}. Run it again to send Pi your feedback.`);
+              // At a run limit the attempt waits for a slot, as automatic work does; AutoPickup starts it once a run finishes.
+              if (error instanceof RunLimitError) {
+                board.queueStart(id, { why: "with your requested changes" });
+                board.noteCard(id, "Changes requested; the next attempt starts when a run slot frees.");
+              } else {
+                const message = error instanceof Error ? error.message : String(error);
+                board.noteCard(id, `Changes are requested, but Topiary could not start the new attempt: ${message}. Run it again to send Pi your feedback.`);
+              }
             }
           }
           send(res, 200, comments); return;

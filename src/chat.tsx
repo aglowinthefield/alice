@@ -43,7 +43,7 @@ import {
 
 type ChatState = { messages: ChatMessage[]; live: ChatLive };
 
-const railKey = "alice-chat-sidebar";
+const railKey = "topiary-chat-sidebar";
 // How often the chat list refreshes its per-chat unread counts, and how long a dropped event stream waits to reconnect.
 const listPollMs = 3000;
 const reconnectMs = 3000;
@@ -115,7 +115,7 @@ function Parts({ parts }: { parts: ChatPart[] }) {
   );
 }
 
-/** General-purpose agent chats for one board. The agent can read and change the board through alice. */
+/** General-purpose agent chats for one board. The agent can read and change the board through topiary. */
 export function ChatView({
   boardId,
   onError,
@@ -135,7 +135,7 @@ export function ChatView({
 }) {
   const [chats, setChats] = useState<Chat[] | null>(null);
   const [chatId, setChatId] = useState<string | null>(() =>
-    sessionStorage.getItem(`alice-chat-${boardId}`),
+    sessionStorage.getItem(`topiary-chat-${boardId}`),
   );
   const [state, setState] = useState<ChatState>({ messages: [], live: null });
   const [draft, setDraft] = useState("");
@@ -358,8 +358,8 @@ export function ChatView({
     localStorage.setItem(groupingKey, grouping);
   }, [grouping]);
   useEffect(() => {
-    if (chatId) sessionStorage.setItem(`alice-chat-${boardId}`, chatId);
-    else sessionStorage.removeItem(`alice-chat-${boardId}`);
+    if (chatId) sessionStorage.setItem(`topiary-chat-${boardId}`, chatId);
+    else sessionStorage.removeItem(`topiary-chat-${boardId}`);
   }, [chatId, boardId]);
 
   // The transcript comes from one fetch, then the event stream carries the live reply and each saved message.
@@ -710,7 +710,7 @@ export function ChatView({
         >
           <div className={`flex gap-1 ${collapsed ? "flex-col" : ""}`}>
             <Button
-              variant="ghost"
+              variant="text"
               size="sm"
               aria-label={collapsed ? "Expand chat list" : "Collapse chat list"}
               aria-expanded={!collapsed}
@@ -724,7 +724,7 @@ export function ChatView({
               )}
             </Button>
             <Button
-              variant="outline"
+              variant="secondary"
               size="sm"
               aria-label="New chat"
               title="New chat"
@@ -948,7 +948,7 @@ export function ChatView({
             {busy ? (
               <Button
                 type="button"
-                variant="outline"
+                variant="secondary"
                 onClick={() =>
                   void api(`${base}/${chatId}/stop`, {
                     method: "POST",
@@ -959,7 +959,11 @@ export function ChatView({
                 <Square size={13} aria-hidden="true" /> Stop
               </Button>
             ) : (
-              <Button type="submit" disabled={!draft.trim() || sending}>
+              <Button
+                variant="main"
+                type="submit"
+                disabled={!draft.trim() || sending}
+              >
                 Send
               </Button>
             )}

@@ -27,19 +27,28 @@ const card = (id: string, repo: string, status: string, updatedAt: string, extra
 
 // Cards may carry more fields than `card` sets, such as reviewSince or reviewWait.
 type TestCard = ReturnType<typeof card> & Record<string, unknown>;
-async function open(options: { cards: TestCard[]; settings?: Record<string, unknown> }) {
-  const page = await browser.newPage();
+/** `holdCreate` keeps every card-create request unanswered until it resolves. */
+async function open(options: { cards: TestCard[]; settings?: Record<string, unknown>; holdCreate?: Promise<void>; boards?: typeof boards; viewport?: { width: number; height: number } }) {
+  const page = await browser.newPage(options.viewport ? { viewport: options.viewport } : {});
   const requests: { method: string; path: string; input: unknown }[] = [];
-  const state = { cards: options.cards };
-  await page.addInitScript(visit => { if (!sessionStorage.getItem("seeded")) { localStorage.setItem("alice-last-visit", visit); sessionStorage.setItem("seeded", "1"); } }, lastVisit);
+  // `createdStatus` overrides the lane a create answers with; otherwise it follows the server: Ready unless `triage`.
+  // `made` holds each created card by its idempotency key, and `dropReply` loses the next create's reply after the card is made.
+  const state: { cards: TestCard[]; createdStatus?: string; made: Map<string, unknown>; dropReply?: boolean } = { cards: options.cards, made: new Map() };
+  await page.addInitScript(visit => { if (!sessionStorage.getItem("seeded")) { localStorage.setItem("topiary-last-visit", visit); sessionStorage.setItem("seeded", "1"); } }, lastVisit);
   await page.route("**/api/**", async route => {
     const request = route.request(), path = new URL(request.url()).pathname;
     requests.push({ method: request.method(), path, input: request.postDataJSON() });
-    if (path === "/api/boards") return route.fulfill({ json: boards });
+    if (path === "/api/boards") return route.fulfill({ json: options.boards ?? boards });
     if (path === "/api/settings") return route.fulfill({ json: { confirmRunStart: false, notifyOnReview: false, cardDetailsLayout: "dialog", theme: "default", ...options.settings } });
     if (path === "/api/cards") return route.fulfill({ json: state.cards });
-    if (/^\/api\/boards\/board-[ab]\/cards$/.test(path) && request.method() === "POST")
-      return route.fulfill({ status: 201, json: { ...card("new", "/code/beta", "triage", "2026-03-02T00:00:00.000Z"), ...request.postDataJSON() } });
+    if (/^\/api\/boards\/board-[ab]\/cards$/.test(path) && request.method() === "POST") {
+      await options.holdCreate;
+      const input = request.postDataJSON() as { title: string; triage?: boolean; idempotencyKey: string };
+      const existing = state.made.get(input.idempotencyKey);
+      if (!existing) state.made.set(input.idempotencyKey, { ...card(`new${state.made.size + 1}`, "/code/beta", state.createdStatus ?? (input.triage ? "triage" : "ready"), "2026-03-02T00:00:00.000Z"), title: input.title });
+      if (state.dropReply) { state.dropReply = false; return route.abort("connectionreset"); }
+      return route.fulfill({ status: existing ? 200 : 201, json: state.made.get(input.idempotencyKey) });
+    }
     if (/^\/api\/boards\/board-[ab]\/cards$/.test(path)) return route.fulfill({ json: state.cards.filter(item => path.includes("board-a") === (item.repo === "/code/alpha")) });
     if (path.endsWith("/approval")) return route.fulfill({ json: { pending: false } });
     if (path.endsWith("/review")) return route.fulfill({ json: { cardId: "x", fingerprint: "f".repeat(64), files: [] } });
@@ -75,26 +84,99 @@ test("Today opens first and gathers what needs you across every repository", asy
     await eventually(() => titles(page, "Needs you"), ["Card review-old", "Card review-new", "Card broken"]);
     await eventually(() => titles(page, "In progress"), ["Card busy"]);
     await eventually(() => titles(page, "Finished since your last visit"), ["Card merged"]);
-    await page.getByRole("status", { name: "Since your last visit" }).filter({ hasText: /1 merged · 3 need you · \$1\.75 in the last 24 hours/ }).waitFor();
+    await page.getByRole("status", { name: "Since your last visit" }).filter({ hasText: /1 merged.*3 need you.*\$1\.75 last 24h/ }).waitFor();
     await section(page, "In progress").getByRole("button", { name: /Card busy/ }).click();
     await page.getByRole("dialog").getByText("Card busy").waitFor();
   } finally { await page.close(); }
 });
 
-test("quick capture adds a Triage card to the chosen repository and remembers it", async () => {
-  const { page, requests } = await open({ cards: [] });
+test("quick capture adds a Ready card to the chosen repository, or a Triage card when ticked, and remembers the repository", async () => {
+  const { page, requests, state } = await open({ cards: [] });
   try {
     await page.getByText("Nothing needs you.").waitFor();
     await page.getByRole("combobox", { name: "Repository" }).selectOption({ label: "beta" });
     const input = page.getByRole("textbox", { name: "Capture a card" });
     await input.fill("Water the plants");
     await input.press("Enter");
-    await page.getByText("Added to beta Triage").waitFor();
+    await page.getByText("Added to beta Ready").waitFor();
     assert.equal(await input.inputValue(), "");
-    assert.deepEqual(requests.filter(item => item.method === "POST").map(item => [item.path, item.input]),
-      [["/api/boards/board-b/cards", { title: "Water the plants", body: "", origin: "ui" }]]);
+    const triage = page.getByRole("checkbox", { name: "Triage" });
+    await triage.check();
+    await input.fill("Maybe repot the fern");
+    await input.press("Enter");
+    await page.getByText("Added to beta Triage").waitFor();
+    assert.equal(await triage.isChecked(), false, "the next capture goes to Ready again");
+    // The confirmation names the lane the server answered with, not the checkbox.
+    state.createdStatus = "triage";
+    await input.fill("Server decides");
+    await input.press("Enter");
+    await page.getByText("Added to beta Triage").waitFor();
+    const posts = requests.filter(item => item.method === "POST").map(item => [item.path, item.input as { idempotencyKey: string }] as const);
+    assert.deepEqual(posts.map(([path, { idempotencyKey: _key, ...input }]) => [path, input]), [
+      ["/api/boards/board-b/cards", { title: "Water the plants", body: "", origin: "ui", triage: false }],
+      ["/api/boards/board-b/cards", { title: "Maybe repot the fern", body: "", origin: "ui", triage: true }],
+      ["/api/boards/board-b/cards", { title: "Server decides", body: "", origin: "ui", triage: false }],
+    ]);
+    const keys = posts.map(([, input]) => input.idempotencyKey);
+    assert.ok(keys.every(key => /^ui:[0-9a-f]{32}$/.test(key)), keys.join());
+    assert.equal(new Set(keys).size, 3, "each capture is its own card");
     await page.reload();
     assert.equal(await page.getByRole("combobox", { name: "Repository" }).inputValue(), "board-b");
+  } finally { await page.close(); }
+});
+
+test("quick capture wraps on a narrow screen instead of squeezing the title or clipping Add", async () => {
+  const { page } = await open({ cards: [], viewport: { width: 390, height: 800 }, boards: [{ ...boards[0], repo: "/code/unconscious-development" }, boards[1]] });
+  try {
+    await page.getByText("Nothing needs you.").waitFor();
+    const field = (await page.getByRole("textbox", { name: "Capture a card" }).boundingBox())!;
+    const add = (await page.getByRole("button", { name: "Add", exact: true }).boundingBox())!;
+    const select = (await page.getByRole("combobox", { name: "Repository" }).boundingBox())!;
+    assert.ok(field.width >= 250, `the title field is ${field.width}px wide`);
+    assert.ok(add.x >= 0 && add.x + add.width <= 390, `Add spans ${add.x}–${add.x + add.width}px of a 390px screen`);
+    assert.ok(select.x + select.width <= 390, "the repository picker fits");
+  } finally { await page.close(); }
+});
+
+test("quick capture creates one card however often it is submitted while the first create is pending", async () => {
+  let release!: () => void;
+  const { page, requests } = await open({ cards: [], holdCreate: new Promise<void>(resolve => { release = resolve; }) });
+  const posts = () => Promise.resolve(requests.filter(item => item.method === "POST").length);
+  try {
+    await page.getByText("Nothing needs you.").waitFor();
+    const input = page.getByRole("textbox", { name: "Capture a card" });
+    await input.fill("Only once");
+    // Two submits in one task land before React re-renders, so only the guard can stop the second.
+    await input.evaluate(element => { const form = element.closest("form")!; form.requestSubmit(); form.requestSubmit(); });
+    await eventually(posts, 1);
+    assert.equal(await page.getByRole("button", { name: "Add", exact: true }).isDisabled(), true, "Add is disabled while the create is pending");
+    await input.press("Enter");
+    release();
+    await page.getByText(/Added to \w+ Ready/).waitFor();
+    assert.equal(await posts(), 1);
+  } finally { await page.close(); }
+});
+
+test("quick capture tried again after a lost reply sends the same key, so the server makes one card", async () => {
+  const { page, requests, state } = await open({ cards: [] });
+  try {
+    await page.getByText("Nothing needs you.").waitFor();
+    const input = page.getByRole("textbox", { name: "Capture a card" });
+    await input.fill("Renew the domain");
+    state.dropReply = true;
+    await input.press("Enter");
+    await page.locator('[role="alert"]').waitFor();
+    assert.equal(await input.inputValue(), "Renew the domain", "the title stays for another try");
+    await input.press("Enter");
+    await page.getByText(/Added to \w+ Ready/).waitFor();
+    const keys = requests.filter(item => item.method === "POST").map(item => (item.input as { idempotencyKey: string }).idempotencyKey);
+    assert.equal(keys.length, 2);
+    assert.equal(keys[0], keys[1], "the retry repeats the first try's key");
+    assert.equal(state.made.size, 1, "one card");
+    // The next capture is a different card, so it gets a new key.
+    await input.fill("Pay the invoice");
+    await input.press("Enter");
+    await eventually(() => Promise.resolve(state.made.size), 2);
   } finally { await page.close(); }
 });
 
@@ -120,6 +202,21 @@ test("review queue walks Review cards oldest first and moves on once a card leav
   } finally { await page.close(); }
 });
 
+test("the review queue shows a follow-up archived after it was dropped as Dropped, not as new", async () => {
+  const { page } = await open({ cards: [card("parent", "/code/alpha", "review", "2026-03-01T10:00:00.000Z")] });
+  try {
+    // Today's card list leaves archived cards out, so the follow-up's card is only in the follow-ups lookup.
+    const run = { id: "run", cardId: "parent", attempt: 1, status: "review", report: "Done.\n\n## Follow-ups\n- Run the backfill", output: "", error: null, startedAt: "2026-03-01", finishedAt: "2026-03-01", turns: 1, turnsIncomplete: 0, startedBy: "manual", agent: "", lastActivityAt: null, ciFix: 0, failureKind: null, recoveryOf: null, retryScheduled: 0, changedFiles: null };
+    await page.route("**/api/boards/board-a/cards/parent/runs", route => route.fulfill({ json: [run] }));
+    await page.route("**/api/boards/board-a/cards/parent/follow-ups?runId=run", route =>
+      route.fulfill({ json: [{ ...card("dropped", "/code/alpha", "archived", "2026-03-01T11:00:00.000Z"), attempts: 0, idempotencyKey: "follow-up:run:0" }] }));
+    await page.getByRole("button", { name: "Review 1 card" }).click();
+    const row = page.getByRole("dialog").getByTestId("follow-up");
+    await row.getByText("Dropped").waitFor();
+    assert.equal(await row.getByRole("button").count(), 0);
+  } finally { await page.close(); }
+});
+
 // Resolves after the page has polled the card lists twice since now, so a change made to `state` was seen.
 const polled = async (page: Page, requests: { method: string; path: string }[]) => {
   const count = () => requests.filter(item => item.method === "GET" && item.path.endsWith("/cards")).length;
@@ -132,7 +229,7 @@ const polled = async (page: Page, requests: { method: string; path: string }[]) 
 const openToday = (page: Page, name: RegExp, lane = "Needs you") => section(page, lane).getByRole("button", { name }).click();
 const openBoard = async (page: Page, repo: string, title: string, lane?: string) => {
   await page.getByRole("button", { name: repo, exact: true }).click();
-  await page.getByRole("button", { name: "Kanban" }).click();
+  await page.getByRole("link", { name: "Kanban" }).click();
   // Lanes of only Done or archived cards start collapsed.
   if (lane) await page.getByRole("button", { name: `Expand ${lane} lane` }).click();
   await page.locator("section[data-status]").getByText(title, { exact: true }).click();
@@ -194,11 +291,11 @@ test("sidebar switches between Today and a repository board, and the choice pers
   try {
     await page.getByRole("heading", { name: "Today" }).waitFor();
     await page.getByRole("button", { name: "beta", exact: true }).click();
-    await page.getByRole("button", { name: "Kanban" }).click();
+    await page.getByRole("link", { name: "Kanban" }).click();
     await page.getByRole("heading", { name: "beta" }).waitFor();
     await page.reload();
     await page.getByRole("heading", { name: "beta" }).waitFor();
-    await page.getByRole("button", { name: /^Today/ }).click();
+    await page.getByRole("link", { name: /^Today/ }).click();
     await page.getByRole("heading", { name: "Today" }).waitFor();
   } finally { await page.close(); }
 });
@@ -211,10 +308,10 @@ test("Review cards past their board's threshold are marked stale and listed in T
     { ...card("waiting", "/code/beta", "review", "2026-03-01T12:00:00.000Z"), reviewSince: daysAgo(6), reviewWait: "github" },
   ] });
   try {
-    await eventually(() => titles(page, "Stale in Review"), ["Card waiting", "Card old"]);
-    const stale = section(page, "Stale in Review");
+    await eventually(() => titles(page, "Stale in review"), ["Card waiting", "Card old"]);
+    const stale = section(page, "Stale in review");
     const old = stale.getByRole("listitem").filter({ hasText: "Card old" });
-    await old.getByText("alpha · 4 days in Review").waitFor();
+    await old.getByText("alpha · 4d in review").waitFor();
     const waiting = stale.getByRole("listitem").filter({ hasText: "Card waiting" });
     assert.equal(await waiting.getByRole("button", { name: "Run again on current main" }).isDisabled(), true, "GitHub still has it");
     await old.getByRole("button", { name: "Run again on current main" }).click();
@@ -228,7 +325,7 @@ test("Review cards past their board's threshold are marked stale and listed in T
     await page.getByRole("dialog").getByRole("heading", { name: "Card old" }).waitFor();
     await page.keyboard.press("Escape");
     await page.getByRole("button", { name: "alpha", exact: true }).click();
-    await page.getByRole("button", { name: "Kanban" }).click();
+    await page.getByRole("link", { name: "Kanban" }).click();
     const lane = page.locator("section[data-status]");
     await lane.getByText("Card fresh", { exact: true }).waitFor();
     assert.deepEqual(await lane.getByTestId("stale-badge").allInnerTexts(), ["Stale 4d"]);
@@ -243,9 +340,9 @@ test("an agent-approved card reads as approved, apart from a hand-off that needs
   try {
     await eventually(() => titles(page, "Needs you"), ["Card handed-off"]);
     await eventually(() => titles(page, "Agent approved"), ["Card approved"]);
-    assert.match(await page.getByRole("status", { name: "Since your last visit" }).innerText(), /1 need you/);
+    assert.match(await page.getByRole("status", { name: "Since your last visit" }).innerText(), /1 need you/i);
     await page.getByRole("button", { name: "alpha", exact: true }).click();
-    await page.getByRole("button", { name: "Kanban" }).click();
+    await page.getByRole("link", { name: "Kanban" }).click();
     const badge = (title: string) => page.locator("section[data-status]").getByRole("button", { name: new RegExp(title) }).getByTestId("activity-badge");
     await expectText(() => badge("Card approved").innerText(), "Agent approved");
     await expectText(() => badge("Card handed-off").innerText(), "Needs you");
@@ -267,7 +364,7 @@ test("Run again on current main asks first when run starts need confirming; canc
   });
   try {
     await page.locator("html[data-density=cozy]").waitFor({ state: "attached" });
-    const rerun = section(page, "Stale in Review").getByRole("button", { name: "Run again on current main" });
+    const rerun = section(page, "Stale in review").getByRole("button", { name: "Run again on current main" });
     const answer = (accept: boolean) => new Promise<string>(resolve => page.once("dialog", dialog => {
       resolve(dialog.message());
       void (accept ? dialog.accept() : dialog.dismiss());

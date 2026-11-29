@@ -1,5 +1,5 @@
 name: Feature request
-description: Suggest an improvement to Alice.
+description: Suggest an improvement to Topiary.
 labels: [enhancement]
 body:
   - type: textarea

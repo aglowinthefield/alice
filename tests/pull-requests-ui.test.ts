@@ -10,7 +10,7 @@ const boards = [
 ];
 const merged: string[] = [];
 const pulls = [
-  { number: 7, title: "Add widgets", url: "https://github.com/acme/gh/pull/7", headRefName: "alice/c1", isDraft: false, updatedAt: "2025-01-01T00:00:00Z", author: { login: "me" },
+  { number: 7, title: "Add widgets", url: "https://github.com/acme/gh/pull/7", headRefName: "topiary/c1", isDraft: false, updatedAt: "2025-01-01T00:00:00Z", author: { login: "me" },
     card: { id: "c1", title: "Widgets", status: "review", prChecks: "passing" }, checks: "passing" },
   { number: 8, title: "Outside change", url: "https://github.com/acme/gh/pull/8", headRefName: "feature", isDraft: true, updatedAt: "2025-01-02T00:00:00Z", author: { login: "you" }, card: null },
 ];
@@ -31,7 +31,7 @@ test("Pull requests appears only for GitHub remotes and links PRs to their cards
     });
     await page.goto(server.resolvedUrls!.local[0]);
     // Opening a repository closes the others, so check each one's links in turn.
-    const prLink = page.getByRole("button", { name: "Pull requests" });
+    const prLink = page.getByRole("link", { name: "Pull requests" });
     for (const [name, count] of [["gl", 0], ["none", 0], ["gh", 1]] as const) {
       const row = page.getByRole("button", { name, exact: true });
       if ((await row.getAttribute("aria-expanded")) !== "true") await row.click();

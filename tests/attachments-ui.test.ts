@@ -40,6 +40,7 @@ test("the card lists its attachments with image thumbnails and download links fo
       "/api/boards/board/cards/card/attachments": files,
       "/api/boards/board/cards/card/review": { fingerprint: "a".repeat(64), files: [] },
       "/api/boards/board/cards/card/pr-draft": { startedAt: 0, steps: [], fingerprint: null },
+      "/api/boards/board/cards/card/follow-ups": [],
       "/api/status": { draining: false, activeRuns: 0 },
     };
     await page.route("**/api/**", async route => {
@@ -85,6 +86,7 @@ test("an agent report shows attached screenshots inline, links a missing file, a
       "/api/boards/board/cards/card/attachments": [],
       "/api/boards/board/cards/card/review": { fingerprint: "a".repeat(64), files: [] },
       "/api/boards/board/cards/card/pr-draft": { startedAt: 0, steps: [], fingerprint: null },
+      "/api/boards/board/cards/card/follow-ups": [],
       "/api/status": { draining: false, activeRuns: 0 },
     };
     const requested: string[] = [];
@@ -143,6 +145,7 @@ test("deleting an attachment asks first: Cancel or Escape keeps it, Delete remov
       "/api/boards/board/cards/card/attachments": files,
       "/api/boards/board/cards/card/review": { fingerprint: "a".repeat(64), files: [] },
       "/api/boards/board/cards/card/pr-draft": { startedAt: 0, steps: [], fingerprint: null },
+      "/api/boards/board/cards/card/follow-ups": [],
       "/api/status": { draining: false, activeRuns: 0 },
     };
     const deleted: string[] = [];
@@ -165,7 +168,7 @@ test("deleting an attachment asks first: Cancel or Escape keeps it, Delete remov
 
     await remove.click();
     await confirm.waitFor();
-    assert.match(await confirm.textContent() ?? "", /Alice permanently deletes "screen.png"/);
+    assert.match(await confirm.textContent() ?? "", /Topiary permanently deletes "screen.png"/);
     assert.equal(await confirm.getByRole("button", { name: "Delete attachment" }).count(), 1);
     await confirm.getByRole("button", { name: "Cancel" }).click();
     await confirm.waitFor({ state: "hidden" });
@@ -211,6 +214,7 @@ test("purging an archived card's attachments asks first: Cancel or Escape sends 
       "/api/boards/board/cards/card/attachments": [],
       "/api/boards/board/cards/card/review": { fingerprint: "a".repeat(64), files: [] },
       "/api/boards/board/cards/card/pr-draft": { startedAt: 0, steps: [], fingerprint: null },
+      "/api/boards/board/cards/card/follow-ups": [],
       "/api/status": { draining: false, activeRuns: 0 },
     };
     const purges: unknown[] = [];
@@ -233,7 +237,7 @@ test("purging an archived card's attachments asks first: Cancel or Escape sends 
 
     await purge.click();
     await confirm.waitFor();
-    assert.match(await confirm.textContent() ?? "", /Alice permanently deletes all 2 attachments of "Old work" from disk/);
+    assert.match(await confirm.textContent() ?? "", /Topiary permanently deletes all 2 attachments of "Old work" from disk/);
     await confirm.getByRole("button", { name: "Cancel" }).click();
     await confirm.waitFor({ state: "hidden" });
 
@@ -280,6 +284,7 @@ test("clicking a thumbnail opens a lightbox carousel over the card's images, wit
       "/api/boards/board/cards/card/attachments": files,
       "/api/boards/board/cards/card/review": { fingerprint: "a".repeat(64), files: [] },
       "/api/boards/board/cards/card/pr-draft": { startedAt: 0, steps: [], fingerprint: null },
+      "/api/boards/board/cards/card/follow-ups": [],
       "/api/status": { draining: false, activeRuns: 0 },
     };
     // A 3000x200 image: wider than the window, so "fit" shrinks it and "full size" does not.
@@ -359,6 +364,7 @@ test("clicking an image in an agent report opens the lightbox over the report's 
       "/api/boards/board/cards/card/attachments": [],
       "/api/boards/board/cards/card/review": { fingerprint: "a".repeat(64), files: [] },
       "/api/boards/board/cards/card/pr-draft": { startedAt: 0, steps: [], fingerprint: null },
+      "/api/boards/board/cards/card/follow-ups": [],
       "/api/status": { draining: false, activeRuns: 0 },
     };
     await page.route("**/api/**", async route => {

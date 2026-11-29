@@ -10,7 +10,7 @@ import { Worker } from "../server/worker.js";
 import { AutoPickup } from "../server/auto-pickup.js";
 
 function fixture() {
-  const dir = mkdtempSync(join(tmpdir(), "alice-deps-")), repo = join(dir, "repo"), other = join(dir, "other"), data = join(dir, "data"), fakePi = join(dir, "fake-pi");
+  const dir = mkdtempSync(join(tmpdir(), "topiary-deps-")), repo = join(dir, "repo"), other = join(dir, "other"), data = join(dir, "data"), fakePi = join(dir, "fake-pi");
   mkdirSync(repo); execFileSync("git", ["init", "-q", "-b", "main", repo]);
   writeFileSync(join(repo, "README.md"), "fixture\n");
   execFileSync("git", ["-C", repo, "add", "."]);
@@ -52,6 +52,34 @@ test("auto-pickup skips a blocked card without spending a slot, and picks it up 
     item.pickup.tick();
     assert.equal(item.board.listRuns(child.id)[0]?.startedBy, "auto");
     await waitFor(() => item.board.getCard(child.id)?.status === "review");
+  } finally { await item.close(); }
+});
+
+test("plan tasks start in Ready, run in dependency order, and auto pickup keeps to its concurrency limit", async () => {
+  const item = fixture();
+  try {
+    const planning = item.card("Plan it");
+    const run = item.board.claim(planning.id);
+    const plan = [{ id: "a", title: "First", body: "Do a" }, { id: "b", title: "Second", body: "Do b", dependsOn: ["a"] }, { id: "c", title: "Third", body: "Do c" }];
+    item.board.recordReport(run.id, `Plan\n\n\`\`\`topiary-plan\n${JSON.stringify(plan)}\n\`\`\``);
+    item.board.finish(run.id, "review");
+    const made = item.board.createPlanCards(planning.id).createdCardIds!.map(id => item.board.getCard(id)!);
+    const [first, second, third] = ["First", "Second", "Third"].map(title => made.find(card => card.title === title)!);
+    assert.deepEqual([first, second, third].map(card => card.status), ["ready", "ready", "ready"]);
+    item.board.setAutoPickup(item.repoBoard.id, true, 1, 10);
+    const running = () => item.board.listCards(item.repo).filter(card => card.status === "running").map(card => card.title);
+    item.pickup.tick();
+    item.pickup.tick();
+    assert.deepEqual(running(), ["First"], "one slot, so one run; the blocked task takes none");
+    item.release();
+    await waitFor(() => item.board.getCard(first.id)?.status === "review");
+    item.pickup.tick();
+    assert.deepEqual(running(), ["Third"], "Second still waits until First is Done");
+    await waitFor(() => item.board.getCard(third.id)?.status === "review");
+    item.board.closeReview(first.id);
+    item.pickup.tick();
+    assert.deepEqual(running(), ["Second"]);
+    await waitFor(() => item.board.getCard(second.id)?.status === "review");
   } finally { await item.close(); }
 });
 
@@ -111,7 +139,7 @@ test("an edge to a card that no longer exists is dropped", async () => {
   try {
     const parent = item.card("Parent"), child = item.card("Child", [parent.id]);
     item.board.close();
-    // Alice has no card delete path, and foreign keys block one; simulate a card removed outside the app.
+    // Topiary has no card delete path, and foreign keys block one; simulate a card removed outside the app.
     const { DatabaseSync } = await import("node:sqlite");
     const db = new DatabaseSync(join(item.dir, "board.sqlite"));
     db.exec("PRAGMA foreign_keys=OFF");
@@ -135,7 +163,7 @@ async function freePort(): Promise<number> {
 }
 
 test("the HTTP API creates cards with dependencies, adds and removes them, and refuses a blocked start", async () => {
-  const home = mkdtempSync(join(tmpdir(), "alice-deps-api-")), repo = join(home, "repo");
+  const home = mkdtempSync(join(tmpdir(), "topiary-deps-api-")), repo = join(home, "repo");
   mkdirSync(repo); execFileSync("git", ["init", "-q", "-b", "main", repo]);
   writeFileSync(join(repo, "README.md"), "fixture\n");
   execFileSync("git", ["-C", repo, "add", "."]);
@@ -143,7 +171,7 @@ test("the HTTP API creates cards with dependencies, adds and removes them, and r
   const port = await freePort();
   const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
     cwd: process.cwd(),
-    env: { ...process.env, ALICE_HOST: "", ALICE_ALLOWED_HOSTS: "", HOME: home, ALICE_DATA_DIR: join(home, "data"), ALICE_PORT: String(port), ALICE_PI_BIN: "/bin/false", ALICE_WT_BIN: "" },
+    env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, TOPIARY_DATA_DIR: join(home, "data"), TOPIARY_PORT: String(port), TOPIARY_PI_BIN: "/bin/false", TOPIARY_WT_BIN: "" },
     stdio: ["ignore", "pipe", "pipe"],
   });
   try {

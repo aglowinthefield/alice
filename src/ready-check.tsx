@@ -8,7 +8,7 @@ import {
   DialogContent,
   DialogDescription,
   DialogTitle,
-} from "./components/ui/dialog.js";
+} from "./dialog.js";
 import type { Card } from "./model.js";
 
 /**
@@ -22,14 +22,24 @@ export type ReadyChoice =
   | { choice: "cancel" };
 
 /**
- * Rewrites each card to ask for a plan instead of code (see planningCard). Its run then ends with a alice-plan block,
- * which Alice turns into small Triage cards. Call it before moving the cards to Ready.
+ * Rewrites each card to ask for a plan instead of code (see planningCard). Its run then ends with a topiary-plan block,
+ * which Topiary turns into small cards once you accept it. Call it before moving the cards to Ready. The server refuses a card
+ * whose title or body changed since the check read it, so an edit made while the dialog was open is never overwritten.
+ * With `from`, it also refuses a card that has left that status.
  */
-export async function turnIntoPlans(boardId: string, cards: Card[]) {
+export async function turnIntoPlans(
+  boardId: string,
+  cards: Card[],
+  from?: "triage",
+) {
   for (const card of cards)
     await api(`/boards/${boardId}/cards/${card.id}`, {
       method: "PATCH",
-      body: JSON.stringify(planningCard(card)),
+      body: JSON.stringify({
+        ...planningCard(card),
+        from,
+        checked: { title: card.title, body: card.body },
+      }),
     });
 }
 
@@ -132,7 +142,7 @@ export function ReadyCheckHost() {
         </div>
         <div className="mt-5 flex justify-end gap-2">
           <Button
-            variant="outline"
+            variant="secondary"
             autoFocus
             onClick={() =>
               ask && answer({ choice: "edit", card: ask.flagged[0].card })
@@ -142,13 +152,13 @@ export function ReadyCheckHost() {
           </Button>
           {wide.length > 0 && (
             <Button
-              variant="outline"
+              variant="secondary"
               onClick={() => answer({ choice: "plan", cards: wide })}
             >
               Turn into a plan
             </Button>
           )}
-          <Button onClick={() => answer({ choice: "ready" })}>
+          <Button variant="main" onClick={() => answer({ choice: "ready" })}>
             Ready anyway
           </Button>
         </div>

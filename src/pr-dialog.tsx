@@ -6,7 +6,7 @@ import {
   DialogContent,
   DialogDescription,
   DialogTitle,
-} from "./components/ui/dialog";
+} from "./dialog.js";
 import type { Card, PullRequestDraft } from "./model.js";
 import { semanticTitleProblem } from "./pr-title.js";
 import { PushProgressPanel, type PushProgress } from "./push-progress.js";
@@ -15,7 +15,7 @@ const field =
   "w-full rounded-md border border-border bg-background px-3 py-2 text-sm";
 
 /**
- * Approve on a github-pr board when no PR is open yet: Alice drafts the title and body from the repository's
+ * Approve on a github-pr board when no PR is open yet: Topiary drafts the title and body from the repository's
  * template and semantic-PR rules, and the operator edits them before anything is pushed.
  */
 export function PullRequestDialog({
@@ -93,10 +93,10 @@ export function PullRequestDialog({
       <DialogContent className="w-[min(92vw,820px)]">
         <DialogTitle>Open pull request</DialogTitle>
         <DialogDescription className="mt-1 text-sm text-muted-foreground">
-          Alice commits unignored files on alice/{card.id}, pushes that branch
-          to origin, and runs gh pr create with this title and body. Nothing
-          merges locally. The card is Done when the pull request merges on
-          GitHub.
+          Topiary commits unignored files on topiary/{card.id}, pushes that
+          branch to origin, and runs gh pr create with this title and body.
+          Nothing merges locally. The card is Done when the pull request merges
+          on GitHub.
         </DialogDescription>
         {error && <ErrorMessage error={error} />}
         {!draft && !error && (
@@ -137,7 +137,7 @@ export function PullRequestDialog({
                 ? `Drafted by the agent from ${[draft.templatePath, draft.semantic?.source].filter(Boolean).join(" and ")}. Review and edit before opening.`
                 : draft.templatePath || draft.semantic
                   ? "The agent could not draft the pull request. Edit the card text and template by hand."
-                  : "This repository has no pull request template or semantic PR check, so Alice uses the card title and description."}
+                  : "This repository has no pull request template or semantic PR check, so Topiary uses the card title and description."}
             </div>
             {draft.problem && draft.source === "card" && (
               <div role="status" className="text-xs text-destructive">
@@ -179,7 +179,7 @@ export function PullRequestDialog({
               />
             </label>
             <div className="text-xs text-muted-foreground">
-              Alice appends “Opened by Alice for card {card.id}” and the run
+              Topiary appends “Opened by Topiary for card {card.id}” and the run
               summary.
             </div>
             {draft.hooks && (
@@ -196,12 +196,16 @@ export function PullRequestDialog({
             <div className="flex justify-end gap-2">
               <Button
                 type="button"
-                variant="ghost"
+                variant="text"
                 onClick={() => onOpenChange(false)}
               >
                 Cancel
               </Button>
-              <Button type="submit" disabled={busy || !!titleProblem}>
+              <Button
+                variant="main"
+                type="submit"
+                disabled={busy || !!titleProblem}
+              >
                 Approve and open PR
               </Button>
             </div>
@@ -212,17 +216,17 @@ export function PullRequestDialog({
   );
 }
 
-/** What happens to the repository's hooks on Approve, given the check Alice ran when the run reached Review. */
+/** What happens to the repository's hooks on Approve, given the check Topiary ran when the run reached Review. */
 function hooksNote(hooks: NonNullable<PullRequestDraft["hooks"]>): string {
   if (hooks.state === "passed")
-    return `The pre-push hook already passed on ${hooks.candidate?.slice(0, 12)} when the run reached Review, so Alice pushes without running it again.`;
+    return `The pre-push hook already passed on ${hooks.candidate?.slice(0, 12)} when the run reached Review, so Topiary pushes without running it again.`;
   if (hooks.state === "queued" || hooks.state === "running")
     return "The repository's hooks are still running from Review; Approve waits for them.";
   if (hooks.state === "failed" && hooks.hook === "commit")
     return "A commit hook refused this work at Review. It runs again when you approve.";
   if (hooks.state === "failed")
     return "The pre-push hook refused this work at Review. It runs again when you approve.";
-  return "Alice could not check the hooks at Review, so they run when you approve.";
+  return "Topiary could not check the hooks at Review, so they run when you approve.";
 }
 
 /** Push failures carry a summary line, then the hook's own output, whose line breaks matter. */

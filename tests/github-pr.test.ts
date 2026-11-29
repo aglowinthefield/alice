@@ -468,7 +468,7 @@ test("github-pr: an approval during which a parent merged does not open the PR u
   } finally { f.cleanup(); }
 });
 
-// Shaped like silkcx/silk-remix: amannn/action-semantic-pull-request with types and scopes, and a template with
+// Shaped like a real product repo: amannn/action-semantic-pull-request with types and scopes, and a template with
 // Staging QA and Screenshots sections that a separate workflow checks.
 const semanticWorkflow = `name: Semantic PR Title
 on:
@@ -729,7 +729,7 @@ test("github-pr: a failing pre-push hook's stdout and stderr both reach the erro
   const f = fixture();
   try {
     const card = await reviewedCard(f);
-    // Like silk-remix's knip hook: the noise goes to stderr, the actual findings to stdout.
+    // Like a real knip pre-push hook: the noise goes to stderr, the actual findings to stdout.
     writeFileSync(join(f.repo, ".git", "hooks", "pre-push"), "#!/bin/sh\necho 'Missing API environment target' >&2\necho 'Unused exports (1)'\necho 'SETTINGS_TAB_IDS  settingsTabs.ts:9:14'\necho 'Failing command: npm run knip:ci' >&2\nexit 1\n");
     chmodSync(join(f.repo, ".git", "hooks", "pre-push"), 0o755);
     const integration = new Integration(f.board, f.data);

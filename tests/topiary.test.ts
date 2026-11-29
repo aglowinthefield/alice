@@ -559,10 +559,10 @@ test("doctor exits promptly with its own status when the telemetry route stalls"
 test("doctor ends with INFO rows for the CLI's TOPIARY_* variables and the server's settings, hiding secrets", async () => {
   const { doctor, report } = await import(new URL("../scripts/doctor.mjs", import.meta.url).href);
   const checks = await doctor({
-    env: { TOPIARY_URL: "mochi", TOPIARY_DISCORD_WEBHOOK_URL: "https://discord.example/hook/secret", PATH: "/usr/bin" },
-    origin: new URL("http://mochi:4317"), local: false,
+    env: { TOPIARY_URL: "topiary", TOPIARY_DISCORD_WEBHOOK_URL: "https://discord.example/hook/secret", PATH: "/usr/bin" },
+    origin: new URL("http://topiary:4317"), local: false,
     fetchBoards: async () => [],
-    fetchStatus: async () => ({ version: "1.2.3", hostname: "mochi", activeRuns: 2, draining: true }),
+    fetchStatus: async () => ({ version: "1.2.3", hostname: "topiary", activeRuns: 2, draining: true }),
     fetchSettings: async () => ({ agentModels: { work: { model: "claude", thinking: "high" }, review: { model: "", thinking: "" } }, telemetryAvailable: true, telemetryEnabled: false, discordWebhookUrl: "https://discord.example/hook/secret" }),
     cliPath: "/opt/topiary/scripts/topiary.mjs",
   });
@@ -571,8 +571,8 @@ test("doctor ends with INFO rows for the CLI's TOPIARY_* variables and the serve
   assert.deepEqual(info, [
     "INFO\tcli path\t/opt/topiary/scripts/topiary.mjs",
     "INFO\tenv TOPIARY_DISCORD_WEBHOOK_URL\tset (hidden)",
-    "INFO\tenv TOPIARY_URL\tmochi",
-    "INFO\tserver host\tmochi",
+    "INFO\tenv TOPIARY_URL\ttopiary",
+    "INFO\tserver host\ttopiary",
     "INFO\tserver runs\t2 active, draining for an update",
     "INFO\tserver models\twork claude (high), review default",
     "INFO\tserver telemetry\toff",

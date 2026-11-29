@@ -120,7 +120,7 @@ Topiary follows the `house-style` skill and takes its parts from the [@house reg
 
 ## Overview
 
-A tool Tom keeps open all day to dispatch, watch and review agent work across repos. It reads like Linear's issue board crossed with a macOS sidebar app, printed in ink on paper: compact rows, quiet neutrals, colour only for card status and diffs, and a blue pen for Topiary's own voice.
+A tool its operator keeps open all day to dispatch, watch and review agent work across repos. It reads like Linear's issue board crossed with a macOS sidebar app, printed in ink on paper: compact rows, quiet neutrals, colour only for card status and diffs, and a blue pen for Topiary's own voice.
 
 ## The registry
 

@@ -1,4 +1,3 @@
-import { repoIcons } from "../src/repo-appearance.js";
 import { execFile } from "node:child_process";
 import { command, worktrunkVersion } from "./platform.js";
 import { existsSync } from "node:fs";
@@ -297,9 +296,6 @@ export class GitHub {
   }
 }
 
-// Topiary's repo is public, so GitHub can render the icons from main. Each comment gets a random one.
-const topiaryIconUrl = () => `https://raw.githubusercontent.com/aglowinthefield/topiary/main/public/icons/${repoIcons[Math.floor(Math.random() * repoIcons.length)]}.png`;
-
 /**
  * Topiary comments on its PRs at each turning point (sent back for CI, fix pushed, gave up, update pushed) so
  * reviewers can see what the automation did. A comment that fails to post never blocks the work; it is logged.
@@ -312,7 +308,8 @@ export async function commentOnPullRequest(github: GitHub, repo: string, number:
 
 /** Like `commentOnPullRequest`, but a failure to post is thrown, for comments that must not be lost. */
 export function postPullRequestComment(github: GitHub, repo: string, number: number, body: string): Promise<void> {
-  return github.comment(repo, number, `${githubMarkdown(body)}\n\n<img src="${topiaryIconUrl()}" width="16" height="16" alt="" /> Posted by Topiary`);
+  // Text only: GitHub's image proxy can't reach a Topiary server, so it can't show the packaged icons.
+  return github.comment(repo, number, `${githubMarkdown(body)}\n\nPosted by Topiary`);
 }
 
 /** Runs a reaction; one that fails is logged, never blocking the work it acknowledges. */

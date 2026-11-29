@@ -185,7 +185,7 @@ export function promoteStagedUi(root: string, { keepOldAssets = false } = {}): b
 // docs, the desktop and iOS shells). A src file is UI-only unless the server imports it.
 const uiPaths = [/^src\//, /^public\//, /^assets\//, /^tests\//, /^docs\//, /^desktop\//, /^ios\//, /^src-tauri\//, /^index\.html$/, /^vite\.config\.ts$/, /^components\.json$/, /^[^/]+\.md$/];
 
-export function uiOnly(path: string, serverFiles: Set<string>): boolean {
+function uiOnly(path: string, serverFiles: Set<string>): boolean {
   return !serverFiles.has(path) && uiPaths.some(pattern => pattern.test(path));
 }
 

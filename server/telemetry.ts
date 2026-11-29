@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
+import { isManualStop } from "./failure-summary.js";
 
 /**
  * Opt-in usage telemetry: counters only, sent as OTLP/HTTP JSON metrics to TOPIARY_TELEMETRY_ENDPOINT.
@@ -9,11 +10,11 @@ import { join } from "node:path";
  */
 
 /** Every counter Topiary sends. */
-export const telemetryCounters = ["topiary.runs.started", "topiary.runs.finished", "topiary.runs.failed", "topiary.runs.stopped", "topiary.merges", "topiary.pull_requests.opened", "topiary.doctor.failures", "topiary.server.errors"] as const;
+const telemetryCounters = ["topiary.runs.started", "topiary.runs.finished", "topiary.runs.failed", "topiary.runs.stopped", "topiary.merges", "topiary.pull_requests.opened", "topiary.doctor.failures", "topiary.server.errors"] as const;
 export type TelemetryCounter = typeof telemetryCounters[number];
 
 /** `topiary doctor` check names. Board checks are named after their repository path, so they all count as "board". */
-export const doctorCheckNames = ["node", "git", "git identity", "pi", "pi models", "worktrunk", "gh", "data dir", "server lock", "server", "board", "topiary", "topiary server"] as const;
+const doctorCheckNames = ["node", "git", "git identity", "pi", "pi models", "worktrunk", "gh", "data dir", "server lock", "server", "board", "topiary", "topiary server"] as const;
 export type DoctorCheckName = typeof doctorCheckNames[number];
 
 /** The only data point attributes, by counter. Anything else is never recorded. */
@@ -185,5 +186,5 @@ export class Telemetry {
 export function runOutcome(run: { status: string; error: string | null }): "topiary.runs.finished" | "topiary.runs.failed" | "topiary.runs.stopped" | null {
   if (run.status === "review") return "topiary.runs.finished";
   if (run.status !== "failed") return null;
-  return /Topiary sent SIGTERM: manual stop/.test(run.error ?? "") ? "topiary.runs.stopped" : "topiary.runs.failed";
+  return isManualStop(run.error) ? "topiary.runs.stopped" : "topiary.runs.failed";
 }

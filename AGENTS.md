@@ -1,6 +1,11 @@
 # Topiary agent notes
 
 - Treat `DESIGN.md` as the source of truth for visual decisions, and load the `house-style` skill for UI work. Keep `DESIGN.md` in step with `src/style.css` and run `npm run design:lint` after changing either.
+- Put a new feature's tests in a new file named for the feature (for example `tests/today-capture.test.ts`), so parallel cards don't all append to the same shared file and conflict. Add to an existing file only when the test covers behaviour that file already tests.
+
+## Invariants
+
+- `docs/personas/` holds one persona per domain (runs, delivery, server): its scope and the rules it refuses to break, with sources. Cite them by id (`runs/I1`). A change that relies on a new rule proposes it under Proposed invariants in its domain's persona.
 
 ## Philosophy
 

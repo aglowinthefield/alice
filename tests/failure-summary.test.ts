@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { Board } from "../server/board.js";
-import { describeToolCall, summarizeFailure } from "../server/failure-summary.js";
+import { describeToolCall, isRunTimeout, summarizeFailure } from "../server/failure-summary.js";
 
 test("a failed run's error reads as a few words on why it failed", () => {
   const cases: [string | null, string | null, string | null][] = [
@@ -12,7 +12,9 @@ test("a failed run's error reads as a few words on why it failed", () => {
     ["Pi exited (143); Topiary sent SIGTERM: 60-minute run timeout; stuck in bash for 31 min: timeout 1800 sh -c 'x'; no settlement event", null, "Timed out: bash ran 31 min"],
     ["Pi exited (143); Topiary sent SIGTERM: 60-minute run timeout; stuck in bash for 0 min: ls; no settlement event", null, "Timed out after 60 min"],
     ["Pi exited (143); Topiary sent SIGTERM: manual stop; no settlement event", null, "Stopped by hand"],
-            ["Pi exited (143); Topiary sent SIGTERM: server received SIGTERM; no settlement event", null, "Server restarted mid-run"],
+    ["Provider request failed (HTTP 400): 400 {\"type\":\"error\"} [invalid-history: ...]; Pi exited (0); Topiary sent SIGTERM: manual stop; no tool was running; settled", "invalid-history", "Stopped by hand"],
+    ["Provider request failed (HTTP 429): 429 rate_limit_error [rate-limit: ...]; Pi exited (SIGTERM); Topiary sent SIGTERM: manual stop; no tool was running; settled", "rate-limit", "Stopped by hand"],
+    ["Pi exited (143); Topiary sent SIGTERM: server received SIGTERM; no settlement event", null, "Server restarted mid-run"],
     ["Server restarted while this run was active", null, "Server restarted mid-run"],
     ["Pi exited (SIGKILL); termination source unknown (Topiary did not send SIGTERM); no settlement event", null, "Killed by unknown signal"],
     ["Provider request failed (HTTP 400): 400 {\"type\":\"error\"} [invalid-history: ...]; Pi exited (0); settled", "invalid-history", "Session history rejected"],
@@ -31,6 +33,15 @@ test("a failed run's error reads as a few words on why it failed", () => {
     assert.equal(summarizeFailure({ error, failureKind }), expected, String(error));
   assert.equal(summarizeFailure({ error: null, failureKind: null, prState: "CLOSED" }), "PR closed unmerged");
   assert.equal(summarizeFailure({ error: null, failureKind: null }), null);
+});
+
+test("a run that went over its cost limit while its timeout stopped it reads as over the cost limit, not a timeout to continue", () => {
+  const timeout = "Pi exited (SIGTERM); Topiary sent SIGTERM: 60-minute run timeout; no tool was running; no settlement event";
+  const both = `Run cost limit of $2.00 exceeded: spent $2.10; ${timeout}`;
+  assert.equal(summarizeFailure({ error: both, failureKind: null }), "Over cost limit: $2.10 spent");
+  assert.equal(isRunTimeout(both), false, "the next attempt starts afresh rather than continuing the session");
+  assert.equal(summarizeFailure({ error: timeout, failureKind: null }), "Timed out after 60 min");
+  assert.equal(isRunTimeout(timeout), true);
 });
 
 test("only Failed cards carry a failure summary, from their latest attempt", () => {

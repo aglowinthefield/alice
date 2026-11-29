@@ -9,7 +9,7 @@ import { Screen, clip, width, wrap } from "./cli-screen.mjs";
 import { useColor } from "./cli-style.mjs";
 
 const KEYS = { "\x1b[A": "up", "\x1bOA": "up", "\x1b[B": "down", "\x1bOB": "down", "\x1b[C": "right", "\x1bOC": "right", "\x1b[D": "left", "\x1bOD": "left", "\r": "enter", "\n": "enter", "\t": "tab", "\x1b": "escape", "\x03": "interrupt", "\x1b[5~": "pageup", "\x1b[6~": "pagedown", "\x7f": "backspace", "\b": "backspace" };
-export const keyName = data => KEYS[data] ?? data;
+const keyName = data => KEYS[data] ?? data;
 /** One chunk of terminal input as key names: fast typing and pastes arrive several keys at a time. */
 export function keyNames(data) {
   const out = [];

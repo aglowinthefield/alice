@@ -4,7 +4,7 @@ This page covers what a Topiary run can read and write, which commands Topiary r
 
 ## Can an agent push to my remote?
 
-**Yes, if the Topiary server's account can.** Pi runs as that account, usually you, with the server's environment: its SSH agent, Git credential helper, `gh` login, and any tokens in the environment. Topiary doesn't sandbox it.
+**Yes, if the Topiary server's account can.** Pi runs as that account, usually you, with the server's environment: its SSH agent, Git credential helper, `gh` login, and any tokens in the environment except `TOPIARY_DISCORD_WEBHOOK_URL`. Topiary doesn't sandbox it.
 
 The prompt tells a card run not to commit, push, open a PR, merge, deploy, or post externally, and that instruction is the only thing stopping it.
 
@@ -84,6 +84,7 @@ Everything sits in `~/.local/share/topiary/` (`TOPIARY_DATA_DIR` changes it):
 - `attachments/<card>/`: files attached to cards and discussions, kept until you purge them.
 - `chat-sessions/`: Pi sessions and images for board chats.
 - `logs/topiary.log`: the server's console output, rotated at 10 MB with 3 old files kept. It includes Pi's stderr from failed runs, which can hold request details.
+- Topiary writes `[redacted]` in place of the Discord webhook and of environment values of 12 or more characters whose names contain `TOKEN`, `SECRET`, `KEY`, `PASSWORD` or `WEBHOOK`, in its log, stored transcripts, chats, and pull requests. Other secrets an agent reads, such as files or `gh` output, are stored as Pi wrote them.
 - `push-vapid.json` (mode `0600`), the Web Push key, plus `server.lock`, `wrap-up/`, and `integrations/` scratch space.
 
 Outside that directory:

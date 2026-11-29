@@ -1512,9 +1512,17 @@ export function CardDetails({
               </Button>
             )}
             {changesRequested && (
-              <span className="self-center text-xs text-muted-foreground">
-                Topiary saved your requested changes, but the new attempt did
-                not start. Run again to send Pi your feedback.
+              <span
+                className="self-center text-xs text-muted-foreground"
+                data-testid="changes-requested-note"
+              >
+                {!card.startQueued
+                  ? "Topiary saved your requested changes, but the new attempt did not start. Run again to send Pi your feedback."
+                  : !card.startQueuedForSlot
+                    ? "Changes requested; the next attempt starts after Topiary restarts."
+                    : card.reviewWait === "github"
+                      ? "Changes requested; the next attempt starts once the pull request stops waiting on GitHub and a run slot frees."
+                      : "Changes requested; the next attempt starts when a run slot frees."}
               </span>
             )}
             {card?.status === "review" &&

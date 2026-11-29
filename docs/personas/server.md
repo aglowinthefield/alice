@@ -1,7 +1,7 @@
 ---
 domain: server
 owner: Tom
-status: draft
+status: confirmed
 ---
 
 ## Scope

@@ -1,7 +1,7 @@
 ---
 domain: delivery
 owner: Tom
-status: draft
+status: confirmed
 ---
 
 ## Scope
@@ -14,10 +14,10 @@ What this domain refuses. Each id is written in full as `delivery/I1` elsewhere.
 
 | Id | Rule | Sources |
 |---|---|---|
-| I1 | Only a person merges. On a local board the agent's approval is advice and the card waits for Approve; on a pull-request board Topiary pushes and opens the pull request, and the merge happens on GitHub. | [auto-review.ts:285](https://github.com/aglowinthefield/topiary/blob/main/server/auto-review.ts#L285), [integration.ts:972](https://github.com/aglowinthefield/topiary/blob/main/server/integration.ts#L972), [CHANGELOG.md:34](https://github.com/aglowinthefield/topiary/blob/main/CHANGELOG.md#L34) |
+| I1 | Only a person merges. On a local board the agent's approval is advice and the card waits for Approve; on a pull-request board Topiary pushes and opens the pull request, and the merge happens on GitHub. | [auto-review.ts:283](https://github.com/aglowinthefield/topiary/blob/main/server/auto-review.ts#L283), [integration.ts:972](https://github.com/aglowinthefield/topiary/blob/main/server/integration.ts#L972), [CHANGELOG.md:39](https://github.com/aglowinthefield/topiary/blob/main/CHANGELOG.md#L39) |
 | I2 | A person's Approve, request changes and review comments act only on the snapshot they reviewed. If the worktree or main changed since, Topiary refuses and asks for a fresh diff, so nothing a person didn't see is merged or sent back. | [integration.ts:678](https://github.com/aglowinthefield/topiary/blob/main/server/integration.ts#L678), [integration.ts:988](https://github.com/aglowinthefield/topiary/blob/main/server/integration.ts#L988), [index.ts:791](https://github.com/aglowinthefield/topiary/blob/main/server/index.ts#L791), [index.ts:801](https://github.com/aglowinthefield/topiary/blob/main/server/index.ts#L801) |
 | I3 | Topiary never deletes a card's unmerged work. Closing keeps its runs, worktree and branch, so Reopen brings it back; Topiary removes a card's worktree and branch only after its merge commit is on origin/main, or when a hook refused a worktree it had just created, before the agent started. | [board.ts:1403](https://github.com/aglowinthefield/topiary/blob/main/server/board.ts#L1403), [github.ts:497](https://github.com/aglowinthefield/topiary/blob/main/server/github.ts#L497), [github.ts:505](https://github.com/aglowinthefield/topiary/blob/main/server/github.ts#L505), [worker.ts:388](https://github.com/aglowinthefield/topiary/blob/main/server/worker.ts#L388) |
-| I4 | Courtesies never block core work. A comment or reaction that only reports (progress, status, an acknowledgement) is logged when it fails, a failed telemetry call is dropped, and the merge or push carries on. A comment that drives the work, such as \`/trunk merge\`, is core work and fails loudly. | [github.ts:305](https://github.com/aglowinthefield/topiary/blob/main/server/github.ts#L305), [github.ts:318](https://github.com/aglowinthefield/topiary/blob/main/server/github.ts#L318), [integration.ts:955](https://github.com/aglowinthefield/topiary/blob/main/server/integration.ts#L955), [index.ts:443](https://github.com/aglowinthefield/topiary/blob/main/server/index.ts#L443) |
+| I4 | Courtesies never block core work. A comment or reaction that only reports (progress, status, an acknowledgement) is logged when it fails, a failed telemetry call is dropped, and the merge or push carries on. A comment that drives the work, such as \`/trunk merge\`, is core work and fails loudly. | [github.ts:305](https://github.com/aglowinthefield/topiary/blob/main/server/github.ts#L305), [github.ts:318](https://github.com/aglowinthefield/topiary/blob/main/server/github.ts#L318), [integration.ts:955](https://github.com/aglowinthefield/topiary/blob/main/server/integration.ts#L955), [index.ts:444](https://github.com/aglowinthefield/topiary/blob/main/server/index.ts#L444) |
 
 ## Proposed invariants
 

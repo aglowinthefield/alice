@@ -10,8 +10,9 @@ import { classifyProviderFailure, describeProviderFailure, type ProviderFailureK
 import { isRunTimeout } from "./failure-summary.js";
 import { compareWithOriginMain, fetchOriginBestEffort, hasOrigin } from "./origin.js";
 import { commitIdentityArgs } from "./git-identity.js";
-import { loopGuards } from "./repo-limits.js";
+import { runCostExceeded } from "./repo-limits.js";
 import { STUCK_MESSAGE, StuckDetector } from "./stuck.js";
+import { redactedTail } from "./secrets.js";
 
 /**
  * What the worktree's uncommitted work looks like now: the changed and untracked paths with a hash of each file's
@@ -139,13 +140,15 @@ export type { LiveActivity };
 // Screenshots read back into a session make single events several MB; the cap only guards against a runaway line.
 const MAX_PI_EVENT_BYTES = 500_000_000;
 
-/** Hard limit on one agent run. The separate Worktrunk hook timeout is unaffected. */
-const runTimeoutMinutes = loopGuards.runTimeoutMinutes;
 /** How long before the run timeout Topiary asks Pi to stop and report, so a killed run still leaves a report. */
 const wrapUpLeadMinutes = 10;
 /** The Pi extension that steers a running session with Topiary's wrap-up message (JSON mode reads no stdin). */
 const wrapUpExtension = join(import.meta.dirname, "..", "scripts", "pi-wrap-up.mjs");
-export const WRAP_UP_MESSAGE = `Topiary: this run is stopped in ${wrapUpLeadMinutes} minutes when it hits its ${runTimeoutMinutes}-minute limit, and anything unreported then is lost. Stop starting new work and commit nothing. Write your final report now: what is done, what remains, and what the next attempt should do first. Attach any screenshots, logs or other evidence as card attachments as your instructions describe, and name them in the report.`;
+const dollars = (amount: number) => `$${amount.toFixed(2)}`;
+export const wrapUpMessage = (runTimeoutMinutes: number) => `Topiary: this run is stopped in ${wrapUpLeadMinutes} minutes when it hits its ${runTimeoutMinutes}-minute limit, and anything unreported then is lost. Stop starting new work and commit nothing. Write your final report now: what is done, what remains, and what the next attempt should do first. Attach any screenshots, logs or other evidence as card attachments as your instructions describe, and name them in the report.`;
+
+/** The termination reason `stop` records; the run's error names it, which is how the board and telemetry tell a Stop. */
+const MANUAL_STOP = "manual stop";
 
 export class Worker {
   private active = new Map<string, ChildProcess>();
@@ -154,12 +157,22 @@ export class Worker {
   private terminationReasons = new Map<string, string>();
   private draining = false;
   private idleWaiters: (() => void)[] = [];
-  /** Run limits in milliseconds; tests shorten them. */
-  timing = { runTimeoutMs: runTimeoutMinutes * 60_000, wrapUpLeadMs: wrapUpLeadMinutes * 60_000 };
+  /** Run limits in milliseconds; tests shorten them. Without `runTimeoutMs`, each run takes its board's run time limit. */
+  timing: { runTimeoutMs?: number; wrapUpLeadMs: number } = { wrapUpLeadMs: wrapUpLeadMinutes * 60_000 };
   /** `wtBin` enables Worktrunk hooks for new card worktrees; omit it to skip hooks entirely. */
   constructor(private board: Board, private dataDir: string, private piBin = "pi", private wtBin?: string, private attach?: { cli: string; env: NodeJS.ProcessEnv }) {}
+  /** How long Pi gets to exit after SIGTERM before Topiary sends SIGKILL; tests shorten it. */
+  killGraceMs = 5_000;
   private terminate(id: string, child: ChildProcess, reason: string) {
     if (killTree(child) && !this.terminationReasons.has(id)) this.terminationReasons.set(id, reason);
+    // A Pi that ignores or stalls on SIGTERM would keep running, and spending, past the limit that stopped it. Pi may
+    // also have exited while a tool process it started still holds its pipes, so the run stays open until `close`.
+    setTimeout(() => {
+      if (this.active.get(id) !== child) return;
+      killTree(child, "SIGKILL");
+      // Anything that left Pi's process group would still hold the pipes; stop reading so the run can close.
+      child.stdout?.destroy(); child.stderr?.destroy();
+    }, this.killGraceMs).unref();
   }
   /** `why` finishes the history line "Attempt N started …" when something other than a person or auto-pickup asked. */
   /**
@@ -366,7 +379,7 @@ export class Worker {
     this.active.set(run.id, child);
     if (child.pid) this.board.attach(run.id, child.pid, worktree);
     let output = "", done = false;
-    const collect = (chunk: Buffer) => { output = (output + chunk.toString("utf8")).slice(-4000); };
+    const collect = (chunk: Buffer) => { output = redactedTail(output + chunk.toString("utf8"), 4000); };
     child.stdout?.on("data", collect);
     child.stderr?.on("data", collect);
     const timer = setTimeout(() => this.terminate(run.id, child, "10-minute Worktrunk hook timeout"), 10 * 60 * 1000);
@@ -403,11 +416,14 @@ export class Worker {
       mkdirSync(join(this.dataDir, "wrap-up"), { recursive: true });
       const models = piModelArgs(this.board.agentModelFor(card.repo, phase, run.attempt));
       // IMPRESSION_SESSION=read: the agent gets Impression's memories, but its transcript is never uploaded or extracted.
-      child = spawn(...command(this.piBin, ["--mode", "json", "--session-id", run.sessionId, ...models, "-e", wrapUpExtension, "--", prompt]), { cwd: worktree, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...this.board.sharedCacheEnvFor(card.repo), ...this.attach?.env, IMPRESSION_SESSION: "read", TOPIARY_WRAP_UP_FILE: wrapUpFile, TOPIARY_SESSION_RECORD: sessionRecord } });
+      child = spawn(...command(this.piBin, ["--mode", "json", "--session-id", run.sessionId, ...models, "-e", wrapUpExtension, "--", prompt]), { cwd: worktree, stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32", env: { ...process.env, ...this.board.sharedCacheEnvFor(card.repo), ...(this.attach && { ...this.attach.env, TOPIARY_RUN_ID: run.id }), IMPRESSION_SESSION: "read", TOPIARY_WRAP_UP_FILE: wrapUpFile, TOPIARY_SESSION_RECORD: sessionRecord } });
     } catch (error) { this.board.finish(run.id, "failed", String(error)); return this.board.getRun(run.id)!; }
     this.active.set(run.id, child);
     if (child.pid) this.board.attach(run.id, child.pid, worktree);
     const startedAt = Date.now();
+    // Read once at launch, so a settings change applies from the next run.
+    const limits = this.board.runLimitsFor(card.repo);
+    let spent = 0, overCost = false;
     // Pi writes each event as one JSON line, and a line holding a screenshot can run to several MB.
     // Chunks stay as Buffers until a newline arrives, so a long line is concatenated once rather than rescanned per chunk.
     let pending: Buffer[] = [], pendingBytes = 0, overflowed = false;
@@ -433,7 +449,16 @@ export class Worker {
       switch (effect.type) {
         case "append": this.board.append(run.id, effect.text); break;
         case "recordAgent": this.board.recordAgent(run.id, effect.label); break;
-        case "recordUsage": this.board.recordUsage(run.id, effect.usage); break;
+        case "recordUsage":
+          this.board.recordUsage(run.id, effect.usage);
+          spent += effect.usage.cost;
+          if (!overCost && runCostExceeded(limits.costLimit, spent)) {
+            overCost = true;
+            const reason = `run cost limit of ${dollars(limits.costLimit!)} (spent ${dollars(spent)})`;
+            this.board.append(run.id, `\nThis run spent ${dollars(spent)}, over its board's ${dollars(limits.costLimit!)} run cost limit, so Topiary stopped it.\n`);
+            this.terminate(run.id, child, reason);
+          }
+          break;
         case "recordReport": this.board.recordReport(run.id, effect.text); break;
         case "completeTurn": this.board.completeTurn(run.id); break;
         case "live": this.live.set(run.id, effect.activity); break;
@@ -491,15 +516,15 @@ export class Worker {
       pending = start < data.length ? [data.subarray(start)] : [];
       pendingBytes = data.length - start;
     });
-    child.stderr?.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString()).slice(-4000); });
-    const { runTimeoutMs, wrapUpLeadMs } = this.timing;
+    child.stderr?.on("data", (chunk: Buffer) => { stderr = redactedTail(stderr + chunk.toString(), 4000); });
+    const { runTimeoutMs = limits.timeoutMinutes * 60_000, wrapUpLeadMs } = this.timing;
     const timeoutLabel = `${Math.round(runTimeoutMs / 60_000)}-minute run timeout`;
     const timer = setTimeout(() => this.terminate(run.id, child, timeoutLabel), runTimeoutMs);
     // Steer the run to write its report before the timeout kills it; a SIGTERM loses the report and the next attempt starts blind.
     const wrapUpTimer = setTimeout(() => {
       try {
         wrapUpSent = true;
-        steer(WRAP_UP_MESSAGE);
+        steer(wrapUpMessage(Math.round(runTimeoutMs / 60_000)));
         this.board.append(run.id, `\nTopiary asked Pi to stop starting new work and write its report: the ${timeoutLabel} is ${Math.round(wrapUpLeadMs / 60_000)} min away.\n`);
       } catch (error) { console.error(`Could not ask run ${run.id} to wrap up:`, error); }
     }, Math.max(0, runTimeoutMs - wrapUpLeadMs));
@@ -514,8 +539,14 @@ export class Worker {
       if (!this.active.size) for (const resolve of this.idleWaiters.splice(0)) resolve();
       const reason = this.terminationReasons.get(run.id);
       this.terminationReasons.delete(run.id);
-      const { settled, aborted, terminalModelError, protocolError } = stream;
-      const ok = code === 0 && settled && !aborted && !terminalModelError && !protocolError;
+      const { settled, aborted, protocolError } = stream;
+      // A run over its cost limit fails on that, whatever Pi did next: even if it settled and exited 0 or had already
+      // exited when signalled. Its provider error is dropped, so nothing retries or recovers it.
+      const overLimit = overCost ? `Run cost limit of ${dollars(limits.costLimit!)} exceeded: spent ${dollars(this.board.getRun(run.id)?.cost ?? spent)}` : null;
+      const terminalModelError = overLimit ? null : stream.terminalModelError;
+      // A run Topiary stopped (time or cost limit, the operator's Stop, shutdown) fails even if a clean settlement reached
+      // Topiary after the SIGTERM (Pi recovering from a provider error, or answering the signal by settling, say).
+      const ok = !reason && !overLimit && code === 0 && settled && !aborted && !terminalModelError && !protocolError;
       // Exit code 143 often means SIGTERM through a shell, but does not identify the sender.
       // Name the call a killed run was stuck in, so a timeout says what ate the time.
       const running = stuckTool(stream);
@@ -523,17 +554,23 @@ export class Worker {
       const termination = reason ? `; Topiary sent SIGTERM: ${reason}${stuck}`
         : signal || code === 143 ? "; termination source unknown (Topiary did not send SIGTERM)" : "";
       const failureKind: ProviderFailureKind | null = terminalModelError ? classifyProviderFailure(terminalModelError) : null;
-      const retryPlain = !ok && isOutputDuplicationBlock(terminalModelError) && taskPrompt.includes(NARRATION);
-      if (retryPlain) this.board.append(run.id, "\nAnthropic blocked this request as reverse engineering. Topiary will retry once in a fresh session without the narration instruction.\n");
+      const blocked = !ok && isOutputDuplicationBlock(terminalModelError) && taskPrompt.includes(NARRATION);
+      const rejected = !ok && failureKind === "invalid-history";
+      if (blocked && !reason) this.board.append(run.id, "\nAnthropic blocked this request as reverse engineering. Topiary will retry once in a fresh session without the narration instruction.\n");
       // Pi exits 0 and settles even when the provider rejected its last request, so a provider failure leads the text
       // and the exit status only follows as detail; it must never read as a clean exit.
       const exit = `Pi exited (${signal ?? code ?? "unknown"})${termination}; ${settled ? "settled" : "no settlement event"}`;
-      const failure = terminalModelError ? `${terminalModelError} [${failureKind}: ${describeProviderFailure(failureKind!)}]; ${exit}` : exit;
-      this.board.finish(run.id, ok ? "review" : "failed", ok ? null : `${failure}${protocolError ? `; ${protocolError}` : ""}${stderr.trim() ? `; stderr: ${stderr.trim().slice(-1500)}` : ""}`, ok ? null : failureKind, !reason && !signal && !protocolError && code === 0);
+      const failure = overLimit ? `${overLimit}; ${exit}` : terminalModelError ? `${terminalModelError} [${failureKind}: ${describeProviderFailure(failureKind!)}]; ${exit}` : exit;
+      this.board.finish(run.id, ok ? "review" : "failed", ok ? null : `${failure}${protocolError ? `; ${protocolError}` : ""}${stderr.trim() ? `; stderr: ${stderr.trim().slice(-1500)}` : ""}`, ok ? null : failureKind, !overLimit && !reason && !signal && !protocolError && code === 0);
       if (!ok) console.error(`Pi exit for run ${run.id}: pid=${child.pid ?? "unknown"} code=${code ?? "null"} signal=${signal ?? "null"} source=${reason ?? "unknown"} elapsedMs=${Date.now() - startedAt}`);
       if (stderr) console.error(`Pi diagnostics for run ${run.id}:`, stderr);
-      if (retryPlain) this.retryWithoutNarration(card, run, worktree, taskPrompt.replace(NARRATION, PLAIN_RETRY), phase, handedOff);
-      else if (!ok && failureKind === "invalid-history") this.recoverAfterRejection(card, run, handedOff);
+      // A run Topiary terminated (the operator's Stop, a timeout) is never followed by an automatic attempt, whatever the
+      // stream reported before it ended; the board's backoff retry gets the same rule through finish's `retryable`. The
+      // feedback the run took goes back to the card when the provider kept the session from acting on it, so the run a
+      // person starts next gets it, as the automatic attempt would have.
+      if (reason) { if (handedOff && (blocked || rejected)) this.board.restoreCiFeedback(card.id, handedOff); }
+      else if (blocked) this.retryWithoutNarration(card, run, worktree, taskPrompt.replace(NARRATION, PLAIN_RETRY), phase, handedOff);
+      else if (rejected) this.recoverAfterRejection(card, run, handedOff);
     });
     return this.board.getRun(run.id)!;
   }
@@ -587,7 +624,10 @@ export class Worker {
   stop(id: string) {
     const child = this.active.get(id);
     if (!child) throw new Error("This run is not owned by the current server process");
-    this.terminate(id, child, "manual stop");
+    // Recorded even when the kill finds nothing: Pi may have exited with its close event still pending, and the Stop must
+    // still end the run Stopped rather than let a provider error it reported on the way out start a new attempt.
+    if (!this.terminationReasons.has(id)) this.terminationReasons.set(id, MANUAL_STOP);
+    this.terminate(id, child, MANUAL_STOP);
   }
   get activeCount() { return this.active.size; }
   /** Each card's live activity, or null for a card whose run is not in progress or has not used a tool yet. */

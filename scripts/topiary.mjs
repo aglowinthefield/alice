@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { basename, extname, resolve, sep } from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
-import { doctor, report } from "./doctor.mjs";
+import { doctor, formatBytes, report } from "./doctor.mjs";
 import { commandHelp, overview, suggest, usageLine } from "./cli-help.mjs";
 import { c, columns, layout, paint, pretty } from "./cli-style.mjs";
 import { renderBoard } from "./cli-board.mjs";
@@ -206,7 +206,7 @@ async function main() {
     return;
   }
   const variadic = ["start", "recover", "archive", "add", "purge-attachments", "attach"];
-  const expected = { service: 1, doctor: 0, open: 0, limits: 0, agents: 0, board: 0, "board-add": 0, pr: 1, boards: 0, cards: 0, tui: 0, create: 0, ready: 1, triage: 1, runs: 1, conflicts: 0, show: 1, edit: 1, restore: 1, close: 1, stats: 0, depend: 1, undepend: 1 };
+  const expected = { service: 1, doctor: 0, "purge-worktrees": 0, open: 0, limits: 0, agents: 0, board: 0, "board-add": 0, pr: 1, boards: 0, cards: 0, tui: 0, create: 0, ready: 1, triage: 1, runs: 1, conflicts: 0, show: 1, edit: 1, restore: 1, close: 1, stats: 0, depend: 1, undepend: 1 };
   if (!(command in expected) && command !== "pickup" && !variadic.includes(command)) throw unknown(command);
   if ((command === "board" || command === "board-add" || command === "open") && args.length > 1 || command === "pr" && args.length > 2) throw new Error(`Invalid arguments for ${command}\n${usageLine(command)}`);
   if (command === "attach" && args.length < 2) throw new Error(`attach needs a card ID and at least one file\n${usageLine(command)}`);
@@ -237,7 +237,7 @@ async function main() {
   if ((command === "depend" || command === "undepend") && !opts.on.length) throw new Error(`${command} requires --on CARD_ID`);
   [...opts.after, ...opts.on].forEach(cardId);
   if (command !== "pickup" && (opts.concurrency !== undefined || opts.limit !== undefined || opts.budget !== undefined)) throw new Error("--concurrency, --limit and --budget are only valid with pickup");
-  if (opts.yes && !(command === "ready" || command === "pickup" || command === "start" || command === "recover" || command === "purge-attachments" || command === "service")) throw new Error("--yes is only valid with ready, start, recover, pickup, purge-attachments or service");
+  if (opts.yes && !(command === "ready" || command === "pickup" || command === "start" || command === "recover" || command === "purge-attachments" || command === "purge-worktrees" || command === "service")) throw new Error("--yes is only valid with ready, start, recover, pickup, purge-attachments, purge-worktrees or service");
   if (opts.host !== undefined && !(command === "service" && args[0] === "install")) throw new Error("--host is only valid with service install");
   if (command === "service") {
     if (!SERVICE_ACTIONS.includes(args[0])) throw new Error(`Unknown service action: ${args[0]}. Use one of ${SERVICE_ACTIONS.join(", ")}.\n${usageLine(command)}`);
@@ -246,6 +246,8 @@ async function main() {
     service(args[0], { host: opts.host, yes: opts.yes });
     return;
   }
+  if (command === "purge-worktrees" && opts.board) throw new Error("--board is not valid with purge-worktrees; it covers every board");
+  if (command === "purge-worktrees" && !opts.yes) throw new Error("Purging deletes the worktrees of archived cards, removed boards and unknown cards, with any uncommitted changes in them, and cannot be undone. Run topiary doctor to see how many, then repeat with --yes to confirm.");
   if (command === "purge-attachments" && !opts.yes) throw new Error("Purging deletes the attached files from disk and cannot be undone, even if the card is restored. Repeat with --yes to confirm.");
   if (command === "recover" && args.length !== 1) throw new Error(`Invalid arguments for ${command}\n${usageLine(command)}`);
   if (command === "start" || command === "recover") {
@@ -255,13 +257,26 @@ async function main() {
   const origin = await serverUrl();
   if (command === "doctor") {
     if (opts.board) throw new Error("--board is not valid with doctor");
-    const checks = await doctor({ origin, local: ["localhost", "127.0.0.1", "[::1]"].includes(origin.hostname), fetchBoards: () => request(origin, "/api/boards"), fetchStatus: () => request(origin, "/api/status"), fetchSettings: () => request(origin, "/api/settings"), cliVersion: readVersion(), cliPath: fileURLToPath(import.meta.url) });
+    const checks = await doctor({ origin, local: ["localhost", "127.0.0.1", "[::1]"].includes(origin.hostname), fetchBoards: () => request(origin, "/api/boards"), fetchStatus: () => request(origin, "/api/status"), fetchSettings: () => request(origin, "/api/settings"), fetchOrphans: () => request(origin, "/api/worktrees/orphans", "GET", undefined, 30_000), cliVersion: readVersion(), cliPath: fileURLToPath(import.meta.url) });
     print(checks, opts.json, report(checks));
     // Failed check names go to the server's opt-in telemetry, which counts them only when the operator turned it on.
     // Best effort: not awaited, and abandoned after a second, so a slow or stalled route never delays the exit or changes its status.
     const failed = checks.filter(check => check.status === "fail").map(check => check.name);
     if (failed.length) request(origin, "/api/telemetry/doctor", "POST", { checks: failed }, 1000).catch(() => {});
     if (checks.some(check => check.status === "fail")) process.exitCode = 1;
+    return;
+  }
+  if (command === "purge-worktrees") {
+    // Removing a worktree with node_modules takes seconds, so give a large backlog time; the server finishes even if this gives up.
+    const result = await request(origin, "/api/worktrees/orphans/purge", "POST", {}, 3_600_000);
+    const done = result.removed.filter(item => !item.error && !item.kept);
+    const branch = item => item.branch === "deleted" ? ", branch deleted" : item.branch === "kept" ? `, branch kept: ${item.branchKept ?? "main lacks its commits"}` : "";
+    print(result, opts.json, [
+      ...result.removed.map(item => `${item.cardId}\t${item.reason}\t${item.error ? `not removed: ${item.error}` : item.kept ? `kept: ${item.kept}` : `removed${branch(item)}`}`),
+      result.removed.length ? `Removed ${done.length} of ${result.removed.length} orphaned worktree${result.removed.length === 1 ? "" : "s"}; ${formatBytes(result.freedBytes)} freed` : "No orphaned worktrees",
+    ]);
+    // A worktree kept to save a commit is the purge working as meant; only a failed removal fails the command.
+    if (result.removed.some(item => item.error)) process.exitCode = 1;
     return;
   }
   if (command === "board-add") {

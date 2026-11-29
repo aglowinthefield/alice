@@ -26,6 +26,7 @@ import { draftPullRequest } from "./pr-draft.js";
 import { Readiness } from "./readiness.js";
 import { StagedUploads } from "./staged-uploads.js";
 import { attachmentPath, attachmentsPrompt, removeAttachmentFiles, removeCardAttachmentFiles, safeFileName, storeUpload, sweepOrphanAttachments } from "./attachments.js";
+import { diskUsage, orphanWorktrees, purgeOrphanWorktrees } from "./orphan-worktrees.js";
 
 import { PullRequestFeed } from "./pull-request-feed.js";
 import { cardHistory } from "./card-history.js";
@@ -54,6 +55,10 @@ let board: Board;
 try { board = new Board(join(dataDir, "topiary.sqlite")); board.recoverInterruptedRuns(); board.recoverAutoReviews(); sweepOrphanAttachments(dataDir, board.allAttachmentKeys()); }
 catch (error) { closeSync(lock); unlinkSync(lockPath); throw error; }
 const piBin = process.env.TOPIARY_PI_BIN ?? "pi";
+/** `topiary purge-worktrees` runs one at a time, so two calls never race to remove the same folders. */
+let purgingWorktrees = false;
+/** Work outside the board's own records that runs in a card's worktree; purge-worktrees skips those cards. */
+const worktreeBusy = (cardId: string) => discussing.has(cardId) || readiness.busy(cardId) || integration.pushing(cardId);
 const staged = new StagedUploads(join(dataDir, "attachments", "uploads"));
 // An upload nobody claims within a day was abandoned (its dialog closed). This frees its disk without waiting for a restart.
 setInterval(() => staged.expire(), 3_600_000).unref();
@@ -345,6 +350,17 @@ const server = createServer(async (req, res) => {
     // telemetryAvailable is false without an endpoint, and then the UI hides the toggle.
     if (path === "/api/settings" && req.method === "GET") { send(res, 200, { ...board.getSettings(), telemetryAvailable: telemetry.available, ...agentSlots() }); return; }
     // `topiary doctor` runs in another process, so it reports its failed check names here. Unknown names are ignored.
+    // `topiary doctor` lists these. Sizing stops after 10 seconds, since one orphan with node_modules can hold 200,000 files.
+    if (path === "/api/worktrees/orphans" && req.method === "GET") {
+      const worktrees = orphanWorktrees(dataDir, board, worktreeBusy);
+      send(res, 200, { worktrees, ...await diskUsage(worktrees.map(item => item.path), Date.now() + 10_000) }); return;
+    }
+    if (path === "/api/worktrees/orphans/purge" && req.method === "POST") {
+      if (purgingWorktrees) { send(res, 409, { error: "A purge of orphaned worktrees is already running" }); return; }
+      purgingWorktrees = true;
+      try { send(res, 200, await purgeOrphanWorktrees(dataDir, board, worktreeBusy)); } finally { purgingWorktrees = false; }
+      return;
+    }
     if (path === "/api/telemetry/doctor" && req.method === "POST") {
       const { checks } = await body(req);
       if (Array.isArray(checks)) for (const name of checks.slice(0, 50)) { const check = doctorCheck(name); if (check) telemetry.count("topiary.doctor.failures", { "doctor.check": check }); }
@@ -767,11 +783,12 @@ const server = createServer(async (req, res) => {
           if (!Array.isArray(attachmentIds) || attachmentIds.length > 50 || !attachmentIds.every(value => typeof value === "string" && /^[\w-]+$/.test(value))) throw new Error("attachmentIds must be an array of attachment IDs");
           if (typeof message !== "string" || (!message.trim() && !attachmentIds.length) || message.length > 4000) throw new Error("Write a message of up to 4000 characters, or attach a file");
           if (discussing.has(id)) throw new Error("The agent is still answering the previous message");
+          if (board.isPurgingWorktree(id)) throw new Error("Topiary is removing this card's worktree (topiary purge-worktrees); try again when it finishes");
           const history = board.listDiscussion(id), run = board.listRuns(id)[0];
           const saved = board.addDiscussionMessage(id, "user", message.trim(), attachmentIds as string[]);
           const files = attachmentsPrompt(dataDir, board.listAttachments(id));
           discussing.add(id);
-          void discuss({ prompt: discussionPrompt(item, run, history, message.trim() || "(see the attached files)", files), cwd: run?.worktree ?? item.repo, piBin, models: piModelArgs(board.agentModelFor(item.repo, "work")) })
+          void discuss({ prompt: discussionPrompt(item, run, history, message.trim() || "(see the attached files)", files), cwd: run?.worktree && existsSync(run.worktree) ? run.worktree : item.repo, piBin, models: piModelArgs(board.agentModelFor(item.repo, "work")) })
             .then(reply => board.addDiscussionMessage(id, "agent", reply), error => board.addDiscussionMessage(id, "error", error instanceof Error ? error.message : String(error)))
             .finally(() => discussing.delete(id));
           send(res, 202, saved); return;

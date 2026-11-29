@@ -32,6 +32,18 @@ export class Readiness {
   private repoQueues = new Map<string, Promise<void>>();
   private drafting = 0;
   private draftWaiters: (() => void)[] = [];
+  /** Cards with a draft or hook check working in their worktree now, so `topiary purge-worktrees` leaves them alone. */
+  private working = new Map<string, number>();
+  busy(cardId: string): boolean { return (this.working.get(cardId) ?? 0) > 0; }
+  private work(cardId: string, delta: number): void {
+    const count = (this.working.get(cardId) ?? 0) + delta;
+    if (count > 0) this.working.set(cardId, count); else this.working.delete(cardId);
+  }
+  /** Why work can't start in the card's worktree now: its board was removed, or a purge is removing the worktree. */
+  private blocked(card: Card): string {
+    if (!this.board.boardForRepo(card.repo)) return "The card's board was removed";
+    return this.board.isPurgingWorktree(card.id) ? "Topiary is removing this card's worktree" : "";
+  }
   constructor(private board: Board, private integration: Integration, private deps: {
     draft: (card: Card, run: Run, onProgress: (step: string) => void) => Promise<PullRequestDraft>;
     /** Sends a refused hook's output to the agent as a new run. False when no run can start yet. */
@@ -98,11 +110,14 @@ export class Readiness {
   private startDraft(card: Card, run: Run, job: Job): Promise<PullRequestDraft> {
     const pending = (async () => {
       await this.draftSlot();
+      const blocked = this.blocked(card);
+      if (blocked) { this.releaseDraftSlot(); throw new Error(blocked); }
+      this.work(card.id, 1);
       try {
         const draft = await this.deps.draft(card, run, text => this.step(job, text));
         if (draft.source === "agent" || !draft.problem) this.save(run, { draft });
         return draft;
-      } finally { this.releaseDraftSlot(); }
+      } finally { this.work(card.id, -1); this.releaseDraftSlot(); }
     })();
     job.draft = pending;
     // A failed or unkept draft is retried by the next request.
@@ -132,7 +147,15 @@ export class Readiness {
     const card = this.board.getCard(cardId);
     // Approve took over while this waited in the queue, or a new attempt started.
     if (job.abort.signal.aborted || job.hookState?.state !== "queued" || !card || this.latest(card)?.id !== run.id) return;
+    // Checked and marked busy in one step, so a purge never removes the worktree under a hook it saw as idle.
+    const blocked = this.blocked(card);
+    if (blocked) { job.hookState = { state: "unchecked", candidate: null, detail: `${blocked}, so the check did not run; Approve runs the hooks` }; return; }
     job.hookState = { state: "running", candidate: null, detail: "" };
+    this.work(cardId, 1);
+    try { await this.runHooks(card, run, job); } finally { this.work(cardId, -1); }
+  }
+  private async runHooks(card: Card, run: Run, job: Job): Promise<void> {
+    const cardId = card.id;
     let result: HookCheck;
     try {
       const checked = await this.integration.checkHooks(card, job.abort.signal, text => this.step(job, text));

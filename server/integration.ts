@@ -297,9 +297,13 @@ export class Integration {
 
   /** The current or last push of `cardId` to GitHub, or null when Topiary has not pushed it since starting. */
   pushProgress(cardId: string): PushProgress | null { return this.progress.get(cardId) ?? null; }
+  /** A push of the card is working in its worktree now, so `topiary purge-worktrees` leaves it alone. */
+  pushing(cardId: string): boolean { return this.progress.get(cardId)?.finishedAt === null; }
 
   /** Runs `work` as a tracked push of `cardId`: steps and push output go to `pushProgress`, and so does the outcome. */
   private async trackPush<T>(cardId: string, work: (step: (name: string) => void, push: (cwd: string, refspec: string, flags?: string[]) => Promise<void>) => Promise<T>): Promise<T> {
+    // Refused and marked busy in one step, so a purge and a push never share the worktree.
+    if (this.board.isPurgingWorktree(cardId)) throw new Error("Topiary is removing this card's worktree (topiary purge-worktrees); try again when it finishes");
     const entry: PushProgress = { step: "Starting", log: [], startedAt: new Date().toISOString(), finishedAt: null, error: null };
     this.progress.set(cardId, entry);
     const step = (name: string) => { entry.step = name; };

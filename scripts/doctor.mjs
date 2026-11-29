@@ -110,6 +110,20 @@ function boardChecks(board, local, host) {
   return problems.length ? problems : [{ status: "pass", name, detail: `${board.integration ?? "local"} integration` }];
 }
 
+/** A byte count the way doctor and purge-worktrees print it: KB below a megabyte, MB below a gigabyte, else GB with one decimal. */
+export const formatBytes = bytes => bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(1)} GB` : bytes >= 1024 ** 2 ? `${Math.round(bytes / 1024 ** 2)} MB` : `${Math.round(bytes / 1024)} KB`;
+
+const ORPHAN_REASONS = { archived: "of archived cards", "board removed": "on removed boards", "no card": "with no card" };
+
+/** Card worktrees the server says no live card can use (see server/orphan-worktrees.ts). Older servers have no such route, so no row. */
+function orphanChecks(orphans) {
+  if (!Array.isArray(orphans?.worktrees)) return [];
+  const { worktrees, bytes, complete } = orphans;
+  if (!worktrees.length) return [{ status: "pass", name: "orphaned worktrees", detail: "none" }];
+  const kinds = Object.entries(Object.groupBy(worktrees, item => item.reason)).map(([reason, items]) => `${items.length} ${ORPHAN_REASONS[reason] ?? reason}`);
+  return [{ status: "warn", name: "orphaned worktrees", detail: `${worktrees.length} using ${complete ? "" : "at least "}${formatBytes(bytes)} (${kinds.join(", ")}); topiary purge-worktrees --yes removes them and their uncommitted changes, keeping any it can't remove without losing a commit` }];
+}
+
 // Values that can carry credentials print as "set (hidden)": doctor output gets pasted into bug reports.
 const SECRET = /TOKEN|SECRET|KEY|PASSWORD|WEBHOOK|ENDPOINT/;
 
@@ -137,7 +151,7 @@ function serverInfo(status, settings) {
 }
 
 /** Runs every check. `fetchBoards` resolves to the server's boards or throws when it is unreachable. */
-export async function doctor({ env = process.env, origin, local, fetchBoards, fetchStatus, fetchSettings, cliVersion, cliPath }) {
+export async function doctor({ env = process.env, origin, local, fetchBoards, fetchStatus, fetchSettings, fetchOrphans, cliVersion, cliPath }) {
   let boards = null, serverCheck;
   try {
     boards = await fetchBoards();
@@ -153,10 +167,11 @@ export async function doctor({ env = process.env, origin, local, fetchBoards, fe
   const status = boards && fetchStatus ? await fetchStatus().catch(() => null) : null;
   if (!local && fetchStatus) versions.push(status ? { status: "pass", name: "topiary server", detail: formatVersion(status) } : { status: "warn", name: "topiary server", detail: "version unavailable" });
   const settings = boards && fetchSettings ? await fetchSettings().catch(() => null) : null;
+  const orphans = boards && fetchOrphans ? await fetchOrphans().catch(() => null) : null;
   // Diagnostics come last as INFO rows: they never pass or fail, and the summary line ignores them.
   const info = [...(cliPath ? [{ status: "info", name: "cli path", detail: cliPath }] : []), ...envInfo(env), ...serverInfo(status, settings)];
   // The server line goes right after the versions so the instance being checked is the first thing read.
-  return [...versions, serverCheck, ...machine, ...(boards ?? []).flatMap(board => boardChecks(board, local, origin.hostname)), ...info];
+  return [...versions, serverCheck, ...machine, ...(boards ?? []).flatMap(board => boardChecks(board, local, origin.hostname)), ...orphanChecks(orphans), ...info];
 }
 
 export function report(checks) {

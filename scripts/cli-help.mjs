@@ -126,6 +126,12 @@ export const COMMANDS = [
     options: [["--yes", "confirm the deletion"], BOARD, JSON_OUT],
   },
   {
+    name: "purge-worktrees", group: "Tidy up", args: "--yes", summary: "delete worktrees no live card uses",
+    full: "--yes [--json]",
+    details: "Removes every card worktree in the data directory whose card is archived, whose board was removed, or that has no card, as topiary doctor lists them, on every board. Uncommitted changes in them are lost, but no commit is: a worktree with submodules, a commit on no branch or tag, or Git data it can't read stays, with the reason printed, and each card's topiary/CARD_ID branch is deleted only when main or origin/main has its commits and it is checked out nowhere else. A kept branch is checked out again by the card's next run. Attachments stay; purge-attachments removes those.",
+    options: [["--yes", "confirm the deletion"], JSON_OUT],
+  },
+  {
     name: "boards", group: "Boards", summary: "list boards",
     full: "[--json]", options: [JSON_OUT],
   },

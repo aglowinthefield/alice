@@ -204,14 +204,21 @@ export class Worker {
       ? `Continuing attempt ${timedOut.attempt}'s Pi session ${run.sessionId}, which Topiary stopped at its run timeout.\n`
       : `Attempt ${timedOut.attempt} timed out, but its Pi session ${timedOut.sessionFile ? `file ${timedOut.sessionFile} is missing or unreadable` : "was never recorded"}, so this attempt starts a fresh session with the whole task.\n`);
     const prMode = this.board.integrationFor(card.repo) === "github-pr";
-    let created = false;
+    let created = false, createdBranch = false;
     let mainMerged = "";
     try {
       if (existsSync(worktree) && realpathSync.native(git(worktree, "rev-parse", "--show-toplevel")) !== realpathSync.native(worktree)) throw new Error("Existing path is not the card worktree");
       mkdirSync(join(this.dataDir, "worktrees"), { recursive: true });
       // On a github-pr board a card starts from origin/main, fetched now, so it never builds on a stale checkout.
       if (prMode) fetchOrigin(root);
-      if (!existsSync(worktree)) { git(root, "worktree", "add", "-b", branch, worktree, prMode ? "origin/main" : this.localBase(run, root)); created = true; }
+      if (!existsSync(worktree)) {
+        // `topiary purge-worktrees` keeps a branch main lacks, so a restored card's next run picks its commits up again.
+        let kept = false;
+        try { git(root, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}`); kept = true; } catch { /* No branch yet. */ }
+        if (kept) git(root, "worktree", "add", worktree, branch);
+        else { git(root, "worktree", "add", "-b", branch, worktree, prMode ? "origin/main" : this.localBase(run, root)); createdBranch = true; }
+        created = true;
+      }
       else if (prMode && !conflict && ciFeedback?.source === "ci") mainMerged = this.mergeMainForCiFix(run, worktree);
       else if (prMode && !conflict) this.rebaseRetry(card, run, worktree, branch);
     } catch (error) {
@@ -253,7 +260,7 @@ export class Worker {
     // The continued session already holds the task, so it gets the continuation and only what is new since then.
     const continuation = continuing ? `${continuationMessage(timedOut!)}${currentMainPrompt}${filesPrompt ? `\n\n${filesPrompt}` : ""}${feedbackPrompt}${reviewerPrompt}${ciPrompt}${pushPrompt}${commitPrompt}${commentPrompt}` : null;
     const launch = () => this.launchPi(card, run, worktree, continuation ?? prompt, phase, handedOff, prompt);
-    if (created && this.hasWorktrunk()) { this.runWorktrunkHooks(run, card.repo, root, worktree, branch, launch); return this.board.getRun(run.id)!; }
+    if (created && this.hasWorktrunk()) { this.runWorktrunkHooks(run, card.repo, root, worktree, createdBranch ? branch : null, launch); return this.board.getRun(run.id)!; }
     return launch();
   }
   /**
@@ -358,9 +365,10 @@ export class Worker {
    * Runs the repository's Worktrunk pre-start hooks in a freshly created card worktree, starts
    * its post-start hooks in the background, then launches Pi. Approval prompts are skipped because
    * nobody is at a terminal; Pi runs arbitrary commands in the same worktree anyway. If pre-start
-   * fails, the fresh worktree and branch are removed so a retry runs the hooks again.
+   * fails, the fresh worktree is removed so a retry runs the hooks again, and so is `branch` when this attempt created it
+   * (null when the run checked out a branch kept from before, whose commits may exist nowhere else).
    */
-  private runWorktrunkHooks(run: Run, repo: string, root: string, worktree: string, branch: string, launch: () => Run) {
+  private runWorktrunkHooks(run: Run, repo: string, root: string, worktree: string, branch: string | null, launch: () => Run) {
     this.board.append(run.id, "Running Worktrunk pre-start hooks…\n");
     const child = spawn(...command(this.wtBin!, ["-C", worktree, "hook", "pre-start", "--foreground", "--yes"]), { cwd: worktree, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...this.board.sharedCacheEnvFor(repo) } });
     this.active.set(run.id, child);
@@ -385,7 +393,7 @@ export class Worker {
       }
       this.release(run.id);
       if (output.trim()) this.board.append(run.id, `${output.trimEnd()}\n`);
-      try { git(root, "worktree", "remove", "--force", worktree); git(root, "branch", "-D", branch); }
+      try { git(root, "worktree", "remove", "--force", worktree); if (branch) git(root, "branch", "-D", branch); }
       catch { /* Keep the hook error; a leftover worktree only means the next attempt skips hooks. */ }
       this.board.finish(run.id, "failed", reason ? `Worktrunk pre-start hooks stopped; Topiary sent SIGTERM: ${reason}` : failure!);
     };

@@ -180,6 +180,23 @@ function expectStatus(card: Card, from: CardStatus | undefined) {
 
 export class Board {
   private db: DatabaseSync;
+  /**
+   * Cards whose worktree `topiary purge-worktrees` is removing right now (see server/orphan-worktrees.ts). Restoring one,
+   * re-adding its board, starting a run or an agent review on it all refuse until the removal ends, so nothing can
+   * bring a card back to life while its worktree is half gone.
+   */
+  private purgingWorktrees = new Set<string>();
+  /** Holds the card for a worktree purge, or returns false when another purge already holds it. */
+  holdForWorktreePurge(cardId: string): boolean {
+    if (this.purgingWorktrees.has(cardId)) return false;
+    this.purgingWorktrees.add(cardId);
+    return true;
+  }
+  releaseWorktreePurge(cardId: string): void { this.purgingWorktrees.delete(cardId); }
+  isPurgingWorktree(cardId: string): boolean { return this.purgingWorktrees.has(cardId); }
+  private refusePurging(cardIds: string[]): void {
+    if (cardIds.some(id => this.purgingWorktrees.has(id))) throw new Error("Topiary is removing this card's worktree (topiary purge-worktrees); try again when it finishes");
+  }
   constructor(path: string) {
     this.db = new DatabaseSync(path);
     this.db.exec(`PRAGMA journal_mode = WAL;
@@ -520,6 +537,7 @@ export class Board {
   addRepo(repo: string, autoReview = true): RepoBoard {
     const existing = this.db.prepare("SELECT id FROM boards WHERE repo=?").get(repo) as { id: string } | undefined;
     if (existing) {
+      this.refusePurging((this.db.prepare("SELECT id FROM cards WHERE repo=?").all(repo) as { id: string }[]).map(row => row.id));
       this.db.prepare("UPDATE boards SET archived=0 WHERE id=?").run(existing.id);
       return this.getBoard(existing.id)!;
     }
@@ -1100,6 +1118,7 @@ export class Board {
   beginAutoReview(cardId: string, runId: string): void {
     this.db.exec("BEGIN IMMEDIATE");
     try {
+      this.refusePurging([cardId]);
       const candidate = this.listAutoReviewCandidates().find(item => item.card.id === cardId && item.run.id === runId);
       if (!candidate) throw new Error("Auto-review is not eligible for this card");
       // A requeued job keeps its row, so the interrupted attempt's spend and agent still count.
@@ -1393,6 +1412,7 @@ export class Board {
   setArchived(repo: string, ids: string[], archived: boolean): Card[] {
     const unique = [...new Set(ids)];
     if (!unique.length || unique.length > 500) throw new Error("Select between 1 and 500 cards");
+    if (!archived) this.refusePurging(unique);
     const from = archived ? "done" : "archived", to = archived ? "archived" : "done";
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -1665,6 +1685,7 @@ export class Board {
     const card = this.getCard(cardId), run = this.listRuns(cardId)[0];
     if (card?.status !== "review" || run?.id !== runId || run.status !== "review") throw new Error("Only the latest reviewed run can be approved");
     if (this.getApproval(cardId)) throw new Error("Approval already in progress");
+    this.refusePurging([cardId]);
     if (this.hasRequestedChanges(cardId, runId)) throw new Error("Changes requested; review a new attempt before approving");
     this.db.prepare("INSERT INTO approvals(cardId, runId, candidate, merged) VALUES (?, ?, ?, 0) ON CONFLICT(cardId) DO UPDATE SET runId=excluded.runId, candidate=excluded.candidate, preparedHead=NULL, merged=0").run(cardId, runId, candidate);
     this.clearMergeFailure(cardId);
@@ -1718,6 +1739,7 @@ export class Board {
       if (card.status === "done") throw new Error("Reopen this card before starting a run");
       if (card.status === "archived") throw new Error("Restore this archived card before starting a run");
       if (card.status === "triage") throw new Error("Move this card to Ready before starting a run");
+      this.refusePurging([cardId]);
       // Manual and automatic starts both claim here, so neither can skip the dependency gate.
       if (waitsOnDependencies(card)) throw this.blockedError(cardId);
       if (this.getApproval(cardId)) throw new Error("Approval is in progress; retry Approve and merge into local main");

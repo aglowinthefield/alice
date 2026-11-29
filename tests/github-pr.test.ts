@@ -10,6 +10,7 @@ import { Board } from "../server/board.js";
 import { Worker } from "../server/worker.js";
 import { Integration, PushHookError, type CommitHookError } from "../server/integration.js";
 import { Readiness } from "../server/readiness.js";
+import { orphanWorktrees, purgeOrphanWorktrees } from "../server/orphan-worktrees.js";
 import { AutoReview } from "../server/auto-review.js";
 import { GitHub, GitHubSync, topiaryRequests, checksState, detectGithubIntegration, fastForwardMain, fixableFailures, linkedPullRequest, maxCiReworks, trimFailedLog, type PullRequest } from "../server/github.js";
 import { githubRepo, parsePullRequestUrl } from "../server/github-url.js";
@@ -1910,6 +1911,34 @@ function prePushHook(f: Fixture, log: string, code = 0) {
   chmodSync(hook, 0o755);
 }
 const hookRuns = (log: string) => existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").filter(Boolean) : [];
+
+test("github-pr: a running readiness hook keeps its worktree from purge-worktrees, and a queued check does not start once the board is removed", async () => {
+  const f = fixture();
+  try {
+    const first = await reviewedCard(f, "First"), second = await reviewedCard(f, "Second");
+    const log = join(f.dir, "hook.log"), release = join(f.dir, "release");
+    // A pre-push hook that stays open until the test releases it (or 20 seconds pass).
+    const hook = join(f.repo, ".git", "hooks", "pre-push");
+    writeFileSync(hook, `#!/bin/sh\necho started >> "${log}"\ni=0\nwhile [ ! -f "${release}" ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done\nexit 0\n`);
+    chmodSync(hook, 0o755);
+    const { readiness, integration } = readinessFor(f);
+    readiness.prepare(first);
+    readiness.prepare(second);
+    await waitFor(() => hookRuns(log).length === 1);
+    assert.ok(readiness.busy(first.id) && !readiness.busy(second.id), "only the running check is busy; the second waits in the repository's queue");
+    f.board.archiveBoard(f.repoBoard.id);
+    const busy = (id: string) => readiness.busy(id) || integration.pushing(id);
+    assert.deepEqual(orphanWorktrees(f.data, f.board, busy).map(item => item.cardId), [second.id], "the card whose hook runs is no orphan");
+    const { removed } = await purgeOrphanWorktrees(f.data, f.board, busy);
+    assert.deepEqual(removed.map(item => [item.cardId, item.error]), [[second.id, undefined]]);
+    assert.ok(existsSync(join(f.data, "worktrees", first.id)), "the hook's worktree is left alone");
+    writeFileSync(release, "");
+    await waitFor(() => !readiness.busy(first.id) && readiness.status(second.id).hooks?.state === "unchecked");
+    assert.deepEqual(hookRuns(log), ["started"], "the queued check never ran its hook");
+    assert.match(readiness.status(second.id).hooks!.detail, /board was removed/);
+    assert.deepEqual(orphanWorktrees(f.data, f.board, busy).map(item => item.cardId), [first.id], "once the hook ends, its worktree is an orphan too");
+  } finally { f.cleanup(); }
+});
 
 test("github-pr readiness: at Review Topiary drafts the PR and runs the hooks, so Approve pushes without running them again", async () => {
   const f = fixture();

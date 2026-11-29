@@ -424,6 +424,35 @@ test("an agent run is terminated after 60 minutes, not earlier", async (t) => {
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("a card whose worktree was purged but whose branch was kept runs on that branch again, keeping its commits", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "topiary-worker-"));
+  const repo = join(dir, "repo"), data = join(dir, "data"), fakePi = join(dir, "pi-fake");
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", ...args], { encoding: "utf8" }).trim();
+  try {
+    execFileSync("git", ["init", "-q", "-b", "main", repo]);
+    git(repo, "commit", "-q", "--allow-empty", "-m", "initial");
+    writeFileSync(fakePi, `#!/bin/sh\nprintf '%s\\n' '{"type":"turn_start"}' '{"type":"turn_end"}' '{"type":"agent_settled","aborted":false}'\n`);
+    chmodSync(fakePi, 0o755);
+    const board = new Board(join(dir, "board.sqlite")), worker = new Worker(board, data, fakePi);
+    const card = board.createCard({ title: "Kept", body: "", repo });
+    // What purge-worktrees leaves for a card whose work main lacks: the branch with its commit, and no worktree.
+    git(repo, "branch", `topiary/${card.id}`);
+    const scratch = join(dir, "scratch");
+    git(repo, "worktree", "add", "-q", scratch, `topiary/${card.id}`);
+    git(scratch, "commit", "-q", "--allow-empty", "-m", "earlier card work");
+    const kept = git(scratch, "rev-parse", "HEAD");
+    git(repo, "worktree", "remove", scratch);
+    board.setStatus(card.id, "ready");
+    const run = worker.start(board.getCard(card.id)!);
+    await waitFor(() => board.getRun(run.id)?.status !== "running");
+    assert.equal(board.getRun(run.id)!.error, null);
+    const worktree = join(data, "worktrees", card.id);
+    assert.equal(git(worktree, "rev-parse", "HEAD"), kept, "the run starts from the kept branch, not from main");
+    assert.equal(git(worktree, "symbolic-ref", "--short", "HEAD"), `topiary/${card.id}`);
+    board.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 async function waitFor(predicate: () => boolean, timeoutMs = 5000) {
   const end = Date.now() + timeoutMs;
   while (!predicate()) {
@@ -623,6 +652,25 @@ test("a failed Worktrunk pre-start hook fails the attempt and removes the fresh 
     board.setStatus(card.id, "ready");
     const retry = worker.start(board.getCard(card.id)!);
     await waitFor(() => board.getRun(retry.id)?.status === "review");
+    board.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a failed Worktrunk pre-start hook on a kept branch removes the worktree but keeps the branch and its commit", async () => {
+  const { dir, repo, fakePi, fakeWt, board, card } = worktrunkFixture();
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", ...args], { encoding: "utf8" }).trim();
+  try {
+    // What purge-worktrees leaves for a card whose work main lacks: the branch with its only copy of a commit.
+    const scratch = join(dir, "scratch");
+    git(repo, "worktree", "add", "-q", "-b", `topiary/${card.id}`, scratch);
+    git(scratch, "commit", "-q", "--allow-empty", "-m", "earlier card work");
+    const kept = git(scratch, "rev-parse", "HEAD");
+    git(repo, "worktree", "remove", scratch);
+    writeFileSync(join(dir, "fail"), "");
+    const run = new Worker(board, join(dir, "data"), fakePi, fakeWt).start(board.getCard(card.id)!);
+    await waitFor(() => board.getRun(run.id)?.status === "failed");
+    assert.ok(!existsSync(join(dir, "data", "worktrees", card.id)), "the fresh worktree is removed so a retry runs the hooks again");
+    assert.equal(git(repo, "rev-parse", `refs/heads/topiary/${card.id}`), kept, "the kept branch still points at its commit");
     board.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

@@ -43,6 +43,8 @@ async function fixture(boards: object[] = [board]) {
       }
       data = ids.map(id => ({ ...cards.find(item => item.id === id), status: archive ? "archived" : "done" }));
     }
+    else if (path === "/api/worktrees/orphans" && req.method === "GET") data = { worktrees: [{ cardId: "card-old", path: "/data/worktrees/card-old", reason: "archived" }, { cardId: "card-gone", path: "/data/worktrees/card-gone", reason: "board removed" }], bytes: 1.5 * 1024 ** 3, complete: false };
+    else if (path === "/api/worktrees/orphans/purge" && req.method === "POST") data = { removed: [{ cardId: "card-old", path: "/data/worktrees/card-old", reason: "archived", branch: "deleted" }, { cardId: "card-gone", path: "/data/worktrees/card-gone", reason: "board removed", branch: "none", error: "Permission denied" }, { cardId: "card-detached", path: "/data/worktrees/card-detached", reason: "archived", branch: "none", kept: "its checked-out commit 0123456789ab is on no branch or tag" }, { cardId: "card-shared", path: "/data/worktrees/card-shared", reason: "archived", branch: "kept", branchKept: "it is checked out in /elsewhere" }], freedBytes: 1024 ** 3 };
     else if (path === `/api/boards/${board.id}/cards/purge-attachments` && req.method === "POST") data = (input as { cardIds: string[] }).cardIds.map(cardId => ({ cardId, files: 2, bytes: 10 }));
     else if (path === `/api/boards/${board.id}/cards` && req.method === "POST") data = { id: "new-card", ...(input as object), status: (input as { triage?: boolean }).triage ? "triage" : "ready" };
     else if (/^\/api\/boards\/board-one\/cards\/card-(one|flagged)\/status$/.test(path) && req.method === "POST") data = { id: path.split("/")[5], status: (input as { status: string }).status };
@@ -524,6 +526,30 @@ test("doctor reports PASS, WARN and FAIL per check and exits 1 on a failure", as
     const json = JSON.parse((await f.run("doctor", "--json")).stdout);
     assert.deepEqual(json.find((check: { name: string }) => check.name === "server").status, "pass");
   } finally { await f.close(); }
+});
+
+test("doctor warns about orphaned worktrees with their size, and purge-worktrees needs --yes and reports each one", async () => {
+  const f = await fixture();
+  try {
+    const checked = await f.run("doctor");
+    assert.match(checked.stdout, /^WARN\torphaned worktrees\t2 using at least 1\.5 GB \(1 of archived cards, 1 on removed boards\); topiary purge-worktrees --yes removes them/m);
+    assert.match((await f.run("purge-worktrees")).stderr, /uncommitted changes.*cannot be undone.*--yes/);
+    assert.match((await f.run("purge-worktrees", "--yes", "--board", board.id)).stderr, /--board is not valid with purge-worktrees/);
+    assert.ok(!f.requests.some(r => r.path === "/api/worktrees/orphans/purge"), "nothing is removed without --yes");
+    const purged = await f.run("purge-worktrees", "--yes");
+    assert.equal(purged.code, 1, "a worktree that could not be removed fails the command");
+    assert.deepEqual(purged.stdout.trim().split("\n"), [
+      "card-old\tarchived\tremoved, branch deleted",
+      "card-gone\tboard removed\tnot removed: Permission denied",
+      "card-detached\tarchived\tkept: its checked-out commit 0123456789ab is on no branch or tag",
+      "card-shared\tarchived\tremoved, branch kept: it is checked out in /elsewhere",
+      "Removed 2 of 4 orphaned worktrees; 1.0 GB freed",
+    ]);
+  } finally { await f.close(); }
+  const { doctor } = await import(new URL("../scripts/doctor.mjs", import.meta.url).href);
+  const rows = async (fetchOrphans: () => Promise<unknown>) => (await doctor({ env: {}, origin: new URL("http://203.0.113.1"), local: false, fetchBoards: async () => [], fetchOrphans })).filter((check: { name: string }) => check.name === "orphaned worktrees");
+  assert.deepEqual(await rows(async () => ({ worktrees: [], bytes: 0, complete: true })), [{ status: "pass", name: "orphaned worktrees", detail: "none" }]);
+  assert.deepEqual(await rows(async () => { throw new Error("Topiary 404: Not found"); }), [], "a server without the route adds no row");
 });
 
 test("doctor exits promptly with its own status when the telemetry route stalls", async () => {

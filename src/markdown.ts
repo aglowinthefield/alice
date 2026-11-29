@@ -10,7 +10,7 @@ export type Inline =
   | { type: "image"; src: string; alt: string }
   | { type: "break" };
 
-export type ListItem = { checked?: boolean; children: Block[] };
+type ListItem = { checked?: boolean; children: Block[] };
 
 export type Block =
   | { type: "heading"; level: number; children: Inline[] }

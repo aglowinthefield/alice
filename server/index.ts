@@ -37,6 +37,7 @@ import { LogBuffer } from "./logs.js";
 import { Updates, installScript, promoteStagedUi } from "./updates.js";
 import { PushNotifications } from "./push.js";
 import { Telemetry, doctorCheck, errorType, runOutcome } from "./telemetry.js";
+import { machineChecks } from "./doctor.js";
 
 // The Logs view reads this process's console output from here.
 const logs = new LogBuffer();
@@ -378,6 +379,8 @@ const server = createServer(async (req, res) => {
         maxActiveAgents: "maxActiveAgents" in input ? input.maxActiveAgents as number : undefined,
       }), telemetryAvailable: telemetry.available, ...agentSlots() }); return;
     }
+    // The setup screen's checks: the tools and data directory on this server's machine, with a fix for each failure.
+    if (path === "/api/doctor" && req.method === "GET") { send(res, 200, await machineChecks(process.env, board.listBoards())); return; }
     if (path === "/api/models" && req.method === "GET") { send(res, 200, await listModels()); return; }
     if (path === "/api/path-suggestions" && req.method === "GET") {
       const input = new URL(req.url ?? "/", "http://localhost").searchParams.get("path") ?? "";

@@ -50,6 +50,7 @@ test("database theme still loads when browser storage rejects writes", async () 
     const data: Record<string, unknown> = {
       "/api/settings": { confirmRunStart: false, cardDetailsLayout: "dialog", theme: "light" },
       "/api/boards": [],
+      "/api/doctor": [],
     };
     if (path === "/api/status") { await route.fulfill({ json: { draining: false, activeRuns: 0 } }); return; }
     assert.ok(path in data, `Unexpected API request: ${path}`);

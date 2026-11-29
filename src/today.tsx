@@ -76,7 +76,7 @@ type Props = {
 };
 
 // Topiary and her bubble stand to the right once the page is wide enough that they cover nothing; the column leaves them room.
-const wide = "@min-[64rem]:block";
+export const wide = "@min-[64rem]:block";
 const column =
   "relative z-10 w-full max-w-[640px] @min-[64rem]:w-[min(640px,calc(100%-300px))]";
 
@@ -211,13 +211,13 @@ export function Today({
 }
 
 /** A small-print heading ruled across to its tally. */
-function Section({
+export function Section({
   title,
   count,
   children,
 }: {
   title: string;
-  count: number;
+  count: ReactNode;
   children: ReactNode;
 }) {
   const id = `today-${title.toLowerCase().replace(/\W+/g, "-")}`;

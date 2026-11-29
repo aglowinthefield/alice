@@ -156,6 +156,8 @@ Built on the house parts (Radix underneath) with Lucide icons. Buttons come in f
 
 Today follows the hub's reference build: the date in small print over the display title, the tallies, the capture field, then ruled small-print section heads over dense rows. Topiary's line drawing stands at the right, cropped by the page edge, and says one thing in a pen bubble: which stale card has waited longest. The pen circles that card's age and stars cards twice past their board's stale threshold. Topiary and her bubble only show once the page is wide enough that they cover nothing.
 
+Setup, shown while there are no boards, is built the same way: "First run" in small print over the display title, then ruled sections for the checks, the repository and a first card. Each check is a dense row with its status badge; a problem's fix sits under it with commands set as code, selected whole in one click. Topiary's bubble names the next step.
+
 The sidebar opens with Topiary's face, zoomed so her expression reads at 40px, beside "Topiary" over the server's host name and version. There is no footer. Its entries are links; the current one carries the house pen circle instead of a fill. A repository's pages (Kanban, Pull requests, Visualizer, Chat) sit 16px in, on a 1px rail in the hairline colour, and the list slides open and shut over 180 ms.
 
 The Cmd+K (Ctrl+K) command palette is a dialog with the same motion, placed high on the screen like Spotlight. Its rows are 32px, show the command's own shortcut at the right, and cards appear only once something is typed. A command that needs a card acts on the focused or open card, or asks which card.

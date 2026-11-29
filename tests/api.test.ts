@@ -69,6 +69,8 @@ test("repository boards expand home paths, inherit roots, and isolate cards", as
     assert.equal(status.version, JSON.parse(readFileSync("package.json", "utf8")).version);
     assert.equal(status.commit, execFileSync("git", ["rev-parse", "--short", "HEAD"], { encoding: "utf8" }).trim());
     assert.equal("sha" in status, false);
+    // The setup screen's checks cover this machine's tools and data directory, not the server or its boards.
+    assert.deepEqual((await request("/doctor")).data.map((check: { name: string }) => check.name).filter((name: string) => ["node", "git", "data dir", "server", "board"].includes(name)), ["node", "git", "data dir"]);
     // The dev supervisor preserves the public Host while the API listens on an internal port.
     for (const [host, origin, expected] of [
       ["127.0.0.1:4317", "http://127.0.0.1:4317", 200],

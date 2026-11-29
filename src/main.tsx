@@ -84,6 +84,7 @@ import { Statistics } from "./statistics.js";
 import { LocalMerges } from "./local-merges.js";
 import { RepoBadge } from "./repo-badge.js";
 import { Today } from "./today.js";
+import { Setup } from "./setup.js";
 import {
   defaultStaleReviewDays,
   isStaleReview,
@@ -669,6 +670,9 @@ function AgentModelFields({
 export function App() {
   const [initialRoute] = useState(() => parseRoute(location.pathname));
   const [boards, setBoards] = useState<Board[]>([]);
+  const [boardsLoaded, setBoardsLoaded] = useState(false);
+  /** A board added from the setup screen, which stays up to offer it a first card. */
+  const [setupBoard, setSetupBoard] = useState<Board | null>(null);
   const [boardId, setBoardId] = useState<string | null>(null);
   const [settings, setSettings] = useState<TopiarySettings | null>(null);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>(
@@ -696,7 +700,9 @@ export function App() {
     error?: string;
   } | null>(null);
   useEffect(() => {
-    if ((!addingRepo && !editingBoard) || !repoPath.trim()) return;
+    const settingUp = boardsLoaded && !boards.length;
+    if ((!addingRepo && !editingBoard && !settingUp) || !repoPath.trim())
+      return;
     let current = true;
     const timer = setTimeout(() => {
       void api<{ root: string }>(
@@ -713,7 +719,7 @@ export function App() {
       current = false;
       clearTimeout(timer);
     };
-  }, [repoPath, addingRepo, editingBoard]);
+  }, [repoPath, addingRepo, editingBoard, boardsLoaded, boards.length]);
   const [cards, setCards] = useState<Card[]>([]);
   /** The board whose cards `cards` holds; null until its first fetch lands, so an unloaded board is not shown as empty. */
   const [loadedBoard, setLoadedBoard] = useState<string | null>(null);
@@ -1062,6 +1068,7 @@ export function App() {
     void api<Board[]>("/boards")
       .then((items) => {
         setBoards(items);
+        setBoardsLoaded(true);
         setBoardId(
           items.find((item) => item.id === initialRoute?.boardId)?.id ??
             items.find((item) => item.id === readTab("topiary-board"))?.id ??
@@ -1543,6 +1550,64 @@ export function App() {
     });
   };
   const active = cards.filter((item) => item.status === "running").length;
+  // The Add repository dialog and the setup screen share this form; `saved` says where the new board opens.
+  const repositoryForm = (label: string, saved: (item: Board) => void) => (
+    <>
+      {repoCheck?.path === repoPath && repoCheck.error && (
+        <p role="alert" className="mt-3 text-sm text-destructive">
+          {repoCheck.error}
+        </p>
+      )}
+      <form
+        className="mt-5 flex gap-2"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void action(async () => {
+            let item = await api<Board>(
+              editingBoard ? `/boards/${editingBoard.id}` : "/boards",
+              {
+                method: editingBoard ? "PATCH" : "POST",
+                body: JSON.stringify({ repo: repoPath }),
+              },
+            );
+            if (
+              editingBoard &&
+              (iconDraft !== editingBoard.icon ||
+                colorDraft !== editingBoard.color)
+            ) {
+              item = await api<Board>(`/boards/${item.id}/settings`, {
+                method: "PATCH",
+                body: JSON.stringify({
+                  icon: iconDraft,
+                  color: colorDraft,
+                }),
+              });
+            }
+            setBoards((previous) =>
+              [...previous.filter((board) => board.id !== item.id), item].sort(
+                (a, b) => a.repo.localeCompare(b.repo),
+              ),
+            );
+            saved(item);
+          });
+        }}
+      >
+        <RepositoryPathInput value={repoPath} onChange={setRepoPath} />
+        <Button
+          variant="main"
+          disabled={busy || repoCheck?.path !== repoPath || !!repoCheck.error}
+          type="submit"
+        >
+          {label}
+        </Button>
+      </form>
+    </>
+  );
+  // With no boards, the setup screen stands in for Today and the empty board until the first card or a skip.
+  const setup =
+    boardsLoaded &&
+    (!boards.length || !!setupBoard) &&
+    (view === "today" || view === "board");
   const needsYouCount = boards.reduce(
     (sum, item) =>
       sum +
@@ -2194,7 +2259,37 @@ export function App() {
           </div>
         </div>
       </aside>
-      {view === "today" && (
+      {setup && (
+        <main className="page-fade min-w-0 flex-1">
+          <Setup
+            board={setupBoard}
+            busy={busy}
+            repository={repositoryForm("Add", (item) => {
+              setRepoPath("");
+              setSetupBoard(item);
+              openBoard(item.id);
+            })}
+            onCreate={(card) => {
+              const target = setupBoard;
+              if (!target) return;
+              void action(async () => {
+                const created = await api<Card>(`/boards/${target.id}/cards`, {
+                  method: "POST",
+                  body: JSON.stringify({
+                    ...card,
+                    origin: "ui",
+                    idempotencyKey: newIdempotencyKey(),
+                  }),
+                });
+                setSetupBoard(null);
+                setSelected(created.id);
+              });
+            }}
+            onSkip={() => setSetupBoard(null)}
+          />
+        </main>
+      )}
+      {view === "today" && !setup && (
         <main className="page-fade min-w-0 flex-1">
           <Today
             boards={boards}
@@ -2392,6 +2487,7 @@ export function App() {
       <main
         className="page-fade min-w-0 flex-1"
         hidden={
+          setup ||
           view === "today" ||
           (view === "visualizer" && !!currentBoard) ||
           (view === "chat" && !!currentBoard) ||
@@ -3362,58 +3458,10 @@ export function App() {
               {error}
             </p>
           )}
-          {repoCheck?.path === repoPath && repoCheck.error && (
-            <p role="alert" className="mt-3 text-sm text-destructive">
-              {repoCheck.error}
-            </p>
-          )}
-          <form
-            className="mt-5 flex gap-2"
-            onSubmit={(event) => {
-              event.preventDefault();
-              void action(async () => {
-                let item = await api<Board>(
-                  editingBoard ? `/boards/${editingBoard.id}` : "/boards",
-                  {
-                    method: editingBoard ? "PATCH" : "POST",
-                    body: JSON.stringify({ repo: repoPath }),
-                  },
-                );
-                if (
-                  editingBoard &&
-                  (iconDraft !== editingBoard.icon ||
-                    colorDraft !== editingBoard.color)
-                ) {
-                  item = await api<Board>(`/boards/${item.id}/settings`, {
-                    method: "PATCH",
-                    body: JSON.stringify({
-                      icon: iconDraft,
-                      color: colorDraft,
-                    }),
-                  });
-                }
-                setBoards((previous) =>
-                  [
-                    ...previous.filter((board) => board.id !== item.id),
-                    item,
-                  ].sort((a, b) => a.repo.localeCompare(b.repo)),
-                );
-                openBoard(item.id);
-                closeRepoDialog();
-              });
-            }}
-          >
-            <RepositoryPathInput value={repoPath} onChange={setRepoPath} />
-            <Button
-              variant="main"
-              disabled={
-                busy || repoCheck?.path !== repoPath || !!repoCheck.error
-              }
-              type="submit"
-            >
-              {editingBoard ? "Save repository" : "Add"}
-            </Button>
-          </form>
+          {repositoryForm(editingBoard ? "Save repository" : "Add", (item) => {
+            openBoard(item.id);
+            closeRepoDialog();
+          })}
           {editingBoard && (
             <div className="mt-8 border-t border-border pt-5">
               <div className="text-sm font-medium">Appearance</div>

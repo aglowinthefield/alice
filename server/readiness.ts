@@ -33,10 +33,12 @@ export class Readiness {
   private repoQueues = new Map<string, Promise<void>>();
   private drafting = 0;
   private draftWaiters: (() => void)[] = [];
-  /** Drafts being written now, from taking a slot until they settle. */
+  /** Drafts being written now, from taking a slot until their agent has exited. */
   private drafts = new Set<ActiveWork>();
+  /** Each card's latest draft, so a draft for a newer attempt waits until the one it replaces has stopped. */
+  private cardDrafts = new Map<string, Promise<PullRequestDraft>>();
   constructor(private board: Board, private integration: Integration, private deps: {
-    /** `signal` aborts when a newer attempt replaces the run, and should stop the drafting agent. */
+    /** `signal` aborts when a newer attempt replaces the run. It should stop the drafting agent, and the promise settle only once the agent has exited. */
     draft: (card: Card, run: Run, onProgress: (step: string) => void, signal: AbortSignal) => Promise<PullRequestDraft>;
     /** Sends a refused hook's output to the agent as a new run. False when no run can start yet. */
     sendBack: (card: Card, error: PushHookError | CommitHookError) => boolean;
@@ -100,22 +102,25 @@ export class Readiness {
   }
 
   private startDraft(card: Card, run: Run, job: Job): Promise<PullRequestDraft> {
+    const previous = this.cardDrafts.get(card.id);
     const pending = (async () => {
+      // A replaced draft keeps its slot and its Running now series until its agent exits, so a card never shows two.
+      await previous?.catch(() => {});
       await this.draftSlot();
       const { signal } = job.abort;
-      // A superseded draft leaves Running now at once, so a card never shows two drafts while its Pi exits.
       const drafting: ActiveWork = { kind: "pr_draft", repo: card.repo, cardId: card.id, title: card.title, startedAt: Date.now() };
-      const forget = () => this.drafts.delete(drafting);
       try {
         if (signal.aborted) throw new Error("A newer attempt replaced this run before its draft started");
         this.drafts.add(drafting);
-        signal.addEventListener("abort", forget, { once: true });
         const draft = await this.deps.draft(card, run, text => this.step(job, text), signal);
         if (draft.source === "agent" || !draft.problem) this.save(run, { draft });
         return draft;
-      } finally { signal.removeEventListener("abort", forget); forget(); this.releaseDraftSlot(); }
+      } finally { this.drafts.delete(drafting); this.releaseDraftSlot(); }
     })();
     job.draft = pending;
+    this.cardDrafts.set(card.id, pending);
+    const done = () => { if (this.cardDrafts.get(card.id) === pending) this.cardDrafts.delete(card.id); };
+    pending.then(done, done);
     // A failed or unkept draft is retried by the next request.
     pending.then(draft => { if (job.draft === pending && draft.source === "card" && draft.problem) job.draft = undefined; },
       () => { if (job.draft === pending) job.draft = undefined; });

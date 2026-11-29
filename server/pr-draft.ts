@@ -149,28 +149,40 @@ export function progressLine(line: string): string {
   return "";
 }
 
+/** How long a stopped drafting agent gets to exit after SIGTERM before Alice kills it outright. */
+const stopGraceMs = 30_000;
+
 function runPi(piBin: string, prompt: string, cwd: string, models: string[], onProgress: (step: string) => void, signal?: AbortSignal): Promise<string> {
   // One turn, no tools: the prompt already carries the diff and the writing style, so skills, MCP and
   // AGENTS.md would only add startup time. Extensions stay on: the Anthropic OAuth and multi-pass plugins are extensions.
   const args = ["--print", "--mode", "json", "--no-session", "--no-tools", "--no-mcp", "--no-skills", "--no-context-files", "--thinking", "low", ...models, "--", prompt];
   return new Promise((resolve, reject) => {
-    // Aborting kills Pi and rejects with an AbortError through the "error" event.
-    const child = spawn(...command(piBin, args), { cwd, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, IMPRESSION_SESSION: "off" }, signal });
-    let stdout = "", stderr = "", exceeded = false;
-    const timer = setTimeout(() => { exceeded = true; killTree(child); }, 3 * 60_000);
+    const child = spawn(...command(piBin, args), { cwd, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, IMPRESSION_SESSION: "off" } });
+    let stdout = "", stderr = "", exceeded = false, replaced = false, escalation: ReturnType<typeof setTimeout> | undefined;
+    // Stops Pi and its children, then forces them if Pi has not exited in time. The promise settles on `close`, once Pi is gone.
+    const stop = () => {
+      if (escalation) return;
+      killTree(child);
+      escalation = setTimeout(() => killTree(child, "SIGKILL"), stopGraceMs);
+    };
+    const timer = setTimeout(() => { exceeded = true; stop(); }, 3 * 60_000);
+    const abort = () => { replaced = true; stop(); };
+    if (signal?.aborted) abort(); else signal?.addEventListener("abort", abort, { once: true });
+    const settle = () => { clearTimeout(timer); clearTimeout(escalation); signal?.removeEventListener("abort", abort); };
     let pending = "";
     child.stdout?.on("data", (chunk: Buffer) => {
       stdout += chunk.toString();
       const lines = (pending + chunk.toString()).split("\n");
       pending = lines.pop() ?? "";
       for (const line of lines) { const step = progressLine(line); if (step) onProgress(step); }
-      if (stdout.length > 1_000_000) { exceeded = true; killTree(child); }
+      if (stdout.length > 1_000_000) { exceeded = true; stop(); }
     });
     child.stderr?.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString()).slice(-4000); });
-    child.once("error", error => { clearTimeout(timer); reject(error); });
+    child.once("error", error => { settle(); reject(error); });
     child.once("close", code => {
-      clearTimeout(timer);
-      if (exceeded) reject(new Error("The drafting agent timed out or exceeded its output limit"));
+      settle();
+      if (replaced) reject(new Error("A newer attempt replaced this run, so its draft was stopped"));
+      else if (exceeded) reject(new Error("The drafting agent timed out or exceeded its output limit"));
       else if (code !== 0) reject(new Error(`The drafting agent failed (${code}): ${stderr.slice(-1000)}`));
       else resolve(stdout);
     });

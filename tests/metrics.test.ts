@@ -205,50 +205,87 @@ test("the server serves /metrics only with ALICE_METRICS=1", async () => {
 });
 
 
-test("/metrics lists one pull request draft per card: a newer attempt reaching Review replaces the draft still being written", async () => {
-  const home = mkdtempSync(join(tmpdir(), "alice-metrics-draft-"));
-  const gate = join(home, "gate"), drafters = join(home, "drafters");
+type Drafting = { server: Awaited<ReturnType<typeof startServer>>; boardId: string; cardId: string; labels: string; startedAfter: number; pids: () => number[]; stops: () => number[]; release: () => void };
+/**
+ * Runs `body` against a server whose manual-approval github-pr board has a card in Review, which the server starts
+ * drafting at startup. The drafter (the only Pi call without tools) records its pid and holds the draft open until the
+ * test ends; with `slowStop` it answers SIGTERM by recording its pid again and exiting only once `release()` is called.
+ */
+async function withDrafting(name: string, slowStop: boolean, body: (drafting: Drafting) => Promise<void>) {
+  const home = mkdtempSync(join(tmpdir(), `alice-metrics-${name}-`));
+  const gate = join(home, "gate"), releaseFile = join(home, "release"), drafters = join(home, "drafters"), stopped = join(home, "stopped");
   // A PR template makes Alice ask Pi for the draft instead of using the card text.
   const repo = gitRepo(home, { "README.md": "fixture\n", ".github/pull_request_template.md": "Summary\n" });
   const reply = { type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: JSON.stringify({ title: "Add the feature file", body: "Summary\n\nAdds feature.txt." }) }] } };
-  // One Pi for the server: the drafter (the only call without tools) records its pid and waits for the gate; card runs finish at once.
-  const pi = fakePi(home, "pi-fake", `if (process.argv.includes("--no-tools")) { appendFileSync(${JSON.stringify(drafters)}, process.pid + "\\n"); await until(${JSON.stringify(gate)}); emit(${JSON.stringify(reply)}, settled); } else { ${workBody} }`);
-  const pids = () => (existsSync(drafters) ? readFileSync(drafters, "utf8") : "").split("\n").filter(Boolean).map(Number);
-  let server: Awaited<ReturnType<typeof startServer>> | undefined;
+  // The SIGTERM handler is in place before the pid is recorded, so a recorded drafter always shows it.
+  const onStop = slowStop ? `process.on("SIGTERM", async () => { appendFileSync(${JSON.stringify(stopped)}, process.pid + "\\n"); await until(${JSON.stringify(releaseFile)}); process.exit(0); });` : "";
+  const pi = fakePi(home, "pi-fake", `if (process.argv.includes("--no-tools")) { ${onStop} appendFileSync(${JSON.stringify(drafters)}, process.pid + "\\n"); await until(${JSON.stringify(gate)}); emit(${JSON.stringify(reply)}, settled); } else { ${workBody} }`);
+  const lines = (file: string) => (existsSync(file) ? readFileSync(file, "utf8") : "").split("\n").filter(Boolean).map(Number);
+  let server: Drafting["server"] | undefined;
   try {
-    // A manual-approval github-pr board: no auto-review and no automatic pull requests.
-    const { boardId, cardId } = await reviewCard(home, repo, pi, (board, id) => { board.setRemoteUrl(id, "https://github.com/acme/widgets"); board.setIntegration(id, "github-pr"); });
-    const labels = `repo="${repoLabel(repo)}",card="${cardId}",title="Add the feature file",kind="pr_draft"`;
-
-    // The server prepares the Review card at startup, and the drafter holds that draft open.
+    const { boardId, cardId } = await reviewCard(home, repo, pi, (board, id) => {
+      // Manual approval: new boards start with auto-review on.
+      board.setAutoReview(id, false); board.setRemoteUrl(id, "https://github.com/acme/widgets"); board.setIntegration(id, "github-pr");
+    });
     const startedAfter = Date.now() / 1000;
     server = await startServer(home, { ALICE_METRICS: "1", ALICE_PI_BIN: pi });
-    const series = async () => runningNow(await server!.metrics());
-    await waitFor(async () => (await series()).length > 0);
-    const [first] = await series();
-    assert.equal(first.labels, labels);
-    assert.ok(first.value >= startedAfter && first.value <= Date.now() / 1000, `start time ${first.value} is not during this test`);
-
-    // A second attempt reaches Review while the first draft is still open, and its own draft starts.
-    assert.equal((await fetch(server.url(`/api/boards/${boardId}/cards/${cardId}/start`), { method: "POST" })).status, 202);
-    await waitFor(() => pids().length === 2);
-    // The superseded drafter is stopped, not left running beside the new one.
-    await waitFor(() => !alive(pids()[0]));
-    const text = await server.metrics();
-    assert.deepEqual(runningNow(text).map(item => item.labels), [labels]);
-    assert.ok(runningNow(text)[0].value >= first.value);
-    // The count of automatic pull requests is unchanged: this draft is for a person's Approve.
-    assert.equal(sample(text, "alice_active_pull_request_drafts"), 0);
-
-    writeFileSync(gate, "");
-    await waitFor(async () => (await series()).length === 0);
+    await body({ server, boardId, cardId, startedAfter, labels: `repo="${repoLabel(repo)}",card="${cardId}",title="Add the feature file",kind="pr_draft"`,
+      pids: () => lines(drafters), stops: () => lines(stopped), release: () => writeFileSync(releaseFile, "") });
   } finally {
-    // Release the drafter before stopping the server, so nothing still runs in the directory being removed.
+    // Let every drafter exit before the server stops, so nothing still runs in the directory being removed.
+    writeFileSync(releaseFile, "");
     writeFileSync(gate, "");
     await server?.stop();
     rmSync(home, { recursive: true, force: true });
   }
-});
+}
+/** Starts the card's next attempt; it finishes at once and reaches Review. */
+async function startAttempt({ server, boardId, cardId }: Drafting) {
+  assert.equal((await fetch(server.url(`/api/boards/${boardId}/cards/${cardId}/start`), { method: "POST" })).status, 202);
+}
+
+test("/metrics lists one pull request draft per card: a newer attempt reaching Review replaces the draft still being written", () => withDrafting("draft", false, async drafting => {
+  const { server, labels, startedAfter, pids } = drafting;
+  const series = async () => runningNow(await server.metrics());
+  // The first draft is listed from the moment its drafter runs.
+  await waitFor(() => pids().length === 1);
+  const [first, ...others] = await series();
+  assert.deepEqual(others, []);
+  assert.equal(first.labels, labels);
+  assert.ok(first.value >= startedAfter && first.value <= Date.now() / 1000, `start time ${first.value} is not during this test`);
+
+  // A second attempt reaches Review while the first draft is still open; the first drafter is stopped and the new one starts.
+  await startAttempt(drafting);
+  await waitFor(() => pids().length === 2);
+  await waitFor(() => !alive(pids()[0]));
+  const text = await server.metrics();
+  assert.deepEqual(runningNow(text).map(item => item.labels), [labels]);
+  assert.ok(runningNow(text)[0].value >= first.value);
+  // The count of automatic pull requests is unchanged: this draft is for a person's Approve.
+  assert.equal(sample(text, "alice_active_pull_request_drafts"), 0);
+}));
+
+test("a replaced draft stays listed until its drafter exits, and the next draft waits for it", { skip: process.platform === "win32" && "taskkill ends Pi at once, so it cannot delay its exit" }, () => withDrafting("slow-stop", true, async drafting => {
+  const { server, boardId, cardId, labels, pids, stops, release } = drafting;
+  const series = async () => runningNow(await server.metrics());
+  await waitFor(() => pids().length === 1);
+  const [first] = await series();
+
+  // The second attempt stops the first drafter, which does not exit yet, and reaches Review, where its draft is prepared.
+  await startAttempt(drafting);
+  await waitFor(() => stops().includes(pids()[0]));
+  await waitFor(async () => (await (await fetch(server.url(`/api/boards/${boardId}/cards/${cardId}/pr-draft`))).json()).hooks !== null);
+  assert.deepEqual(await series(), [first]);
+  assert.deepEqual(pids(), [pids()[0]]);
+  assert.ok(alive(pids()[0]));
+
+  // Once the first drafter exits, the replacement starts and is the only draft listed.
+  release();
+  await waitFor(() => pids().length === 2);
+  await waitFor(() => !alive(pids()[0]));
+  await waitFor(async () => (await series()).length === 1 && (await series())[0].value !== first.value);
+  assert.deepEqual((await series()).map(item => item.labels), [labels]);
+}));
 
 test("/metrics lists an agent review while it runs, and drops it once the review settles", async () => {
   const home = mkdtempSync(join(tmpdir(), "alice-metrics-review-"));

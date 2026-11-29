@@ -140,11 +140,14 @@ export type CloseReason = typeof closeReasons[number];
 export const isCloseReason = (value: unknown): value is CloseReason => closeReasons.includes(value as CloseReason);
 // One card's attempts and agent reviews. Per card, so a single-card lookup does not total every run on the board.
 const cardSpend = `(SELECT ${usageColumns.join(", ")} FROM runs spent WHERE spent.cardId=cards.id UNION ALL SELECT ${usageColumns.join(", ")} FROM auto_review_jobs spent WHERE spent.cardId=cards.id)`;
+// A send-back is an agent review that left changes for the implementer. The auto-review loop guard and the card's count share it.
+const reviewerSendBackCount = "(SELECT COUNT(*) FROM auto_review_jobs sent WHERE sent.cardId=cards.id AND sent.changes<>'')";
 const cardQuery = `SELECT cards.*, COALESCE(SUM(runs.turns), 0) AS turns, COALESCE(MAX(runs.turnsIncomplete), 0) AS turnsIncomplete,
   COUNT(runs.id) AS attempts,
   (SELECT SUM(rework.cost) FROM runs rework WHERE rework.cardId=cards.id AND rework.attempt>1) AS reworkCost,
   (SELECT COUNT(*) FROM attachments a WHERE a.cardId=cards.id) AS attachmentCount,
   (SELECT COUNT(DISTINCT rc.runId) FROM review_comments rc WHERE rc.cardId=cards.id AND rc.state='requested') AS reviewRounds,
+  CASE WHEN EXISTS (SELECT 1 FROM boards b WHERE b.repo=cards.repo AND b.autoReviewEnabled=1) THEN ${reviewerSendBackCount} END AS reviewerSendBacks,
   COALESCE((SELECT latest.agent FROM runs latest WHERE latest.cardId=cards.id ORDER BY latest.attempt DESC LIMIT 1), '') AS runAgent,
   COALESCE((SELECT job.agent FROM auto_review_jobs job WHERE job.cardId=cards.id ORDER BY job.startedAt DESC LIMIT 1), '') AS reviewAgent,
   (SELECT latest.lastActivityAt FROM runs latest WHERE latest.cardId=cards.id ORDER BY latest.attempt DESC LIMIT 1) AS lastActivityAt,
@@ -187,9 +190,15 @@ export class RunLimitError extends Error {}
 export class StaleChecklistError extends Error {}
 /** A conditional change found the card in another status, or with other text, than the caller saw: someone changed it first. */
 export class CardChangedError extends Error {}
-/** Refuses the change when the caller expected the card in status `from` and it has moved on since. */
-function expectStatus(card: Card, from: CardStatus | undefined) {
+/**
+ * What a conditional change expects of the card: still in status `from`, and for a follow-up row, still that run's
+ * follow-up (`key`) under the title the row showed, so a rename made meanwhile is not acted on under the old title.
+ */
+export type Expected = { from?: CardStatus; followUp?: { key: string; title: string } };
+function expectCard(card: Card, { from, followUp }: Expected) {
   if (from && card.status !== from) throw new CardChangedError(`This card is ${card.status} now, not ${from}, so nothing changed`);
+  if (followUp && (card.idempotencyKey !== followUp.key || card.title !== followUp.title))
+    throw new CardChangedError(`This follow-up is "${card.title}" now, not "${followUp.title}", so nothing changed`);
 }
 
 /**
@@ -1229,7 +1238,7 @@ export class Board {
   }
   /** How many times the agent reviewer has sent this card back to its implementer. */
   reviewerSendBacks(cardId: string): number {
-    return (this.db.prepare("SELECT COUNT(*) AS n FROM auto_review_jobs WHERE cardId=? AND changes<>''").get(cardId) as { n: number }).n;
+    return (this.db.prepare(`SELECT ${reviewerSendBackCount} AS n FROM cards WHERE id=?`).get(cardId) as { n: number } | undefined)?.n ?? 0;
   }
   /** Changes the agent reviewer requested on this run, if any. */
   getReviewerChanges(runId: string): { path: string; line?: number; comment: string }[] {
@@ -1410,7 +1419,7 @@ export class Board {
     /** The text the caller based this edit on; the edit is refused if the card's text has changed since. */ checked?: { title: string; body: string } }): Card {
     const card = this.getCard(id);
     if (!card) throw new Error("Card not found");
-    expectStatus(card, input.from);
+    expectCard(card, { from: input.from });
     if (input.checked && (input.checked.title !== card.title || input.checked.body !== card.body))
       throw new CardChangedError("This card's text changed since you checked it, so nothing changed");
     if (card.status === "running") throw new Error("Cannot edit a running card");
@@ -1438,10 +1447,10 @@ export class Board {
       return moved;
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
   }
-  setStatus(id: string, status: "triage" | "ready" | "done", reason?: string, from?: CardStatus): Card {
+  setStatus(id: string, status: "triage" | "ready" | "done", reason?: string, expected: Expected = {}): Card {
     const card = this.getCard(id);
     if (!card) throw new Error("Card not found");
-    expectStatus(card, from);
+    expectCard(card, expected);
     if (card.status === "running" || card.status === "interrupted") throw new Error("Resolve the active or interrupted run first");
     if (card.status === "archived") throw new Error("Restore this archived card to Done first");
     if (this.getApproval(id)) throw new Error("Approval is in progress; retry Approve and merge into local main");
@@ -1458,10 +1467,10 @@ export class Board {
     return this.getCard(id)!;
   }
   // Drops a Triage, Ready, Failed or Review card to Done without merging. Runs, worktree and branch stay, so Reopen can bring it back.
-  closeReview(id: string, why: { reason?: CloseReason; note?: string; from?: CardStatus } = {}): Card {
+  closeReview(id: string, why: { reason?: CloseReason; note?: string } & Expected = {}): Card {
     const card = this.getCard(id);
     if (!card) throw new Error("Card not found");
-    expectStatus(card, why.from);
+    expectCard(card, why);
     if (!["triage", "ready", "failed", "review"].includes(card.status)) throw new Error("Only Triage, Ready, Failed and Review cards can be closed without merging");
     if (this.getApproval(id)) throw new Error("Approval is in progress; retry Approve and merge into local main");
     // The status change, its reason text and the picked reason land together or not at all.

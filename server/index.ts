@@ -488,6 +488,11 @@ const server = createServer(async (req, res) => {
       // Checked before any handler, so the marker never rides along with another setting and is silently dropped.
       if ("autoPickupToggle" in input && (input.autoPickupToggle !== true || !("autoPickupEnabled" in input)))
         throw new Error("autoPickupToggle must be true and sent with autoPickupEnabled");
+      // First, so a request mixing run limits with handlers that ignore extra fields (auto pickup) writes nothing.
+      if ("runTimeoutMinutes" in input || "runCostLimit" in input) {
+        if (Object.keys(input).some(key => key !== "runTimeoutMinutes" && key !== "runCostLimit")) throw new Error("Update runTimeoutMinutes (minutes) and runCostLimit (USD or null for off) separately from other board settings");
+        send(res, 200, board.setRunLimits(repoBoard.id, { timeoutMinutes: input.runTimeoutMinutes, costLimit: input.runCostLimit })); return;
+      }
       if ("icon" in input || "color" in input) {
         if (Object.keys(input).some(key => key !== "icon" && key !== "color")) throw new Error("Update appearance separately from other board settings");
         if (typeof input.icon !== "string" || typeof input.color !== "string") throw new Error("Specify icon and color together");

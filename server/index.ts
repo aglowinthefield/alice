@@ -477,6 +477,9 @@ const server = createServer(async (req, res) => {
       const repoBoard = board.getBoard(settingsRoute[1]);
       if (!repoBoard) { send(res, 404, { error: "Board not found" }); return; }
       const input = await body(req);
+      // Checked before any handler, so the marker never rides along with another setting and is silently dropped.
+      if ("autoPickupToggle" in input && (input.autoPickupToggle !== true || !("autoPickupEnabled" in input)))
+        throw new Error("autoPickupToggle must be true and sent with autoPickupEnabled");
       if ("icon" in input || "color" in input) {
         if (Object.keys(input).some(key => key !== "icon" && key !== "color")) throw new Error("Update appearance separately from other board settings");
         if (typeof input.icon !== "string" || typeof input.color !== "string") throw new Error("Specify icon and color together");
@@ -501,11 +504,21 @@ const server = createServer(async (req, res) => {
         send(res, 200, detected ?? updated); return;
       }
       if ("autoPickupEnabled" in input || "pickupConcurrency" in input || "pickupDailyLimit" in input || "pickupCostBudget" in input) {
-        if (typeof input.autoPickupEnabled !== "boolean" || !Number.isSafeInteger(input.pickupConcurrency) ||
+        // A limit change sends only that limit, so a stale toggle cannot restart pickup that paused itself. Older
+        // clients resent the toggle they last polled with every limit, so the toggle travels with limits only when the
+        // caller marks it as meant (`bakery-cli pickup on|off --limit`).
+        const limits = "pickupConcurrency" in input || "pickupDailyLimit" in input || "pickupCostBudget" in input;
+        if (Object.keys(input).some(key => !["autoPickupEnabled", "autoPickupToggle", "pickupConcurrency", "pickupDailyLimit", "pickupCostBudget"].includes(key)))
+          throw new Error("Update auto-pickup separately from other board settings");
+        if ("autoPickupEnabled" in input && limits && input.autoPickupToggle !== true)
+          throw new Error("Send autoPickupEnabled on its own, or with autoPickupToggle: true to change limits with the toggle; a limit change alone leaves pickup on or off");
+        if (("autoPickupEnabled" in input && typeof input.autoPickupEnabled !== "boolean") ||
+          ("pickupConcurrency" in input && !Number.isSafeInteger(input.pickupConcurrency)) ||
           ("pickupDailyLimit" in input && !Number.isSafeInteger(input.pickupDailyLimit)) ||
           ("pickupCostBudget" in input && input.pickupCostBudget !== null && typeof input.pickupCostBudget !== "number"))
-          throw new Error("Specify autoPickupEnabled and pickupConcurrency together, with an optional integer pickupDailyLimit and an optional pickupCostBudget (USD or null for off)");
-        send(res, 200, board.setAutoPickup(repoBoard.id, input.autoPickupEnabled, Number(input.pickupConcurrency),
+          throw new Error("Specify any of a boolean autoPickupEnabled, an integer pickupConcurrency, an integer pickupDailyLimit and a pickupCostBudget (USD or null for off)");
+        send(res, 200, board.setAutoPickup(repoBoard.id, input.autoPickupEnabled as boolean | undefined,
+          "pickupConcurrency" in input ? Number(input.pickupConcurrency) : undefined,
           "pickupDailyLimit" in input ? Number(input.pickupDailyLimit) : undefined,
           "pickupCostBudget" in input ? input.pickupCostBudget as number | null : undefined)); return;
       }

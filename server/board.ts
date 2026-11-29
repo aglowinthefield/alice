@@ -839,17 +839,30 @@ export class Board {
     if (limits.maxPatchChars !== undefined) this.db.prepare("UPDATE boards SET autoReviewMaxPatchChars=? WHERE id=?").run(limits.maxPatchChars, id);
     return this.getBoard(id)!;
   }
-  setAutoPickup(id: string, enabled: boolean, concurrency: number, dailyLimit?: number, costBudget?: number | null): RepoBoard {
-    const current = this.getBoard(id);
-    if (!current) throw new Error("Board not found");
-    if (!Number.isSafeInteger(concurrency) || concurrency < 1 || concurrency > 4) throw new Error("Auto-pickup concurrency must be between 1 and 4");
-    const limit = dailyLimit ?? current.pickupDailyLimit;
-    if (!Number.isSafeInteger(limit) || limit < 0 || limit > 99) throw new Error("Auto-pickup daily start limit must be 0 (no limit) or between 1 and 99");
-    const budget = costBudget === undefined ? current.pickupCostBudget : costBudget;
-    if (budget !== null && (typeof budget !== "number" || !Number.isFinite(budget) || budget < 0.01 || budget > 10_000))
-      throw new Error("Auto-pickup daily cost budget must be off or between $0.01 and $10,000");
-    this.db.prepare("UPDATE boards SET autoPickupEnabled=?, pickupConcurrency=?, pickupDailyLimit=?, pickupCostBudget=?, autoPickupEnabledAt=?, autoPickupError='' WHERE id=?")
-      .run(enabled ? 1 : 0, concurrency, limit, budget === null ? null : Math.round(budget * 100) / 100, enabled ? (current.autoPickupEnabled ? current.autoPickupEnabledAt : now()) : null, id);
+  /**
+   * Sets pickup's toggle and limits; an omitted value keeps the stored one. Only the toggle writes
+   * `autoPickupEnabled`, `autoPickupEnabledAt` and `autoPickupError`: a limit change must not restart pickup that
+   * paused on an account failure, or wipe the reason it paused.
+   */
+  setAutoPickup(id: string, enabled?: boolean, concurrency?: number, dailyLimit?: number, costBudget?: number | null): RepoBoard {
+    // One transaction, so a toggle sent with limits (`pickup off --limit off`) never lands half applied.
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const current = this.getBoard(id);
+      if (!current) throw new Error("Board not found");
+      const runs = concurrency ?? current.pickupConcurrency;
+      if (!Number.isSafeInteger(runs) || runs < 1 || runs > 4) throw new Error("Auto-pickup concurrency must be between 1 and 4");
+      const limit = dailyLimit ?? current.pickupDailyLimit;
+      if (!Number.isSafeInteger(limit) || limit < 0 || limit > 99) throw new Error("Auto-pickup daily start limit must be 0 (no limit) or between 1 and 99");
+      const budget = costBudget === undefined ? current.pickupCostBudget : costBudget;
+      if (budget !== null && (typeof budget !== "number" || !Number.isFinite(budget) || budget < 0.01 || budget > 10_000))
+        throw new Error("Auto-pickup daily cost budget must be off or between $0.01 and $10,000");
+      this.db.prepare("UPDATE boards SET pickupConcurrency=?, pickupDailyLimit=?, pickupCostBudget=? WHERE id=?")
+        .run(runs, limit, budget === null ? null : Math.round(budget * 100) / 100, id);
+      if (enabled !== undefined) this.db.prepare("UPDATE boards SET autoPickupEnabled=?, autoPickupEnabledAt=?, autoPickupError='' WHERE id=?")
+        .run(enabled ? 1 : 0, enabled ? (current.autoPickupEnabled ? current.autoPickupEnabledAt : now()) : null, id);
+      this.db.exec("COMMIT");
+    } catch (error) { this.db.exec("ROLLBACK"); throw error; }
     return this.getBoard(id)!;
   }
   resetAutoPickupLimit(id: string): RepoBoard {

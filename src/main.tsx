@@ -1505,11 +1505,7 @@ export function App() {
     void action(async () => {
       const updated = await api<Board>(`/boards/${target.id}/settings`, {
         method: "PATCH",
-        body: JSON.stringify({
-          autoPickupEnabled: target.autoPickupEnabled,
-          pickupConcurrency: target.pickupConcurrency,
-          pickupCostBudget: budget,
-        }),
+        body: JSON.stringify({ pickupCostBudget: budget }),
       });
       updateBoard(updated);
     });
@@ -2641,10 +2637,7 @@ export function App() {
                     `/boards/${target.id}/settings`,
                     {
                       method: "PATCH",
-                      body: JSON.stringify({
-                        autoPickupEnabled: true,
-                        pickupConcurrency: target.pickupConcurrency,
-                      }),
+                      body: JSON.stringify({ autoPickupEnabled: true }),
                     },
                   );
                   updateBoard(updated);
@@ -3885,10 +3878,6 @@ export function App() {
                             {
                               method: "PATCH",
                               body: JSON.stringify({
-                                autoPickupEnabled:
-                                  pickupBoard.autoPickupEnabled,
-                                pickupConcurrency:
-                                  pickupBoard.pickupConcurrency,
                                 pickupDailyLimit: limit,
                               }),
                             },
@@ -4085,10 +4074,7 @@ export function App() {
                         `/boards/${pickupBoard.id}/settings`,
                         {
                           method: "PATCH",
-                          body: JSON.stringify({
-                            autoPickupEnabled: pickupBoard.autoPickupEnabled,
-                            pickupConcurrency: limit,
-                          }),
+                          body: JSON.stringify({ pickupConcurrency: limit }),
                         },
                       );
                       updateBoard(updated);
@@ -4112,7 +4098,7 @@ export function App() {
                   if (
                     enable &&
                     !(await confirmAction(
-                      `Turn on auto pickup for ${pickupBoard.repo}? Up to ${pickupBoard.pickupConcurrency} paid Pi runs can start without another click, ${!pickupBoard.limitsEnabled ? "with limits off (no daily start limit or budget)" : pickupBoard.pickupDailyLimit === 0 ? "with no daily start limit" : `up to ${pickupBoard.pickupDailyLimit} automatic starts per rolling 24 hours`}. Ready cards may start immediately.`,
+                      `Turn on auto pickup for ${pickupBoard.repo}? Paid Pi runs can start without another click, and Ready cards may start immediately. Pickup follows this board's settings on the server. With Limits on, each limit that is set applies on its own: the daily start limit caps automatic starts, and the cost budget stops new starts once spend reaches it, without stopping runs already in progress. With Limits off, nothing caps automatic starts or spend.`,
                     ))
                   )
                     return;
@@ -4121,10 +4107,7 @@ export function App() {
                       `/boards/${pickupBoard.id}/settings`,
                       {
                         method: "PATCH",
-                        body: JSON.stringify({
-                          autoPickupEnabled: enable,
-                          pickupConcurrency: pickupBoard.pickupConcurrency,
-                        }),
+                        body: JSON.stringify({ autoPickupEnabled: enable }),
                       },
                     );
                     updateBoard(updated);

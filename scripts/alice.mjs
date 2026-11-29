@@ -456,19 +456,25 @@ async function main() {
       return;
     }
     if (args[0] === "on" && !opts.yes) throw new Error("Enabling pickup can start paid Pi runs immediately. Repeat with --yes to confirm.");
-    const concurrency = opts.concurrency === undefined ? board.pickupConcurrency : Number(opts.concurrency);
-    if (!Number.isSafeInteger(concurrency) || concurrency < 1 || concurrency > 4) throw new Error("Concurrency must be an integer from 1 to 4");
-    const limit = opts.limit === undefined ? (board.pickupDailyLimit ?? 6) : opts.limit === "off" ? 0 : /^\d+$/.test(opts.limit) ? Number(opts.limit) : NaN;
-    if (!Number.isSafeInteger(limit) || limit < 0 || limit > 99) throw new Error("Limit must be off, 0 (no limit) or an integer from 1 to 99");
-    const current = board.pickupDailyLimit ?? 6;
-    if (args[0] === "on" && board.autoPickupEnabled && current !== 0 && (limit === 0 || limit > current) && !opts.yes)
-      throw new Error("Raising the limit can start paid Pi runs immediately. Repeat with --yes to confirm.");
-    const input = { autoPickupEnabled: args[0] === "on", pickupConcurrency: concurrency, pickupDailyLimit: limit };
+    // Only the flags given are sent, so the toggle never writes back limits read before someone changed them.
+    const input = { autoPickupEnabled: args[0] === "on" };
+    if (opts.concurrency !== undefined) {
+      const concurrency = Number(opts.concurrency);
+      if (!Number.isSafeInteger(concurrency) || concurrency < 1 || concurrency > 4) throw new Error("Concurrency must be an integer from 1 to 4");
+      input.pickupConcurrency = concurrency;
+    }
+    if (opts.limit !== undefined) {
+      const limit = opts.limit === "off" ? 0 : /^\d+$/.test(opts.limit) ? Number(opts.limit) : NaN;
+      if (!Number.isSafeInteger(limit) || limit < 0 || limit > 99) throw new Error("Limit must be off, 0 (no limit) or an integer from 1 to 99");
+      input.pickupDailyLimit = limit;
+    }
     if (opts.budget !== undefined) {
       const budget = opts.budget === "off" ? null : Number(opts.budget.replace(/^\$/, ""));
       if (budget !== null && (!Number.isFinite(budget) || budget < 0.01 || budget > 10000)) throw new Error("Budget must be off or a USD amount from 0.01 to 10000");
       input.pickupCostBudget = budget;
     }
+    // autoPickupToggle tells the server the toggle is meant, not a stale value resent with the limits.
+    if (Object.keys(input).length > 1) input.autoPickupToggle = true;
     const updated = await request(origin, `${path}/settings`, "PATCH", input);
     print(updated, opts.json, [summary(updated)]);
   }

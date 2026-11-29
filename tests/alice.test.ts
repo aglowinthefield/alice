@@ -72,7 +72,8 @@ async function fixture(boards: object[] = [board]) {
     }
     else if (/^\/api\/boards\/board-one\/cards\/card-one\/dependencies\/[\w-]+$/.test(path) && req.method === "DELETE") data = { ...cards[0], dependsOn: [], blocked: false };
     else if (path === `/api/boards/${board.id}/conflicts`) data = [{ cardId: "card-one", details: "merge conflict" }];
-    else if (path === `/api/boards/${board.id}/settings` && req.method === "PATCH") data = { ...board, ...(input as object) };
+    // Like the server, a PATCH changes only the fields it names on the stored board.
+    else if (path === `/api/boards/${board.id}/settings` && req.method === "PATCH") data = boards[0] = { ...boards[0], ...(input as object) };
     else if (path === `/api/boards/${board.id}/auto-pickup/reset-limit` && req.method === "POST") data = { ...board, autoPickupStarts: 0, autoPickupNextAt: null };
     else { res.writeHead(404); res.end(JSON.stringify({ error: "Not found" })); return; }
     res.end(JSON.stringify(data));
@@ -229,8 +230,9 @@ test("pickup enable needs consent; disable and concurrency changes use settings 
     const disabled = await f.run("pickup", "off");
     assert.equal(disabled.code, 0, disabled.stderr);
     assert.deepEqual(f.requests.filter(r => r.method === "PATCH").map(r => r.input), [
-      { autoPickupEnabled: true, pickupConcurrency: 2, pickupDailyLimit: 99 },
-      { autoPickupEnabled: false, pickupConcurrency: 2, pickupDailyLimit: 6 },
+      { autoPickupEnabled: true, autoPickupToggle: true, pickupConcurrency: 2, pickupDailyLimit: 99 },
+      // Without flags only the toggle is sent, so the board's cached limits never overwrite newer ones.
+      { autoPickupEnabled: false },
     ]);
   } finally { await f.close(); }
 });
@@ -339,9 +341,9 @@ test("a daily pickup limit of 0 means no limit in output and settings", async ()
     const limit = await unlimited.run("pickup", "on", "--limit", "4", "--yes");
     assert.match(limit.stdout, /\d+\/4 starts in 24h/);
     assert.deepEqual(unlimited.requests.filter(r => r.method === "PATCH").map(r => r.input), [
-      { autoPickupEnabled: true, pickupConcurrency: 2, pickupDailyLimit: 0 },
-      { autoPickupEnabled: false, pickupConcurrency: 2, pickupDailyLimit: 0 },
-      { autoPickupEnabled: true, pickupConcurrency: 2, pickupDailyLimit: 4 },
+      { autoPickupEnabled: true },
+      { autoPickupEnabled: false },
+      { autoPickupEnabled: true, autoPickupToggle: true, pickupDailyLimit: 4 },
     ]);
   } finally { await unlimited.close(); }
 });
@@ -382,7 +384,10 @@ test("pickup shows 24-hour spend and sets or clears an optional cost budget", as
     assert.match((await f.run("runs", "card-one", "--budget", "5")).stderr, /only valid with pickup/);
     assert.equal((await f.run("pickup", "on", "--budget", "$12.5", "--yes")).code, 0);
     assert.equal((await f.run("pickup", "off", "--budget", "off")).code, 0);
-    assert.deepEqual(f.requests.filter(r => r.method === "PATCH").map(r => (r.input as { pickupCostBudget?: unknown }).pickupCostBudget), [12.5, null]);
+    assert.deepEqual(f.requests.filter(r => r.method === "PATCH").map(r => r.input), [
+      { autoPickupEnabled: true, autoPickupToggle: true, pickupCostBudget: 12.5 },
+      { autoPickupEnabled: false, autoPickupToggle: true, pickupCostBudget: null },
+    ]);
   } finally { await f.close(); }
 });
 

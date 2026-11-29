@@ -415,6 +415,38 @@ test("github-pr: when a PR merges, a Review card that depends on it is brought u
   } finally { f.cleanup(); }
 });
 
+test("github-pr: a board switched to Local during the sync that merges a PR checks its Review cards against the fast-forwarded main", async () => {
+  const f = fixture();
+  try {
+    const parent = await reviewedCard(f, "Parent");
+    // Another Review card, cut from origin/main before the merge, adds the same file with other content.
+    const other = f.board.createCard({ title: "Other", body: "", repo: f.repo });
+    f.board.setStatus(other.id, "ready");
+    const run = f.board.claim(other.id), worktree = join(f.data, "worktrees", other.id);
+    git(f.repo, "worktree", "add", "-qb", `topiary/${other.id}`, worktree, "origin/main");
+    f.board.attach(run.id, process.pid, worktree);
+    writeFileSync(join(worktree, "feature.txt"), "other feature\n");
+    f.board.finish(run.id, "review");
+    const integration = new Integration(f.board, f.data);
+    const started: string[] = [];
+    integration.startConflictRepair = card => { started.push(card.id); };
+    // The operator switches the board to Local while the sync settles the merged PR, before it fast-forwards main.
+    f.sync.onMerged = async () => { f.board.setIntegration(f.repoBoard.id, "local"); };
+    f.sync.onMainMoved = repo => integration.mainMoved(repo);
+
+    await approve(f, parent.id);
+    const [pr] = f.prs();
+    const pushed = git(f.origin, "rev-parse", `refs/heads/topiary/${parent.id}`);
+    const merge = f.squashMerge(`topiary/${parent.id}`);
+    f.setPrs([{ ...pr, state: "MERGED", mergedAt: new Date().toISOString(), mergeCommit: { oid: merge }, headRefOid: pushed }]);
+    await f.sync.syncBoard(f.repoBoard.id);
+
+    assert.equal(git(f.repo, "rev-parse", "main"), merge, "local main fast-forwarded");
+    assert.deepEqual(started, [other.id], "the conflict with the new main went to a repair");
+    assert.match(f.board.getMergeFailure(other.id)?.details ?? "", new RegExp(`main \\(${merge.slice(0, 12)}\\) would conflict in feature\\.txt`));
+  } finally { f.cleanup(); }
+});
+
 test("github-pr: an approval during which a parent merged does not open the PR until the updated card is reviewed again", async () => {
   const f = fixture();
   const log = join(f.dir, "reviews.log"), release = join(f.dir, "release"), piBin = join(f.dir, "fake-reviewer");

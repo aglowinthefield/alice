@@ -387,14 +387,14 @@ test("main advancing during card commit requires review against its new tip", ()
     writeFileSync(hook, `#!/bin/sh\nunset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR\ngit -C '${item.repo}' -c core.hooksPath=/dev/null -c user.name=Test -c user.email=test@example.invalid commit --allow-empty -qm 'other change'\n`);
     chmodSync(hook, 0o755);
     const reviewed = item.integration.review(item.card), mainBefore = git(item.repo, "rev-parse", "main");
-    assert.throws(() => item.integration.approve(item.card, reviewed.fingerprint), /changed since review/);
+    assert.throws(() => item.integration.approve(item.card, reviewed.fingerprint), /Main changed during approval/);
     assert.notEqual(git(item.repo, "rev-parse", "main"), mainBefore);
     assert.equal(item.board.getCard(item.card.id)?.status, "review");
     assert.equal(item.integration.approve(item.card, item.integration.review(item.card).fingerprint).status, "done");
   } finally { item.close(); }
 });
 
-test("moving main after review requires a fresh diff before approval", () => {
+test("a diff loaded before main moved stays approvable: the card's diff is unchanged and Approve merges with the new main", () => {
   const item = fixture();
   try {
     writeFileSync(join(item.worktree, "README.md"), "card change\n");
@@ -402,10 +402,12 @@ test("moving main after review requires a fresh diff before approval", () => {
     writeFileSync(join(item.repo, "other.txt"), "other change\n");
     git(item.repo, "add", "other.txt");
     git(item.repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "other work");
-    assert.throws(() => item.integration.approve(item.card, review.fingerprint), /changed since review/);
     const current = item.integration.review(item.card);
+    assert.equal(current.fingerprint, review.fingerprint);
     assert.deepEqual(current.files.map(file => file.path), ["README.md"]);
-    assert.equal(item.integration.approve(item.card, current.fingerprint).status, "done");
+    assert.equal(item.integration.approve(item.card, review.fingerprint).status, "done");
+    assert.equal(readFileSync(join(item.repo, "other.txt"), "utf8"), "other change\n");
+    assert.equal(readFileSync(join(item.repo, "README.md"), "utf8"), "card change\n");
   } finally { item.close(); }
 });
 

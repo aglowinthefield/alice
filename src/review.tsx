@@ -674,10 +674,12 @@ export function MergeConflictPanel({
           ))}
         </ul>
         <p className="mt-4 text-muted-foreground">
-          Choose Fix conflict with Pi to ask the agent to reconcile the card
-          branch with current main. It can commit the resolution on that branch,
-          but cannot merge into main. Review its changes before approving again.
-          You can also resolve the branch yourself in its worktree.
+          Topiary sends a conflict to the agent on its own, up to 3 times. Once
+          it stops, choose Fix conflict with Pi to ask the agent to reconcile
+          the card branch with current main. It can commit the resolution on
+          that branch, but cannot merge into main. Review its changes before
+          approving again. You can also resolve the branch yourself in its
+          worktree.
         </p>
         <details className="mt-3 text-xs">
           <summary className="cursor-pointer text-muted-foreground">

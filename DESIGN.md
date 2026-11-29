@@ -148,13 +148,21 @@ Everything sits flat on the paper; the sidebar shares the page's paper, split by
 
 ## Shapes
 
-House parts use `--radius-house`, 3px. Topiary's older surfaces keep `--radius: 0.3rem`, with Tailwind's `rounded-sm` to `rounded-xl` derived from it at 0.55, 0.75, 1 and 1.35 times.
+House parts use `--radius-house`, 3px, and so do the board, the card dialog, Statistics, Logs and Settings. Topiary's older surfaces elsewhere keep `--radius: 0.3rem`, with Tailwind's `rounded-sm` to `rounded-xl` derived from it at 0.55, 0.75, 1 and 1.35 times.
 
 ## Components
 
 Built on the house parts (Radix underneath) with Lucide icons. Buttons come in four weights: main (solid ink, one per view), row (outlined with a 2px hard shadow, repeated on every row), secondary (outlined) and text (underlined). Dialogs fade in over 160 ms and pop over 180 ms, and close without an exit animation; view transitions are off.
 
 Today follows the hub's reference build: the date in small print over the display title, the tallies, the capture field, then ruled small-print section heads over dense rows. Topiary's line drawing stands at the right, cropped by the page edge, and says one thing in a pen bubble: which stale card has waited longest. The pen circles that card's age and stars cards twice past their board's stale threshold. Topiary and her bubble only show once the page is wide enough that they cover nothing.
+
+The board, Statistics, Logs and Settings open the same way through `PageHeader` (`src/page-header.tsx`): small print above the display title, small-print tallies below it, the page's controls at the right. The board's small print names how Approve integrates and links the remote; its tallies count cards by lane and the last 24 hours' spend. No figure, bubble or star leaves Today. Elsewhere the pen marks only the current sidebar entry, the current settings category and the current card tab.
+
+Each lane heads with a status Badge ruled across to its count, as Today heads its sections. A card is a button holding a house Card. Only your review (success) and failures (danger) get the status stripe, since the lane already names every other status. States on a card are Badges, with a hollow dot while something still moves; the failure summary is one line in the danger tone; repo, turns and age sit in small print. A new card is outlined in pen. Notices above the lanes are Cards toned warning or danger.
+
+The card dialog stays on the house dialog through `src/dialog.tsx`, which renders DialogPanel's surface inside a portal with focus handling. Its status is a Badge, its sections are house Tabs, and its report, live status, reviews and errors are Cards.
+
+Settings lists its categories as sidebar items and groups settings under ruled small-print heads, one hairline row per setting: the label and what it does on the left, the control on the right. On/off settings are Switches, fields are house Inputs and Selects. The house has no radio part, so theme mode, density and card layout stay native radios in ink.
 
 The sidebar opens with Topiary's face, zoomed so her expression reads at 40px, beside "Topiary" over the server's host name and version. There is no footer. Its entries are links; the current one carries the house pen circle instead of a fill. A repository's pages (Kanban, Pull requests, Visualizer, Chat) sit 16px in, on a 1px rail in the hairline colour, and the list slides open and shut over 180 ms.
 

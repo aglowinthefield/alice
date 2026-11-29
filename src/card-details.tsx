@@ -3,21 +3,24 @@ import { checkBeforeReady, turnIntoPlans } from "./ready-check.js";
 import {
   Check,
   Copy,
-  Eye,
   Maximize2,
   Minimize2,
   Pencil,
-  ShieldCheck,
   Square,
 } from "lucide-react";
 import { api } from "./api.js";
 import { AgentBadge, AttemptList, CostBadge } from "./attempts.js";
 import { CardHistory, type CardHistoryEntry } from "./card-history.js";
-import { CardAttachments } from "./attachments.js";
+import { CardAttachments, RunAttachments } from "./attachments.js";
 import { DiscussionPanel } from "./discussion.js";
 import { CardLinks, Markdown } from "./markdown-view.js";
 import { formatRoute } from "./route.js";
 import { Button } from "./components/ui/button";
+import { Badge } from "./components/ui/badge";
+import { Card as HouseCard } from "./components/ui/card";
+import { Checkbox } from "./components/ui/checkbox";
+import { Input, Select, Textarea } from "./components/ui/input";
+import { Tabs, TabsList, TabsTrigger } from "./components/ui/navigation";
 import {
   Dialog,
   DialogContent,
@@ -41,6 +44,7 @@ import {
   reviewActionLabels,
   type AutoReviewJob,
   type TopiarySettings,
+  statusTone,
   type Card,
   type MergeConflict,
   type ReviewComment,
@@ -101,9 +105,10 @@ export function CardDetails({
   const [comments, setComments] = useState<ReviewComment[]>([]);
   const [autoJobs, setAutoJobs] = useState<AutoReviewJob[]>([]);
   /**
-   * Clicks waiting to be saved, per run. Saves go to the server one at a time in click order, each naming the
-   * checklist revision the last answer gave; the server refuses an older one (409). `ticked` and `checks` are what
-   * the person sees until the last save answers.
+   * The batch of clicks waiting to be saved, per run. A batch holds clicks made on one list, the checklist
+   * `generation` a re-review moves on: saves go to the server one at a time in click order, each naming the checklist
+   * revision the last answer gave, and the server refuses an older one (409). A click on a list a re-review replaced,
+   * identical or not, starts a new batch. `ticked` is what the person sees until the last save answers.
    */
   const tickQueues = useRef(
     new Map<
@@ -112,15 +117,15 @@ export function CardDetails({
         chain: Promise<void>;
         pending: number;
         revision: number;
-        checks: string;
+        generation: number;
         ticked: string;
         failed: boolean;
       }
     >(),
   );
-  /** Unsaved ticks shown over the confirmed list, per run, only while the list is the one they were made on. */
+  /** Unsaved ticks shown over the confirmed list, per run, only while no re-review has replaced the list they were made on. */
   const [unsaved, setUnsaved] = useState<
-    Record<string, { checks: string; ticked: string }>
+    Record<string, { generation: number; ticked: string }>
   >({});
   const [copiedCardId, setCopiedCardId] = useState<string | null>(null);
   const [closing, setClosing] = useState(false);
@@ -291,7 +296,9 @@ export function CardDetails({
   /** A run's job as the person sees it: the confirmed list with any unsaved ticks over it. */
   const shownJob = (job: AutoReviewJob | undefined) => {
     const pending = job && unsaved[job.runId];
-    return job && pending && pending.checks === (job.humanChecks ?? "")
+    return job &&
+      pending &&
+      pending.generation === (job.humanChecksGeneration ?? 0)
       ? { ...job, humanChecksTicked: pending.ticked }
       : job;
   };
@@ -360,30 +367,38 @@ export function CardDetails({
     ticked: boolean,
   ) => {
     const runId = job.runId;
+    const generation = job.humanChecksGeneration ?? 0;
     const previous = tickQueues.current.get(runId);
-    // With nothing pending, a new batch starts from the confirmed list on screen.
-    if (!previous?.pending)
+    // With nothing pending, or on a list a re-review left after the pending batch began, a new batch starts from the
+    // list on screen. It waits behind the old batch only on the same list: on a replaced one the old saves can only be
+    // refused, and its reload after a refusal may still be running.
+    if (!previous?.pending || previous.generation !== generation)
       tickQueues.current.set(runId, {
-        chain: previous?.chain ?? Promise.resolve(),
+        chain:
+          previous?.generation === generation
+            ? previous.chain
+            : Promise.resolve(),
         pending: 0,
         revision: job.humanChecksRevision ?? 0,
-        checks: job.humanChecks ?? "",
+        generation,
         ticked: job.humanChecksTicked ?? "",
         failed: false,
       });
     const queue = tickQueues.current.get(runId)!;
-    const current = new Set<number>(
-      queue.ticked ? JSON.parse(queue.ticked) : [],
-    );
-    if (ticked) current.add(index);
-    else current.delete(index);
-    const shown = current.size
-      ? JSON.stringify([...current].sort((a, b) => a - b))
+    /** Whether this batch still owns the run's list on screen: a newer batch's clicks are not this one's to clear. */
+    const current = () => tickQueues.current.get(runId) === queue;
+    const marks = new Set<number>(queue.ticked ? JSON.parse(queue.ticked) : []);
+    if (ticked) marks.add(index);
+    else marks.delete(index);
+    const shown = marks.size
+      ? JSON.stringify([...marks].sort((a, b) => a - b))
       : "";
     queue.ticked = shown;
     queue.pending++;
-    const checks = queue.checks;
-    setUnsaved((all) => ({ ...all, [runId]: { checks, ticked: shown } }));
+    setUnsaved((all) => ({
+      ...all,
+      [runId]: { generation, ticked: shown },
+    }));
     setError("");
     queue.chain = queue.chain.then(async () => {
       // After one save fails, the rest of the batch was made on a list that may be gone; the reload shows the truth.
@@ -405,12 +420,15 @@ export function CardDetails({
           mergeJob(saved);
         } catch (err) {
           queue.failed = true;
-          const message = err instanceof Error ? err.message : String(err);
-          setError(message);
-          onError(message);
+          // A refusal for a list the person already moved on from needs no message.
+          if (current()) {
+            const message = err instanceof Error ? err.message : String(err);
+            setError(message);
+            onError(message);
+          }
         }
       }
-      if (--queue.pending) return;
+      if (--queue.pending || !current()) return;
       setUnsaved(({ [runId]: _done, ...rest }) => rest);
       if (!queue.failed) return;
       try {
@@ -554,43 +572,36 @@ export function CardDetails({
               </Button>
             )}
           </div>
-          <DialogDescription className="mt-1 flex items-center gap-2 text-xs text-muted-foreground">
-            <span className="rounded bg-primary/10 capitalize px-2 py-1 text-primary">
-              {card?.status}
-            </span>{" "}
+          <DialogDescription className="mt-1 flex flex-wrap items-center gap-x-4 gap-y-1">
+            {card && (
+              <Badge
+                tone={statusTone[card.status]}
+                hollow={card.status === "running"}
+              >
+                {statusLabel(card.status)}
+              </Badge>
+            )}
             {card &&
               (card.reviewAction === "agent_approved" ||
                 card.reviewAction === "needs_you") &&
               needsYourReview(card) && (
-                <span
-                  data-testid="review-action-chip"
-                  className={
-                    card.reviewAction === "agent_approved"
-                      ? "flex items-center gap-1 rounded border border-status-review px-2 py-0.5 font-medium text-foreground"
-                      : "flex items-center gap-1 rounded border border-status-review bg-status-review px-2 py-0.5 font-semibold text-background"
-                  }
-                >
-                  {card.reviewAction === "agent_approved" ? (
-                    <ShieldCheck size={12} aria-hidden />
-                  ) : (
-                    <Eye size={12} aria-hidden />
-                  )}
+                <Badge tone="success" data-testid="review-action-chip">
                   {reviewActionLabels[card.reviewAction]}
-                </span>
+                </Badge>
               )}
-            <span title={card?.repo}>
+            <span title={card?.repo} className="small-print text-ink-muted">
               {card?.repo.split("/").filter(Boolean).pop()}
             </span>
           </DialogDescription>
           {queue && (
-            <div className="mt-3 flex items-center gap-3 rounded-lg border border-border bg-accent/30 px-3 py-2 text-xs">
+            <HouseCard className="mt-3 flex items-center gap-3 py-1.5 text-xs">
               <span
                 role="status"
                 aria-label="Review queue"
-                className="text-muted-foreground"
+                className="small-print text-ink-muted"
               >
                 Reviewing{" "}
-                <strong className="font-mono text-foreground">
+                <strong className="text-ink">
                   {queue.position} of {queue.total}
                 </strong>
               </span>
@@ -602,14 +613,14 @@ export function CardDetails({
               >
                 {queue.position < queue.total ? "Next card" : "Finish"}
               </Button>
-            </div>
+            </HouseCard>
           )}
           {card && (
             <div className="mt-3 flex flex-wrap items-center gap-2">
               {card && (
-                <label className="flex items-center gap-2 text-xs text-muted-foreground">
+                <label className="flex items-center gap-2 text-xs text-ink-muted">
                   Priority
-                  <input
+                  <Input
                     aria-label="Card priority"
                     type="number"
                     min={PRIORITY_MIN}
@@ -646,7 +657,7 @@ export function CardDetails({
                     onKeyDown={(event) => {
                       if (event.key === "Enter") event.currentTarget.blur();
                     }}
-                    className="w-20 rounded-md border border-border bg-background px-2 py-1 text-xs text-foreground"
+                    className="h-7 w-20 text-xs"
                   />
                 </label>
               )}
@@ -700,7 +711,7 @@ export function CardDetails({
             integration === "github-pr" &&
             card.status === "done" &&
             card.locallyMerged && (
-              <div className="mt-4 rounded-md border border-border p-3 text-xs">
+              <HouseCard className="mt-4 text-xs">
                 <p>
                   Topiary merged this card into local main, not through a pull
                   request. Publish as PR pushes the approved work to topiary/
@@ -724,49 +735,46 @@ export function CardDetails({
                 >
                   Publish as PR
                 </Button>
-              </div>
+              </HouseCard>
             )}
           {card && (
-            <div
-              role="tablist"
-              aria-label="Card sections"
-              // Wraps on a phone instead of pushing Discuss and Details past the edge of the dialog.
-              className="mt-5 flex flex-wrap gap-1 border-b border-border"
+            <Tabs
+              value={tab}
+              onValueChange={(value) => setTab(value as typeof tab)}
             >
-              {(
-                [
-                  ["overview", "Overview"],
-                  ...(hasReviews
-                    ? [
-                        [
-                          "reviews",
-                          reviewEntries.length
-                            ? `Reviews (${reviewEntries.length})`
-                            : "Review",
-                        ],
-                      ]
-                    : []),
-                  ...(runs.length
-                    ? [["attempts", `Attempts (${runs.length})`]]
-                    : []),
-                  ["discuss", "Discuss"],
-                  ["details", "Details"],
-                ] as [typeof tab, string][]
-              ).map(([id, label]) => (
-                <button
-                  key={id}
-                  type="button"
-                  role="tab"
-                  id={`card-tab-${id}`}
-                  aria-selected={tab === id}
-                  aria-controls="card-tabpanel"
-                  onClick={() => setTab(id)}
-                  className={`-mb-px border-b-2 px-3 py-2 text-sm ${tab === id ? "border-primary font-semibold text-foreground" : "border-transparent text-muted-foreground hover:text-foreground"}`}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
+              {/* Wraps on a phone instead of pushing Discuss and Details past the edge of the dialog. */}
+              <TabsList aria-label="Card sections" className="mt-5 flex-wrap">
+                {(
+                  [
+                    ["overview", "Overview"],
+                    ...(hasReviews
+                      ? [
+                          [
+                            "reviews",
+                            reviewEntries.length
+                              ? `Reviews (${reviewEntries.length})`
+                              : "Review",
+                          ],
+                        ]
+                      : []),
+                    ...(runs.length
+                      ? [["attempts", `Attempts (${runs.length})`]]
+                      : []),
+                    ["discuss", "Discuss"],
+                    ["details", "Details"],
+                  ] as [typeof tab, string][]
+                ).map(([id, label]) => (
+                  <TabsTrigger
+                    key={id}
+                    value={id}
+                    id={`card-tab-${id}`}
+                    aria-controls="card-tabpanel"
+                  >
+                    {label}
+                  </TabsTrigger>
+                ))}
+              </TabsList>
+            </Tabs>
           )}
           <div
             role="tabpanel"
@@ -780,14 +788,15 @@ export function CardDetails({
                     (item) =>
                       item.runId === runs[0]?.id && item.state === "running",
                   )?.details && (
-                    <section
+                    <HouseCard
+                      role="region"
                       aria-label="Agent review progress"
-                      className="mt-6 rounded-md border border-border bg-accent/10 px-4 py-3 text-sm"
+                      className="mt-6 text-sm"
                     >
-                      <div className="text-sm font-semibold text-muted-foreground">
+                      <div className="small-print text-ink-muted">
                         Agent review
                       </div>
-                      <p className="mt-1 whitespace-pre-line leading-6 text-foreground/80">
+                      <p className="mt-1 leading-6 whitespace-pre-line text-ink">
                         {
                           autoJobs.find(
                             (item) =>
@@ -796,20 +805,20 @@ export function CardDetails({
                           )?.details
                         }
                       </p>
-                    </section>
+                    </HouseCard>
                   )}
                 {card?.status === "review" &&
                   latestJob &&
                   latestJob.state !== "running" &&
                   humanChecks(latestJob).length > 0 && (
-                    <section className="mt-6 rounded-md border border-border px-4 py-3 text-sm">
+                    <HouseCard className="mt-6 text-sm">
                       <HumanChecks
                         job={latestJob}
                         onToggle={(index, ticked) =>
                           void tickHumanCheck(latestJob, index, ticked)
                         }
                       />
-                    </section>
+                    </HouseCard>
                   )}
                 {card?.status === "running" &&
                   runs[0]?.status === "running" && (
@@ -991,13 +1000,13 @@ export function CardDetails({
                     >
                       <label className="block text-xs font-medium">
                         Reply to the agent
-                        <textarea
+                        <Textarea
                           maxLength={1000}
                           value={reply}
                           onChange={(event) => setReply(event.target.value)}
                           rows={3}
                           placeholder="Answer its question or say what to change. Pi runs again with your reply."
-                          className="mt-2 w-full resize-y rounded-md border border-border bg-background p-2 text-sm"
+                          className="mt-2 resize-y"
                         />
                       </label>
                       <Button
@@ -1021,9 +1030,10 @@ export function CardDetails({
                     </form>
                   )}
                 {card?.status === "failed" && runs[0]?.error && (
-                  <div
+                  <HouseCard
+                    tone="danger"
                     role="alert"
-                    className="mt-4 rounded-md border border-destructive/30 bg-destructive/10 p-3 text-sm"
+                    className="mt-4 text-sm"
                   >
                     <strong>
                       {card.failureSummary ??
@@ -1031,8 +1041,8 @@ export function CardDetails({
                           ? "Provider request failed"
                           : "Run failed")}
                     </strong>
-                    <p className="mt-1 text-destructive">{runs[0].error}</p>
-                    <p className="mt-2 text-xs text-muted-foreground">
+                    <p className="mt-1 text-status-danger">{runs[0].error}</p>
+                    <p className="mt-2 text-xs text-ink-muted">
                       Inspect the latest attempt and its worktree below before
                       you retry. Topiary merged no changes from this run.
                     </p>
@@ -1060,10 +1070,26 @@ export function CardDetails({
                         </Button>
                       </div>
                     )}
-                  </div>
+                  </HouseCard>
                 )}
               </>
             )}
+            {tab === "reviews" &&
+              card?.status === "review" &&
+              runs[0]?.status === "review" && (
+                <RunAttachments
+                  key={runs[0].id}
+                  boardId={boardId}
+                  cardId={card.id}
+                  count={card.attachmentCount ?? 0}
+                  runId={runs[0].id}
+                  report={runs[0].report ?? null}
+                  onError={(message) => {
+                    setError(message);
+                    onError(message);
+                  }}
+                />
+              )}
             {tab === "reviews" && reviewEntries.length > 0 && (
               <ReviewHistory
                 entries={reviewEntries}
@@ -1498,9 +1524,17 @@ export function CardDetails({
               </Button>
             )}
             {changesRequested && (
-              <span className="self-center text-xs text-muted-foreground">
-                Topiary saved your requested changes, but the new attempt did
-                not start. Run again to send Pi your feedback.
+              <span
+                className="self-center text-xs text-muted-foreground"
+                data-testid="changes-requested-note"
+              >
+                {!card.startQueued
+                  ? "Topiary saved your requested changes, but the new attempt did not start. Run again to send Pi your feedback."
+                  : !card.startQueuedForSlot
+                    ? "Changes requested; the next attempt starts after Topiary restarts."
+                    : card.reviewWait === "github"
+                      ? "Changes requested; the next attempt starts once the pull request stops waiting on GitHub and a run slot frees."
+                      : "Changes requested; the next attempt starts when a run slot frees."}
               </span>
             )}
             {card?.status === "review" &&
@@ -1659,7 +1693,7 @@ export function CardDetails({
             )}
           </div>
           {card?.status === "interrupted" && (
-            <div className="mt-4 rounded-lg border border-primary/30 bg-primary/10 p-3 text-xs text-primary">
+            <HouseCard tone="warning" className="mt-4 text-xs">
               <p>
                 The server restarted during this run. Inspect its worktree and
                 confirm the Pi process has stopped before releasing the card.
@@ -1685,7 +1719,7 @@ export function CardDetails({
               >
                 Release for retry
               </Button>
-            </div>
+            </HouseCard>
           )}
           {pushProgress &&
             (pushing || (pushProgress.error && card?.status === "review")) && (
@@ -1807,14 +1841,14 @@ function PullRequestLink({
           void onSave(draft.trim());
         }}
       >
-        <input
+        <Input
           type="url"
           aria-label="Pull request link"
           value={draft}
           onChange={(event) => setDraft(event.target.value)}
           disabled={busy}
           placeholder="https://github.com/owner/repo/pull/123 (optional)"
-          className="min-w-0 flex-1 rounded-md border border-border bg-background px-2 py-1 font-mono text-xs text-foreground"
+          className="flex-1 font-mono text-xs"
         />
         <Button
           type="submit"
@@ -1857,20 +1891,22 @@ function LiveStatus({ run, turns }: { run: Run; turns: number }) {
       : `${seconds}s`;
   const narration = latestNarration(run.report);
   return (
-    <section
+    <HouseCard
+      tone="info"
+      role="region"
       aria-label="Live status"
-      className="mt-6 rounded-md border border-border bg-accent/10 px-4 py-3 text-sm"
+      className="mt-6 text-sm"
     >
-      <div className="flex items-center justify-between gap-3 text-xs text-muted-foreground">
-        <span className="font-semibold">Working now</span>
+      <div className="small-print flex items-center justify-between gap-3 text-ink-muted">
+        <Badge tone="info" hollow>
+          Working now
+        </Badge>
         <span>
           {elapsed} · {turns} {turns === 1 ? "turn" : "turns"}
         </span>
       </div>
-      <p className="mt-1 leading-6 text-foreground/80">
-        {narration || "Starting…"}
-      </p>
-    </section>
+      <p className="mt-1 leading-6 text-ink">{narration || "Starting…"}</p>
+    </HouseCard>
   );
 }
 
@@ -1932,7 +1968,7 @@ function Dependencies({
               ? "Depends on:"
               : "No dependencies"}
         </span>
-        <select
+        <Select
           aria-label="Add dependency"
           value=""
           disabled={busy || !choices.length}
@@ -1940,7 +1976,7 @@ function Dependencies({
             event.target.value &&
             onChange("dependencies", "POST", { dependsOn: event.target.value })
           }
-          className="ml-auto max-w-56 rounded-md border border-border bg-background px-2 py-1 text-xs text-foreground"
+          className="ml-auto max-w-56"
         >
           <option value="">Add dependency…</option>
           {choices.map((item) => (
@@ -1948,7 +1984,7 @@ function Dependencies({
               {item.title}
             </option>
           ))}
-        </select>
+        </Select>
       </div>
       {parents.length > 0 && (
         <ul className="space-y-1">
@@ -2101,11 +2137,12 @@ function RunReport({
     return () => window.clearTimeout(timer);
   }, [copied]);
   return (
-    <section
+    <HouseCard
+      role="region"
       aria-label={
         plan ? "Plan report" : findingsOnly ? "Findings" : "Agent report"
       }
-      className="mt-6 rounded-md border border-border bg-accent/10 p-4"
+      className="mt-6 p-4"
     >
       <div className="flex items-center justify-between gap-2">
         <h3 className="text-sm font-semibold">
@@ -2283,29 +2320,23 @@ function RunReport({
           )}
         </div>
       )}
-    </section>
+    </HouseCard>
   );
 }
 
 /**
- * The job to keep when the server sends one: a checklist only replaces the one on screen when its revision is not
- * older. Every save and every re-review moves the revision on, so a late poll or answer never undoes a newer list.
+ * The job to keep when the server sends one: it only replaces the one on screen when its checklist revision is not
+ * older. Every save and every re-review moves the revision on, so a late poll or save answer is an older picture of
+ * the whole job and never brings back a review that a re-review replaced.
  */
 function newerChecklist(
   current: AutoReviewJob | undefined,
   incoming: AutoReviewJob,
 ): AutoReviewJob {
-  if (
-    !current ||
-    (incoming.humanChecksRevision ?? 0) >= (current.humanChecksRevision ?? 0)
-  )
-    return incoming;
-  return {
-    ...incoming,
-    humanChecks: current.humanChecks,
-    humanChecksTicked: current.humanChecksTicked,
-    humanChecksRevision: current.humanChecksRevision,
-  };
+  return current &&
+    (incoming.humanChecksRevision ?? 0) < (current.humanChecksRevision ?? 0)
+    ? current
+    : incoming;
 }
 
 /** The checks the agent reviewer left for a person on this run, with whether each is ticked. */
@@ -2348,12 +2379,13 @@ function HumanChecks({
         {checks.map((check, index) => (
           <li key={index}>
             <label className="flex items-start gap-2 leading-6">
-              <input
-                type="checkbox"
-                className="mt-1.5 size-3.5 shrink-0 accent-primary"
+              <Checkbox
+                className="mt-1"
                 checked={check.ticked}
                 disabled={!onToggle}
-                onChange={(event) => onToggle?.(index, event.target.checked)}
+                onCheckedChange={(checked) =>
+                  onToggle?.(index, checked === true)
+                }
               />
               <span
                 className={`min-w-0 wrap-anywhere ${check.ticked ? "text-muted-foreground" : "text-foreground/80"}`}
@@ -2423,73 +2455,75 @@ function ReviewHistory({
   return (
     <ol className="mt-4 space-y-4 text-xs">
       {entries.map(({ attempt, job, requested }) => (
-        <li key={attempt} className="rounded-md border border-border p-3">
-          <div className="font-semibold">Attempt {attempt}</div>
-          {job && (
-            <div className="mt-2">
-              <strong>
-                Agent review:{" "}
-                {job.state === "running"
-                  ? "checking"
-                  : job.state === "merged"
-                    ? "merged locally"
-                    : job.state === "pull_request"
-                      ? "approved; pull request opened"
-                      : job.state === "approved"
-                        ? "approved; waiting for your Approve"
-                        : job.requeued
-                          ? "interrupted by a restart, queued again"
-                          : requestedChanges(job).length
-                            ? "sent back to the implementer"
-                            : "needs you"}
-              </strong>{" "}
-              <AgentBadge
-                phase="Review"
-                agent={job.agent}
-                pending={job.state === "running"}
-              />{" "}
-              <CostBadge usage={job} label="Review cost" />
-              {job.details && (
-                <p className="mt-1 whitespace-pre-wrap text-muted-foreground">
-                  {job.details}
+        <li key={attempt}>
+          <HouseCard>
+            <div className="font-semibold">Attempt {attempt}</div>
+            {job && (
+              <div className="mt-2">
+                <strong>
+                  Agent review:{" "}
+                  {job.state === "running"
+                    ? "checking"
+                    : job.state === "merged"
+                      ? "merged locally"
+                      : job.state === "pull_request"
+                        ? "approved; pull request opened"
+                        : job.state === "approved"
+                          ? "approved; waiting for your Approve"
+                          : job.requeued
+                            ? "interrupted by a restart, queued again"
+                            : requestedChanges(job).length
+                              ? "sent back to the implementer"
+                              : "needs you"}
+                </strong>{" "}
+                <AgentBadge
+                  phase="Review"
+                  agent={job.agent}
+                  pending={job.state === "running"}
+                />{" "}
+                <CostBadge usage={job} label="Review cost" />
+                {job.details && (
+                  <p className="mt-1 whitespace-pre-wrap text-muted-foreground">
+                    {job.details}
+                  </p>
+                )}
+                {humanChecks(job).length > 0 && (
+                  <div className="mt-2">
+                    <HumanChecks
+                      job={job}
+                      onToggle={job.runId === tickRunId ? onTick : undefined}
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+            {job &&
+              requestedChanges(job).map((change, index) => (
+                <p
+                  key={index}
+                  className="mt-2 whitespace-pre-wrap text-muted-foreground"
+                >
+                  <span className="font-medium text-foreground/80">
+                    Requested change on {change.path}
+                    {change.line ? `:${change.line}` : ""}:
+                  </span>{" "}
+                  {change.comment}
                 </p>
-              )}
-              {humanChecks(job).length > 0 && (
-                <div className="mt-2">
-                  <HumanChecks
-                    job={job}
-                    onToggle={job.runId === tickRunId ? onTick : undefined}
-                  />
-                </div>
-              )}
-            </div>
-          )}
-          {job &&
-            requestedChanges(job).map((change, index) => (
+              ))}
+            {requested.map((comment) => (
               <p
-                key={index}
+                key={comment.id}
                 className="mt-2 whitespace-pre-wrap text-muted-foreground"
               >
                 <span className="font-medium text-foreground/80">
-                  Requested change on {change.path}
-                  {change.line ? `:${change.line}` : ""}:
+                  {comment.path
+                    ? `Requested change on ${comment.path}:${comment.fileLine ?? comment.line}:`
+                    : "Requested change:"}
                 </span>{" "}
-                {change.comment}
+                {comment.body}
               </p>
             ))}
-          {requested.map((comment) => (
-            <p
-              key={comment.id}
-              className="mt-2 whitespace-pre-wrap text-muted-foreground"
-            >
-              <span className="font-medium text-foreground/80">
-                {comment.path
-                  ? `Requested change on ${comment.path}:${comment.fileLine ?? comment.line}:`
-                  : "Requested change:"}
-              </span>{" "}
-              {comment.body}
-            </p>
-          ))}
+          </HouseCard>
         </li>
       ))}
     </ol>

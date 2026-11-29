@@ -26,7 +26,8 @@ enum CardStatus: String, Codable, CaseIterable, Hashable {
     }
 }
 
-enum ReviewWait: String, Codable, Hashable { case agent_review, ci_fix, github }
+/// server/board.ts ReviewWait; labels mirror shared/card-state.ts reviewWaitLabels.
+enum ReviewWait: String, Codable, Hashable { case agent_review, ci_fix, github, rerun_queued }
 /// The next step on a Review card that is your turn (server/board.ts ReviewAction). Values this app doesn't know
 /// decode as `.unknown` so a newer server never fails the whole card list.
 enum ReviewAction: String, Codable, CaseIterable, Hashable {
@@ -82,6 +83,8 @@ struct Card: Codable, Identifiable, Hashable {
     var reviewQueue: ReviewQueuePos?
     var reviewAction: ReviewAction?
     var startQueued: Bool?
+    /// The queued start waits for a free run slot, not for a restart (server/board.ts queueStart).
+    var startQueuedForSlot: Bool?
     var attachmentCount: Int?
     var lastActivityAt: String?
     var live: LiveActivity?
@@ -107,6 +110,14 @@ struct Card: Codable, Identifiable, Hashable {
         return nil
     }
 
+    /// src/card-details.tsx start-queued-badge. A queued review rerun already shows its wait (Rerun queued, Waiting on
+    /// GitHub), so it gets no second badge.
+    var startQueuedLabel: String? {
+        guard startQueued == true else { return nil }
+        if startQueuedForSlot != true { return "Queued, starts after restart" }
+        return reviewWaitLabel == nil ? "Queued, starts when a run finishes" : nil
+    }
+
     var reviewWaitLabel: String? {
         guard let wait = reviewWait else { return nil }
         if wait == .agent_review, let q = reviewQueue { return "Waiting for agent review (#\(q.position) of \(q.of))" }
@@ -114,6 +125,7 @@ struct Card: Codable, Identifiable, Hashable {
         case .agent_review: return "Agent reviewing"
         case .ci_fix: return "CI fix queued"
         case .github: return "Waiting on GitHub"
+        case .rerun_queued: return "Rerun queued"
         }
     }
 

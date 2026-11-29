@@ -181,9 +181,15 @@ export class RunLimitError extends Error {}
 export class StaleChecklistError extends Error {}
 /** A conditional change found the card in another status, or with other text, than the caller saw: someone changed it first. */
 export class CardChangedError extends Error {}
-/** Refuses the change when the caller expected the card in status `from` and it has moved on since. */
-function expectStatus(card: Card, from: CardStatus | undefined) {
+/**
+ * What a conditional change expects of the card: still in status `from`, and for a follow-up row, still that run's
+ * follow-up (`key`) under the title the row showed, so a rename made meanwhile is not acted on under the old title.
+ */
+export type Expected = { from?: CardStatus; followUp?: { key: string; title: string } };
+function expectCard(card: Card, { from, followUp }: Expected) {
   if (from && card.status !== from) throw new CardChangedError(`This card is ${card.status} now, not ${from}, so nothing changed`);
+  if (followUp && (card.idempotencyKey !== followUp.key || card.title !== followUp.title))
+    throw new CardChangedError(`This follow-up is "${card.title}" now, not "${followUp.title}", so nothing changed`);
 }
 
 export class Board {
@@ -1353,7 +1359,7 @@ export class Board {
     /** The text the caller based this edit on; the edit is refused if the card's text has changed since. */ checked?: { title: string; body: string } }): Card {
     const card = this.getCard(id);
     if (!card) throw new Error("Card not found");
-    expectStatus(card, input.from);
+    expectCard(card, { from: input.from });
     if (input.checked && (input.checked.title !== card.title || input.checked.body !== card.body))
       throw new CardChangedError("This card's text changed since you checked it, so nothing changed");
     if (card.status === "running") throw new Error("Cannot edit a running card");
@@ -1381,10 +1387,10 @@ export class Board {
       return moved;
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
   }
-  setStatus(id: string, status: "triage" | "ready" | "done", reason?: string, from?: CardStatus): Card {
+  setStatus(id: string, status: "triage" | "ready" | "done", reason?: string, expected: Expected = {}): Card {
     const card = this.getCard(id);
     if (!card) throw new Error("Card not found");
-    expectStatus(card, from);
+    expectCard(card, expected);
     if (card.status === "running" || card.status === "interrupted") throw new Error("Resolve the active or interrupted run first");
     if (card.status === "archived") throw new Error("Restore this archived card to Done first");
     if (this.getApproval(id)) throw new Error("Approval is in progress; retry Approve and merge into local main");
@@ -1401,10 +1407,10 @@ export class Board {
     return this.getCard(id)!;
   }
   // Drops a Triage, Ready, Failed or Review card to Done without merging. Runs, worktree and branch stay, so Reopen can bring it back.
-  closeReview(id: string, why: { reason?: CloseReason; note?: string; from?: CardStatus } = {}): Card {
+  closeReview(id: string, why: { reason?: CloseReason; note?: string } & Expected = {}): Card {
     const card = this.getCard(id);
     if (!card) throw new Error("Card not found");
-    expectStatus(card, why.from);
+    expectCard(card, why);
     if (!["triage", "ready", "failed", "review"].includes(card.status)) throw new Error("Only Triage, Ready, Failed and Review cards can be closed without merging");
     if (this.getApproval(id)) throw new Error("Approval is in progress; retry Approve and merge into local main");
     // The status change, its reason text and the picked reason land together or not at all.

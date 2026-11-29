@@ -77,7 +77,7 @@ Pick Topiary when you want coding tasks isolated per Git worktree, reviewed as d
 
 ## How to use
 
-You need Node 24, Git, and `pi` on your `PATH` with a configured provider.
+You need Node 24, Git, and [Pi](https://docs.pi.dev/latest/quickstart) 1.0.4 or newer as `pi` on your `PATH`, with a [model provider set up](https://docs.pi.dev/latest/providers).
 
 ```sh
 git clone <this repository> && cd topiary

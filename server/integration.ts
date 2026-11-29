@@ -4,7 +4,7 @@ import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSy
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Board, type Card } from "./board.js";
-import { boardGithubRepo, commentOnPullRequest, fetchOrigin, ForeignPushError, type GitHub, postPullRequestComment, PullRequestGoneError, PushHeld, type SyncPushTarget } from "./github.js";
+import { boardGithubRepo, fetchOrigin, ForeignPushError, type GitHub, postPullRequestComment, PullRequestGoneError, PushHeld, type SyncPushTarget, updatePullRequestStatus } from "./github.js";
 import { cardTitle, pullRequestBody, readPullRequestRules } from "./pr-draft.js";
 import { semanticTitleProblem } from "../src/pr-title.js";
 import { githubMarkdown } from "./github-markdown.js";
@@ -874,8 +874,8 @@ export class Integration {
 
   /**
    * The open PR from `topiary/<id>`, or a new one with `content` (default: the card title and body) plus the footer and
-   * run summary. `pushed` is what Topiary just pushed, commented on an open PR; null when nothing was pushed. `expected`
-   * binds an unattended update to that open PR, and `guard` stops it after the lookup.
+   * run summary. `pushed` is what Topiary just pushed, added to an open PR's status comment; null when nothing was pushed.
+   * `expected` binds an unattended update to that open PR, and `guard` stops it after the lookup.
    */
   private async ensurePullRequest(card: Card, output: string, slug: string, github: GitHub, pushed: { sha: string; why: string } | null, content?: { title: string; body: string }, handoff?: string, asDraft = false, expected?: number, guard?: () => void): Promise<{ number: number; url: string; handoffPosted: boolean }> {
     const branch = `topiary/${card.id}`;
@@ -886,8 +886,7 @@ export class Integration {
       throw new PullRequestGoneError(`Pull request #${expected} closed or was replaced while Topiary was updating it, so Topiary opened no other. The branch may hold the pushed commit.`);
     let url = existing?.state === "OPEN" ? existing.url : "";
     const summary = (output || "").trim().slice(-3000);
-    const details = summary ? `\n\n<details><summary>Run summary</summary>\n\n${summary}\n\n</details>` : "";
-    if (existing && url && pushed) await commentOnPullRequest(github, slug, existing.number, `Topiary pushed ${pushed.sha.slice(0, 12)}: ${pushed.why}.${details}`);
+    if (existing && url && pushed) await updatePullRequestStatus(github, this.board, card.id, slug, existing.number, `Topiary pushed ${pushed.sha.slice(0, 12)}: ${pushed.why}.`, summary || undefined);
     let handoffPosted = true;
     if (!url) {
       // The findings go in the body so they exist the moment the draft does; a separate comment could fail and never be retried.

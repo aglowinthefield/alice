@@ -176,6 +176,18 @@ test("repository boards expand home paths, inherit roots, and isolate cards", as
     assert.deepEqual((await request("/boards")).data.map((item: { id: string; remoteUrl: string }) => [item.id, item.remoteUrl]).sort(),
       [[first.id, "https://github.com/o/r"], [second.id, ""]].sort());
     assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { remoteUrl: "" })).data.remoteUrl, "");
+    assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { runTimeoutMinutes: 45, runCostLimit: 3 })).data.runTimeoutMinutes, 45);
+    const refusedLimits = await request(`/boards/${first.id}/settings`, "PATCH", { runTimeoutMinutes: 90, runCostLimit: -1 });
+    assert.equal(refusedLimits.status, 400);
+    assert.match(refusedLimits.data.error, /Per-run cost limit must be off or between/);
+    const keptLimits = (await request("/boards")).data.find((item: { id: string }) => item.id === first.id);
+    assert.deepEqual([keptLimits.runTimeoutMinutes, keptLimits.runCostLimit], [45, 3], "a refused cost limit leaves the timeout unchanged too");
+    assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { runTimeoutMinutes: 60, limitsEnabled: true })).status, 400, "run limits are set apart from other settings");
+    const pickupBefore = (await request("/boards")).data.find((item: { id: string }) => item.id === first.id).pickupConcurrency;
+    const mixed = await request(`/boards/${first.id}/settings`, "PATCH", { autoPickupEnabled: false, pickupConcurrency: pickupBefore === 3 ? 2 : 3, runCostLimit: -1 });
+    assert.equal(mixed.status, 400, "auto pickup ignores extra fields, so run limits are checked first");
+    const afterMixed = (await request("/boards")).data.find((item: { id: string }) => item.id === first.id);
+    assert.deepEqual([afterMixed.pickupConcurrency, afterMixed.runCostLimit, afterMixed.runTimeoutMinutes], [pickupBefore, 3, 45], "a refused mixed request changes neither setting");
     assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { autoCollapseEmptySwimlanes: true })).status, 400, "the removed setting is refused");
     assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", {})).status, 400);
     assert.equal((await request(`/boards/missing/settings`, "PATCH", { limitsEnabled: true })).status, 404);

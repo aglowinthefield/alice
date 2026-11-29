@@ -92,6 +92,11 @@ import {
 } from "./stale-review.js";
 import { markdownToPlainText } from "./markdown.js";
 import {
+  runTimeoutMinutes,
+  validateRunCostLimit,
+  validateRunTimeoutMinutes,
+} from "../shared/run-limits.js";
+import {
   repoColors,
   repoColorVar,
   repoIcons,
@@ -3839,8 +3844,8 @@ export function App() {
               <div className="font-medium">Limits</div>
               <p className="mt-2 text-xs text-muted-foreground">
                 {pickupBoard.limitsEnabled
-                  ? "On: the daily start limit, the daily cost budget and the agent reviewer's diff caps below apply."
-                  : "Off: no daily start limit, cost budget or review diff caps. Concurrency and loop guards (send-back, CI-fix and retry caps) always apply."}
+                  ? "On: the daily start limit, the daily cost budget, the per-run cost limit and the agent reviewer's diff caps below apply."
+                  : "Off: no daily start limit, cost budget, per-run cost limit or review diff caps. Concurrency, the run time limit and loop guards (send-back, CI-fix and retry caps) always apply."}
               </p>
               <Button
                 className="mt-3"
@@ -3863,6 +3868,58 @@ export function App() {
                   ? "Turn limits off"
                   : "Turn limits on"}
               </Button>
+              <label className="mt-3 flex items-center gap-2 text-xs">
+                Run time limit (minutes)
+                <input
+                  type="number"
+                  inputMode="numeric"
+                  min={runTimeoutMinutes.min}
+                  max={runTimeoutMinutes.max}
+                  step={1}
+                  aria-label="Run time limit (minutes)"
+                  key={`runTimeoutMinutes-${pickupBoard.id}-${pickupBoard.runTimeoutMinutes ?? runTimeoutMinutes.default}`}
+                  defaultValue={
+                    pickupBoard.runTimeoutMinutes ?? runTimeoutMinutes.default
+                  }
+                  disabled={busy}
+                  onBlur={(event) => {
+                    const saved =
+                      pickupBoard.runTimeoutMinutes ??
+                      runTimeoutMinutes.default;
+                    const value = Number(event.target.value);
+                    if (event.target.value.trim() === "" || value === saved) {
+                      event.target.value = String(saved);
+                      return;
+                    }
+                    try {
+                      validateRunTimeoutMinutes(value);
+                    } catch (error) {
+                      event.target.value = String(saved);
+                      setError(
+                        error instanceof Error ? error.message : String(error),
+                      );
+                      return;
+                    }
+                    // A refused save puts the stored value back, so the field never shows a limit that isn't in force.
+                    const input = event.target;
+                    void action(async () => {
+                      updateBoard(
+                        await api<Board>(`/boards/${pickupBoard.id}/settings`, {
+                          method: "PATCH",
+                          body: JSON.stringify({ runTimeoutMinutes: value }),
+                        }),
+                      );
+                    }).then((stored) => {
+                      if (!stored) input.value = String(saved);
+                    });
+                  }}
+                  className="w-20 rounded-md border border-border bg-background px-2 py-1 tabular-nums"
+                />
+                <span className="text-muted-foreground">
+                  Always applies. Ten minutes before, the agent is asked for its
+                  report.
+                </span>
+              </label>
               {pickupBoard.limitsEnabled && (
                 <>
                   <label className="mt-3 flex items-center gap-2 text-xs">
@@ -3952,6 +4009,58 @@ export function App() {
                     Leave blank for no budget. When spend reaches the budget,
                     auto pickup waits. Running work and manual starts continue.
                   </p>
+                  <label className="mt-3 flex items-center gap-2 text-xs">
+                    Cost limit per run (USD)
+                    <input
+                      inputMode="decimal"
+                      placeholder="Off"
+                      aria-label="Cost limit per run (USD)"
+                      key={`runCostLimit-${pickupBoard.id}-${pickupBoard.runCostLimit ?? ""}`}
+                      defaultValue={pickupBoard.runCostLimit ?? ""}
+                      disabled={busy}
+                      onBlur={(event) => {
+                        const saved = pickupBoard.runCostLimit ?? null;
+                        const text = event.target.value
+                          .trim()
+                          .replace(/^\$/, "");
+                        const value = text ? Number(text) : null;
+                        if (value === saved) return;
+                        let limit: number | null;
+                        try {
+                          limit = validateRunCostLimit(value);
+                        } catch (error) {
+                          event.target.value =
+                            saved === null ? "" : String(saved);
+                          setError(
+                            error instanceof Error
+                              ? error.message
+                              : String(error),
+                          );
+                          return;
+                        }
+                        const input = event.target;
+                        void action(async () => {
+                          updateBoard(
+                            await api<Board>(
+                              `/boards/${pickupBoard.id}/settings`,
+                              {
+                                method: "PATCH",
+                                body: JSON.stringify({ runCostLimit: limit }),
+                              },
+                            ),
+                          );
+                        }).then((stored) => {
+                          if (!stored)
+                            input.value = saved === null ? "" : String(saved);
+                        });
+                      }}
+                      className="w-24 rounded-md border border-border bg-background px-2 py-1"
+                    />
+                    <span className="text-muted-foreground">
+                      Leave blank for no limit. A run that spends more is
+                      stopped and marked Failed.
+                    </span>
+                  </label>
                   {pickupBoard.autoPickupEnabled &&
                     pickupBoard.pickupDailyLimit > 0 &&
                     pickupBoard.autoPickupStarts >=

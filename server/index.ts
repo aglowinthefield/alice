@@ -37,6 +37,14 @@ import { LogBuffer } from "./logs.js";
 import { Updates, installScript, promoteStagedUi } from "./updates.js";
 import { PushNotifications } from "./push.js";
 import { Telemetry, doctorCheck, errorType, runOutcome } from "./telemetry.js";
+import { addEnvSecrets, addWebhookSecret } from "./secrets.js";
+
+// Secret values in this environment are hidden from logs, stored transcripts and PR bodies. Agents, hooks and every
+// other child inherit this environment, and none of them needs the webhook, so it leaves the environment here.
+const envDiscordWebhook = process.env.TOPIARY_DISCORD_WEBHOOK_URL;
+delete process.env.TOPIARY_DISCORD_WEBHOOK_URL;
+addEnvSecrets();
+addWebhookSecret(envDiscordWebhook);
 
 // The Logs view reads this process's console output from here.
 const logs = new LogBuffer();
@@ -166,7 +174,7 @@ githubSync.onMerged = cardId => integration.updateDependents(cardId);
 /** The machine-wide agent limit in force and how many agents run now, for Settings and the CLI. */
 const agentSlots = () => { const { limit, active } = board.machineCapacity(); return { activeAgentsLimit: limit, activeAgents: active }; };
 // Posts a message to a Discord channel when a run finishes. The webhook comes from Settings, or TOPIARY_DISCORD_WEBHOOK_URL when Settings has none.
-new Discord(board, () => board.getSettings().discordWebhookUrl || process.env.TOPIARY_DISCORD_WEBHOOK_URL);
+new Discord(board, () => board.getSettings().discordWebhookUrl || envDiscordWebhook);
 /**
  * Runs a push. When the repository's pre-push hook refuses it, the hook's output goes back to the card's coding agent
  * as a new run, like failed CI, and the card (now running) is returned. At the run limit the output waits for a free
@@ -488,6 +496,11 @@ const server = createServer(async (req, res) => {
       // Checked before any handler, so the marker never rides along with another setting and is silently dropped.
       if ("autoPickupToggle" in input && (input.autoPickupToggle !== true || !("autoPickupEnabled" in input)))
         throw new Error("autoPickupToggle must be true and sent with autoPickupEnabled");
+      // First, so a request mixing run limits with handlers that ignore extra fields (auto pickup) writes nothing.
+      if ("runTimeoutMinutes" in input || "runCostLimit" in input) {
+        if (Object.keys(input).some(key => key !== "runTimeoutMinutes" && key !== "runCostLimit")) throw new Error("Update runTimeoutMinutes (minutes) and runCostLimit (USD or null for off) separately from other board settings");
+        send(res, 200, board.setRunLimits(repoBoard.id, { timeoutMinutes: input.runTimeoutMinutes, costLimit: input.runCostLimit })); return;
+      }
       if ("icon" in input || "color" in input) {
         if (Object.keys(input).some(key => key !== "icon" && key !== "color")) throw new Error("Update appearance separately from other board settings");
         if (typeof input.icon !== "string" || typeof input.color !== "string") throw new Error("Specify icon and color together");

@@ -669,7 +669,7 @@ echo '${JSON.stringify({ type: "agent_settled", aborted: false })}'
     }
     const blocker = await started("Blocker");
     await until("the blocker to run", async () => (await runs(blocker.base))[0]?.status === "running");
-    assert.equal((await request(`/boards/${boardId}/settings`, "PATCH", { autoPickupEnabled: true, pickupConcurrency: 1 })).status, 200);
+    assert.equal((await request(`/boards/${boardId}/settings`, "PATCH", { autoPickupEnabled: true, autoPickupToggle: true, pickupConcurrency: 1 })).status, 200);
     db = new DatabaseSync(join(home, "data", "topiary.sqlite"));
     await scenario({
       request, cards, boardId, db, until, runs,

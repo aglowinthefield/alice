@@ -16,6 +16,8 @@ const cards = [
   { id: "card-old", title: "Old work", body: "", repo: board.repo, status: "archived", attempts: 0, reviewRounds: 0 },
 ];
 
+/** Reviewer checks on card-one's latest review, one holding a line break, a tab and a terminal escape. */
+const humanChecksShown = ["Open it on a phone", "Line one\nline two\twith \u001b[31mcolour"];
 async function fixture(boards: object[] = [board]) {
   const requests: { method: string; path: string; input: unknown }[] = [];
   const server = createServer(async (req, res) => {
@@ -58,7 +60,7 @@ async function fixture(boards: object[] = [board]) {
       { id: "run-two", attempt: 2, status: "review", agent: "pi/claude", error: null, startedBy: "manual", inputTokens: 1200, outputTokens: 300, cacheReadTokens: 5000, cacheWriteTokens: 100, cost: 0.42 },
       { id: "run-one", attempt: 1, status: "failed", agent: "", error: "Pi exited with code 1", startedBy: "auto", inputTokens: null, outputTokens: null, cacheReadTokens: null, cacheWriteTokens: null, cost: null },
     ];
-    else if (path === `/api/boards/${board.id}/cards/card-one/auto-review`) data = [{ runId: "run-two", state: "needs_human", details: "Verification failed", agent: "", inputTokens: 800, outputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0, cost: 0.08 }];
+    else if (path === `/api/boards/${board.id}/cards/card-one/auto-review`) data = [{ runId: "run-two", state: "needs_human", details: "Verification failed", humanChecks: JSON.stringify(humanChecksShown), humanChecksTicked: "[0]", agent: "", inputTokens: 800, outputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0, cost: 0.08 }];
     else if (/^\/api\/boards\/board-one\/cards\/card-done\/(runs|auto-review)$/.test(path)) data = [];
     else if (path === `/api/boards/${board.id}/cards/card-one/dependencies` && req.method === "GET") data = {
       dependsOn: [{ id: "card-done", title: "Finished", status: "done" }, { id: "card-ready", title: "Not yet", status: "ready" }],
@@ -398,8 +400,11 @@ test("show prints the card, its attempts and the latest auto-review verdict", as
     assert.match(shown.stdout, /^#2\treview\tpi\/claude$/m);
     assert.match(shown.stdout, /^depends on\tcard-done\tdone\tFinished\ndepends on\tcard-ready\tready\tNot yet\ndependent\tcard-later\ttriage\tFollow-up$/m);
     assert.match(shown.stdout, /^#1\tfailed\t-\tPi exited with code 1$/m);
-    assert.match(shown.stdout, /^auto-review\tneeds_human\tVerification failed$/m);
+    assert.match(shown.stdout, /^auto-review\tneeds_human\tVerification failed\ncheck\t\[x\] Open it on a phone\ncheck\t\[ \] Line one\\nline two\\twith \\u001b\[31mcolour$/m,
+      "each check stays on one row, with breaks, tabs and escape codes shown escaped");
+    assert.doesNotMatch(shown.stdout, /\u001b/);
     const json = JSON.parse((await f.run("show", "card-one", "--json")).stdout);
+    assert.equal(json.review.humanChecks, JSON.stringify(humanChecksShown), "--json keeps the raw text");
     assert.equal(json.card.id, "card-one");
     assert.equal(json.runs.length, 2);
     assert.equal(json.review.runId, "run-two");

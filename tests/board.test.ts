@@ -381,23 +381,24 @@ test("existing boards gain default appearance without losing settings", () => {
     legacy.prepare("INSERT INTO boards(id, repo, autoCollapseEmptySwimlanes) VALUES (?, ?, 1)").run("old", dir);
     legacy.close();
     const board = new Board(path);
-    assert.deepEqual([board.getBoard("old")?.icon, board.getBoard("old")?.color, board.getBoard("old")?.remoteUrl], ["topiary_smile", "violet", ""]);
+    assert.deepEqual([board.getBoard("old")?.icon, board.getBoard("old")?.color, board.getBoard("old")?.remoteUrl], ["juniper", "violet", ""]);
     board.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("boards on a retired pastry icon move to a Topiary expression once, and new boards start on one", () => {
+test("boards on a retired icon move to a current one once, and new boards start on the first", () => {
   const dir = mkdtempSync(join(tmpdir(), "topiary-appearance-retired-"));
   const path = join(dir, "board.sqlite");
   try {
     const legacy = new DatabaseSync(path);
-    legacy.exec("CREATE TABLE boards (id TEXT PRIMARY KEY, repo TEXT NOT NULL UNIQUE, archived INTEGER NOT NULL DEFAULT 0, icon TEXT NOT NULL DEFAULT 'sprinkle_donut')");
+    legacy.exec("CREATE TABLE boards (id TEXT PRIMARY KEY, repo TEXT NOT NULL UNIQUE, archived INTEGER NOT NULL DEFAULT 0, icon TEXT NOT NULL DEFAULT 'sprinkle_donut'); PRAGMA user_version = 4");
     const add = legacy.prepare("INSERT INTO boards(id, repo, icon) VALUES (?, ?, ?)");
-    for (const [id, icon] of [["donut", "sprinkle_donut"], ["baguette", "baguette"], ["latte", "iced_latte"], ["odd", "pretzel"], ["kept", "topiary_gasp"]]) add.run(id, join(dir, id), icon);
+    const boards = [["donut", "sprinkle_donut"], ["latte", "iced_latte"], ["odd", "pretzel"], ["smile", "topiary_smile"], ["calm", "topiary_calm"], ["gasp", "topiary_gasp"], ["kept", "larch"]];
+    for (const [id, icon] of boards) add.run(id, join(dir, id), icon);
     legacy.close();
     const board = new Board(path);
-    assert.deepEqual(["donut", "baguette", "latte", "odd", "kept"].map(id => board.getBoard(id)?.icon), ["topiary_smile", "topiary_calm", "topiary_stern", "topiary_smile", "topiary_gasp"]);
-    assert.equal(board.addRepo(join(dir, "new")).icon, "topiary_smile", "the table's old default is not used");
+    assert.deepEqual(boards.map(([id]) => board.getBoard(id)?.icon), ["juniper", "chamomile", "juniper", "juniper", "cypress", "spruce", "larch"]);
+    assert.equal(board.addRepo(join(dir, "new")).icon, "juniper", "the table's old default is not used");
     board.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
@@ -409,18 +410,18 @@ test("repository appearance is independent, survives restart, and stays with an 
     const board = new Board(path);
     const first = board.addRepo(join(dir, "first"));
     const second = board.addRepo(join(dir, "second"));
-    assert.equal(first.icon, "topiary_smile");
+    assert.equal(first.icon, "juniper");
     assert.equal(first.color, "violet");
-    assert.deepEqual([second.icon, second.color], ["topiary_smile", "violet"]);
-    assert.deepEqual([board.setAppearance(first.id, "topiary_stern", "coral").icon, board.getBoard(first.id)?.color], ["topiary_stern", "coral"]);
-    assert.deepEqual([board.getBoard(second.id)?.icon, board.getBoard(second.id)?.color], ["topiary_smile", "violet"]);
+    assert.deepEqual([second.icon, second.color], ["juniper", "violet"]);
+    assert.deepEqual([board.setAppearance(first.id, "cedar", "coral").icon, board.getBoard(first.id)?.color], ["cedar", "coral"]);
+    assert.deepEqual([board.getBoard(second.id)?.icon, board.getBoard(second.id)?.color], ["juniper", "violet"]);
     assert.equal(board.setRemoteUrl(first.id, "https://github.com/o/first").remoteUrl, "https://github.com/o/first");
     assert.throws(() => board.setRemoteUrl(first.id, "file:///etc/passwd"), /http/);
     assert.equal(board.getBoard(second.id)?.remoteUrl, "");
     board.archiveBoard(first.id);
     board.close();
     const reopened = new Board(path);
-    assert.deepEqual([reopened.addRepo(join(dir, "first")).icon, reopened.getBoard(first.id)?.color], ["topiary_stern", "coral"]);
+    assert.deepEqual([reopened.addRepo(join(dir, "first")).icon, reopened.getBoard(first.id)?.color], ["cedar", "coral"]);
     assert.equal(reopened.getBoard(first.id)?.remoteUrl, "https://github.com/o/first");
     reopened.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }

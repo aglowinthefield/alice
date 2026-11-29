@@ -150,7 +150,7 @@ function windowsDescendants(root: number): number[] {
 }
 
 /** Kills a Windows process and its descendants, including ones orphaned by a parent that already exited. */
-export function killWindowsTree(pid: number): void {
+function killWindowsTree(pid: number): void {
   const victims = [...windowsDescendants(pid), pid];
   for (const victim of victims)
     spawnSync("taskkill", ["/pid", String(victim), "/F"], {

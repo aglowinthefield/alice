@@ -114,6 +114,57 @@ test("on Windows sh.exe is found beside a git.exe that PATH resolves, wherever G
   }));
 
 test(
+  "killTree ends a detached child's whole process group, even after the child exited and a descendant holds its pipe",
+  { skip: process.platform === "win32" && "process groups are POSIX-only" },
+  async () => {
+    // The descendant ignores SIGTERM and inherits the child's stdout, so `close` waits for it. It prints its pid once
+    // its handler is in place.
+    const child = spawn(
+      process.execPath,
+      [
+        "-e",
+        `require("child_process").spawn(process.execPath,["-e","process.on('SIGTERM',()=>{});console.log(process.pid);setInterval(()=>{},1000)"],{stdio:"inherit"});setInterval(()=>{},1000)`,
+      ],
+      { stdio: ["ignore", "pipe", "inherit"], detached: true },
+    );
+    const alive = (pid: number) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const descendant = await new Promise<number>((resolve) =>
+      child.stdout!.once("data", (chunk) =>
+        resolve(Number(String(chunk).trim())),
+      ),
+    );
+    child.stdout!.resume();
+    const exited = new Promise((resolve) => child.once("exit", resolve));
+    const closed = new Promise((resolve) => child.once("close", resolve));
+    try {
+      assert.equal(killTree(child), true);
+      await exited;
+      assert.ok(alive(descendant), "the descendant ignored SIGTERM");
+      assert.equal(killTree(child, "SIGKILL"), true, "the group is still signalled after the child exited");
+      await closed;
+      // A killed process lingers until its new parent reaps it, which takes a moment on a busy machine.
+      for (let i = 0; i < 50 && alive(descendant); i++)
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.equal(alive(descendant), false, "descendant is gone");
+      assert.equal(killTree(child, "SIGKILL"), false, "a closed child's group is left alone");
+    } finally {
+      try {
+        process.kill(descendant, "SIGKILL");
+      } catch {
+        /* gone */
+      }
+    }
+  },
+);
+
+test(
   "killTree ends the child and a long-lived descendant",
   {
     skip:

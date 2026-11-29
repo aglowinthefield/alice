@@ -4,7 +4,7 @@
 
 ## Invariants
 
-- `docs/personas/topiary.md` lists the rules Topiary refuses to break, with sources. Cite them by id (`topiary/I3`). A change that relies on a new rule proposes it under Proposed invariants there.
+- `docs/personas/` holds one persona per domain (runs, delivery, server): its scope and the rules it refuses to break, with sources. Cite them by id (`runs/I1`). A change that relies on a new rule proposes it under Proposed invariants in its domain's persona.
 
 ## Philosophy
 

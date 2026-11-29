@@ -756,13 +756,13 @@ test("with personas, the reviewer sends work back only for checks, criteria, tes
   try {
     assert.deepEqual(personaPaths(dir), []);
     mkdirSync(join(dir, "docs", "personas"), { recursive: true });
-    writeFileSync(join(dir, "docs", "personas", "topiary.md"), "# Topiary");
+    writeFileSync(join(dir, "docs", "personas", "runs.md"), "# Runs");
     writeFileSync(join(dir, "docs", "personas", "notes.txt"), "not a persona");
-    assert.deepEqual(personaPaths(dir), ["docs/personas/topiary.md"]);
+    assert.deepEqual(personaPaths(dir), ["docs/personas/runs.md"]);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 
-  const bound = reviewerPrompt({ title: "t", body: "b" }, "DIFF", {}, false, ["docs/personas/topiary.md"]);
-  assert.match(bound, /Read the repository's personas first: docs\/personas\/topiary\.md/);
+  const bound = reviewerPrompt({ title: "t", body: "b" }, "DIFF", {}, false, ["docs/personas/runs.md"]);
+  assert.match(bound, /Read the repository's personas first: docs\/personas\/runs\.md/);
   assert.match(bound, /a broken invariant, cited by its id/);
   assert.match(bound, /Follow-ups: …/);
   assert.doesNotMatch(bound, /Look for correctness regressions/);

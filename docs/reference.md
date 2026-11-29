@@ -92,7 +92,8 @@ stateDiagram-v2
   Ready --> Running: start
   Running --> Review: Pi finished
   Running --> Failed: error or stop
-  Running --> Interrupted: server died
+  Running --> Failed: server died and Pi is gone
+  Running --> Interrupted: server died and Pi may still run
   Interrupted --> Failed: release
   Failed --> Running: run again
   Review --> Running: request changes
@@ -108,7 +109,8 @@ stateDiagram-v2
 - **Retries reuse the card's worktree and Pi session**, so Pi continues where it left off.
 - **A timed-out run is continued, not restarted.** The attempt after a run timeout (Run again or pickup) resumes that run's Pi session with a short message, "You ran out of time on the previous attempt…", plus any review comments or feedback added since, instead of the whole task again. When the session file is missing, it starts a fresh session with the whole task and the last report instead. A continued session the provider rejects gets the fresh-session recovery below. Topiary learns where Pi keeps each session from `scripts/pi-wrap-up.mjs`. Other failures retry with the whole task in the same session.
 - **A rejected session is recovered, not resumed.** When the provider answers HTTP 400 `invalid_request_error` about the `messages` array (for example `messages.103: role 'system' must precede an 'assistant' message`), the saved session replays the same history and fails every time. The run is marked as a provider failure, not a clean exit, and Run again refuses it (HTTP 409 `session_rejected`). Topiary starts one automatic recovery: a fresh Pi session in the same worktree, with the card's uncommitted edits, review comments, CI feedback and last report. A recovery that is rejected again stops; **Recover in a fresh session** on the card (or `topiary recover CARD_ID --yes`) tries again by hand. The old session file and run log are kept, and the card history records each recovery. Billing, authentication, other HTTP 400 errors and temporary errors (429, 5xx, network) are never recovered this way.
-- **Interrupted** cards can't be retried until you check the worktree and release the card. Topiary first confirms that the recorded PID is no longer running. A PID reused by an unrelated process also blocks release.
+- **A run cut off by a server restart is released on its own when its Pi process is gone**, which is the usual case under systemd, since stopping the service stops its Pi processes too. The card moves to Failed and starts again once, waiting for a free run slot like any automatic start, so a restart never runs more agents than the board and machine limits allow. If the attempt before it was also cut off by a restart, the card stays in Failed for you.
+- **Interrupted** means the server restarted while that run's Pi process may still be running. The card can't be retried until you check the worktree and release it, and Release refuses while the recorded PID still looks like the run's Pi. On Linux a PID counts only while its working directory is the run's worktree, so a PID the system reused for another process doesn't block release. Elsewhere any live process with that PID blocks it.
 - **Reopen** returns a Done card to Review when its work was left unmerged in the worktree. If the card was already merged, it returns to Ready.
 - **History** (Details tab, collapsed) lists every status change with its reason, plus agent-review verdicts and notes such as a failed restart after the reviewer sent a card back. Changes made before this existed show attempts and reviews only.
 - **Restore to Done** brings an archived card back. **Archive** only changes the lane. Runs, worktrees, branches, and history stay.
@@ -376,7 +378,7 @@ A repository can also set **Card retries**, a model ladder for card runs: a card
 - Files attached to cards and discussion messages live in `<data dir>/attachments/<card id>/`. Clicking an image thumbnail opens it in a lightbox: the arrow keys, the side buttons or the thumbnail strip step through the other images in the same list, **Full size** shows the image at its natural size (scroll to pan), and **Open original** opens the file in a new tab. Cmd- or Ctrl-click on a thumbnail still opens the file in a new tab directly. Deleting an attachment removes its file. Archiving a card or removing its board keeps the files, because both can be undone. To reclaim the space, use **Purge attachments** on an archived card or `topiary purge-attachments CARD_ID... --yes`. It deletes the card's folder and its attachment records, and it cannot be undone, even if you restore the card.
 - Agents keep evidence as attachments too. A work run's prompt tells the agent to save screenshots and other generated files with `topiary attach CARD_ID FILE... --board ID` instead of reporting `/tmp` paths. The command reads each file as the agent's own user, uploads it through the normal attachment route (nothing leaves Topiary), and prints a markdown line such as `![before.png](/api/boards/…/cards/…/attachments/…)` to paste into the report. The report shows attached images inline and falls back to a link when a file is missing. Only Topiary's own attachment and chat-image URLs render as images; a local path in report text is never read. In a GitHub pull request body or comment, Topiary rewrites those relative links to plain text saying the file is kept in Topiary, because screenshots are never published to GitHub.
 - Only one server can own a data directory, which it locks with `server.lock`. If the PID in the lock is no longer running, the next server takes over the lock.
-- **Stop** ends a run and marks it Failed. Runs time out after 30 minutes.
+- **Stop** ends a run and marks it Failed. Runs time out after 60 minutes.
 
 In `npm run dev`, code changes don't kill running agents. This matters because approving a Topiary card changes Topiary's own server code:
 
@@ -394,6 +396,8 @@ sequenceDiagram
 ```
 
 If the server stops during an agent review anyway (a crash, or stopping `npm run dev`), the review is queued again when it starts. A second interruption of the same review leaves the card for you.
+
+A run you start while the server drains is queued and starts after the restart. If the board's run limit is full by then, for example because a run cut off by the restart took the slot to try again, it waits for a free slot instead of being dropped.
 
 If the server crashes, the supervisor restarts it after 1 second, backing off to 30 seconds while it keeps failing. A file change restarts it immediately. Stopping `npm run dev` stops running agents.
 
@@ -463,7 +467,7 @@ Tests use a fake offline `pi` and temporary Git repositories. They don't call a 
 ### Next
 
 - Read-only Linear import into local cards, keyed by issue ID. Topiary won't write to Linear.
-- Better process identity checks for interrupted runs, beyond PID liveness.
+- Better process identity checks for interrupted runs on macOS and Windows, beyond PID liveness. Linux already checks the process's working directory.
 - External CI before approval and automatic card creation.
 
 ## Releasing

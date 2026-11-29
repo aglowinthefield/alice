@@ -1,5 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
+import { readlinkSync, realpathSync } from "node:fs";
 import { addAgent, type Usage } from "./agent.js";
 import type { CacheUsage } from "./turbo-summary.js";
 import { sharedCacheEnv } from "./shared-cache-env.js";
@@ -124,6 +125,24 @@ const boardFields = "id, repo, icon, color, remoteUrl, autoReviewEnabled, autoRe
 /** Where a card was created: the board's own UI, or anywhere else (CLI, chat, agents, GitHub, plans). */
 export type CardOrigin = "ui" | "api";
 const now = () => new Date().toISOString();
+
+/**
+ * Whether a run's Pi process may still be running. On Linux a PID counts only while its working directory is the run's
+ * worktree, so a PID the system handed to another process doesn't hold the card. A process Topiary can't inspect counts
+ * as running, which is the safe direction.
+ */
+function runProcessAlive(pid: number | null | undefined, worktree: string | null | undefined): boolean {
+  if (!pid) return false;
+  if (process.platform === "linux" && worktree) {
+    let cwd: string;
+    try { cwd = readlinkSync(`/proc/${pid}/cwd`).replace(/ \(deleted\)$/, ""); }
+    catch (error) { return (error as NodeJS.ErrnoException).code !== "ENOENT"; }
+    if (cwd === worktree) return true;
+    try { return cwd === realpathSync(worktree); } catch { return false; }
+  }
+  try { process.kill(pid, 0); return true; }
+  catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
+}
 /** Minutes an automatic run that failed on a `transient` or `rate-limit` provider error waits before pickup retries its card. */
 const autoRetryDelaysMinutes = loopGuards.autoRetryDelaysMinutes;
 /** A status change (fromStatus/toStatus set) or a note (both null), with why it happened. */
@@ -456,9 +475,30 @@ export class Board {
   get sqlite(): DatabaseSync { return this.db; }
   recoverInterruptedRuns(): void {
     // Only the server calls this under the exclusive data-directory lock.
-    this.db.exec(`UPDATE runs SET status='interrupted', error='Server restarted while this run was active', finishedAt=datetime('now') WHERE status='running';
-      UPDATE cards SET status='interrupted' WHERE status='running';
-      UPDATE card_events SET reason='The server restarted while Pi was running' WHERE toStatus='interrupted' AND reason='';`);
+    // A run whose Pi process is gone (systemd stops the service's children with it) is released to Failed and started
+    // again once, like an agent review cut off by a restart. A second interruption in a row stays in Failed for a
+    // person. A run whose process may still be running waits in Interrupted for someone to inspect it. The retry waits
+    // for a free run slot like a refused send-back, so a restart never starts more runs than the board and machine allow.
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const runs = this.db.prepare("SELECT id, cardId, attempt, pid, worktree FROM runs WHERE status='running'").all() as Pick<Run, "id" | "cardId" | "attempt" | "pid" | "worktree">[];
+      for (const run of runs) {
+        this.db.prepare("UPDATE runs SET status='interrupted', error='Server restarted while this run was active', finishedAt=datetime('now') WHERE id=?").run(run.id);
+        if (this.getCard(run.cardId)?.status !== "running") continue;
+        if (runProcessAlive(run.pid, run.worktree)) continue; // the bulk update below interrupts the card
+        this.db.prepare("UPDATE cards SET status='failed', updatedAt=? WHERE id=?").run(now(), run.cardId);
+        const previous = this.db.prepare("SELECT status FROM runs WHERE cardId=? AND attempt<? ORDER BY attempt DESC LIMIT 1").get(run.cardId, run.attempt) as { status: string } | undefined;
+        if (previous?.status === "interrupted") {
+          this.explain(run.cardId, "The server restarted while Pi was running, for the second attempt in a row; its process is gone, so the card waits in Failed");
+        } else {
+          this.explain(run.cardId, "The server restarted while Pi was running; its process is gone, so the card was released and will start again");
+          this.queueStart(run.cardId, { why: `after a server restart cut off attempt ${run.attempt}` });
+        }
+      }
+      this.db.exec(`UPDATE cards SET status='interrupted' WHERE status='running';
+        UPDATE card_events SET reason='The server restarted while Pi was running' WHERE toStatus='interrupted' AND reason='';`);
+      this.db.exec("COMMIT");
+    } catch (error) { this.db.exec("ROLLBACK"); throw error; }
   }
   recoverAutoReviews(): void {
     // Only the server may call this, after obtaining its exclusive data-directory lock.
@@ -1724,10 +1764,7 @@ export class Board {
     const card = this.getCard(id);
     if (!card || card.status !== "interrupted") throw new Error("Card is not interrupted");
     const run = this.listRuns(id)[0];
-    if (run?.pid) {
-      try { process.kill(run.pid, 0); throw new Error(`Process ${run.pid} may still be running; stop and inspect it first`); }
-      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
-    }
+    if (runProcessAlive(run?.pid, run?.worktree)) throw new Error(`Process ${run!.pid} may still be running; stop and inspect it first`);
     this.db.prepare("UPDATE cards SET status='failed', updatedAt=? WHERE id=?").run(now(), id);
     this.explain(id, "Released after the interrupted run's process was confirmed gone");
     return this.getCard(id)!;

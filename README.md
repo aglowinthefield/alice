@@ -120,7 +120,7 @@ These screenshots come from a demo board with real runs. Pi finished one card an
 ## What's next
 
 - Read-only Linear import into local cards, keyed by issue ID. Topiary won't write to Linear.
-- Better process identity checks for interrupted runs, beyond PID liveness.
+- Better process identity checks for interrupted runs on macOS and Windows, beyond PID liveness. Linux already checks the process's working directory.
 - External CI before approval and automatic card creation.
 
 ## Contributing

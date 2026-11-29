@@ -30,7 +30,9 @@ export class AutoPickup {
       // Approved or rejected meanwhile: nothing is left to start. Any claimed run already consumed the entry.
       if (!["ready", "failed", "review"].includes(card.status)) { this.board.cancelQueuedStart(card.id); continue; }
       const repoBoard = this.board.boardForRepo(card.repo);
-      if ((repoBoard?.autoPickupEnabled && atRunCapacity(repoBoard, this.board.runningCount(card.repo))) || this.board.atMachineCapacity()) continue;
+      // Its board was removed while it waited: nobody is looking at that board, so nothing should start there.
+      if (!repoBoard) { this.board.cancelQueuedStart(card.id); continue; }
+      if ((repoBoard.autoPickupEnabled && atRunCapacity(repoBoard, this.board.runningCount(card.repo))) || this.board.atMachineCapacity()) continue;
       try {
         this.worker.start(card, "manual", why);
       } catch (error) {

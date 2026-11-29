@@ -293,8 +293,10 @@ test("a second Board connection does not interrupt live runs; explicit server re
     await waitFor(() => item.board.getCard(card.id)?.status === "review");
     second.close();
     const afterRestart = new Board(join(item.dir, "board.sqlite"));
+    rmSync(join(item.dir, "release")); // so the next fake Pi keeps running: recovery interrupts only a run whose Pi is alive
     const another = item.card("Interrupted");
     item.worker.start(another);
+    await waitFor(() => !!item.board.listRuns(another.id)[0]?.pid);
     afterRestart.recoverInterruptedRuns(); // Only the exclusive-lock server calls this after startup.
     assert.equal(afterRestart.getCard(another.id)?.status, "interrupted");
     afterRestart.setAutoPickup(item.repoBoard.id, true, 1);
@@ -396,6 +398,34 @@ test("a reviewer send-back at the run limit is queued and starts with the reques
     await waitFor(() => item.board.getRun(second.id)?.status === "review");
     const prompts = readFileSync(join(item.dir, "prompts"), "utf8");
     assert.match(prompts.slice(prompts.lastIndexOf(`Task from Topiary card ${sent.id}`)), /agent reviewer.*Cover the empty case/);
+  } finally { await item.close(); }
+});
+
+test("a restart retry waiting for a slot is dropped when its board is removed, and never starts once the slot frees", async () => {
+  const item = fixture();
+  try {
+    item.board.updateSettings({ maxActiveAgents: 1 });
+    const cutOff = item.card("Cut off");
+    item.board.claim(cutOff.id);
+    item.board.recoverInterruptedRuns(); // no PID was recorded, so its Pi is gone and the retry waits for a slot
+    assert.equal(item.board.getCard(cutOff.id)?.startQueuedForSlot, true);
+    // Another board's run holds the machine's only slot.
+    const other = join(item.dir, "other");
+    mkdirSync(other); execFileSync("git", ["init", "-q", "-b", "main", other]);
+    writeFileSync(join(other, "README.md"), "other\n");
+    execFileSync("git", ["-C", other, "add", "."]);
+    execFileSync("git", ["-C", other, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "initial"]);
+    item.board.addRepo(other, false);
+    const busy = item.board.setStatus(item.board.createCard({ title: "Busy", body: "Small change", repo: other }).id, "ready");
+    item.worker.start(busy);
+    item.pickup.tick();
+    assert.equal(item.board.listRuns(cutOff.id).length, 1, "the retry waits while the slot is taken");
+    item.board.archiveBoard(item.repoBoard.id);
+    item.release();
+    await waitFor(() => item.board.getCard(busy.id)?.status === "review");
+    item.pickup.tick();
+    assert.equal(item.board.listRuns(cutOff.id).length, 1, "no attempt starts on a removed board");
+    assert.equal(item.board.isStartQueued(cutOff.id), false);
   } finally { await item.close(); }
 });
 

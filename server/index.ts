@@ -9,7 +9,7 @@ import { execFile, execFileSync } from "node:child_process";
 import { homedir, hostname } from "node:os";
 import { randomUUID } from "node:crypto";
 import { join, extname, isAbsolute, resolve, sep } from "node:path";
-import { Board, StaleChecklistError, closeReasons, isCloseReason, parseCardSource, parsePriority, CardChangedError, type Card } from "./board.js";
+import { Board, RunLimitError, StaleChecklistError, closeReasons, isCloseReason, parseCardSource, parsePriority, CardChangedError, type Card } from "./board.js";
 import { buildStats } from "./stats.js";
 import { renderMetrics } from "./metrics.js";
 import { turboCacheUsage } from "./turbo-summary.js";
@@ -940,8 +940,11 @@ server.listen(port, bindHost, () => { console.log(`Topiary listening on http://$
   for (const cardId of board.takeQueuedStarts()) {
     const card = board.getCard(cardId);
     if (!card || ["triage", "running", "done", "archived"].includes(card.status)) continue;
-    try { worker.start(card, "manual", "from a start queued during the last restart", undefined, true); }
+    const why = "from a start queued during the last restart";
+    try { worker.start(card, "manual", why, undefined, true); }
     catch (error) {
+      // The board's run limit is full (a restart retry may hold the slot): wait for a free slot instead of dropping it.
+      if (error instanceof RunLimitError) { board.queueStart(cardId, { why }); continue; }
       const message = error instanceof Error ? error.message : String(error);
       board.noteCard(cardId, `A start queued during the last restart could not run: ${message}`);
       console.error(`Queued start for card ${cardId} failed: ${message}`);

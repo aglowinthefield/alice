@@ -60,7 +60,8 @@ test("attempts show their cost, older attempts show a dash, and the card shows i
 
 test("the board shows rolling spend, a reached budget explains the wait, and the repository settings save or clear the budget", async () => {
   let dialogs = 0;
-  const { page, close } = await open({ ...baseBoard, cost24h: 1.2, pickupCostBudget: 1, autoPickupBudgetReached: true }, input => ({
+  const patches: Record<string, unknown>[] = [];
+  const { page, close } = await open({ ...baseBoard, cost24h: 1.2, pickupCostBudget: 1, autoPickupBudgetReached: true }, input => (patches.push(input), {
     ...input, autoPickupBudgetReached: typeof input.pickupCostBudget === "number" && input.pickupCostBudget <= 1.2,
   }));
   page.on("dialog", dialog => { dialogs++; void dialog.accept(); });
@@ -84,5 +85,6 @@ test("the board shows rolling spend, a reached budget explains the wait, and the
     await page.keyboard.press("Escape");
     await page.getByText("Last 24 hours: $1.20", { exact: true }).waitFor();
     assert.equal(await page.getByText(/daily cost budget reached/).count(), 0);
+    assert.deepEqual(patches, [{ pickupCostBudget: 5 }, { pickupCostBudget: null }], "saving and clearing the budget leave the pickup toggle and concurrency alone");
   } finally { await close(); }
 });

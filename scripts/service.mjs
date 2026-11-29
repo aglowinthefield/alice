@@ -45,7 +45,7 @@ export function servicePath(paths, env = process.env) {
 
 export function envFileText(host) {
   return `# Topiary server settings. The service reads this file when it starts; restart it after a change.
-# Every variable is described in docs/reference.md.
+# Every variable is described in docs/server.md.
 TOPIARY_SERVE_UI=1
 TOPIARY_HOST=${host}
 # TOPIARY_PORT=4317
@@ -164,7 +164,7 @@ const ACTIVE_RUNS = "This stops the server at once and ends any active runs.";
 
 /** Runs one `topiary service` action. `log` prints one line. */
 export function service(action, { host, yes = false, env = process.env, platform = process.platform, log = console.log } = {}) {
-  if (platform !== "linux" && platform !== "darwin") throw new Error("topiary service supports Linux (systemd) and macOS (launchd). On Windows, start `npm start` from Task Scheduler at logon; see docs/reference.md.");
+  if (platform !== "linux" && platform !== "darwin") throw new Error("topiary service supports Linux (systemd) and macOS (launchd). On Windows, start `npm start` from Task Scheduler at logon; see docs/server.md.");
   if ((action === "stop" || action === "uninstall") && !yes) throw new Error(`${ACTIVE_RUNS} Repeat with --yes to confirm.`);
   const paths = servicePaths(env, platform);
   return platform === "linux" ? systemd(action, paths, { host, env, log }) : launchd(action, paths, { host, env, log });

@@ -1,0 +1,55 @@
+# CLI
+
+The CLI talks to the running server's HTTP API, so it goes through the same checks as the UI.
+
+To put `topiary` on your `PATH`, run `npm link` in the Topiary checkout. `npm run topiary -- COMMAND` works too, but npm runs it from the checkout, so board commands there need `--board ID|PATH`.
+
+```sh
+topiary add fix the flaky login test [--priority 80]
+topiary doctor
+topiary boards
+topiary cards [--all] [--watch]
+topiary tui
+topiary create --title "..." --body "..." [--key KEY] [--priority -100..100|low|normal|high|urgent] [--after CARD_ID]...
+topiary show CARD_ID
+topiary depend CARD_ID --on CARD_ID
+topiary undepend CARD_ID --on CARD_ID
+topiary edit CARD_ID [--title "..."] [--body "..."]
+topiary archive CARD_ID...
+topiary restore CARD_ID
+topiary stats
+topiary ready CARD_ID [--yes]
+topiary triage CARD_ID
+topiary start CARD_ID... --yes
+topiary recover CARD_ID --yes
+topiary runs CARD_ID
+topiary conflicts
+topiary pickup [on|off|reset] [--concurrency 2] [--limit 6] [--budget 5|off] [--yes]
+topiary board [--integration local|github-pr]
+topiary pr CARD_ID [URL|off]
+```
+
+- `doctor` runs setup checks and prints `PASS`, `WARN` or `FAIL` for each, then a count; it exits 1 if any check fails. Each `WARN` and `FAIL` row is followed by a `help:` link to its section of [Troubleshooting](troubleshooting.md). It checks Node 24, git and its committer identity, `pi` (1.0.4 or newer; an older Pi fails) and its model list, with links to Pi's install and provider docs when either fails, Worktrunk (optional), `gh` sign-in (a failure only on boards using GitHub pull requests), the data directory and its lock, whether the server answers, and each board's repository and integration or pickup errors. The server line comes right after the versions and says which instance you reached and whether it's local or remote. Against a non-loopback `TOPIARY_URL` it checks only the server and boards, since tools and paths are on the server's machine, and names each board `<host>:<path>`. After the checks come `INFO` rows that never pass or fail: the CLI's path, every `TOPIARY_*` variable the CLI sees (names containing `TOKEN`, `SECRET`, `KEY`, `PASSWORD`, `WEBHOOK` or `ENDPOINT` print as `set (hidden)`), and what the server reports about itself: host, active runs, agent models, telemetry and whether a Discord webhook is set. A remote server's own environment variables stay on its machine. `--json` prints the checks, with the link as `help`.
+- `add` is quick capture: the words after it become the title of a new Ready card. It takes the same `--body`, `--priority`, `--source` and `--triage` as `create`.
+- New cards start in Ready, since a card you type, a plan task you accept and a card an agent such as Hermes files are already decided. Follow-ups, which an agent suggests at the end of a run, start in Triage, and so do cards from an API caller that names no `source` or key prefix, since nothing says who decided them. `--triage` (`"triage": true` in the API) starts any card in Triage. Plan tasks wait on the tasks they depend on, and auto pickup's concurrency, daily start and budget limits still decide when a Ready card runs.
+- Without `--board`, commands use the board whose repository contains your current directory. Outside every repository, they use the only board, or ask for `--board ID|PATH` if you have several. Add `--json` for full API responses.
+- Commands that can start paid runs need `--yes`: `start`, `pickup on`, `pickup reset`, and `ready` on a board with pickup enabled.
+- `add` and `create` don't ask for `--yes`, but on a board with pickup enabled the Ready card they make can start a paid run as soon as a slot is free. Add `--triage` to keep the card in Triage, where pickup never starts it.
+- `ready` runs the same check as the board's Move to Ready (see [Card lifecycle](reference.md#card-lifecycle)). A flagged card is listed with its flags and stays in Triage; repeat with `--yes` to move it anyway, and the flags still print to stderr. In `tui`, `r` on a flagged card lists the flags and asks `y/N`. The API is `GET /api/boards/BOARD/cards/CARD/ready-check`, which returns `{ flags }` and moves nothing.
+- `create --key KEY` makes re-runs safe. If the board already has a card with that key, in any status including archived, the CLI prints that card instead of creating another. Keys are unique per board and up to 200 characters. The API takes the same value as `idempotencyKey` and returns 200 for an existing card, 201 for a new one. Capture and the new-card dialog, on the web and in the iOS app, send a key with every create, so trying again after a lost reply returns the card the first try made instead of a second one, which with pickup on would be a second paid run.
+- `create --source NAME` (also on `add`) records where the card came from; the CLI sends `cli` when you leave it out. An agent should give its own name, such as `hermes`. The API takes the same value as `source`: a lower-case name of up to 40 letters, digits, dots, dashes or underscores. An API caller that sends none gets the source its `idempotencyKey` prefix implies (`hermes:`, `plan:`, `follow-up:`), otherwise `api`. Topiary itself records `ui`, `plan` and `follow-up`, and callers can't claim `manual` or `plan`. Cards made before sources existed say `manual` unless their key prefix named their path. The card's Details tab shows the source.
+- `cards` on a terminal prints the board's lanes with the web board's badges (failure reason, Your turn, quiet, retries, PR). Archive and all but the 5 newest Done cards need `--all`; `--watch` redraws every 2 seconds. Piped, it prints one tab-separated line per card: ID, status, priority, attempt count, review rounds, and title.
+- `tui` draws the web app across the whole terminal. A sidebar (on terminals 140 columns or wider, or with `b`) numbers the boards: `1`–`9` open one and `0` opens Today, which lists what's running, what needs you and what's approved on every board, as on the web. It opens on Today when you have several boards and didn't pick one with `--board` or the current directory. The board header shows its spend in the last 24 hours and its merge conflicts. A board has lanes side by side, a tile per card with its title and one live fact (the running tool, a failure reason, what it waits on), and empty or off-screen lanes as thin strips with their counts. `h`/`l` or the arrows move between lanes and `j`/`k` within one; enter opens the card over the board with its description and latest attempt, and tab shows every attempt. `/` finds a card by its title or id, as the web's command palette does: on the board you're on, or on every board from Today. ↑/↓ pick a match and enter opens it, moving the board's selection to it. `o` opens it in the browser and `?` lists every key. The mouse works too: a click selects a card, a board in the sidebar, a Today row, a dialog tab or a key in the footer, a second click on a card opens it, a click outside a dialog closes it, and the wheel scrolls. Hold Shift to select text while the TUI has the mouse. `s` starts or reruns, `x` stops, `a` approves, accepts findings or updates an open PR, `R` recovers, and `r`/`t` move between Ready and Triage. Paid runs, merges and stops ask for `y` first. Opening a new pull request needs its drafted title and body, so the TUI sends that to the browser.
+- `show` prints a card's title, status, repository, description, each attempt's status, agent and error, the latest auto-review verdict and its checks for you, and the cards it depends on and that depend on it, each with its status.
+- `create --after CARD_ID` makes the new card depend on that card. Repeat it for several. `depend` and `undepend` add or remove one dependency on an existing card. See [Dependencies](reference.md#dependencies).
+- `edit` changes a card's title, description, or both. `--body ""` clears the description. You can't edit a running card.
+- `archive` follows the same rules as the UI: it accepts only Done cards, and if any card isn't Done, nothing is archived. `restore` moves one archived card back to Done.
+- `stats` prints the board's card count in each lane and its pickup state.
+- `start` takes several cards and starts each one separately. `runs` shows each attempt's error, so you can find failed attempts and retry them. It also shows each attempt's and review's tokens and cost, and the card total. `runs --json` prints `{ cardId, total, runs, reviews }`.
+- `open [CARD_ID]` opens the board, or one card, in your browser (`$BROWSER`, else the system opener) and prints the URL. A card ID may be the 8-character prefix. `--print` only prints it, and so does a shell with no display.
+- `agents [N|auto]` shows or sets how many agents run at once across all boards.
+- `limits [on|off]` shows the board's spend limits, or turns them on or off.
+- `pickup` shows the last-24h cost and any budget. `--budget` sets the daily cost budget in USD, and `--budget off` clears it.
+- The CLI can't approve merges.
+- `board [--integration local|github-pr]` shows the board and switches its integration mode. `pr CARD_ID [URL|off]` shows, attaches, or clears a card's PR link. See [GitHub pull request mode](github.md).
+- To use a different server, set `TOPIARY_URL` or `TOPIARY_PORT`. `topiary help` lists the commands, and `topiary help COMMAND` shows one command's options. On a terminal the output is laid out in coloured columns (`NO_COLOR` turns the colour off); piped, it stays tab-separated.

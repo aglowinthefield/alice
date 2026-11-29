@@ -71,7 +71,7 @@ flowchart LR
 - **Telemetry**, only with both `TOPIARY_TELEMETRY_ENDPOINT` set and the Settings toggle on. [docs/telemetry.md](telemetry.md) lists every field.
 - **Topiary's own updates**, under `topiary service`: a fetch from Topiary's repository every 2 minutes, and npm packages whenever an update installs, which UI-only updates do without asking.
 
-The server listens on `127.0.0.1` with no login. If you bind it elsewhere, anyone who can reach the port controls every board. See [Hosting on another machine](reference.md#hosting-on-another-machine).
+The server listens on `127.0.0.1` with no login. If you bind it elsewhere, anyone who can reach the port controls every board. See [Hosting on another machine](server.md#hosting-on-another-machine).
 
 ## What Topiary stores
 
@@ -126,5 +126,5 @@ Topiary has no setting that removes an agent's access. These steps do:
 - **Remove push credentials** from the user or container that runs Topiary: no SSH key with write access, no credential helper, no `gh` login. Local-merge boards work without them. Pull request boards need them for Topiary's own pushes, so an agent gets the same access.
 - **Protect `main` on the remote** with a ruleset that requires pull requests. A stray push then can't land on `main`, though it can still create branches.
 - **Use a fine-grained token** for `gh` scoped to the repositories you add, if Topiary must push.
-- **Run Topiary on a separate machine or account** that holds only the repositories and secrets you want agents to see. See [Hosting on another machine](reference.md#hosting-on-another-machine).
+- **Run Topiary on a separate machine or account** that holds only the repositories and secrets you want agents to see. See [Hosting on another machine](server.md#hosting-on-another-machine).
 - **Only add repositories you trust**, since their hooks, `.config/wt.toml`, and `AGENTS.md` run or steer agents with your permissions.

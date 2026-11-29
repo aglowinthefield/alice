@@ -9,6 +9,8 @@ import { fileURLToPath } from "node:url";
 
 // Changes that cannot affect what the tests check.
 const docsOnly = [/\.md$/i, /^docs\//, /^\.github\/ISSUE_TEMPLATE\//];
+// Docs a test reads, so changing them alone still runs the tests (tests/doctor-troubleshooting.test.ts).
+const testedDocs = ["docs/troubleshooting.md"];
 
 // Code that behaves differently on macOS: platform shims, spawning processes and creating worktrees, and the UI,
 // which the tests drive in WebKit only on macOS (tests/setup.ts), with shared/, which the UI bundles. Their tests and the CI setup count too.
@@ -44,20 +46,26 @@ const macosSensitive = [
 const linux = "ubuntu-latest";
 const macos = "macos-latest";
 
+/**
+ * The paths HEAD changed against its first parent. Without rename detection a moved file lists its old path too, so
+ * renaming a file a test reads still counts as changing it.
+ */
+export function changedFiles(cwd = process.cwd()) {
+  return execFileSync("git", ["diff", "--no-renames", "--name-only", "HEAD^1", "HEAD"], { cwd, encoding: "utf8" }).split("\n").filter(Boolean);
+}
+
 /** Whether `test` runs for these changed paths, and on which runners. */
 export function plan(files) {
   // No diff to go on means we can't tell what changed, so test everywhere.
   if (!files.length) return { test: true, os: [linux, macos] };
-  if (files.every((file) => docsOnly.some((pattern) => pattern.test(file)))) return { test: false, os: [] };
+  if (files.every((file) => docsOnly.some((pattern) => pattern.test(file)) && !testedDocs.includes(file))) return { test: false, os: [] };
   const needsMacos = files.some((file) => macosSensitive.some((pattern) => pattern.test(file)));
   return { test: true, os: needsMacos ? [linux, macos] : [linux] };
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const given = process.argv.slice(2);
-  const files = given.length
-    ? given
-    : execFileSync("git", ["diff", "--name-only", "HEAD^1", "HEAD"], { encoding: "utf8" }).split("\n").filter(Boolean);
+  const files = given.length ? given : changedFiles();
   const result = plan(files);
   console.error(`${files.length} changed file(s): ${result.test ? `test on ${result.os.join(", ")}` : "no tests needed"}`);
   console.log(`test=${result.test}`);

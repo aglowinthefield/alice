@@ -77,7 +77,8 @@ function wtCheck(env) {
   const bin = env.TOPIARY_WT_BIN ?? "wt";
   if (!bin) return { status: "pass", name: "worktrunk", detail: "turned off (TOPIARY_WT_BIN is empty)" };
   const version = worktrunkVersion(bin);
-  return version ? { status: "pass", name: "worktrunk", detail: `${bin} ${version}` }
+  // The version already starts with "wt", so name the binary only when TOPIARY_WT_BIN points elsewhere.
+  return version ? { status: "pass", name: "worktrunk", detail: bin === "wt" ? version : `${version} (${bin})` }
     : { status: "warn", name: "worktrunk", detail: `${bin} not usable; worktree hooks won't run (optional)` };
 }
 
@@ -102,7 +103,7 @@ function dataDirChecks(env) {
   const lock = join(dir, "server.lock");
   if (existsSync(lock)) {
     const pid = Number(/^\s*(\d+)\s*$/.exec(readFileSync(lock, "utf8"))?.[1]);
-    checks.push(!pid ? { status: "warn", name: "server lock", detail: `${lock} has no PID; remove it if no server is starting` }
+    checks.push(!pid ? { status: "warn", name: "server lock", detail: `${lock} has no PID; a server may be starting or crashed while starting, so check that no process owns the data directory before removing it` }
       : alive(pid) ? { status: "pass", name: "server lock", detail: `held by running PID ${pid}` }
       : { status: "pass", name: "server lock", detail: `stale lock from PID ${pid}; the next server takes it over` });
   }
@@ -151,6 +152,14 @@ function serverInfo(status, settings) {
   return rows.map(row => ({ status: "info", ...row }));
 }
 
+// Each warning and failure links its section of docs/troubleshooting.md, whose headings are the check names.
+const TROUBLESHOOTING = "https://github.com/aglowinthefield/topiary/blob/main/docs/troubleshooting.md";
+
+/** The troubleshooting anchor for a check: its name, with every board check sharing `board`. */
+export const troubleshootingAnchor = name => (name.startsWith("board ") ? "board" : name).replaceAll(" ", "-");
+
+const withHelp = check => check.status === "fail" || check.status === "warn" ? { ...check, help: `${TROUBLESHOOTING}#${troubleshootingAnchor(check.name)}` } : check;
+
 /** Runs every check. `fetchBoards` resolves to the server's boards or throws when it is unreachable. */
 export async function doctor({ env = process.env, origin, local, fetchBoards, fetchStatus, fetchSettings, cliVersion, cliPath }) {
   let boards = null, serverCheck;
@@ -171,14 +180,25 @@ export async function doctor({ env = process.env, origin, local, fetchBoards, fe
   // Diagnostics come last as INFO rows: they never pass or fail, and the summary line ignores them.
   const info = [...(cliPath ? [{ status: "info", name: "cli path", detail: cliPath }] : []), ...envInfo(env), ...serverInfo(status, settings)];
   // The server line goes right after the versions so the instance being checked is the first thing read.
-  return [...versions, serverCheck, ...machine, ...(boards ?? []).flatMap(board => boardChecks(board, local, origin.hostname)), ...info];
+  return [...versions, serverCheck, ...machine, ...(boards ?? []).flatMap(board => boardChecks(board, local, origin.hostname)), ...info].map(withHelp);
 }
 
-export function report(checks) {
+// A tab or line break in a name or detail (a multiline Git or GitHub error) would split one check across records.
+const field = text => String(text).replace(/\t/g, "\\t").replace(/\r/g, "\\r").replace(/\n/g, "\\n");
+
+/**
+ * The text lines for `checks`: one tab-separated record of status, name and detail per check, with a warning's or
+ * failure's link at the end of its detail. On a terminal the link goes on its own line under the record instead.
+ */
+export function report(checks, { terminal = false } = {}) {
   const label = { pass: "PASS", warn: "WARN", fail: "FAIL", info: "INFO" };
   const count = status => checks.filter(check => check.status === status).length;
   return [
-    ...checks.map(check => `${label[check.status]}\t${check.name}\t${check.detail}`),
+    ...checks.flatMap(check => {
+      const row = `${label[check.status]}\t${field(check.name)}\t${field(check.detail)}`;
+      if (!check.help) return [row];
+      return terminal ? [row, `\t\thelp: ${check.help}`] : [`${row}; help: ${check.help}`];
+    }),
     `${count("pass")} passed, ${count("warn")} warnings, ${count("fail")} failed`,
   ];
 }

@@ -43,7 +43,8 @@ test("a follow-up added from a run report is created with source follow-up, and 
     await page.getByRole("button", { name: "Expand Done lane" }).click();
     await page.getByRole("button", { name: /Ship the importer/ }).first().click();
     await page.getByRole("button", { name: "Add to Triage" }).click();
-    await page.getByText("In Triage", { exact: true }).waitFor();
+    // Inside the row and exact: the board's lane tally also says "in triage", before the POST has landed.
+    await page.getByTestId("follow-up").getByText("In Triage", { exact: true }).waitFor();
     assert.equal(posts.length, 1);
     assert.deepEqual(posts[0], { title: "Add an index on cards.repo", body: "Add an index on `cards.repo`\n\nFollow-up from card card: Ship the importer", idempotencyKey: "follow-up:run:0", source: "follow-up" });
     await page.getByRole("tab", { name: "Details" }).click();

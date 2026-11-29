@@ -86,7 +86,7 @@ export function worktrunkVersion(
 }
 
 /**
- * The POSIX shell for user-written command lines (a board's verification command) and Git hooks: `/bin/sh` off
+ * The POSIX shell for Git hooks: `/bin/sh` off
  * Windows, the `sh.exe` that ships with Git for Windows there. Undefined on Windows when none is found.
  */
 export function posixShell(
@@ -178,5 +178,10 @@ export function killTree(
     child.stderr?.destroy();
     return wasRunning || child.kill(signal);
   }
+  // A child spawned with `detached` leads its own process group, so signal the group: what it started (tool processes
+  // that inherited its pipes) stops too, even after the child itself exited. Any other child is not a group leader.
+  // Once the child and its pipes have closed its pid may be reused, so the group is left alone then.
+  const live = (child.exitCode === null && child.signalCode === null) || [child.stdout, child.stderr].some(stream => stream && !stream.closed);
+  if (child.pid && live) try { process.kill(-child.pid, signal); return true; } catch { /* Not a group leader, or the group is gone. */ }
   return child.kill(signal);
 }

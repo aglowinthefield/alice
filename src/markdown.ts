@@ -10,7 +10,7 @@ export type Inline =
   | { type: "image"; src: string; alt: string }
   | { type: "break" };
 
-export type ListItem = { checked?: boolean; children: Block[] };
+type ListItem = { checked?: boolean; children: Block[] };
 
 export type Block =
   | { type: "heading"; level: number; children: Inline[] }
@@ -307,7 +307,7 @@ function parseBlocks(lines: string[], depth: number): Block[] {
 
 const SAFE_URL = /^(?:https?:\/\/|mailto:)/i;
 /**
- * Images render only from Alice's own stored files: chat images and card attachments. Any other source, a local path
+ * Images render only from Topiary's own stored files: chat images and card attachments. Any other source, a local path
  * such as /tmp/shot.png or a remote URL, stays text, so markdown never makes the browser fetch outside these routes.
  */
 const IMAGE_URL =

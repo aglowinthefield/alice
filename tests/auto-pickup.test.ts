@@ -15,7 +15,7 @@ import { Readiness } from "../server/readiness.js";
 import type { PullRequestDraft } from "../server/pr-draft.js";
 
 function fixture() {
-  const dir = mkdtempSync(join(tmpdir(), "alice-pickup-")), repo = join(dir, "repo"), data = join(dir, "data"), fakePi = join(dir, "fake-pi");
+  const dir = mkdtempSync(join(tmpdir(), "topiary-pickup-")), repo = join(dir, "repo"), data = join(dir, "data"), fakePi = join(dir, "fake-pi");
   mkdirSync(repo); execFileSync("git", ["init", "-q", "-b", "main", repo]);
   writeFileSync(join(repo, "README.md"), "fixture\n");
   execFileSync("git", ["-C", repo, "add", "."]);
@@ -248,7 +248,7 @@ test("a freed agent slot goes to a waiting review before pickup starts another c
     item.board.setAutoReviewConcurrency(item.repoBoard.id, 2);
     const enabledAt = item.board.getBoard(item.repoBoard.id)!.autoReviewEnabledAt!;
     await waitFor(() => new Date().toISOString() > enabledAt);
-    // Runs within the limit of 2 (started by Alice, not a person), each leaving work to review.
+    // Runs within the limit of 2 (started by Topiary, not a person), each leaving work to review.
     const runTwo = (cards: ReturnType<typeof item.card>[]) => {
       for (const card of cards) writeFileSync(join(item.worker.start(card).worktree!, "README.md"), `${card.title}\n`);
       assert.equal(item.board.machineCapacity().active, 2);
@@ -314,7 +314,7 @@ test("an automatic pull request draft waits for an agent slot, holds one while i
       item.board.recordPullRequestPush(card.id, run.id);
       return item.board.getCard(card.id)!;
     });
-    // Two runs Alice started hold both slots, so the draft waits for one.
+    // Two runs Topiary started hold both slots, so the draft waits for one.
     const held = [item.board.claim(item.card("Held 1").id), item.board.claim(item.card("Held 2").id)];
     const idle = auto.tick();
     assert.equal(drafts, 0, "a draft waits while the machine is full");
@@ -352,7 +352,7 @@ test("a pull request draft written at Review waits for an agent slot, holds one 
       draft: async () => { drafts++; await drafted; return { title: "t", body: "b", source: "agent", problem: "", templatePath: null, semantic: null } satisfies PullRequestDraft; },
       sendBack: () => true,
     });
-    // Two runs Alice started hold both slots, so the draft queues.
+    // Two runs Topiary started hold both slots, so the draft queues.
     const held = [item.board.claim(item.card("Held 1").id), item.board.claim(item.card("Held 2").id)];
     readiness.prepare(card);
     await new Promise(resolve => setTimeout(resolve, 50));
@@ -609,7 +609,7 @@ test("a reviewer send-back at the run limit is queued and starts with the reques
     assert.ok(item.board.listCardEvents(sent.id).some(event => event.reason === `Attempt 2 started ${sendBackReason}`));
     await waitFor(() => item.board.getRun(second.id)?.status === "review");
     const prompts = readFileSync(join(item.dir, "prompts"), "utf8");
-    assert.match(prompts.slice(prompts.lastIndexOf(`Task from Alice card ${sent.id}`)), /agent reviewer.*Cover the empty case/);
+    assert.match(prompts.slice(prompts.lastIndexOf(`Task from Topiary card ${sent.id}`)), /agent reviewer.*Cover the empty case/);
   } finally { await item.close(); }
 });
 

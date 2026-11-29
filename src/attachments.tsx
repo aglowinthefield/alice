@@ -23,23 +23,31 @@ const attachmentsUrl = (boardId: string, cardId: string) =>
   `/api/boards/${boardId}/cards/${cardId}/attachments`;
 
 /** Streams the file as the raw request body, so a large file never goes through JSON or memory. */
-export async function uploadAttachment(
+export const uploadAttachment = (
   boardId: string,
   cardId: string,
   file: File,
-): Promise<Attachment> {
-  const response = await fetch(
-    `${attachmentsUrl(boardId, cardId)}?name=${encodeURIComponent(file.name)}`,
-    {
-      method: "POST",
-      headers: { "Content-Type": file.type || "application/octet-stream" },
-      body: file,
-    },
-  );
+): Promise<Attachment> => upload(attachmentsUrl(boardId, cardId), file);
+
+/** Uploads a file for a card not made yet; the create that lists the returned ID in `uploads` attaches it. */
+export const stageUpload = (
+  boardId: string,
+  file: File,
+  signal?: AbortSignal,
+): Promise<{ id: string }> =>
+  upload(`/api/boards/${boardId}/uploads`, file, signal);
+
+async function upload<T>(url: string, file: File, signal?: AbortSignal) {
+  const response = await fetch(`${url}?name=${encodeURIComponent(file.name)}`, {
+    method: "POST",
+    headers: { "Content-Type": file.type || "application/octet-stream" },
+    body: file,
+    signal,
+  });
   const data = await response.json();
   if (!response.ok)
     throw new Error(data.error ?? `Upload failed (${response.status})`);
-  return data as Attachment;
+  return data as T;
 }
 
 export function formatSize(bytes: number): string {
@@ -55,9 +63,9 @@ export function formatSize(bytes: number): string {
 }
 
 /** Asks before an attachment is deleted; resolves true only when the user picks Delete. */
-export function confirmDeleteAttachment(item: Attachment): Promise<boolean> {
+function confirmDeleteAttachment(item: Attachment): Promise<boolean> {
   return confirmAction(
-    `Alice permanently deletes "${item.name}". You cannot undo this.`,
+    `Topiary permanently deletes "${item.name}". You cannot undo this.`,
     {
       title: "Delete attachment?",
       confirmLabel: "Delete attachment",
@@ -87,6 +95,7 @@ export function AttachmentLightbox({
   index,
   onIndexChange,
   onClose,
+  openFullSize = false,
 }: {
   boardId: string;
   images: LightboxImage[];
@@ -94,12 +103,14 @@ export function AttachmentLightbox({
   index: number | null;
   onIndexChange: (index: number) => void;
   onClose: () => void;
+  /** Open each image at its natural size instead of fitted to the window. */
+  openFullSize?: boolean;
 }) {
-  const [fullSize, setFullSize] = useState(false);
+  const [fullSize, setFullSize] = useState(openFullSize);
   const item = index === null ? undefined : images[index];
   const count = images.length;
-  // Each image opens fitted to the window.
-  useEffect(() => setFullSize(false), [item?.id]);
+  // Each image opens fitted to the window, or at natural size with openFullSize.
+  useEffect(() => setFullSize(openFullSize), [item?.id, openFullSize]);
   const step = (delta: number) => {
     if (index === null || count < 2) return;
     onIndexChange((index + delta + count) % count);
@@ -236,11 +247,14 @@ export function AttachmentGrid({
   boardId,
   items,
   onRemove,
+  openFullSize,
 }: {
   boardId: string;
   items: Attachment[];
   /** Called after the user confirms deleting the item. */
   onRemove?: (item: Attachment) => void;
+  /** Open images at natural size, for screenshots whose detail matters more than fitting the window. */
+  openFullSize?: boolean;
 }) {
   const [viewing, setViewing] = useState<number | null>(null);
   const images = items.filter(isImage);
@@ -249,7 +263,10 @@ export function AttachmentGrid({
   if (!items.length) return null;
   return (
     <>
-      <ul aria-label="Attachments" className="mt-2 flex flex-wrap gap-2">
+      <ul
+        aria-label="Attachments"
+        className="mt-2 flex flex-wrap items-start gap-2"
+      >
         {items.map((item) => {
           const href = attachmentHref(boardId, item);
           return (
@@ -320,6 +337,7 @@ export function AttachmentGrid({
         index={shown}
         onIndexChange={setViewing}
         onClose={() => setViewing(null)}
+        openFullSize={openFullSize}
       />
     </>
   );
@@ -356,6 +374,82 @@ export function FilePicker({
         <Paperclip size={13} /> Attach files
       </button>
     </>
+  );
+}
+
+/**
+ * The files the run under review saved with `topiary attach`, such as the agent's screenshots, shown at the top of
+ * the Review tab so nobody reviews the diff without seeing them. A person's uploads stay on the Overview and in the
+ * discussion. Renders nothing when the run saved none.
+ */
+export function RunAttachments({
+  boardId,
+  cardId,
+  count,
+  runId,
+  report,
+  onError,
+}: {
+  boardId: string;
+  cardId: string;
+  /** The card's attachment count; nothing is fetched while it is zero. */
+  count: number;
+  runId: string;
+  /** The run's report. Files saved before Topiary recorded run IDs count as this run's when the report links them. */
+  report: string | null;
+  onError: (message: string) => void;
+}) {
+  const [items, setItems] = useState<Attachment[]>([]);
+  const url = `/boards/${boardId}/cards/${cardId}/attachments`;
+  useEffect(() => {
+    let current = true;
+    if (!count) {
+      setItems([]);
+      return;
+    }
+    api<Attachment[]>(url)
+      .then((next) => current && setItems(next))
+      .catch((err) => current && onError(String(err)));
+    return () => {
+      current = false;
+    };
+  }, [url, count]);
+  // Only links to this card's own attachments count; a link to another card's file, or to one an earlier run or a
+  // person's discussion message saved, does not.
+  const linked = new Set(
+    [
+      ...(report ?? "").matchAll(
+        new RegExp(
+          `/api/boards/${boardId}/cards/${cardId}/attachments/([\\w-]+)`,
+          "g",
+        ),
+      ),
+    ].map((match) => match[1]),
+  );
+  const groups = [
+    {
+      label: "Attached by this run",
+      items: items.filter((item) => item.runId === runId && !item.messageId),
+    },
+    {
+      label: "Linked in this run's report",
+      items: items.filter(
+        (item) => !item.runId && !item.messageId && linked.has(item.id),
+      ),
+    },
+  ].filter((group) => group.items.length);
+  if (!groups.length) return null;
+  return (
+    <section aria-label="Run attachments" className="mt-4 space-y-3">
+      {groups.map((group) => (
+        <div key={group.label} role="group" aria-label={group.label}>
+          <h3 className="text-sm font-semibold text-muted-foreground">
+            {group.label} ({group.items.length})
+          </h3>
+          <AttachmentGrid boardId={boardId} items={group.items} openFullSize />
+        </div>
+      ))}
+    </section>
   );
 }
 

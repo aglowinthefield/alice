@@ -2,10 +2,11 @@ import type { Board, Card, Run } from "./board.js";
 import { CommitHookError, PushHookError, type Integration } from "./integration.js";
 import type { PullRequestDraft } from "./pr-draft.js";
 import { loopGuards } from "./repo-limits.js";
+import { redact, redactValue } from "./secrets.js";
 
 /**
  * How the repository's hooks went on the card's work when its run reached Review. "passed" names the commit whose
- * pre-push hook passed; Approve pushes exactly that commit without running the hook again. "unchecked" means Alice
+ * pre-push hook passed; Approve pushes exactly that commit without running the hook again. "unchecked" means Topiary
  * could not tell (no network, origin's branch moved), so Approve runs the hooks as before. A "failed" check names the
  * `hook` that refused: "commit" (pre-commit or commit-msg, nothing was committed) or "push". `sentBack` is set when
  * the refusal went back to the agent from here.
@@ -16,7 +17,7 @@ type Stored = { draft?: PullRequestDraft; hooks?: HookCheck };
 type Job = { runId: string; abort: AbortController; progress: ReadinessProgress; draft?: Promise<PullRequestDraft>; hooks?: Promise<void>; hookState?: HookCheck };
 type SlotWaiter = { key: string; start: () => void };
 
-/** Hook failures in a row sent back to the agent from Review before Alice leaves the next one for a person. */
+/** Hook failures in a row sent back to the agent from Review before Topiary leaves the next one for a person. */
 const maxHookSendBacks = loopGuards.hookSendBacks;
 /** Drafts written at once, so a restart with many cards in Review does not start dozens of Pi processes. */
 const draftConcurrency = 2;
@@ -50,8 +51,9 @@ export class Readiness {
   private stored(runId: string): Stored {
     try { return JSON.parse(this.board.getReadiness(runId) ?? "{}") as Stored; } catch { return {}; }
   }
+  /** The draft and hook output are shown at Approve, so they are redacted before they are kept. */
   private save(run: Run, change: Stored): void {
-    this.board.setReadiness(run.id, run.cardId, JSON.stringify({ ...this.stored(run.id), ...change }));
+    this.board.setReadiness(run.id, run.cardId, JSON.stringify({ ...this.stored(run.id), ...redactValue(change) }));
   }
   private job(card: Card, run: Run): Job {
     let job = this.jobs.get(card.id);
@@ -63,7 +65,7 @@ export class Readiness {
     return job;
   }
   private step(job: Job, text: string): void {
-    job.progress.steps.push({ at: Date.now(), text });
+    job.progress.steps.push({ at: Date.now(), text: redact(text) });
     if (job.progress.steps.length > 200) job.progress.steps.shift();
   }
   /** Which parts a card gets at Review: none off github-pr boards, and no hooks where something pushes on its own. */
@@ -116,7 +118,8 @@ export class Readiness {
         try {
           const fresh = this.board.getCard(card.id);
           if (slot && (!fresh || this.latest(fresh)?.id !== run.id)) throw new Error("The card moved on before its pull request draft started");
-          const draft = await this.deps.draft(card, run, text => this.step(job, text));
+          // An agent's draft can quote anything it saw, so it is redacted before it is kept or shown.
+          const draft = redactValue(await this.deps.draft(card, run, text => this.step(job, text)));
           if (draft.source === "agent" || !draft.problem) this.save(run, { draft });
           return draft;
         } finally { this.releaseDraftSlot(); }
@@ -193,8 +196,8 @@ export class Readiness {
       const message = error instanceof Error ? error.message : String(error);
       if (!(error instanceof PushHookError) && !(error instanceof CommitHookError)) {
         result = { state: "unchecked", candidate: null, detail: message };
-        // Only a failed commit is news: a worktree Alice cannot inspect says so on Approve anyway.
-        if (/^diff failed|uncommitted changes after/.test(message)) this.board.noteCard(cardId, `Alice could not get this card's commit ready to push at Review, so Approve runs the hooks itself: ${message.slice(0, 1500)}`);
+        // Only a failed commit is news: a worktree Topiary cannot inspect says so on Approve anyway.
+        if (/^diff failed|uncommitted changes after/.test(message)) this.board.noteCard(cardId, `Topiary could not get this card's commit ready to push at Review, so Approve runs the hooks itself: ${message.slice(0, 1500)}`);
       } else {
         const hook = error instanceof PushHookError ? "push" : "commit";
         const name = hook === "push" ? "The pre-push hook" : "The repository's commit hook";
@@ -202,7 +205,7 @@ export class Readiness {
         this.step(job, hook === "push" ? "The pre-push hook refused the commit" : "A commit hook refused the card's work, so nothing was committed");
         const streak = this.sendBackStreak(cardId, run.id);
         if (streak >= maxHookSendBacks) {
-          this.board.noteCard(cardId, `${name} refused this attempt at Review too. Alice already sent it back ${streak} times in a row, so a person decides now; Approve shows the output.`);
+          this.board.noteCard(cardId, `${name} refused this attempt at Review too. Topiary already sent it back ${streak} times in a row, so a person decides now; Approve shows the output.`);
         } else {
           result.sentBack = true;
           this.save(run, { hooks: result });
@@ -210,7 +213,7 @@ export class Readiness {
           try {
             if (!this.deps.sendBack(card, error)) this.board.noteCard(cardId, `${name} refused this attempt at Review. Its output goes to the agent once a run can start.`);
           } catch (sendError) {
-            this.board.noteCard(cardId, `${name} refused this attempt at Review, and Alice could not send it back to the agent: ${sendError instanceof Error ? sendError.message : String(sendError)}`);
+            this.board.noteCard(cardId, `${name} refused this attempt at Review, and Topiary could not send it back to the agent: ${sendError instanceof Error ? sendError.message : String(sendError)}`);
           }
           return;
         }

@@ -15,7 +15,7 @@ export function describeRemote(value: string): { host: RemoteHost; hostname: str
   return { host, hostname, label: path };
 }
 
-/** Whether Alice can list this repository's pull requests: only GitHub remotes, through `gh`. */
+/** Whether Topiary can list this repository's pull requests: only GitHub remotes, through `gh`. */
 export function supportsPullRequests(board: { remoteUrl?: string }): boolean {
   return !!board.remoteUrl && describeRemote(board.remoteUrl).host === "github";
 }

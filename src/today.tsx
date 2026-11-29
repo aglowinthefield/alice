@@ -1,4 +1,4 @@
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useRef, useState, type FormEvent, type ReactNode } from "react";
 import { Eye } from "lucide-react";
 import { Badge } from "./components/ui/badge";
 import { Button } from "./components/ui/button";
@@ -10,11 +10,13 @@ import {
   Figure,
   SmallPrint,
 } from "./components/ui/drawn";
+import { Checkbox } from "./components/ui/checkbox";
 import { Input, Select } from "./components/ui/input";
 import { Circled } from "./components/ui/pen-mark";
 import { cn } from "./lib/utils";
-import { date } from "./api.js";
+import { date, newIdempotencyKey } from "./api.js";
 import { formatCost } from "./usage.js";
+import { trustModel } from "./confirm.js";
 import { repoName } from "./repo-appearance.js";
 import {
   needsYouLabels,
@@ -30,14 +32,15 @@ import {
   isStaleReview,
   reviewAgeDays,
 } from "./stale-review.js";
-import aliceLine from "./alice-line.png";
+import topiaryLine from "./topiary-line.png";
+import {
+  PI_INSTALL_URL,
+  PI_MIN_VERSION,
+  PI_PROVIDERS_URL,
+} from "../shared/pi.js";
 
 /** Review cards past their board's stale threshold, oldest first: what the daily push digest lists. */
-export const staleReviewCards = (
-  cards: Card[],
-  boards: Board[],
-  now = Date.now(),
-) =>
+const staleReviewCards = (cards: Card[], boards: Board[], now = Date.now()) =>
   cards
     .filter((card) => {
       const board = boards.find((item) => item.repo === card.repo);
@@ -54,8 +57,10 @@ export const staleReviewCards = (
 
 type Props = {
   boards: Board[];
+  /** The boards list loaded and holds no repositories: show how to get started instead of "Nothing needs you". */
+  firstRun: boolean;
   cards: Card[];
-  /** When you last opened Alice. Cards finished after it count as new. */
+  /** When you last opened Topiary. Cards finished after it count as new. */
   since: string;
   onOpen: (card: Card) => void;
   onReview: () => void;
@@ -64,15 +69,22 @@ type Props = {
   /** Starts a run that first brings the card's work up to date with main. */
   onRunAgain: (card: Card) => void;
   onClose: (card: Card) => void;
-  onCapture: (board: Board, title: string) => Promise<boolean>;
+  /** Captured cards start in Ready unless `triage` holds them for review. Resolves to the new card, or null on failure. */
+  onCapture: (
+    board: Board,
+    title: string,
+    triage: boolean,
+    /** The same for every try of one capture, so a retry after a lost reply returns the card already made. */
+    key: string,
+  ) => Promise<Card | null>;
 };
 
-// Alice and her bubble stand to the right once the page is wide enough that they cover nothing; the column leaves them room.
+// Topiary and her bubble stand to the right once the page is wide enough that they cover nothing; the column leaves them room.
 const wide = "@min-[64rem]:block";
 const column =
   "relative z-10 w-full max-w-[640px] @min-[64rem]:w-[min(640px,calc(100%-300px))]";
 
-/** A card's short name for Alice to say: its leading ID (SIL-912, gh-6638/t1) or its quoted title. */
+/** A card's short name for Topiary to say: its leading ID (SIL-912, gh-6638/t1) or its quoted title. */
 const shortName = (card: Card) =>
   /^[A-Za-z]+-\d+(\/t\d+)?(?=[:\s]|$)/.exec(card.title)?.[0] ??
   `“${card.title.length > 40 ? `${card.title.slice(0, 39)}…` : card.title}”`;
@@ -81,6 +93,7 @@ const days = (count: number) => `${count} ${count === 1 ? "day" : "days"}`;
 
 export function Today({
   boards,
+  firstRun,
   cards,
   since,
   onOpen,
@@ -102,8 +115,8 @@ export function Today({
   return (
     <div className="@container relative min-h-[calc(100vh_-_var(--titlebar-h))] overflow-hidden px-6 py-10 lg:pl-14">
       <Figure
-        src={aliceLine}
-        label="Alice"
+        src={topiaryLine}
+        label="Topiary"
         fade={["left"]}
         className={cn(
           "absolute top-8 -right-24 hidden h-[840px] w-[500px]",
@@ -168,9 +181,12 @@ export function Today({
             {reviews === 1 ? "card" : "cards"}
           </Button>
         )}
-        {attention.length === 0 && (
-          <EmptyState mark="tick">Nothing needs you.</EmptyState>
-        )}
+        {attention.length === 0 &&
+          (firstRun ? (
+            <FirstRun />
+          ) : (
+            <EmptyState mark="tick">Nothing needs you.</EmptyState>
+          ))}
         <CardList
           cards={attention}
           onOpen={onOpen}
@@ -199,6 +215,52 @@ export function Today({
         </Section>
       )}
     </div>
+  );
+}
+
+const docLink = "underline underline-offset-2 hover:text-ink";
+
+/** What Today says before there is a board: add a repository, what a run can reach, and get Pi working first. */
+function FirstRun() {
+  return (
+    <EmptyState
+      mark="star"
+      action={
+        <>
+          <a
+            href={trustModel.href}
+            target="_blank"
+            rel="noreferrer"
+            className="text-sm text-primary underline underline-offset-2"
+          >
+            {trustModel.label}
+          </a>
+          <p className="m-0 max-w-[60ch] text-sm text-ink-muted">
+            Cards run on Pi {PI_MIN_VERSION} or newer.{" "}
+            <a
+              href={PI_INSTALL_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className={docLink}
+            >
+              Install Pi
+            </a>{" "}
+            and{" "}
+            <a
+              href={PI_PROVIDERS_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className={docLink}
+            >
+              set up a model provider
+            </a>
+            , then run <code>topiary doctor</code> to check your setup.
+          </p>
+        </>
+      }
+    >
+      Add a repository from the sidebar to start.
+    </EmptyState>
   );
 }
 
@@ -282,7 +344,7 @@ function StaleRow({
   onClose,
 }: {
   card: Card;
-  /** The oldest card gets the pen circle round its age; Alice's bubble names it. */
+  /** The oldest card gets the pen circle round its age; Topiary's bubble names it. */
   oldest: boolean;
   threshold: number;
 } & Pick<Props, "onOpen" | "onApprove" | "onRunAgain" | "onClose">) {
@@ -341,7 +403,7 @@ function StaleRow({
   );
 }
 
-const captureKey = "alice-capture-board";
+const captureKey = "topiary-capture-board";
 
 function Capture({
   boards,
@@ -354,20 +416,45 @@ function Capture({
   const [boardId, setBoardId] = useState(
     () => localStorage.getItem(captureKey) ?? "",
   );
+  const [triage, setTriage] = useState(false);
   const [added, setAdded] = useState("");
+  // A second Enter before the first reply would create a second card, and with pickup on a second paid run. The ref
+  // blocks it at once; the state disables Add.
+  const pending = useRef(false);
+  const [adding, setAdding] = useState(false);
+  // Kept until a card is confirmed, so trying again after a failure can't make a second one.
+  const key = useRef<string | null>(null);
   const board =
     boards.find((item) => item.id === boardId) ?? boards[0] ?? undefined;
   if (!board) return null;
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    if (!title.trim()) return;
-    if (!(await onCapture(board, title.trim()))) return;
+    if (!title.trim() || pending.current) return;
+    pending.current = true;
+    setAdding(true);
+    key.current ??= newIdempotencyKey();
+    const card = await onCapture(
+      board,
+      title.trim(),
+      triage,
+      key.current,
+    ).finally(() => {
+      pending.current = false;
+      setAdding(false);
+    });
+    if (!card) return;
+    key.current = null;
     setTitle("");
-    setAdded(`Added to ${repoName(board.repo)} Triage`);
+    setTriage(false);
+    // The server decides the lane, so the confirmation names the one it reported.
+    setAdded(
+      `Added to ${repoName(board.repo)} ${card.status === "triage" ? "Triage" : "Ready"}`,
+    );
   };
   return (
     <form onSubmit={submit} className={cn(column, "mt-7")}>
-      <div className="flex gap-2">
+      {/* The title keeps at least 16rem; on a narrow screen the other controls wrap below it instead of squeezing it. */}
+      <div className="flex flex-wrap items-center gap-2">
         <Input
           aria-label="Capture a card"
           placeholder="What needs doing?"
@@ -376,6 +463,7 @@ function Capture({
             setTitle(event.target.value);
             setAdded("");
           }}
+          className="flex-[1_1_16rem]"
         />
         <Select
           aria-label="Repository"
@@ -392,7 +480,17 @@ function Capture({
             </option>
           ))}
         </Select>
-        <Button variant="main" type="submit" disabled={!title.trim()}>
+        <label className="flex items-center gap-1.5 text-sm text-ink-muted">
+          <Checkbox
+            checked={triage}
+            onCheckedChange={(checked) => {
+              setTriage(checked === true);
+              setAdded("");
+            }}
+          />
+          Triage
+        </label>
+        <Button variant="main" type="submit" disabled={!title.trim() || adding}>
           Add
         </Button>
       </div>

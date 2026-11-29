@@ -12,6 +12,7 @@ import { compareWithOriginMain, fetchOriginBestEffort, hasOrigin } from "./origi
 import { commitIdentityArgs } from "./git-identity.js";
 import { loopGuards } from "./repo-limits.js";
 import { STUCK_MESSAGE, StuckDetector } from "./stuck.js";
+import { redactedTail } from "./secrets.js";
 
 /**
  * What the worktree's uncommitted work looks like now: the changed and untracked paths with a hash of each file's
@@ -366,7 +367,7 @@ export class Worker {
     this.active.set(run.id, child);
     if (child.pid) this.board.attach(run.id, child.pid, worktree);
     let output = "", done = false;
-    const collect = (chunk: Buffer) => { output = (output + chunk.toString("utf8")).slice(-4000); };
+    const collect = (chunk: Buffer) => { output = redactedTail(output + chunk.toString("utf8"), 4000); };
     child.stdout?.on("data", collect);
     child.stderr?.on("data", collect);
     const timer = setTimeout(() => this.terminate(run.id, child, "10-minute Worktrunk hook timeout"), 10 * 60 * 1000);
@@ -491,7 +492,7 @@ export class Worker {
       pending = start < data.length ? [data.subarray(start)] : [];
       pendingBytes = data.length - start;
     });
-    child.stderr?.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString()).slice(-4000); });
+    child.stderr?.on("data", (chunk: Buffer) => { stderr = redactedTail(stderr + chunk.toString(), 4000); });
     const { runTimeoutMs, wrapUpLeadMs } = this.timing;
     const timeoutLabel = `${Math.round(runTimeoutMs / 60_000)}-minute run timeout`;
     const timer = setTimeout(() => this.terminate(run.id, child, timeoutLabel), runTimeoutMs);

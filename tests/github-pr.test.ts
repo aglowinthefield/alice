@@ -17,6 +17,7 @@ import { worktrunkVersion } from "../server/platform.js";
 import { diffSummary, draftPrompt, draftPullRequest, maxDraftPatchChars, readPullRequestRules, type PullRequestRules } from "../server/pr-draft.js";
 import type { Card, Run } from "../server/board.js";
 import { semanticTitleProblem } from "../src/pr-title.js";
+import { addWebhookSecret } from "../server/secrets.js";
 
 // A local bare repository plays origin and a fake `gh` on PATH plays GitHub. The fake keeps its pull requests
 // in prs.json, logs each call to calls.log, fails every call but --version while auth-fail exists, and fails the batched
@@ -749,6 +750,23 @@ test("github-pr: a failing pre-push hook's stdout and stderr both reach the erro
     await integration.openPullRequest(f.board.getCard(card.id)!, integration.review(f.board.getCard(card.id)!).fingerprint, f.github);
     assert.equal(integration.pushProgress(card.id)?.step, "Done");
     assert.equal(integration.pushProgress(card.id)?.error, null);
+  } finally { f.cleanup(); }
+});
+
+test("github-pr: a pre-push hook that prints the Discord webhook and fails leaves it out of push progress and the error", async () => {
+  const f = fixture(), token = "push_hook_secret_token_for_the_test", hook = `https://discord.com/api/webhooks/3/${token}`;
+  try {
+    addWebhookSecret(hook);
+    const card = await reviewedCard(f);
+    writeFileSync(join(f.repo, ".git", "hooks", "pre-push"), `#!/bin/sh\necho 'Posting to ${hook}' >&2\necho 'token ${token} is set'\nexit 1\n`);
+    chmodSync(join(f.repo, ".git", "hooks", "pre-push"), 0o755);
+    const integration = new Integration(f.board, f.data);
+    const error = await integration.openPullRequest(f.board.getCard(card.id)!, integration.review(f.board.getCard(card.id)!).fingerprint, f.github).catch((e: unknown) => e);
+    assert.ok(error instanceof PushHookError);
+    const progress = integration.pushProgress(card.id)!;
+    assert.ok(progress.log.includes("Posting to [redacted]") && progress.log.includes("token [redacted] is set"), progress.log.join("\n"));
+    for (const text of [progress.log.join("\n"), progress.error ?? "", error.message, error.output]) assert.ok(!text.includes(token), text);
+    assert.match(progress.error ?? "", /Posting to \[redacted\]/);
   } finally { f.cleanup(); }
 });
 

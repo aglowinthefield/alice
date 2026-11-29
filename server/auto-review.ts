@@ -6,6 +6,7 @@ import { piModelArgs } from "../shared/agent-models.js";
 import { Integration } from "./integration.js";
 import { attachmentPath } from "./attachments.js";
 import { atReviewCapacity, loopGuards, needsPatchSize, reviewDiffRefusal } from "./repo-limits.js";
+import { redact, redactedTail } from "./secrets.js";
 
 // The reviewer is a full Pi agent in the card worktree: it can read code, run builds and tests, and use skills and
 // context files. It is told not to change anything, and the fingerprint checks after review fail closed if it does.
@@ -69,7 +70,8 @@ export class ReviewProgress {
     if (event.type === "tool_execution_start" && typeof event.toolName === "string" && /^[a-z][a-z0-9_-]{0,40}$/i.test(event.toolName))
       this.tools.set(event.toolName, (this.tools.get(event.toolName) ?? 0) + 1);
     if (event.type === "message_end" && event.message?.role === "assistant" && Array.isArray(event.message.content)) {
-      const text = event.message.content.map((part: { type?: string; text?: unknown }) => part?.type === "text" && typeof part.text === "string" ? part.text : "").join("").trim();
+      // Redacted first: stripping Markdown or shortening the sentence would break an exact match on a secret.
+      const text = redact(event.message.content.map((part: { type?: string; text?: unknown }) => part?.type === "text" && typeof part.text === "string" ? part.text : "").join("")).trim();
       // The final message is the JSON verdict; it is not progress.
       const sentence = text.split(/\n+/).pop()?.split(/(?<=[.!?])\s+/).pop()?.replace(/[*_`#>]/g, "").trim() ?? "";
       if (sentence && !text.startsWith("{")) this.narration = sentence.length > 160 ? `${sentence.slice(0, 157)}…` : sentence;
@@ -305,7 +307,7 @@ export class AutoReview {
         // A status line every few seconds is enough for the card to show the reviewer is alive and what it is doing.
         if (Date.now() - reportedAt >= 3000) { reportedAt = Date.now(); this.board.setAutoReviewProgress(runId, progress.text(Date.now())); }
       });
-      child.stderr?.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString()).slice(-4000); });
+      child.stderr?.on("data", (chunk: Buffer) => { stderr = redactedTail(stderr + chunk.toString(), 4000); });
       child.once("error", error => { clearTimeout(timer); reject(error); });
       child.once("close", code => {
         clearTimeout(timer);

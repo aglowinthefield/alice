@@ -32,7 +32,7 @@ test("Settings is a page with category sidebar; Updates shows the version and pe
     await page.getByRole("link", { name: "Settings" }).click();
     assert.equal(new URL(page.url()).pathname, "/settings/general");
     assert.equal(await page.getByRole("dialog").count(), 0, "a page, not a popup");
-    await page.getByRole("checkbox", { name: /Confirm before starting a run/ }).waitFor();
+    await page.getByRole("switch", { name: /Confirm before starting a run/ }).waitFor();
 
     await page.getByRole("navigation", { name: "Settings categories" }).getByRole("button", { name: "Updates" }).click();
     assert.equal(new URL(page.url()).pathname, "/settings/updates");
@@ -66,11 +66,11 @@ test("the telemetry toggle is hidden without an endpoint, and saves when shown",
   });
   try {
     await page.goto(new URL("/settings/general", url).href);
-    await page.getByRole("checkbox", { name: /Confirm before starting a run/ }).waitFor();
-    assert.equal(await page.getByRole("checkbox", { name: /anonymous usage counts/ }).count(), 0);
+    await page.getByRole("switch", { name: /Confirm before starting a run/ }).waitFor();
+    assert.equal(await page.getByRole("switch", { name: /anonymous usage counts/ }).count(), 0);
     current = { ...current, telemetryAvailable: true };
     await page.reload();
-    const toggle = page.getByRole("checkbox", { name: /anonymous usage counts/ });
+    const toggle = page.getByRole("switch", { name: /anonymous usage counts/ });
     await toggle.waitFor();
     assert.equal(await toggle.isChecked(), false);
     await toggle.check();

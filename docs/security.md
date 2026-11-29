@@ -100,7 +100,7 @@ Outside that directory:
 | Local board, Approve | Nothing, unless **Push main to origin after merging** is on. Then `git push origin main`. | You. The agent reviewer never merges on a local board. |
 | Pull request board, Approve | `topiary/<card>`, then `gh pr create` or an update to the open PR | You |
 | Unattended review approves (pull request board) | `topiary/<card>` and the PR | The agent reviewer |
-| **Open pull requests automatically** is on | `topiary/<card>` and its first PR, as soon as a run reaches Review | Nobody reviewed it; the PR comment says so |
+| **Open pull requests automatically** is on | `topiary/<card>` and its first PR, as soon as a run reaches Review | Nobody reviewed it |
 | Both of the above are on | The reviewer goes first. Its approval opens the PR. When it hands the card to a person or runs out of reruns, Topiary still pushes and opens a **draft** PR with its findings. | The agent reviewer, then nobody |
 | CI fix run reaches Review | The fix, to the same PR | Topiary, up to 3 CI fixes per card |
 | Conflict repair run reaches Review (the PR conflicts with `main`) | The merge with `main`, to the same PR | Topiary, up to 3 repairs per card |

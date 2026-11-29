@@ -101,9 +101,10 @@ export function CardDetails({
   const [comments, setComments] = useState<ReviewComment[]>([]);
   const [autoJobs, setAutoJobs] = useState<AutoReviewJob[]>([]);
   /**
-   * Clicks waiting to be saved, per run. Saves go to the server one at a time in click order, each naming the
-   * checklist revision the last answer gave; the server refuses an older one (409). `ticked` and `checks` are what
-   * the person sees until the last save answers.
+   * The batch of clicks waiting to be saved, per run. A batch holds clicks made on one list, the checklist
+   * `generation` a re-review moves on: saves go to the server one at a time in click order, each naming the checklist
+   * revision the last answer gave, and the server refuses an older one (409). A click on a list a re-review replaced,
+   * identical or not, starts a new batch. `ticked` is what the person sees until the last save answers.
    */
   const tickQueues = useRef(
     new Map<
@@ -112,15 +113,15 @@ export function CardDetails({
         chain: Promise<void>;
         pending: number;
         revision: number;
-        checks: string;
+        generation: number;
         ticked: string;
         failed: boolean;
       }
     >(),
   );
-  /** Unsaved ticks shown over the confirmed list, per run, only while the list is the one they were made on. */
+  /** Unsaved ticks shown over the confirmed list, per run, only while no re-review has replaced the list they were made on. */
   const [unsaved, setUnsaved] = useState<
-    Record<string, { checks: string; ticked: string }>
+    Record<string, { generation: number; ticked: string }>
   >({});
   const [copiedCardId, setCopiedCardId] = useState<string | null>(null);
   const [closing, setClosing] = useState(false);
@@ -291,7 +292,9 @@ export function CardDetails({
   /** A run's job as the person sees it: the confirmed list with any unsaved ticks over it. */
   const shownJob = (job: AutoReviewJob | undefined) => {
     const pending = job && unsaved[job.runId];
-    return job && pending && pending.checks === (job.humanChecks ?? "")
+    return job &&
+      pending &&
+      pending.generation === (job.humanChecksGeneration ?? 0)
       ? { ...job, humanChecksTicked: pending.ticked }
       : job;
   };
@@ -360,30 +363,38 @@ export function CardDetails({
     ticked: boolean,
   ) => {
     const runId = job.runId;
+    const generation = job.humanChecksGeneration ?? 0;
     const previous = tickQueues.current.get(runId);
-    // With nothing pending, a new batch starts from the confirmed list on screen.
-    if (!previous?.pending)
+    // With nothing pending, or on a list a re-review left after the pending batch began, a new batch starts from the
+    // list on screen. It waits behind the old batch only on the same list: on a replaced one the old saves can only be
+    // refused, and its reload after a refusal may still be running.
+    if (!previous?.pending || previous.generation !== generation)
       tickQueues.current.set(runId, {
-        chain: previous?.chain ?? Promise.resolve(),
+        chain:
+          previous?.generation === generation
+            ? previous.chain
+            : Promise.resolve(),
         pending: 0,
         revision: job.humanChecksRevision ?? 0,
-        checks: job.humanChecks ?? "",
+        generation,
         ticked: job.humanChecksTicked ?? "",
         failed: false,
       });
     const queue = tickQueues.current.get(runId)!;
-    const current = new Set<number>(
-      queue.ticked ? JSON.parse(queue.ticked) : [],
-    );
-    if (ticked) current.add(index);
-    else current.delete(index);
-    const shown = current.size
-      ? JSON.stringify([...current].sort((a, b) => a - b))
+    /** Whether this batch still owns the run's list on screen: a newer batch's clicks are not this one's to clear. */
+    const current = () => tickQueues.current.get(runId) === queue;
+    const marks = new Set<number>(queue.ticked ? JSON.parse(queue.ticked) : []);
+    if (ticked) marks.add(index);
+    else marks.delete(index);
+    const shown = marks.size
+      ? JSON.stringify([...marks].sort((a, b) => a - b))
       : "";
     queue.ticked = shown;
     queue.pending++;
-    const checks = queue.checks;
-    setUnsaved((all) => ({ ...all, [runId]: { checks, ticked: shown } }));
+    setUnsaved((all) => ({
+      ...all,
+      [runId]: { generation, ticked: shown },
+    }));
     setError("");
     queue.chain = queue.chain.then(async () => {
       // After one save fails, the rest of the batch was made on a list that may be gone; the reload shows the truth.
@@ -405,12 +416,15 @@ export function CardDetails({
           mergeJob(saved);
         } catch (err) {
           queue.failed = true;
-          const message = err instanceof Error ? err.message : String(err);
-          setError(message);
-          onError(message);
+          // A refusal for a list the person already moved on from needs no message.
+          if (current()) {
+            const message = err instanceof Error ? err.message : String(err);
+            setError(message);
+            onError(message);
+          }
         }
       }
-      if (--queue.pending) return;
+      if (--queue.pending || !current()) return;
       setUnsaved(({ [runId]: _done, ...rest }) => rest);
       if (!queue.failed) return;
       try {
@@ -2288,24 +2302,18 @@ function RunReport({
 }
 
 /**
- * The job to keep when the server sends one: a checklist only replaces the one on screen when its revision is not
- * older. Every save and every re-review moves the revision on, so a late poll or answer never undoes a newer list.
+ * The job to keep when the server sends one: it only replaces the one on screen when its checklist revision is not
+ * older. Every save and every re-review moves the revision on, so a late poll or save answer is an older picture of
+ * the whole job and never brings back a review that a re-review replaced.
  */
 function newerChecklist(
   current: AutoReviewJob | undefined,
   incoming: AutoReviewJob,
 ): AutoReviewJob {
-  if (
-    !current ||
-    (incoming.humanChecksRevision ?? 0) >= (current.humanChecksRevision ?? 0)
-  )
-    return incoming;
-  return {
-    ...incoming,
-    humanChecks: current.humanChecks,
-    humanChecksTicked: current.humanChecksTicked,
-    humanChecksRevision: current.humanChecksRevision,
-  };
+  return current &&
+    (incoming.humanChecksRevision ?? 0) < (current.humanChecksRevision ?? 0)
+    ? current
+    : incoming;
 }
 
 /** The checks the agent reviewer left for a person on this run, with whether each is ticked. */

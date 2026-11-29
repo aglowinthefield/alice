@@ -492,6 +492,14 @@ test("a hand-off's checks are stored on its run and ticks persist per run", asyn
     assert.throws(() => item.board.tickHumanCheck(card.id, run.id, revision, 2, true), /No such check/);
     assert.throws(() => item.board.tickHumanCheck("other-card", run.id, revision, 0, true), /not found/);
     assert.equal(item.board.getAutoReviewJob(run.id)!.humanChecksTicked, "[0]", "ticks survive a reload of the job");
+    const generation = () => item.board.getAutoReviewJob(run.id)!.humanChecksGeneration;
+    assert.equal(generation(), job.humanChecksGeneration, "saved ticks leave the list's generation alone");
+    // Bringing the work up to date queues a re-review, which moves the revision on: a save made before it is refused.
+    assert.equal(item.board.requeueAutoReview(card.id, run.id), true);
+    assert.equal(generation(), job.humanChecksGeneration + 1, "a queued re-review replaces the list");
+    assert.throws(() => item.board.tickHumanCheck(card.id, run.id, revision, 0, true), StaleChecklistError);
+    assert.equal(item.board.getAutoReviewJob(run.id)!.humanChecksTicked, "[0]", "the refused save changes nothing");
+    revision = item.board.getAutoReviewJob(run.id)!.humanChecksRevision;
 
     // A restart cuts a review of this run off, and the requeued review replaces the checklist on the same run.
     item.board.sqlite.prepare("UPDATE auto_review_jobs SET state='running' WHERE runId=?").run(run.id);
@@ -500,12 +508,15 @@ test("a hand-off's checks are stored on its run and ticks persist per run", asyn
     // Starting the re-review clears the list and moves the revision on, so a save sent now is refused at once.
     item.board.beginAutoReview(card.id, run.id);
     assert.ok(item.board.getAutoReviewJob(run.id)!.humanChecksRevision > revision);
+    const started = generation();
+    assert.ok(started > job.humanChecksGeneration + 1, "starting the re-review moves the generation on");
     assert.throws(() => item.board.tickHumanCheck(card.id, run.id, revision, 0, true), StaleChecklistError);
     item.board.sqlite.prepare("UPDATE auto_review_jobs SET state='needs_human', requeued=1 WHERE runId=?").run(run.id);
     await item.auto.tick();
     const rereviewed = item.board.getAutoReviewJob(run.id)!;
     assert.deepEqual(JSON.parse(rereviewed.humanChecks), ["Check the iPad layout"]);
     assert.notEqual(rereviewed.humanChecksRevision, revision);
+    assert.ok(rereviewed.humanChecksGeneration > started, "the finished re-review's list is a new generation");
     assert.throws(() => item.board.tickHumanCheck(card.id, run.id, revision, 0, true), /checklist changed/, "a tick from the old list is refused");
     assert.equal(item.board.getAutoReviewJob(run.id)!.humanChecksTicked, "", "the new list starts unticked");
     assert.equal(item.board.tickHumanCheck(card.id, run.id, rereviewed.humanChecksRevision, 0, true).humanChecksTicked, "[0]");

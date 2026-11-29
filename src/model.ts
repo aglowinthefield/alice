@@ -123,6 +123,8 @@ export type AutoReviewJob = {
   humanChecksTicked?: string;
   /** Goes up on every saved tick and every re-review; a save names the revision it was made on. */
   humanChecksRevision?: number;
+  /** Goes up only when a re-review replaces the list, so ticks still saving never show on the new one. */
+  humanChecksGeneration?: number;
 } & UsageFields;
 export type TopiarySettings = {
   confirmRunStart: boolean;

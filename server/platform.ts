@@ -65,6 +65,11 @@ export function command(
   return script ? [process.execPath, [script, ...args]] : [file, args];
 }
 
+/** Whether `wtBin` is the Windows Terminal app alias, which must never be run: it answers `--version` with a popup. */
+export function windowsTerminalAlias(wtBin: string, platform: string = process.platform, env: NodeJS.ProcessEnv = process.env): boolean {
+  return platform === "win32" && /^WindowsApps$/i.test(basename(dirname(findOnWindows(wtBin, env) ?? "")));
+}
+
 /**
  * Worktrunk's version line (`wt v0.9.0`) when `wtBin` is Worktrunk, undefined for any other binary with that name
  * (wiredtiger ships one). On Windows, `wt` is usually the Windows Terminal app alias, which answers `--version` with
@@ -75,8 +80,7 @@ export function worktrunkVersion(
   platform: string = process.platform,
   env: NodeJS.ProcessEnv = process.env,
 ): string | undefined {
-  if (!wtBin) return undefined;
-  if (platform === "win32" && /^WindowsApps$/i.test(basename(dirname(findOnWindows(wtBin, env) ?? "")))) return undefined;
+  if (!wtBin || windowsTerminalAlias(wtBin, platform, env)) return undefined;
   try {
     const out = execFileSync(...command(wtBin, ["--version"], platform, env), { encoding: "utf8", env, stdio: ["ignore", "pipe", "ignore"], timeout: 5000 }).trim();
     return /^wt v\d/.test(out) ? out.split("\n")[0] : undefined;

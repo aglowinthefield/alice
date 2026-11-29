@@ -47,7 +47,7 @@ function Fix({ text }: { text: string }) {
     <p className="markdown mt-1 text-sm text-ink">
       {text.split("`").map((part, index) =>
         index % 2 ? (
-          <code key={index} className="whitespace-nowrap select-all">
+          <code key={index} className="select-all sm:whitespace-nowrap">
             {part}
           </code>
         ) : (
@@ -74,12 +74,12 @@ function Checks({ checks }: { checks: DoctorCheck[] }) {
                 {labels[check.name] ?? check.name}
               </span>
               <Badge tone={tone}>{label}</Badge>
-              <span className="min-w-0 flex-1 text-ink-muted [overflow-wrap:anywhere]">
+              <span className="min-w-0 basis-full text-ink-muted [overflow-wrap:anywhere] sm:flex-1 sm:basis-0">
                 {check.detail}
               </span>
             </div>
             {check.fix && check.status !== "pass" && (
-              <div className="pl-31">
+              <div className="sm:pl-31">
                 <Fix text={check.fix} />
               </div>
             )}
@@ -121,6 +121,8 @@ export function Setup({
     };
   }, [tick]);
   const failed = checks?.filter((check) => check.status === "fail").length ?? 0;
+  // Nothing gets added or created until the checks, and their fixes, are on screen.
+  const shown = !!checks || !!error;
   const say = !checks
     ? ""
     : failed
@@ -189,7 +191,13 @@ export function Setup({
               Enter the root of a Git repository with at least one commit. Paths
               starting with ~/ work.
             </p>
-            {repository}
+            {shown ? (
+              repository
+            ) : (
+              <p className="mt-2 text-sm text-ink-muted">
+                Waiting for the checks.
+              </p>
+            )}
           </>
         )}
       </Section>
@@ -201,13 +209,14 @@ export function Setup({
               {sampleCard.body}
             </p>
             <p className="mt-2 text-sm">
-              {sampleCost}. It waits in Ready until you start it.
+              {sampleCost}. It waits in Triage, and runs only once you move it
+              to Ready and start it.
             </p>
           </div>
           <div className="mt-3 flex items-center gap-2">
             <Button
               variant="main"
-              disabled={busy}
+              disabled={busy || !shown}
               onClick={() => onCreate(sampleCard)}
             >
               <Plus aria-hidden /> Create card

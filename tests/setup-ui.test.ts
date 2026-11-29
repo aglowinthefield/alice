@@ -27,32 +27,52 @@ const checks = [
 ];
 const board = { id: "board", repo: "/home/new/code/widgets", icon: "topiary_smile", color: "violet", remoteUrl: "", integration: "local" };
 
+const other = { id: "other", repo: "/home/new/code/gadgets", icon: "topiary_smile", color: "violet", remoteUrl: "", integration: "local" };
+
+type Options = {
+  colorScheme?: "light" | "dark";
+  width?: number;
+  path?: string;
+  /** Holds the doctor answer back until it resolves. */
+  doctorAfter?: Promise<void>;
+  /** The boards the server lists once the first one is added. */
+  boardsAfterAdd?: unknown[];
+  repositoryRoot?: unknown;
+};
+
 /** Opens Topiary with no boards. Returns the page and the requests it sent, so a test can check what was created. */
-async function open(colorScheme: "light" | "dark" = "light") {
-  const page = await browser.newPage({ viewport: { width: 1440, height: 1000 }, colorScheme });
+async function open({ colorScheme = "light", width = 1440, path: start = "/", doctorAfter, boardsAfterAdd = [board], repositoryRoot = { root: board.repo, hasCommit: true } }: Options = {}) {
+  const page = await browser.newPage({ viewport: { width, height: 1000 }, colorScheme });
   const posts: { path: string; body: unknown }[] = [];
   let boards: unknown[] = [];
   await page.route("**/api/**", async route => {
     const request = route.request(), path = new URL(request.url()).pathname;
     if (request.method() === "POST") {
       posts.push({ path, body: request.postDataJSON() });
-      if (path === "/api/boards") { boards = [board]; await route.fulfill({ status: 201, json: board }); return; }
-      if (path === "/api/boards/board/cards") { await route.fulfill({ status: 201, json: { id: "first", title: "Fix typos in the README", body: "", repo: board.repo, source: "manual", status: "ready", priority: 0, createdAt: "2026-01-01", updatedAt: "2026-01-01", turns: 0, turnsIncomplete: 0, attempts: 0, reviewRounds: 0, runAgent: "", reviewAgent: "" } }); return; }
+      if (path === "/api/boards") { boards = boardsAfterAdd; await route.fulfill({ status: 201, json: board }); return; }
+      if (path === "/api/boards/board/cards") { await route.fulfill({ status: 201, json: { id: "first", title: "Fix typos in the README", body: "", repo: board.repo, source: "manual", status: "triage", priority: 0, createdAt: "2026-01-01", updatedAt: "2026-01-01", turns: 0, turnsIncomplete: 0, attempts: 0, reviewRounds: 0, runAgent: "", reviewAgent: "" } }); return; }
     }
+    if (path === "/api/doctor" && doctorAfter) await doctorAfter;
     const data: Record<string, unknown> = {
       "/api/boards": boards,
       "/api/settings": { confirmRunStart: false, cardDetailsLayout: "dialog", theme: "default-system" },
       "/api/doctor": checks,
-      "/api/repository-root": { root: board.repo },
+      "/api/repository-root": repositoryRoot,
     };
     await route.fulfill({ json: path in data ? data[path] : [] });
   });
-  await page.goto(url);
+  await page.goto(new URL(start, url).href);
   return { page, posts };
 }
 
 const shoot = async (page: Page, name: string) => {
   if (process.env.TOPIARY_SETUP_SCREENSHOTS) await page.screenshot({ path: `${process.env.TOPIARY_SETUP_SCREENSHOTS}/${name}.png`, fullPage: true });
+};
+
+const addRepository = async (page: Page) => {
+  await page.getByRole("combobox").fill("~/code/widgets");
+  await page.getByRole("region", { name: "Repository" }).getByRole("button", { name: "Add", exact: true }).click();
+  await page.getByText("Fix typos in the README").waitFor();
 };
 
 test("with no boards, setup shows each failed check's fix before a repository or a card", async () => {
@@ -70,14 +90,45 @@ test("with no boards, setup shows each failed check's fix before a repository or
   } finally { await page.close(); }
 });
 
-test("adding a repository from setup offers the sample card with its cost, and Create card makes it in Ready", async () => {
-  const { page, posts } = await open("dark");
+test("the repository field waits until the checks and their fixes are on screen", async () => {
+  let release!: () => void;
+  const { page } = await open({ doctorAfter: new Promise<void>(resolve => { release = resolve; }) });
+  try {
+    await page.getByText("Waiting for the checks.").waitFor();
+    assert.equal(await page.getByRole("combobox").count(), 0, "no repository can be added while the checks run");
+    release();
+    await page.getByRole("combobox").waitFor();
+    assert.equal(await page.locator('[data-check="git identity"] code').count(), 2, "the Git fix is already shown when the field appears");
+  } finally { await page.close(); }
+});
+
+test("Add repository in the sidebar opens setup while there are no boards", async () => {
+  const { page } = await open({ path: "/logs" });
+  try {
+    await page.getByRole("button", { name: "Add repository" }).click();
+    await page.getByRole("heading", { name: "Set up" }).waitFor();
+    assert.equal(await page.getByRole("dialog").count(), 0, "not the Add repository dialog");
+  } finally { await page.close(); }
+});
+
+test("a repository with no commits is refused with how to make the first one", async () => {
+  const { page, posts } = await open({ repositoryRoot: { root: board.repo, hasCommit: false } });
+  try {
+    await page.getByRole("combobox").fill("~/code/widgets");
+    const alert = page.getByRole("alert").filter({ hasText: "no commits yet" });
+    await alert.waitFor();
+    assert.match(await alert.innerText(), /git -C \/home\/new\/code\/widgets commit --allow-empty -m "First commit"/);
+    assert.equal(await page.getByRole("region", { name: "Repository" }).getByRole("button", { name: "Add", exact: true }).isDisabled(), true);
+    assert.equal(posts.length, 0);
+  } finally { await page.close(); }
+});
+
+test("adding a repository from setup offers the sample card with its cost, and Create card makes it in Triage", async () => {
+  const { page, posts } = await open({ colorScheme: "dark" });
   try {
     await page.getByRole("heading", { name: "Set up" }).waitFor();
-    await page.getByRole("combobox").fill("~/code/widgets");
-    await page.getByRole("region", { name: "Repository" }).getByRole("button", { name: "Add", exact: true }).click();
-    await page.getByText("Fix typos in the README").waitFor();
-    assert.match(await page.getByText(/About \$0\.10 to \$0\.50/).innerText(), /waits in Ready until you start it/);
+    await addRepository(page);
+    assert.match(await page.getByText(/About \$0\.10 to \$0\.50/).innerText(), /waits in Triage/);
     assert.deepEqual(posts.find(item => item.path === "/api/boards")?.body, { repo: "~/code/widgets" });
     await shoot(page, "setup-first-card-dark");
     await page.getByRole("button", { name: "Create card" }).click();
@@ -85,6 +136,38 @@ test("adding a repository from setup offers the sample card with its cost, and C
     const created = posts.find(item => item.path === "/api/boards/board/cards")?.body as Record<string, unknown>;
     assert.equal(created.title, "Fix typos in the README");
     assert.equal(created.origin, "ui");
-    assert.equal(created.triage, undefined, "the card goes to Ready, where nothing runs until Start");
+    assert.equal(created.triage, true, "auto pickup never starts it before you do");
+  } finally { await page.close(); }
+});
+
+test("the pending sample stays on its own board, and Today and other boards open without Skip", async () => {
+  const { page, posts } = await open({ boardsAfterAdd: [other, board] });
+  try {
+    await addRepository(page);
+    await page.getByRole("button", { name: "gadgets", exact: true }).click();
+    await page.locator('a[href="/board/other"]').click();
+    await page.getByRole("heading", { name: "gadgets" }).waitFor();
+    assert.equal(await page.getByRole("heading", { name: "Set up" }).count(), 0, "another board shows its own lanes");
+    await page.getByRole("link", { name: /^Today/ }).click();
+    await page.getByRole("heading", { name: "Today" }).waitFor();
+    await page.getByRole("button", { name: "widgets", exact: true }).click();
+    await page.locator('a[href="/board/board"]').click();
+    await page.getByText("Fix typos in the README").waitFor();
+    await page.getByRole("button", { name: "Create card" }).click();
+    await page.getByRole("heading", { name: "Set up" }).waitFor({ state: "detached" });
+    assert.equal(posts.filter(item => item.path === "/api/boards/board/cards").length, 1, "the sample goes to the board it was offered on");
+  } finally { await page.close(); }
+});
+
+test("on a phone-width screen every fix command stays inside the page", async () => {
+  const { page } = await open({ width: 390 });
+  try {
+    await page.locator('[data-check="git identity"] code').first().waitFor();
+    const overflow = await page.evaluate(() => {
+      const right = document.documentElement.clientWidth;
+      return [...document.querySelectorAll('[data-check] code')].map(code => code.getBoundingClientRect()).filter(box => box.right > right + 0.5).length;
+    });
+    assert.equal(overflow, 0, "no command runs past the right edge");
+    await shoot(page, "setup-narrow");
   } finally { await page.close(); }
 });

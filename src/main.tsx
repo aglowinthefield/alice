@@ -706,11 +706,20 @@ export function App() {
       return;
     let current = true;
     const timer = setTimeout(() => {
-      void api<{ root: string }>(
+      void api<{ root: string; hasCommit?: boolean }>(
         `/repository-root?path=${encodeURIComponent(repoPath)}`,
       )
-        .then(() => {
-          if (current) setRepoCheck({ path: repoPath });
+        .then(({ root, hasCommit }) => {
+          if (!current) return;
+          // Card worktrees start from HEAD, so a repository needs its first commit before it gets a board.
+          setRepoCheck(
+            hasCommit === false
+              ? {
+                  path: repoPath,
+                  error: `${root} has no commits yet, and cards run from the latest one. Make the first commit there, for example with: git -C ${root} commit --allow-empty -m "First commit"`,
+                }
+              : { path: repoPath },
+          );
         })
         .catch((err) => {
           if (current) setRepoCheck({ path: repoPath, error: String(err) });
@@ -1533,6 +1542,7 @@ export function App() {
       await api(`/boards/${item.id}`, { method: "DELETE" });
       const remaining = boards.filter((board) => board.id !== item.id);
       setBoards(remaining);
+      if (setupBoard?.id === item.id) setSetupBoard(null);
       if (boardId === item.id) {
         const next = remaining[0]?.id ?? null;
         setBoardId(next);
@@ -1600,11 +1610,18 @@ export function App() {
       </form>
     </>
   );
-  // With no boards, the setup screen stands in for Today and the empty board until the first card or a skip.
+  // The board added from setup keeps offering its first card on its own Kanban page until the card or a skip. A board
+  // that has since gone (removed here or elsewhere) offers nothing.
+  const sampleBoard =
+    setupBoard && boards.some((item) => item.id === setupBoard.id)
+      ? setupBoard
+      : null;
+  // With no boards, setup stands in for Today and the empty board.
   const setup =
     boardsLoaded &&
-    (!boards.length || !!setupBoard) &&
-    (view === "today" || view === "board");
+    (!boards.length
+      ? view === "today" || view === "board"
+      : view === "board" && !!sampleBoard && boardId === sampleBoard.id);
   const needsYouCount = boards.reduce(
     (sum, item) =>
       sum +
@@ -2207,7 +2224,9 @@ export function App() {
               className="mt-1 w-full justify-start text-[length:var(--text-sidebar)] font-normal text-muted-foreground hover:text-foreground"
               onClick={() => {
                 setError("");
-                setAddingRepo(true);
+                // The first repository is added from setup, under the checks it should pass first.
+                if (boards.length) setAddingRepo(true);
+                else openToday();
               }}
             >
               <Plus size={15} /> Add repository
@@ -2259,7 +2278,7 @@ export function App() {
       {setup && (
         <main className="page-fade min-w-0 flex-1">
           <Setup
-            board={setupBoard}
+            board={sampleBoard}
             busy={busy}
             repository={repositoryForm("Add", (item) => {
               setRepoPath("");
@@ -2267,7 +2286,7 @@ export function App() {
               openBoard(item.id);
             })}
             onCreate={(card) => {
-              const target = setupBoard;
+              const target = sampleBoard;
               if (!target) return;
               void action(async () => {
                 const created = await api<Card>(`/boards/${target.id}/cards`, {
@@ -2275,6 +2294,8 @@ export function App() {
                   body: JSON.stringify({
                     ...card,
                     origin: "ui",
+                    // Triage, so auto pickup (which a restored board keeps) never starts it before you do.
+                    triage: true,
                     idempotencyKey: newIdempotencyKey(),
                   }),
                 });

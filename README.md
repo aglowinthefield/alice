@@ -89,7 +89,7 @@ Open http://127.0.0.1:5173, then:
 
 1. **Set up.** With no boards, Topiary opens a setup screen that checks Node, Git and your Git identity, Pi and its models, gh, Worktrunk and the data directory, and shows the command or step that fixes each problem.
 2. **Add a repository** by entering its Git root (an absolute or `~/` path). It needs at least one commit.
-3. **Create a card.** Setup offers a small first card, fixing typos in the README, with its expected cost. New cards start in **Ready**; tick **Start in Triage** to hold one you're unsure of.
+3. **Create a card.** Setup offers a small first card, fixing typos in the README, with its expected cost; it waits in **Triage** until you move it to Ready. Other new cards start in **Ready**; tick **Start in Triage** to hold one you're unsure of.
 4. **Start it.** Starting a run uses paid model tokens. With auto pickup on, Topiary starts Ready cards itself within the board's limits.
 5. **Review.** When Pi finishes, read the diff, then **Approve and merge into local main** (or **Approve and open PR** on a GitHub pull request board), or **Request changes**.
 

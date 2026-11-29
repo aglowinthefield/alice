@@ -37,7 +37,7 @@ import { LogBuffer } from "./logs.js";
 import { Updates, installScript, promoteStagedUi } from "./updates.js";
 import { PushNotifications } from "./push.js";
 import { Telemetry, doctorCheck, errorType, runOutcome } from "./telemetry.js";
-import { machineChecks } from "./doctor.js";
+import { machineChecks, sharedRun } from "./doctor.js";
 import { addEnvSecrets, addWebhookSecret } from "./secrets.js";
 
 // Secret values in this environment are hidden from logs, stored transcripts and PR bodies. Agents, hooks and every
@@ -50,6 +50,8 @@ addWebhookSecret(envDiscordWebhook);
 // The Logs view reads this process's console output from here.
 const logs = new LogBuffer();
 logs.captureConsole();
+// The setup screen's checks. Requests share one run, since each run starts Pi and gh.
+const doctorChecks = sharedRun(() => machineChecks(process.env, board.listBoards()));
 
 const dataDir = defaultDataDir();
 logs.persist(join(dataDir, "logs", "topiary.log"));
@@ -388,7 +390,7 @@ const server = createServer(async (req, res) => {
       }), telemetryAvailable: telemetry.available, ...agentSlots() }); return;
     }
     // The setup screen's checks: the tools and data directory on this server's machine, with a fix for each failure.
-    if (path === "/api/doctor" && req.method === "GET") { send(res, 200, await machineChecks(process.env, board.listBoards())); return; }
+    if (path === "/api/doctor" && req.method === "GET") { send(res, 200, await doctorChecks()); return; }
     if (path === "/api/models" && req.method === "GET") { send(res, 200, await listModels()); return; }
     if (path === "/api/path-suggestions" && req.method === "GET") {
       const input = new URL(req.url ?? "/", "http://localhost").searchParams.get("path") ?? "";
@@ -415,7 +417,11 @@ const server = createServer(async (req, res) => {
       send(res, 200, suggestions); return;
     }
     if (path === "/api/repository-root" && req.method === "GET") {
-      send(res, 200, { root: repoRoot(new URL(req.url ?? "/", "http://localhost").searchParams.get("path")) }); return;
+      const root = repoRoot(new URL(req.url ?? "/", "http://localhost").searchParams.get("path"));
+      // Card worktrees start from HEAD, so the UI refuses a repository with no commit yet and says how to make one.
+      let hasCommit = true;
+      try { execFileSync("git", ["-C", root, "rev-parse", "--verify", "--quiet", "HEAD"], { stdio: "ignore" }); } catch { hasCommit = false; }
+      send(res, 200, { root, hasCommit }); return;
     }
     if (path === "/api/boards" && req.method === "GET") { const counts = board.cardCounts(), fresh = board.newCardCounts(), unread = board.chatUnreadCounts(), hotspots = board.conflictHotspots(); send(res, 200, board.listBoards().map(item => ({ ...item, conflictHotspots: hotspots[item.repo] ?? [], cardCounts: counts[item.repo] ?? {}, newCards: fresh[item.repo] ?? 0, chatUnread: unread[item.id] ?? 0 }))); return; }
     if (path === "/api/cards" && req.method === "GET") {

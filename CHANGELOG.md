@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- CI splits the test files into three jobs per OS, with the build in the first, so a pull request's checks take about a third as long. The `open` CLI test no longer fails when the two detached browser opens land out of order.
 - `npm run build`, and so CI, runs [knip](https://knip.dev) and fails on unused files, dependencies and exports. The dead code it found is gone: an unused GitHub markdown component and its four markdown packages, and exports used only in their own file. `tests/card-chips.test.tsx` now runs with `npm test`; the `*.test.ts` glob had skipped it.
 - Topiary's mark and repository icons are pixel trees and wild plants instead of Topiary's expressions: ten trees and six plants, in the web app, on iOS, in the favicon and on Topiary's PR comments. Juniper is the default mark, a new board's icon, and the desktop and iOS app icon. Each board on an expression moves to a tree once; the expression images stay in `public/icons` so old PR comments still show theirs.
 - When the agent reviewer hands a card to you, it lists the checks only a person can do (a device run, a look at both themes, staging) as checkboxes on the card instead of one free-text reason. Ticks are saved per attempt. `topiary show` prints the list.

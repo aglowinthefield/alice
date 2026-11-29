@@ -6,7 +6,7 @@ status: draft
 
 ## Scope
 
-Starting, running and stopping agent work: card and run states and `claim` in `server/board.ts`, `server/worker.ts`, automatic pickup (`server/auto-pickup.ts`), concurrency, limits and loop guards (`server/repo-limits.ts`), and restart recovery.
+Starting, running and stopping agent work: \`claim\`, run states and restart recovery in \`server/board.ts\`, \`server/worker.ts\`, automatic pickup (\`server/auto-pickup.ts\`), and concurrency, limits and loop guards (\`server/repo-limits.ts\`). Closing, approving and merging belong to delivery.
 
 ## Invariants
 
@@ -14,10 +14,10 @@ What this domain refuses. Each id is written in full as `runs/I1` elsewhere. Ids
 
 | Id | Rule | Sources |
 |---|---|---|
-| I1 | A card has at most one run at a time, and a card in Triage, Done or Archived, waiting on dependencies, or mid-approval never starts one. Every paid run traces back to a decision someone made. | [board.ts:1740](https://github.com/aglowinthefield/topiary/blob/main/server/board.ts#L1740) |
-| I2 | Every automated loop is capped, and the caps hold even with a board's limits off: a 60-minute run timeout, 2 reviewer send-backs, 2 hook send-backs, 3 CI fixes, 3 conflict repairs, 3 automatic pushes. | [repo-limits.ts:15](https://github.com/aglowinthefield/topiary/blob/main/server/repo-limits.ts#L15) |
+| I1 | A card has at most one run at a time, and a card in Triage, Done or Archived, waiting on dependencies, or mid-approval never starts one. | [board.ts:1740](https://github.com/aglowinthefield/topiary/blob/main/server/board.ts#L1740) |
+| I2 | Every loop that starts paid work is capped, and the caps hold even with a board's limits off: a 60-minute run timeout, 2 reviewer send-backs, 2 hook send-backs, 3 CI fixes, 3 conflict repairs, 3 automatic pushes. | [repo-limits.ts:15](https://github.com/aglowinthefield/topiary/blob/main/server/repo-limits.ts#L15), [repo-limits.ts:29](https://github.com/aglowinthefield/topiary/blob/main/server/repo-limits.ts#L29) |
 | I3 | A run a person starts is never refused for machine capacity; only automatic work waits for an agent slot. | [repo-limits.ts:78](https://github.com/aglowinthefield/topiary/blob/main/server/repo-limits.ts#L78) |
-| I4 | A restart never resumes or retries work on its own. Runs active when the server stopped become Interrupted and wait for a person, and pickup never resumes an interrupted run or restarts a failed one. | [board.ts:457](https://github.com/aglowinthefield/topiary/blob/main/server/board.ts#L457), [auto-pickup.ts:7](https://github.com/aglowinthefield/topiary/blob/main/server/auto-pickup.ts#L7) |
+| I4 | A run cut off by a restart is never resumed on its own: it becomes Interrupted and waits for a person, and pickup never resumes it or restarts a failed run. What a restart does replay was decided before it (starts queued while the server drained), and a review it cut off is retried once, then left for a person. | [board.ts:457](https://github.com/aglowinthefield/topiary/blob/main/server/board.ts#L457), [board.ts:463](https://github.com/aglowinthefield/topiary/blob/main/server/board.ts#L463), [auto-pickup.ts:7](https://github.com/aglowinthefield/topiary/blob/main/server/auto-pickup.ts#L7), [index.ts:939](https://github.com/aglowinthefield/topiary/blob/main/server/index.ts#L939) |
 
 ## Proposed invariants
 
@@ -25,7 +25,7 @@ What this domain refuses. Each id is written in full as `runs/I1` elsewhere. Ids
 
 ## Standing questions
 
-- Could this start a paid run nobody decided on? (I1)
+- Could this start a paid run nobody decided on? (I1, I2)
 - If the server restarts or crashes halfway, what does this leave behind, and does startup clean it up without touching live work? (I4)
 - Does a new loop have a cap and a visible cost? (I2)
 

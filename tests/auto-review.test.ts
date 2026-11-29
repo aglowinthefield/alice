@@ -751,25 +751,45 @@ test("the reviewer prompt has it run checks itself and hand person-only evidence
   assert.doesNotMatch(text, /verification command/);
 });
 
-test("with personas, the reviewer sends work back only for checks, criteria, tests, scope or a cited invariant", () => {
+test("personas come from main as .md files only, so a card's branch can't change the rules it is judged by", () => {
   const dir = mkdtempSync(join(tmpdir(), "topiary-personas-"));
+  const git = (...args: string[]) => execFileSync("git", ["-C", dir, ...args], { stdio: "ignore" });
   try {
-    assert.deepEqual(personaPaths(dir), []);
-    mkdirSync(join(dir, "docs", "personas"), { recursive: true });
+    assert.deepEqual(personaPaths(dir), [], "not a repository");
+    git("init", "-q", "-b", "main");
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "base");
+    assert.deepEqual(personaPaths(dir), [], "no personas on main");
+    mkdirSync(join(dir, "docs", "personas", "dir.md"), { recursive: true });
+    writeFileSync(join(dir, "docs", "personas", "dir.md", "inner.md"), "nested");
     writeFileSync(join(dir, "docs", "personas", "runs.md"), "# Runs");
+    writeFileSync(join(dir, "docs", "personas", "delivery.md"), "# Delivery");
     writeFileSync(join(dir, "docs", "personas", "notes.txt"), "not a persona");
-    assert.deepEqual(personaPaths(dir), ["docs/personas/runs.md"]);
+    git("add", "-A");
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "personas");
+    assert.deepEqual(personaPaths(dir), ["docs/personas/delivery.md", "docs/personas/runs.md"]);
+    git("checkout", "-q", "-b", "card");
+    rmSync(join(dir, "docs", "personas", "runs.md"));
+    writeFileSync(join(dir, "docs", "personas", "loose.md"), "# Added by the card");
+    git("add", "-A");
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "card edits personas");
+    assert.deepEqual(personaPaths(dir), ["docs/personas/delivery.md", "docs/personas/runs.md"], "still main's personas");
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
 
+test("with personas, the reviewer sends work back only for checks, criteria, tests, scope or a cited invariant", () => {
   const bound = reviewerPrompt({ title: "t", body: "b" }, "DIFF", {}, false, ["docs/personas/runs.md"]);
-  assert.match(bound, /Read the repository's personas first: docs\/personas\/runs\.md/);
+  assert.match(bound, /Read the repository's personas first, as they are on main \(`git show main:<path>`\): docs\/personas\/runs\.md/);
+  assert.match(bound, /never the rule you judge it by/);
   assert.match(bound, /a broken invariant, cited by its id/);
   assert.match(bound, /Follow-ups: …/);
+  assert.match(bound, /approve unless a check only a person can run remains/);
+  assert.match(bound, /Use request_changes for a concrete problem in the code that the implementing agent can fix without a human decision \(a check that fails, an acceptance criterion the card states that the work misses, a missing regression test for a behaviour it changes, an unrelated change to drop, or a broken invariant cited by its id\)/);
   assert.doesNotMatch(bound, /Look for correctness regressions/);
   assert.doesNotMatch(bound, /\(a bug, a failing check/);
 
   const open = reviewerPrompt({ title: "t", body: "b" }, "DIFF");
   assert.match(open, /Look for correctness regressions/);
+  assert.match(open, /\(a bug, a failing check, a missing test, an unrelated change to drop\)/);
   assert.doesNotMatch(open, /personas/);
 });
 

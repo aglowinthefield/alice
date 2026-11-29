@@ -6,7 +6,7 @@ status: draft
 
 ## Scope
 
-The HTTP server and its edges: binding, host and origin checks, and the API surface (`server/index.ts`), the CLI's connection to it (`scripts/topiary.mjs`), and the database schema and its migrations.
+The server process and its edges: startup, the data-directory lock, binding, and host and origin checks in \`server/index.ts\`; hosted updates and restarts (\`server/updates.ts\`); the CLI's connection to the server (\`scripts/topiary.mjs\`); and the database schema and its migrations. What individual routes do belongs to the domain that owns the action.
 
 ## Invariants
 
@@ -15,12 +15,14 @@ What this domain refuses. Each id is written in full as `server/I1` elsewhere. I
 | Id | Rule | Sources |
 |---|---|---|
 | I1 | The server listens on loopback unless `TOPIARY_HOST` says otherwise. Exposure beyond this machine is opted into, never the default. | [index.ts:64](https://github.com/aglowinthefield/topiary/blob/main/server/index.ts#L64) |
-| I2 | A request whose Host is not loopback or an allowed host gets 403, and so does a cross-origin request from an origin not allowed, so a web page can't drive the API through DNS rebinding. Extra hosts are listed in `TOPIARY_ALLOWED_HOSTS`. | [index.ts:201](https://github.com/aglowinthefield/topiary/blob/main/server/index.ts#L201), [index.ts:300](https://github.com/aglowinthefield/topiary/blob/main/server/index.ts#L300) |
-| I3 | The CLI refuses a server that isn't on loopback unless `TOPIARY_ALLOW_REMOTE=1`, so a mistyped URL never sends commands to another machine. | [topiary.mjs:46](https://github.com/aglowinthefield/topiary/blob/main/scripts/topiary.mjs#L46) |
+| I2 | A request whose Host is not loopback or an allowed host gets 403, so a web page can't reach the API through DNS rebinding, and a state-changing request (anything but GET) from an origin that isn't allowed gets 403 too. Extra hosts are opted into with \`TOPIARY_ALLOWED_HOSTS\`. | [index.ts:201](https://github.com/aglowinthefield/topiary/blob/main/server/index.ts#L201), [index.ts:300](https://github.com/aglowinthefield/topiary/blob/main/server/index.ts#L300), [index.ts:302](https://github.com/aglowinthefield/topiary/blob/main/server/index.ts#L302) |
+| I3 | The CLI refuses a configured server URL that isn't on loopback unless \`TOPIARY_ALLOW_REMOTE=1\`, so a mistyped URL never sends commands to another machine. | [topiary.mjs:46](https://github.com/aglowinthefield/topiary/blob/main/scripts/topiary.mjs#L46) |
+| I4 | One server owns a data directory at a time. It takes an exclusive lock before opening the database or recovering runs, and takes over only a lock left by a dead server. | [index.ts:49](https://github.com/aglowinthefield/topiary/blob/main/server/index.ts#L49) |
 
 ## Proposed invariants
 
 - Binding beyond loopback requires a token (card 9fa8c13b).
+- The CLI never follows a redirect from its server to another host. Today it checks only the configured URL, and fetch follows redirects.
 - Secrets never reach logs, transcripts or pull request bodies (card b1082f8b).
 - Each schema migration runs once, in its own transaction, and a failed one stops startup (card ae5e6723, PR #116).
 
@@ -37,6 +39,7 @@ Nothing here costs money directly; a hole here lets someone else start paid runs
 ## Key files
 
 - `server/index.ts`: binding, host and origin checks, routes.
+- `server/updates.ts`: hosted updates and restarts.
 - `scripts/topiary.mjs`: the CLI and its server URL check.
 - `server/board.ts`: the schema.
 

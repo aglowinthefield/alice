@@ -6,7 +6,7 @@ status: draft
 
 ## Scope
 
-Getting finished work merged: agent review (`server/auto-review.ts`), Approve, merging and bringing branches up to date (`server/integration.ts`), pull requests, GitHub sync, CI fixes and conflict repair (`server/github.ts`, `server/auto-pull-request.ts`), and closing cards.
+Getting finished work merged: agent review (\`server/auto-review.ts\`), Approve, merging and bringing branches up to date (\`server/integration.ts\`), pull requests, GitHub sync, CI fixes and conflict repair (\`server/github.ts\`, \`server/auto-pull-request.ts\`), and closing and reopening cards. Starting the runs those need belongs to runs.
 
 ## Invariants
 
@@ -14,10 +14,10 @@ What this domain refuses. Each id is written in full as `delivery/I1` elsewhere.
 
 | Id | Rule | Sources |
 |---|---|---|
-| I1 | Only a person merges. Unattended review never merges into local main, and on a pull-request board the merge happens on GitHub behind its checks. | [auto-review.ts:225](https://github.com/aglowinthefield/topiary/blob/main/server/auto-review.ts#L225), [integration.ts:972](https://github.com/aglowinthefield/topiary/blob/main/server/integration.ts#L972), [CHANGELOG.md:33](https://github.com/aglowinthefield/topiary/blob/main/CHANGELOG.md#L33) |
-| I2 | Approve, request changes and review comments act only on the snapshot that was reviewed. If the work changed since, Topiary refuses and asks for a fresh diff, so nothing unreviewed is merged or sent back. | [index.ts:791](https://github.com/aglowinthefield/topiary/blob/main/server/index.ts#L791), [index.ts:801](https://github.com/aglowinthefield/topiary/blob/main/server/index.ts#L801), [index.ts:844](https://github.com/aglowinthefield/topiary/blob/main/server/index.ts#L844) |
-| I3 | Closing a card never destroys work. Its runs, worktree and branch stay, so Reopen brings it back. Anything that deletes committed work or a branch needs an explicit confirmation from a person. | [board.ts:1403](https://github.com/aglowinthefield/topiary/blob/main/server/board.ts#L1403) |
-| I4 | Courtesies never block core work. A pull request comment, reaction, notification or telemetry call that fails is logged, and the merge or push carries on. Core work (a merge or push) fails loudly instead. | [github.ts:305](https://github.com/aglowinthefield/topiary/blob/main/server/github.ts#L305), [github.ts:318](https://github.com/aglowinthefield/topiary/blob/main/server/github.ts#L318), [integration.ts:955](https://github.com/aglowinthefield/topiary/blob/main/server/integration.ts#L955) |
+| I1 | Only a person merges. Unattended review never merges into local main, and on a pull-request board the merge happens on GitHub behind its checks. | [auto-review.ts:239](https://github.com/aglowinthefield/topiary/blob/main/server/auto-review.ts#L239), [integration.ts:972](https://github.com/aglowinthefield/topiary/blob/main/server/integration.ts#L972), [CHANGELOG.md:34](https://github.com/aglowinthefield/topiary/blob/main/CHANGELOG.md#L34) |
+| I2 | Approve, request changes and review comments act only on the snapshot that was reviewed. If the worktree or main changed since, Topiary refuses and asks for a fresh diff, so nothing unreviewed is merged or sent back. | [integration.ts:678](https://github.com/aglowinthefield/topiary/blob/main/server/integration.ts#L678), [integration.ts:988](https://github.com/aglowinthefield/topiary/blob/main/server/integration.ts#L988), [index.ts:791](https://github.com/aglowinthefield/topiary/blob/main/server/index.ts#L791), [index.ts:801](https://github.com/aglowinthefield/topiary/blob/main/server/index.ts#L801) |
+| I3 | Topiary never deletes unmerged work. Closing a card keeps its runs, worktree and branch, so Reopen brings it back; Topiary removes a card's worktree and branch only after its merge commit is on origin/main. | [board.ts:1403](https://github.com/aglowinthefield/topiary/blob/main/server/board.ts#L1403), [github.ts:497](https://github.com/aglowinthefield/topiary/blob/main/server/github.ts#L497), [github.ts:505](https://github.com/aglowinthefield/topiary/blob/main/server/github.ts#L505) |
+| I4 | Courtesies never block core work. A pull request comment or reaction that fails is logged and a failed telemetry call is dropped, and the merge or push carries on. Core work (a merge or push) fails loudly instead. | [github.ts:305](https://github.com/aglowinthefield/topiary/blob/main/server/github.ts#L305), [github.ts:318](https://github.com/aglowinthefield/topiary/blob/main/server/github.ts#L318), [integration.ts:955](https://github.com/aglowinthefield/topiary/blob/main/server/integration.ts#L955) |
 
 ## Proposed invariants
 

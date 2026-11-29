@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Board } from "../server/board.js";
 import { Integration } from "../server/integration.js";
-import { AutoReview, promptDiff, reviewerPrompt, reviewerVerdict } from "../server/auto-review.js";
+import { AutoReview, personaPaths, promptDiff, reviewerPrompt, reviewerVerdict } from "../server/auto-review.js";
 import { RunLimitError, StaleChecklistError } from "../server/board.js";
 import { AutoPickup } from "../server/auto-pickup.js";
 import { Worker } from "../server/worker.js";
@@ -749,6 +749,45 @@ test("the reviewer prompt has it run checks itself and hand person-only evidence
   assert.match(text, /answer needs_human and name the check; do not send it back/);
   assert.match(text, /Card body: Run verify:pr and attach screenshots\n\nDIFF$/);
   assert.doesNotMatch(text, /verification command/);
+});
+
+test("personas come from main as .md files only, so a card's branch can't change the rules it is judged by", () => {
+  const dir = mkdtempSync(join(tmpdir(), "topiary-personas-"));
+  const git = (...args: string[]) => execFileSync("git", ["-C", dir, ...args], { stdio: "ignore" });
+  try {
+    assert.deepEqual(personaPaths(dir), [], "not a repository");
+    git("init", "-q", "-b", "main");
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "base");
+    assert.deepEqual(personaPaths(dir), [], "no personas on main");
+    mkdirSync(join(dir, "docs", "personas", "dir.md"), { recursive: true });
+    writeFileSync(join(dir, "docs", "personas", "dir.md", "inner.md"), "nested");
+    writeFileSync(join(dir, "docs", "personas", "runs.md"), "# Runs");
+    writeFileSync(join(dir, "docs", "personas", "delivery.md"), "# Delivery");
+    writeFileSync(join(dir, "docs", "personas", "notes.txt"), "not a persona");
+    writeFileSync(join(dir, "docs", "personas", "ü-unicode.md"), "# Unicode name");
+    git("add", "-A");
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "personas");
+    assert.deepEqual(personaPaths(dir), ["docs/personas/delivery.md", "docs/personas/runs.md", "docs/personas/ü-unicode.md"]);
+    git("checkout", "-q", "-b", "card");
+    rmSync(join(dir, "docs", "personas", "runs.md"));
+    writeFileSync(join(dir, "docs", "personas", "loose.md"), "# Added by the card");
+    git("add", "-A");
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "card edits personas");
+    assert.deepEqual(personaPaths(dir), ["docs/personas/delivery.md", "docs/personas/runs.md", "docs/personas/ü-unicode.md"], "still main's personas");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("with personas, the reviewer still reviews for any bug and checks main's invariants on top", () => {
+  const bound = reviewerPrompt({ title: "t", body: "b" }, "DIFF", {}, false, ["docs/personas/runs.md"]);
+  assert.match(bound, /Look for correctness regressions/);
+  assert.match(bound, /Read the repository's personas too, as they are on main \(`git show refs\/heads\/main:<path>`\): docs\/personas\/runs\.md/);
+  assert.match(bound, /never the rule you judge it by/);
+  assert.match(bound, /cite its id \(for example runs\/I1\)/);
+  assert.match(bound, /\(a bug, a failing check, a missing test, an unrelated change to drop\)/);
+
+  const open = reviewerPrompt({ title: "t", body: "b" }, "DIFF");
+  assert.match(open, /Look for correctness regressions/);
+  assert.doesNotMatch(open, /personas/);
 });
 
 test("the reviewer sees the implementer's report and the card's attachments, so attached screenshots count as evidence", async () => {

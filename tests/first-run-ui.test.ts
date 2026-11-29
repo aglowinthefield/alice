@@ -5,7 +5,7 @@ import { createServer, type ViteDevServer } from "vite";
 import { PI_INSTALL_URL, PI_MIN_VERSION, PI_PROVIDERS_URL } from "../shared/pi.js";
 
 const settings = { confirmRunStart: false, cardDetailsLayout: "dialog", theme: "default" };
-const prompt = "Add a repository to start.";
+const prompt = "Add a repository from the sidebar to start.";
 
 /** Opens Today with `boards` answering /api/boards; every other route is empty. */
 async function openToday(browser: Browser, server: ViteDevServer, boards: (route: Route) => Promise<void>) {

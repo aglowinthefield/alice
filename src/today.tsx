@@ -16,6 +16,7 @@ import { Circled } from "./components/ui/pen-mark";
 import { cn } from "./lib/utils";
 import { date, newIdempotencyKey } from "./api.js";
 import { formatCost } from "./usage.js";
+import { trustModel } from "./confirm.js";
 import { repoName } from "./repo-appearance.js";
 import {
   needsYouLabels,
@@ -219,36 +220,46 @@ export function Today({
 
 const docLink = "underline underline-offset-2 hover:text-ink";
 
-/** What Today says before there is a board: add a repository, and get Pi working first. */
+/** What Today says before there is a board: add a repository, what a run can reach, and get Pi working first. */
 function FirstRun() {
   return (
     <EmptyState
-      mark="arrow"
+      mark="star"
       action={
-        <p className="m-0 max-w-[60ch] text-sm text-ink-muted">
-          Cards run on Pi {PI_MIN_VERSION} or newer.{" "}
+        <>
           <a
-            href={PI_INSTALL_URL}
+            href={trustModel.href}
             target="_blank"
-            rel="noopener noreferrer"
-            className={docLink}
+            rel="noreferrer"
+            className="text-sm text-primary underline underline-offset-2"
           >
-            Install Pi
-          </a>{" "}
-          and{" "}
-          <a
-            href={PI_PROVIDERS_URL}
-            target="_blank"
-            rel="noopener noreferrer"
-            className={docLink}
-          >
-            set up a model provider
+            {trustModel.label}
           </a>
-          , then run <code>topiary doctor</code> to check your setup.
-        </p>
+          <p className="m-0 max-w-[60ch] text-sm text-ink-muted">
+            Cards run on Pi {PI_MIN_VERSION} or newer.{" "}
+            <a
+              href={PI_INSTALL_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className={docLink}
+            >
+              Install Pi
+            </a>{" "}
+            and{" "}
+            <a
+              href={PI_PROVIDERS_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className={docLink}
+            >
+              set up a model provider
+            </a>
+            , then run <code>topiary doctor</code> to check your setup.
+          </p>
+        </>
       }
     >
-      Add a repository to start.
+      Add a repository from the sidebar to start.
     </EmptyState>
   );
 }

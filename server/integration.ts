@@ -180,7 +180,7 @@ function mergeRemoteBranch(worktree: string, branch: string, scratch = false): {
 }
 
 // The title is user text. It reaches Git only as an argv entry, never through a shell.
-export function mergeMessage(card: Pick<Card, "id" | "title">, branch = `topiary/${card.id}`): string[] {
+function mergeMessage(card: Pick<Card, "id" | "title">, branch = `topiary/${card.id}`): string[] {
   const prefix = "Merge card: ", limit = 72 - prefix.length;
   const title = card.title.replace(/\s+/g, " ").trim() || "(untitled)";
   const chars = [...title];
@@ -244,7 +244,7 @@ function gitAsync(cwd: string, args: string[], signal: AbortSignal): Promise<str
  * `flags` go before the remote: `--dry-run` to run only the pre-push hook, `--no-verify` to skip it. Aborting
  * `signal` kills Git and the hook it is running (their whole process group).
  */
-export function pushBranch(cwd: string, refspec: string, onLine: (line: string, replace: boolean) => void, options: { flags?: string[]; signal?: AbortSignal } = {}): Promise<void> {
+function pushBranch(cwd: string, refspec: string, onLine: (line: string, replace: boolean) => void, options: { flags?: string[]; signal?: AbortSignal } = {}): Promise<void> {
   return new Promise((resolve, reject) => {
     if (options.signal?.aborted) { reject(new Error("Cancelled")); return; }
     const child = spawn("git", ["-C", cwd, "push", "--progress", ...(options.flags ?? []), "origin", refspec], { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, GIT_TERMINAL_PROMPT: "0" }, detached: !!options.signal && process.platform !== "win32" });

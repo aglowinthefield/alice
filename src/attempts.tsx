@@ -57,7 +57,7 @@ export function AgentBadge({
 
 const OUTPUT_TAIL_LINES = 40;
 
-export function errorPrompt(
+function errorPrompt(
   run: Run,
   card?: Pick<Card, "title" | "repo"> | null,
 ): string {
@@ -87,13 +87,7 @@ export function errorPrompt(
 }
 
 // The card's spend split by why each run happened, plus its agent reviews, so the parts add up to the card total.
-export function CostSplit({
-  runs,
-  reviews,
-}: {
-  runs: Run[];
-  reviews: UsageFields[];
-}) {
+function CostSplit({ runs, reviews }: { runs: Run[]; reviews: UsageFields[] }) {
   const split = costByKind(runs, reviews);
   const parts = [
     ...split.kinds.map((part) => ({

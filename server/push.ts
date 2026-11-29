@@ -13,14 +13,14 @@ import { isStaleReview, reviewAgeDays } from "../src/stale-review.js";
 // Once a day at most, and only when some Review card has gone stale (see src/stale-review.ts), one digest lists the
 // stale cards and opens Today, where each has Approve, Run again on current main and Close.
 
-export type PushSubscriptionInput = { endpoint: string; keys: { p256dh: string; auth: string } };
+type PushSubscriptionInput = { endpoint: string; keys: { p256dh: string; auth: string } };
 export type Notice = { title: string; body: string; tag: string; url: string };
 type Kind = "turn" | "failed" | "stuck";
 /** Sends one notice to one subscription; rejects with a `statusCode` of 404 or 410 when the subscription is gone. */
 export type Send = (subscription: PushSubscriptionInput, notice: Notice, keys: VapidKeys) => Promise<void>;
 export type VapidKeys = { publicKey: string; privateKey: string };
 /** The digest goes out at most once in this window. */
-export const digestIntervalMs = 24 * 60 * 60_000;
+const digestIntervalMs = 24 * 60 * 60_000;
 
 // Push services ask for a contact; Topiary has no operator address, so this names the project.
 const subject = "https://github.com/aglowinthefield/topiary";
@@ -162,7 +162,7 @@ export class PushNotifications {
 }
 
 /** One notice for every stale card: the count, then the oldest few with their repo and days in Review. */
-export function digestNotice(stale: Card[], now: number): Notice {
+function digestNotice(stale: Card[], now: number): Notice {
   const shown = 4;
   const lines = stale.slice(0, shown).map(card => `${basename(card.repo)} · ${card.title.slice(0, 60)} (${reviewAgeDays(card, now) ?? 0}d)`);
   if (stale.length > shown) lines.push(`and ${stale.length - shown} more`);

@@ -3,8 +3,7 @@ import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { spawn } from "node:child_process";
-import { command, killTree, posixShell, worktrunkVersion } from "../server/platform.js";
+import { command, killTree, posixShell, spawnTree, windowsCommandLine, worktrunkVersion } from "../server/platform.js";
 
 function withDir(fn: (dir: string) => void) {
   const dir = mkdtempSync(join(tmpdir(), "topiary-platform-"));
@@ -113,98 +112,66 @@ test("on Windows sh.exe is found beside a git.exe that PATH resolves, wherever G
     );
   }));
 
-test(
-  "killTree ends the child and a long-lived descendant",
-  {
-    skip:
-      process.platform !== "win32" &&
-      "taskkill tree termination is Windows-only",
-  },
-  async () => {
-    const child = spawn(
-      process.execPath,
-      [
-        "-e",
-        `const c=require("child_process").spawn(process.execPath,["-e","setInterval(()=>{},1000)"],{stdio:"inherit"});console.log(c.pid);setInterval(()=>{},1000)`,
-      ],
-      { stdio: ["ignore", "pipe", "inherit"] },
-    );
-    const alive = (pid: number) => {
-      try {
-        process.kill(pid, 0);
-        return true;
-      } catch {
-        return false;
-      }
-    };
-    const grandchild = await new Promise<number>((resolve) =>
-      child.stdout!.once("data", (chunk) =>
-        resolve(Number(String(chunk).trim())),
-      ),
-    );
-    const exited = new Promise((resolve) => child.once("close", resolve));
-    try {
-      assert.ok(alive(grandchild));
-      killTree(child, "SIGTERM", "win32");
-      await exited;
-      for (let i = 0; i < 50 && alive(grandchild); i++)
-        await new Promise((resolve) => setTimeout(resolve, 100));
-      assert.equal(alive(grandchild), false, "descendant is gone");
-    } finally {
-      try {
-        process.kill(grandchild, "SIGKILL");
-      } catch {
-        /* gone */
-      }
-    }
-  },
-);
+const alive = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
 
-test(
-  "killTree ends a descendant that outlives its parent while holding the output pipe",
-  {
-    skip:
-      process.platform !== "win32" &&
-      "taskkill tree termination is Windows-only",
-  },
-  async () => {
-    // libuv ties Node-spawned children to their parent's job object, so the descendant is detached to outlive it. The parent prints the descendant's pid and exits at once; the descendant keeps stdout open, so `close` never fires on its own.
-    const child = spawn(
-      process.execPath,
-      [
-        "-e",
-        `const c=require("child_process").spawn(process.execPath,["-e","setInterval(()=>{},1000)"],{stdio:["ignore","inherit","inherit"],detached:true});console.log(c.pid);process.exit(0)`,
-      ],
-      { stdio: ["ignore", "pipe", "inherit"] },
-    );
-    const alive = (pid: number) => {
-      try {
-        process.kill(pid, 0);
-        return true;
-      } catch {
-        return false;
-      }
-    };
-    const grandchild = await new Promise<number>((resolve) =>
-      child.stdout!.once("data", (chunk) =>
-        resolve(Number(String(chunk).trim())),
-      ),
-    );
-    await new Promise((resolve) => child.once("exit", resolve));
-    const closed = new Promise((resolve) => child.once("close", resolve));
+/** A node process that starts a long-lived descendant, prints its pid, then runs `after`. */
+function parentOfDescendant(after: string) {
+  // On Windows a detached descendant leaves the job libuv gives each child, as one started through a shell would;
+  // only Topiary's own job still holds it. Off Windows it stays in the process group.
+  const descendant = `require("child_process").spawn(process.execPath,["-e","setInterval(()=>{},1000)"],{stdio:["ignore","inherit","inherit"],detached:process.platform==="win32"})`;
+  return spawnTree(process.execPath, ["-e", `const c=${descendant};console.log(c.pid);${after}`], { stdio: ["ignore", "pipe", "inherit"] });
+}
+
+async function killsDescendant(after: string, waitForExit: boolean) {
+  const child = parentOfDescendant(after);
+  const grandchild = await new Promise<number>((resolve) =>
+    child.stdout!.once("data", (chunk) => resolve(Number(String(chunk).trim()))),
+  );
+  if (waitForExit && child.exitCode === null) await new Promise((resolve) => child.once("exit", resolve));
+  const closed = new Promise((resolve) => child.once("close", resolve));
+  try {
+    assert.ok(alive(grandchild), "descendant is running");
+    assert.equal(killTree(child), true);
+    await closed;
+    for (let i = 0; i < 50 && alive(grandchild); i++)
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(alive(grandchild), false, "descendant is gone");
+  } finally {
     try {
-      assert.ok(alive(grandchild), "descendant outlived its parent");
-      killTree(child, "SIGKILL", "win32");
-      await closed;
-      for (let i = 0; i < 50 && alive(grandchild); i++)
-        await new Promise((resolve) => setTimeout(resolve, 100));
-      assert.equal(alive(grandchild), false, "descendant is gone");
-    } finally {
-      try {
-        process.kill(grandchild, "SIGKILL");
-      } catch {
-        /* gone */
-      }
+      process.kill(grandchild, "SIGKILL");
+    } catch {
+      /* gone */
     }
-  },
-);
+  }
+}
+
+test("killTree ends a spawnTree child and a long-lived descendant", () =>
+  killsDescendant("setInterval(()=>{},1000)", false));
+
+// The descendant keeps stdout open, so `close` never fires on its own; off Windows it keeps the process group alive.
+test("killTree ends a descendant that outlives its parent while holding the output pipe", () =>
+  killsDescendant("process.exit(0)", true));
+
+test("spawnTree passes arguments through unchanged and returns the exit code", async () => {
+  const args = ["plain", "", "two words", 'say "hi"', "trailing\\", 'back\\"slash', "line\nbreak", "C:\\Program Files\\"];
+  const child = spawnTree(process.execPath, ["-e", "console.log(JSON.stringify(process.argv.slice(1)));process.exit(7)", ...args], { stdio: ["ignore", "pipe", "inherit"] });
+  let out = "";
+  child.stdout!.on("data", (chunk) => (out += chunk));
+  const code = await new Promise((resolve) => child.once("close", resolve));
+  assert.deepEqual(JSON.parse(out), args);
+  assert.equal(code, 7);
+});
+
+test("Windows command lines quote only what the C runtime would split", () => {
+  assert.equal(
+    windowsCommandLine(["a", "", "b c", 'q"t', "end\\", 'x\\"y']),
+    'a "" "b c" "q\\"t" end\\ "x\\\\\\"y"',
+  );
+});

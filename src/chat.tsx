@@ -51,7 +51,7 @@ const reconnectMs = 3000;
 const looking = () =>
   document.visibilityState === "visible" && document.hasFocus();
 /** Sums the unread turns over a board's chats. */
-export const unreadTotal = (chats: Pick<Chat, "unread">[]) =>
+const unreadTotal = (chats: Pick<Chat, "unread">[]) =>
   chats.reduce((sum, chat) => sum + (chat.unread ?? 0), 0);
 
 /** A small count of finished turns the operator has not seen. */

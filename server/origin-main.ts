@@ -6,8 +6,6 @@ import { githubRepo } from "./github-url.js";
 // says whether its merge commit is on origin/main yet. This reads the remote-tracking ref from the last fetch;
 // it never fetches, so rendering a board makes no network call.
 
-export type OriginMainState = NonNullable<Card["originMain"]>;
-
 function gitOut(repo: string, ...args: string[]): string | undefined {
   try { return execFileSync("git", ["-C", repo, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); }
   catch { return undefined; }
@@ -18,7 +16,7 @@ function isAncestor(repo: string, ancestor: string, descendant: string): boolean
 }
 
 /** True when the board's remote link or the repository's origin points at GitHub. */
-export function hasGithubRemote(repoBoard: Pick<RepoBoard, "repo" | "remoteUrl">): boolean {
+function hasGithubRemote(repoBoard: Pick<RepoBoard, "repo" | "remoteUrl">): boolean {
   return !!githubRepo(repoBoard.remoteUrl) || !!githubRepo(gitOut(repoBoard.repo, "remote", "get-url", "origin"));
 }
 

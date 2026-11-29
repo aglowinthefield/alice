@@ -1,6 +1,6 @@
 # Topiary
 
-<img src="docs/images/topiary.png" alt="Topiary" width="160" align="right" />
+<img src="docs/images/topiary.png" alt="Topiary" width="96" align="right" />
 
 A local kanban board that hands coding tasks to [Pi](https://pi.dev) agents, one Git worktree per card. Nothing reaches your `main` branch until you approve it.
 
@@ -129,7 +129,7 @@ Issues and pull requests are welcome. Before you open one:
 
 ```sh
 npm test               # fake offline pi and temporary Git repositories; no model calls
-npm run build          # runs format:check, tsrs, and vite build
+npm run build          # runs format:check, lint, knip (dead code), tsrs, and vite build
 npm run format         # fixes formatting in the covered frontend files
 ```
 

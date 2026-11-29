@@ -1,6 +1,11 @@
 import { useEffect, useState, type ReactNode } from "react";
+import { Button } from "./components/ui/button";
+import { Switch } from "./components/ui/checkbox";
+import { Input, Select } from "./components/ui/input";
+import { SidebarItem } from "./components/ui/navigation";
 import { api } from "./api.js";
 import type { TopiarySettings } from "./model.js";
+import { PageHeader } from "./page-header.js";
 import { settingsSections, type SettingsSection } from "./route.js";
 import { themeFamilies, themeModes, themeParts } from "./themes.js";
 import { UpdatesPanel } from "./update-notice.js";
@@ -11,27 +16,67 @@ import {
   pushSupported,
 } from "./web-push.js";
 
-const titles: Record<SettingsSection, { label: string; blurb: string }> = {
-  general: {
-    label: "General",
-    blurb: "Runs, notifications and how cards open.",
-  },
-  appearance: { label: "Appearance", blurb: "Theme and density." },
-  models: { label: "Models", blurb: "Which model each kind of Pi run uses." },
-  updates: {
-    label: "Updates",
-    blurb: "The running version and anything waiting to install.",
-  },
-  server: {
-    label: "Server",
-    blurb: "The Topiary server this desktop app is connected to.",
-  },
+const titles: Record<SettingsSection, string> = {
+  general: "General",
+  appearance: "Appearance",
+  models: "Models",
+  updates: "Updates",
+  server: "Server",
 };
 
 /** The desktop app marks the page; the browser has no server to switch. */
 const inDesktopApp = () => "desktop" in document.documentElement.dataset;
 
-/** A full page: a category sidebar on the left, the open category on the right. Preferences live in Topiary's local database. */
+/** Native radios: the house has no radio part, so they take the ink colour and the pen focus ring. */
+const radio = "size-4 accent-ink";
+
+/** A group of settings under a small-print head ruled across, as Today heads its sections. */
+function Group({
+  title,
+  disabled,
+  children,
+}: {
+  title: string;
+  disabled?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <fieldset disabled={disabled} className="mt-9 min-w-0 first:mt-0">
+      <legend className="small-print float-left mb-1 flex w-full items-center gap-3 text-ink-muted">
+        {title}
+        <i aria-hidden="true" className="flex-1 border-t border-ink" />
+      </legend>
+      {children}
+    </fieldset>
+  );
+}
+
+/** One setting on a hairline row: its label and what it does on the left, its control on the right. */
+function Row({
+  label,
+  help,
+  children,
+}: {
+  label: ReactNode;
+  help?: ReactNode;
+  children: ReactNode;
+}) {
+  return (
+    <label className="flex items-start justify-between gap-6 border-b border-hairline py-3">
+      <span className="min-w-0">
+        <span className="block text-sm text-ink">{label}</span>
+        {help && (
+          <span className="mt-1 block text-xs leading-relaxed text-ink-muted">
+            {help}
+          </span>
+        )}
+      </span>
+      <span className="flex shrink-0 items-center pt-0.5">{children}</span>
+    </label>
+  );
+}
+
+/** A full page: categories on the left, the open category on the right. Preferences live in Topiary's local database. */
 export function SettingsPage({
   section,
   onSection,
@@ -51,335 +96,279 @@ export function SettingsPage({
   setError: (message: string) => void;
   modelFields: ReactNode;
 }) {
+  const locked = !settings || busy;
   return (
     <main className="page-fade min-w-0 flex-1">
-      <header className="border-b border-border px-6 py-6 lg:px-10">
-        <h1 className="text-[27px] font-semibold tracking-[-.05em]">
-          Settings
-        </h1>
-      </header>
-      <div className="flex flex-col gap-6 px-6 py-6 md:flex-row lg:px-10">
+      <PageHeader title="Settings" />
+      <div className="flex flex-col gap-8 px-6 pb-10 md:flex-row lg:px-10">
         <nav
           aria-label="Settings categories"
-          className="flex shrink-0 gap-1 md:w-48 md:flex-col"
+          className="flex shrink-0 flex-wrap gap-x-5 gap-y-1 md:w-44 md:flex-col md:gap-1"
         >
           {settingsSections
             .filter((item) => item !== "server" || inDesktopApp())
             .map((item) => (
-              <button
-                key={item}
-                type="button"
-                onClick={() => onSection(item)}
-                aria-current={item === section ? "page" : undefined}
-                className={`rounded-lg px-3 py-2 text-left text-sm ${item === section ? "bg-accent/50 font-medium" : "hover:bg-accent/30"}`}
-              >
-                {titles[item].label}
-              </button>
+              <SidebarItem key={item} asChild active={item === section}>
+                <button type="button" onClick={() => onSection(item)}>
+                  {titles[item]}
+                </button>
+              </SidebarItem>
             ))}
         </nav>
         <section
+          aria-label={titles[section]}
           className="max-w-2xl min-w-0 flex-1"
-          aria-labelledby="settings-heading"
         >
-          <h2 id="settings-heading" className="text-lg font-semibold">
-            {titles[section].label}
-          </h2>
-          <p className="mt-1 text-sm text-muted-foreground">
-            {titles[section].blurb}
-          </p>
-          <div className="mt-6">
-            {section === "general" && (
-              <>
-                <label className="flex items-start gap-3 text-sm">
-                  <input
-                    type="checkbox"
-                    className="mt-1 accent-primary"
+          {section === "general" && (
+            <>
+              <Group title="Runs" disabled={locked}>
+                <Row
+                  label="Confirm before starting a run"
+                  help="When this is off, Start Pi run starts the run immediately. Runs may use paid model tokens."
+                >
+                  <Switch
                     checked={settings?.confirmRunStart ?? false}
-                    disabled={!settings || busy}
-                    onChange={(event) =>
-                      saveSettings({ confirmRunStart: event.target.checked })
+                    onCheckedChange={(confirmRunStart) =>
+                      saveSettings({ confirmRunStart })
                     }
                   />
-                  <span>
-                    Confirm before starting a run
-                    <span className="mt-1 block text-xs text-muted-foreground">
-                      When this is off, Start Pi run starts the run immediately.
-                      Runs may use paid model tokens.
-                    </span>
-                  </span>
-                </label>
+                </Row>
+                <Row
+                  label="Agents at once, all boards"
+                  help={
+                    <>
+                      Card runs and agent reviews on all boards count toward
+                      this limit, because each one ends with the
+                      repository&apos;s tests. Automatic work waits for a free
+                      slot. A run you start yourself always starts.
+                      {typeof settings?.activeAgents === "number" &&
+                        ` ${settings.activeAgents} running now.`}
+                    </>
+                  }
+                >
+                  <Select
+                    aria-label="Agents at once, all boards"
+                    value={settings?.maxActiveAgents ?? 0}
+                    onChange={(event) =>
+                      saveSettings({
+                        maxActiveAgents: Number(event.target.value),
+                      })
+                    }
+                    className="w-40"
+                  >
+                    <option value={0}>
+                      Automatic
+                      {settings?.maxActiveAgents === 0 &&
+                      settings.activeAgentsLimit
+                        ? ` (${settings.activeAgentsLimit})`
+                        : ""}
+                    </option>
+                    {Array.from({ length: 16 }, (_, index) => index + 1).map(
+                      (count) => (
+                        <option key={count} value={count}>
+                          {count}
+                        </option>
+                      ),
+                    )}
+                  </Select>
+                </Row>
+              </Group>
+              <Group title="Notifications">
                 <PushNotificationsField onError={setError} />
                 <DiscordWebhookField
                   key={settings?.discordWebhookUrl ?? ""}
                   value={settings?.discordWebhookUrl ?? ""}
-                  disabled={!settings || busy}
+                  disabled={locked}
                   onSave={(discordWebhookUrl) =>
                     saveSettings({ discordWebhookUrl })
                   }
                 />
-                {settings?.telemetryAvailable && (
-                  <label className="mt-6 flex items-start gap-3 border-t border-border pt-5 text-sm">
-                    <input
-                      type="checkbox"
-                      className="mt-1 accent-primary"
-                      checked={settings.telemetryEnabled ?? false}
-                      disabled={busy}
-                      onChange={(event) =>
-                        saveSettings({ telemetryEnabled: event.target.checked })
-                      }
-                    />
-                    <span>
-                      Send anonymous usage counts
-                      <span className="mt-1 block text-xs text-muted-foreground">
-                        Topiary sends counts of runs, merges, pull requests and
-                        errors to the endpoint set on this server. Each count
-                        includes the Topiary version, your operating system and
-                        a random install ID. Topiary does not send code,
-                        prompts, card text, paths or hostnames. Every field is
-                        listed in docs/telemetry.md.
-                      </span>
+              </Group>
+              <Group title="Cards" disabled={locked}>
+                <Row label="Show the run and review model on each card">
+                  <Switch
+                    checked={settings?.showCardModels ?? false}
+                    onCheckedChange={(showCardModels) =>
+                      saveSettings({ showCardModels })
+                    }
+                  />
+                </Row>
+                <div
+                  role="radiogroup"
+                  aria-label="Card details layout"
+                  className="border-b border-hairline py-3"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
+                    <span className="text-sm text-ink">
+                      Card details layout
                     </span>
-                  </label>
-                )}
-                <fieldset
-                  className="mt-6 border-t border-border pt-5 text-sm"
-                  disabled={!settings || busy}
-                >
-                  <legend className="float-left mb-3 w-full font-medium">
-                    Machine
-                  </legend>
-                  <label className="mt-3 flex items-center gap-2">
-                    Agents at once, all boards
-                    <select
-                      aria-label="Agents at once, all boards"
-                      value={settings?.maxActiveAgents ?? 0}
-                      onChange={(event) =>
-                        saveSettings({
-                          maxActiveAgents: Number(event.target.value),
-                        })
-                      }
-                      className="rounded-md border border-border bg-background px-2 py-1"
-                    >
-                      <option value={0}>
-                        Automatic
-                        {settings?.maxActiveAgents === 0 &&
-                        settings.activeAgentsLimit
-                          ? ` (${settings.activeAgentsLimit})`
-                          : ""}
-                      </option>
-                      {Array.from({ length: 16 }, (_, index) => index + 1).map(
-                        (count) => (
-                          <option key={count} value={count}>
-                            {count}
-                          </option>
-                        ),
-                      )}
-                    </select>
-                  </label>
-                  <p className="mt-2 text-xs text-muted-foreground">
-                    Card runs and agent reviews on all boards count toward this
-                    limit, because each one ends with the repository&apos;s
-                    tests. Automatic work waits for a free slot. A run you start
-                    yourself always starts.
-                    {typeof settings?.activeAgents === "number" &&
-                      ` ${settings.activeAgents} running now.`}
-                  </p>
-                </fieldset>
-                <fieldset
-                  className="mt-6 border-t border-border pt-5 text-sm"
-                  disabled={!settings || busy}
-                >
-                  <legend className="float-left mb-3 w-full font-medium">
-                    Cards
-                  </legend>
-                  <label className="mt-3 flex cursor-pointer items-center gap-2">
-                    <input
-                      type="checkbox"
-                      checked={settings?.showCardModels ?? false}
-                      onChange={(event) =>
-                        saveSettings({ showCardModels: event.target.checked })
-                      }
-                      className="accent-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
-                    />
-                    Show the run and review model on each card
-                  </label>
-                </fieldset>
-                <fieldset
-                  className="mt-6 border-t border-border pt-5 text-sm"
-                  disabled={!settings || busy}
-                >
-                  <legend className="float-left mb-3 w-full font-medium">
-                    Card details layout
-                  </legend>
-                  <div className="mt-3 flex gap-5">
-                    {(["dialog", "side"] as const).map((layout) => (
-                      <label
-                        key={layout}
-                        className="flex cursor-pointer items-center gap-2"
-                      >
-                        <input
-                          type="radio"
-                          name="card-details-layout"
-                          checked={settings?.cardDetailsLayout === layout}
-                          onChange={() =>
-                            saveSettings({ cardDetailsLayout: layout })
-                          }
-                          className="accent-primary"
-                        />
-                        {layout === "dialog" ? "Popup" : "Side panel"}
-                      </label>
-                    ))}
-                  </div>
-                  <p className="mt-2 text-xs text-muted-foreground">
-                    The side panel stays wide for review. On small screens it
-                    opens full-screen.
-                  </p>
-                </fieldset>
-                <p className="mt-6 border-t border-border pt-5 text-xs text-muted-foreground">
-                  Each repository has its own auto pickup setting. To change it,
-                  click the edit button next to the repository.
-                </p>
-              </>
-            )}
-            {section === "appearance" && (
-              <>
-                <fieldset className="text-sm" disabled={!settings || busy}>
-                  <legend className="float-left mb-3 w-full pt-5 font-medium">
-                    Theme
-                  </legend>
-                  {(() => {
-                    const { family, mode } = themeParts(
-                      settings?.theme ?? "default",
-                    );
-                    return (
-                      <div className="mt-3 flex flex-wrap items-center gap-x-6 gap-y-3">
-                        <select
-                          aria-label="Theme"
-                          value={family.id}
-                          onChange={(event) => {
-                            const next = themeFamilies.find(
-                              (item) => item.id === event.target.value,
-                            )!;
-                            const theme = next[mode] ?? next.dark ?? next.light;
-                            if (theme) saveSettings({ theme });
-                          }}
-                          className="rounded-md border border-border bg-background px-2 py-1.5 text-sm text-foreground"
-                        >
-                          {themeFamilies.map((item) => (
-                            <option key={item.id} value={item.id}>
-                              {item.label}
-                            </option>
-                          ))}
-                        </select>
-                        <div
-                          className="flex gap-5"
-                          role="group"
-                          aria-label="Mode"
-                        >
-                          {themeModes.map((item) => {
-                            const theme = family[item];
-                            return (
-                              <label
-                                key={item}
-                                title={
-                                  theme
-                                    ? undefined
-                                    : `${family.label} has no ${item === "system" ? "light and dark pair" : item + " variant"}`
-                                }
-                                className="flex cursor-pointer items-center gap-2 has-[:disabled]:cursor-not-allowed has-[:disabled]:opacity-50"
-                              >
-                                <input
-                                  type="radio"
-                                  name="theme-mode"
-                                  disabled={!theme}
-                                  checked={mode === item}
-                                  onChange={() =>
-                                    theme && saveSettings({ theme })
-                                  }
-                                  className="accent-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
-                                />
-                                {item[0].toUpperCase() + item.slice(1)}
-                              </label>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    );
-                  })()}
-                </fieldset>
-                <fieldset
-                  className="mt-6 border-t border-border pt-5 text-sm"
-                  disabled={!settings || busy}
-                >
-                  <legend className="float-left mb-3 w-full font-medium">
-                    Density
-                  </legend>
-                  <div className="mt-3 flex gap-5">
-                    {(["compact", "default", "cozy"] as const).map(
-                      (density) => (
+                    <span className="flex gap-5 text-sm">
+                      {(["dialog", "side"] as const).map((layout) => (
                         <label
-                          key={density}
+                          key={layout}
                           className="flex cursor-pointer items-center gap-2"
                         >
                           <input
                             type="radio"
-                            name="density"
-                            checked={
-                              (settings?.density ?? "default") === density
+                            name="card-details-layout"
+                            checked={settings?.cardDetailsLayout === layout}
+                            onChange={() =>
+                              saveSettings({ cardDetailsLayout: layout })
                             }
-                            onChange={() => saveSettings({ density })}
-                            className="accent-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                            className={radio}
                           />
-                          {density === "compact"
-                            ? "Compact"
-                            : density === "cozy"
-                              ? "Cozy"
-                              : "Default"}
+                          {layout === "dialog" ? "Popup" : "Side panel"}
                         </label>
-                      ),
-                    )}
+                      ))}
+                    </span>
                   </div>
-                </fieldset>
-              </>
-            )}
-            {section === "models" && (
-              <div className="text-sm">
-                <div className="font-medium">Pi models</div>
-                <p className="mt-2 text-xs text-muted-foreground">
-                  Model and thinking level for each kind of Pi run. Blank fields
-                  use Pi's own default. A repository can override these in its
-                  edit dialog.
-                </p>
-                {modelFields}
-              </div>
-            )}
-            {section === "updates" && <UpdatesPanel />}
-            {section === "server" && (
-              <div className="text-sm">
-                {inDesktopApp() ? (
-                  <>
-                    <div className="font-medium">Connected to</div>
-                    <p className="mt-1 font-mono text-xs text-muted-foreground">
-                      {location.origin}
-                    </p>
-                    {/* The desktop app intercepts this link and opens its native connection window. */}
-                    <a
-                      href="/__desktop/connection"
-                      className="mt-4 inline-block rounded-md border border-border px-3 py-1.5 hover:bg-accent/30"
-                    >
-                      Change server…
-                    </a>
-                  </>
-                ) : (
-                  <p className="text-xs text-muted-foreground">
-                    Only the desktop app connects to a server.
+                  <p className="mt-1 text-xs text-ink-muted">
+                    The side panel stays wide for review. On small screens it
+                    opens full-screen.
                   </p>
-                )}
-              </div>
-            )}
-          </div>
+                </div>
+                <p className="py-3 text-xs text-ink-muted">
+                  Each repository has its own auto pickup setting. To change it,
+                  click the edit button next to the repository.
+                </p>
+              </Group>
+              {settings?.telemetryAvailable && (
+                <Group title="Telemetry" disabled={busy}>
+                  <Row
+                    label="Send anonymous usage counts"
+                    help="Topiary sends counts of runs, merges, pull requests and errors to the endpoint set on this server. Each count includes the Topiary version, your operating system and a random install ID. Topiary does not send code, prompts, card text, paths or hostnames. Every field is listed in docs/telemetry.md."
+                  >
+                    <Switch
+                      checked={settings.telemetryEnabled ?? false}
+                      onCheckedChange={(telemetryEnabled) =>
+                        saveSettings({ telemetryEnabled })
+                      }
+                    />
+                  </Row>
+                </Group>
+              )}
+            </>
+          )}
+          {section === "appearance" && (
+            <>
+              <Group title="Theme" disabled={locked}>
+                {(() => {
+                  const { family, mode } = themeParts(
+                    settings?.theme ?? "default",
+                  );
+                  return (
+                    <div className="flex flex-wrap items-center gap-x-6 gap-y-3 border-b border-hairline py-3">
+                      <Select
+                        aria-label="Theme"
+                        value={family.id}
+                        onChange={(event) => {
+                          const next = themeFamilies.find(
+                            (item) => item.id === event.target.value,
+                          )!;
+                          const theme = next[mode] ?? next.dark ?? next.light;
+                          if (theme) saveSettings({ theme });
+                        }}
+                        className="w-48"
+                      >
+                        {themeFamilies.map((item) => (
+                          <option key={item.id} value={item.id}>
+                            {item.label}
+                          </option>
+                        ))}
+                      </Select>
+                      <div
+                        className="flex gap-5 text-sm"
+                        role="group"
+                        aria-label="Mode"
+                      >
+                        {themeModes.map((item) => {
+                          const theme = family[item];
+                          return (
+                            <label
+                              key={item}
+                              title={
+                                theme
+                                  ? undefined
+                                  : `${family.label} has no ${item === "system" ? "light and dark pair" : item + " variant"}`
+                              }
+                              className="flex cursor-pointer items-center gap-2 has-[:disabled]:cursor-not-allowed has-[:disabled]:text-ink-muted"
+                            >
+                              <input
+                                type="radio"
+                                name="theme-mode"
+                                disabled={!theme}
+                                checked={mode === item}
+                                onChange={() =>
+                                  theme && saveSettings({ theme })
+                                }
+                                className={radio}
+                              />
+                              {item[0].toUpperCase() + item.slice(1)}
+                            </label>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })()}
+              </Group>
+              <Group title="Density" disabled={locked}>
+                <div className="flex gap-5 border-b border-hairline py-3 text-sm">
+                  {(["compact", "default", "cozy"] as const).map((density) => (
+                    <label
+                      key={density}
+                      className="flex cursor-pointer items-center gap-2"
+                    >
+                      <input
+                        type="radio"
+                        name="density"
+                        checked={(settings?.density ?? "default") === density}
+                        onChange={() => saveSettings({ density })}
+                        className={radio}
+                      />
+                      {density === "compact"
+                        ? "Compact"
+                        : density === "cozy"
+                          ? "Cozy"
+                          : "Default"}
+                    </label>
+                  ))}
+                </div>
+              </Group>
+            </>
+          )}
+          {section === "models" && (
+            <Group title="Pi models">
+              <p className="pt-3 text-xs text-ink-muted">
+                Model and thinking level for each kind of Pi run. Blank fields
+                use Pi's own default. A repository can override these in its
+                edit dialog.
+              </p>
+              {modelFields}
+            </Group>
+          )}
+          {section === "updates" && <UpdatesPanel />}
+          {section === "server" && (
+            <Group title="Connected to">
+              {inDesktopApp() ? (
+                <div className="flex flex-wrap items-center justify-between gap-4 border-b border-hairline py-3">
+                  <span className="font-mono text-xs text-ink-muted">
+                    {location.origin}
+                  </span>
+                  {/* The desktop app intercepts this link and opens its native connection window. */}
+                  <Button asChild size="sm">
+                    <a href="/__desktop/connection">Change server…</a>
+                  </Button>
+                </div>
+              ) : (
+                <p className="py-3 text-xs text-ink-muted">
+                  Only the desktop app connects to a server.
+                </p>
+              )}
+            </Group>
+          )}
           {error && (
-            <p role="alert" className="mt-3 text-sm text-destructive">
+            <p role="alert" className="mt-3 text-sm text-status-danger">
               {error}
             </p>
           )}
@@ -406,10 +395,10 @@ function VersionFooter() {
   return (
     <p
       data-testid="settings-footer-version"
-      className="mt-8 border-t border-border pt-4 text-xs text-muted-foreground"
+      className="small-print mt-10 text-ink-muted"
     >
       Topiary {info.version}
-      {info.commit && <span className="ml-2 font-mono">{info.commit}</span>}
+      {info.commit && <span className="ml-3">{info.commit}</span>}
     </p>
   );
 }
@@ -425,13 +414,13 @@ function DiscordWebhookField({
 }) {
   const [draft, setDraft] = useState(value);
   return (
-    <label className="mt-6 block border-t border-border pt-5 text-sm">
-      <span className="font-medium">Discord webhook</span>
-      <input
+    <label className="block border-b border-hairline py-3">
+      <span className="block text-sm text-ink">Discord webhook</span>
+      <Input
         type="password"
         autoComplete="off"
         spellCheck={false}
-        className="mt-3 block w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
+        className="mt-2"
         placeholder="https://discord.com/api/webhooks/..."
         value={draft}
         disabled={disabled}
@@ -440,7 +429,7 @@ function DiscordWebhookField({
           if (draft.trim() !== value) onSave(draft.trim());
         }}
       />
-      <span className="mt-1 block text-xs text-muted-foreground">
+      <span className="mt-1 block text-xs leading-relaxed text-ink-muted">
         Topiary posts to this channel when a run finishes. If this is empty,
         Topiary uses TOPIARY_DISCORD_WEBHOOK_URL. If both are empty, Topiary
         does not post.
@@ -479,23 +468,20 @@ function PushNotificationsField({
     }
   };
   return (
-    <label className="mt-6 flex items-start gap-3 border-t border-border pt-5 text-sm">
-      <input
-        type="checkbox"
-        className="mt-1 accent-primary"
+    <Row
+      label="Notify this browser when a card needs you"
+      help={
+        supported
+          ? "Topiary notifies you when a card is your turn in Review or fails, even with no Topiary tab open. Once a day, it also lists cards that stay in Review too long. Click a notification to open its card, or Today for the daily list. Turn this on in each browser."
+          : "Notifications need Topiary on HTTPS or localhost. See \u201cHTTPS on a tailnet\u201d in docs/reference.md."
+      }
+    >
+      <Switch
         data-testid="push-notifications"
         checked={enabled ?? false}
         disabled={!supported || enabled === null || busy}
-        onChange={(event) => void toggle(event.target.checked)}
+        onCheckedChange={(on) => void toggle(on)}
       />
-      <span>
-        Notify this browser when a card needs you
-        <span className="mt-1 block text-xs text-muted-foreground">
-          {supported
-            ? "Topiary notifies you when a card is your turn in Review or fails, even with no Topiary tab open. Once a day, it also lists cards that stay in Review too long. Click a notification to open its card, or Today for the daily list. Turn this on in each browser."
-            : "Notifications need Topiary on HTTPS or localhost. See \u201cHTTPS on a tailnet\u201d in docs/reference.md."}
-        </span>
-      </span>
-    </label>
+    </Row>
   );
 }

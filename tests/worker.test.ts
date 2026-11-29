@@ -10,6 +10,7 @@ import { Board } from "../server/board.js";
 import { PoisonedSessionError, Worker, wrapUpMessage, continuationMessage, sessionIntact } from "../server/worker.js";
 import { STUCK_MESSAGE } from "../server/stuck.js";
 import { isRunTimeout } from "../server/failure-summary.js";
+import { runOutcome } from "../server/telemetry.js";
 import { Integration, IntegrationConflictError } from "../server/integration.js";
 
 test("an uncommitted repository cannot start a worktree or consume an attempt", () => {
@@ -748,6 +749,7 @@ else printf '%s\\n' "{\\"type\\":\\"message_end\\",\\"message\\":{\\"role\\":\\"
   return { pi, calls: () => readFileSync(calls, "utf8").split("\n").filter(Boolean).map(line => { const [session, ...prompt] = line.split("\t"); return { session, prompt: prompt.join("\t") }; }) };
 }
 const rejectedHistory = JSON.stringify(`400 {"type":"error","error":{"type":"invalid_request_error","message":"messages.105: role 'system' must precede an 'assistant' message or end the array; the directive-only form (content: [] with output_config) is accepted at any position"},"request_id":"req_x"}`);
+const outputBlocked = JSON.stringify("This request was blocked as it seems to violate Anthropic's Terms of Service restrictions on reverse engineering or duplicating model outputs.");
 
 function providerFixture(script: string[]) {
   const dir = mkdtempSync(join(tmpdir(), "topiary-worker-"));
@@ -823,6 +825,98 @@ test("a recovery that is rejected again stops; ordinary retry refuses the poison
   } finally { f.board.close(); rmSync(f.dir, { recursive: true, force: true }); }
 });
 
+// Stop and a retryable provider error race: Stop lands before Pi reports the error, after the worker has read the error
+// while Pi still runs, or after Pi has exited with its close event still pending. Each way the run ends Stopped with
+// the provider failure recorded, and nothing starts a new attempt.
+const providerError = (message: string) => `printf '%s\\n' '${`{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":${message}}}`.replace(/'/g, "'\\''")}' '{"type":"agent_settled","aborted":false}'`;
+const posixOnly = process.platform === "win32" && "needs POSIX signal traps and stdout inheritance";
+const sawProviderError = (board: Board, runId: string) => board.getRun(runId)!.output.includes("Provider request failed");
+for (const [kind, message, failureKind, startedBy] of [
+  ["a rejected history", rejectedHistory, "invalid-history", "manual"],
+  ["an output-duplication block", outputBlocked, "output-blocked", "manual"],
+  ["a rate limit on an automatic run", JSON.stringify("429 rate_limit_error"), "rate-limit", "auto"],
+] as const) for (const order of ["stop first", "error first", "stop after Pi exits"] as const) {
+  // Windows force-kills Pi without running its TERM trap, and its shell shim waits for a child holding stdout.
+  test(`Stop with ${kind} in the stream ends the run Stopped and starts no new attempt (${order})`, { skip: order !== "error first" && posixOnly }, async () => {
+    const f = providerFixture([]);
+    const report = providerError(message), ready = join(f.dir, "ready"), release = join(f.dir, "release");
+    try {
+      writeFileSync(f.fake.pi, {
+        // Pi reports the error only as it shuts down on SIGTERM, then exits cleanly.
+        "stop first": `#!/bin/sh\ntrap '${report.replace(/'/g, "'\\''")}; kill $!; exit 0' TERM\nsleep 30 >/dev/null 2>&1 &\ntouch '${ready}'\nwait\n`,
+        "error first": `#!/bin/sh\n${report}\nexec sleep 30\n`,
+        // A leftover child holds stdout open until the test has sent Stop, so Pi has exited but its close event waits.
+        "stop after Pi exits": `#!/bin/sh\n${report}\n(while [ ! -f '${release}' ]; do sleep 0.05; done) &\n`,
+      }[order]);
+      if (startedBy === "auto") f.board.setAutoPickup(f.board.addRepo(f.repo).id, true, 1);
+      const run = f.worker.start(f.board.getCard(f.card.id)!, startedBy);
+      const pid = f.board.getRun(run.id)!.pid!, exited = () => { try { process.kill(pid, 0); return false; } catch { return true; } };
+      if (order === "stop first") {
+        await waitFor(() => existsSync(ready));
+        assert.equal(sawProviderError(f.board, run.id), false, "Stop goes out before the error");
+      } else await waitFor(() => sawProviderError(f.board, run.id) && (order === "error first" || exited()));
+      f.worker.stop(run.id);
+      writeFileSync(release, "");
+      // Pi's close handler finishes the run and starts any automatic attempt in the same tick, so none can follow later.
+      await waitFor(() => f.board.getRun(run.id)!.status !== "running");
+      const runs = f.board.listRuns(f.card.id);
+      assert.equal(runs.length, 1, "no new attempt");
+      assert.equal(runOutcome(runs[0]), "topiary.runs.stopped", runs[0].error ?? "");
+      assert.equal(runs[0].failureKind, failureKind);
+      assert.equal(runs[0].retryScheduled, 0);
+      assert.equal(f.board.getCard(f.card.id)!.status, "failed");
+      assert.equal(f.board.getCard(f.card.id)!.failureSummary, "Stopped by hand");
+      assert.doesNotMatch(runs[0].output, /will retry once/);
+    } finally { writeFileSync(release, ""); f.board.close(); rmSync(f.dir, { recursive: true, force: true }); }
+  });
+}
+
+test("a Stop the worker accepted wins over a clean settlement Pi reports before it closes", { skip: posixOnly }, async () => {
+  const f = providerFixture([]);
+  try {
+    // Pi reports a retryable error, then on SIGTERM recovers: a successful reply and a clean settlement, exit 0.
+    const recovered = `printf '%s\\n' '{"type":"message_end","message":{"role":"assistant","stopReason":"stop"}}' '{"type":"agent_settled","aborted":false}'`;
+    const error = `printf '%s\\n' '${`{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":${JSON.stringify("503 upstream unavailable")}}}`}'`;
+    writeFileSync(f.fake.pi, `#!/bin/sh\ntrap '${recovered.replace(/'/g, "'\\''")}; kill $!; exit 0' TERM\n${error}\nsleep 30 >/dev/null 2>&1 &\nwait\n`);
+    const run = f.worker.start(f.board.getCard(f.card.id)!);
+    await waitFor(() => sawProviderError(f.board, run.id));
+    f.worker.stop(run.id);
+    await waitFor(() => f.board.getRun(run.id)!.status !== "running");
+    const stopped = f.board.getRun(run.id)!;
+    assert.equal(stopped.status, "failed");
+    assert.match(stopped.error!, /Pi exited \(0\); Topiary sent SIGTERM: manual stop; .*; settled/);
+    assert.equal(runOutcome(stopped), "topiary.runs.stopped");
+    assert.equal(f.board.getCard(f.card.id)!.failureSummary, "Stopped by hand");
+    assert.equal(f.board.listRuns(f.card.id).length, 1);
+  } finally { f.board.close(); rmSync(f.dir, { recursive: true, force: true }); }
+});
+
+for (const [kind, message, failureKind, again] of [
+  ["a rejected history", rejectedHistory, "invalid-history", "recover"],
+  ["an output-duplication block", outputBlocked, "output-blocked", "start"],
+] as const) test(`CI feedback a Stopped run took is restored after ${kind}, and reaches the run started by hand`, async () => {
+  const f = providerFixture([]);
+  try {
+    // The first call reports the error and waits for Stop; the next call settles cleanly. Each records its prompt.
+    const prompts = join(f.dir, "prompts"), once = join(f.dir, "once");
+    writeFileSync(f.fake.pi, `#!/bin/sh\nfor prompt; do :; done\nprintf '%s\\n---\\n' "$prompt" >> '${prompts}'\nif [ -f '${once}' ]; then printf '%s\\n' '{"type":"message_end","message":{"role":"assistant","stopReason":"stop"}}' '{"type":"agent_settled","aborted":false}'; exit 0; fi\ntouch '${once}'\n${providerError(message)}\nexec sleep 30\n`);
+    f.board.recordCiFailure(f.card.id, "abc1234", "FAILED unit tests: SENTINEL_CI_FAILURE");
+    const run = f.worker.start(f.board.getCard(f.card.id)!);
+    await waitFor(() => sawProviderError(f.board, run.id));
+    f.worker.stop(run.id);
+    await waitFor(() => f.board.getRun(run.id)!.status !== "running");
+    assert.equal(f.board.listRuns(f.card.id).length, 1, "no automatic attempt");
+    assert.equal(f.board.getRun(run.id)!.failureKind, failureKind);
+    assert.match(f.board.getCiFeedback(f.card.id)?.failures ?? "", /SENTINEL_CI_FAILURE/);
+    const next = again === "recover" ? f.worker.recover(f.card.id) : f.worker.start(f.board.getCard(f.card.id)!);
+    await waitFor(() => f.board.getRun(next.id)!.status !== "running");
+    assert.equal(f.board.getRun(next.id)!.status, "review");
+    const [first, second] = readFileSync(prompts, "utf8").split("---\n");
+    assert.match(first, /SENTINEL_CI_FAILURE/);
+    assert.match(second, /SENTINEL_CI_FAILURE/, "the run started by hand is handed the same CI failures");
+  } finally { f.board.close(); rmSync(f.dir, { recursive: true, force: true }); }
+});
+
 test("only a rejected-history failure can be recovered", async () => {
   const f = providerFixture([JSON.stringify("503 upstream unavailable")]);
   try {
@@ -891,7 +985,6 @@ test("restart-time migration classifies provider failures already recorded, so t
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-const outputBlocked = JSON.stringify("This request was blocked as it seems to violate Anthropic's Terms of Service restrictions on reverse engineering or duplicating model outputs.");
 
 test("a recovery's spent budget survives a narration-free retry: invalid-history, recovery, output-blocked, retry, invalid-history stops", async () => {
   const f = providerFixture([rejectedHistory, outputBlocked, rejectedHistory, "ok"]);
@@ -1078,10 +1171,7 @@ test("a run over its cost limit fails on the limit even when Pi settles and exit
   } finally { await f.cleanup(); }
 });
 
-// On Windows the first stop is already taskkill /F, so there is no SIGTERM to ignore.
-const posixOnly = { skip: process.platform === "win32" && "Windows has no SIGTERM to ignore or answer" };
-
-test("a Pi that ignores SIGTERM after going over its cost limit is killed after the grace period", posixOnly, async () => {
+test("a Pi that ignores SIGTERM after going over its cost limit is killed after the grace period", { skip: posixOnly }, async () => {
   const f = costFixture(0.5, `process.on("SIGTERM", () => {});
 emit({ type: "agent_start" });
 setInterval(() => { emit({ type: "turn_start" }); emit(turn(0.25)); emit({ type: "turn_end" }); }, 200);`);
@@ -1096,7 +1186,7 @@ setInterval(() => { emit({ type: "turn_start" }); emit(turn(0.25)); emit({ type:
   } finally { await f.cleanup(); }
 });
 
-test("a run closes after the grace period even when Pi exited and a tool process it started still holds its stdout", posixOnly, async () => {
+test("a run closes after the grace period even when Pi exited and a tool process it started still holds its stdout", { skip: posixOnly }, async () => {
   // The descendant inherits Pi's stdout and ignores SIGTERM, so the run cannot close until it is gone.
   // It writes its pid once its handler is in place, and Pi only starts spending after that.
   const f = costFixture(1, `const { spawn } = await import("node:child_process");
@@ -1120,7 +1210,7 @@ setInterval(() => { emit({ type: "turn_start" }); emit(turn(0.4)); emit({ type: 
   }
 });
 
-test("a run stopped at its time limit fails even when Pi answers SIGTERM by settling and exiting 0", posixOnly, async () => {
+test("a run stopped at its time limit fails even when Pi answers SIGTERM by settling and exiting 0", { skip: posixOnly }, async () => {
   const f = costFixture(1000, `process.on("SIGTERM", () => {
   process.stdout.write([turn(0.01, "stop"), { type: "agent_settled", aborted: false }].map(line).join(""), () => process.exit(0));
 });

@@ -15,6 +15,7 @@ test("a capped board shows the reason, next slot, and a confirmed reset in the r
       limitsEnabled: true, pickupDailyLimit: 6, autoPickupStarts: 6, autoPickupNextAt: "2026-10-26T07:04:01.000Z" as string | null,
       autoPickupError: "", autoReviewEnabled: false };
     let resets = 0, dialogs = 0;
+    const patches: unknown[] = [];
     page.on("dialog", dialog => { dialogs++; void (dialogs === 1 ? dialog.dismiss() : dialog.accept()); });
     await page.route("**/api/**", async route => {
       const path = new URL(route.request().url()).pathname;
@@ -23,7 +24,8 @@ test("a capped board shows the reason, next slot, and a confirmed reset in the r
         await route.fulfill({ json: board }); return;
       }
       if (path === "/api/boards/board/settings" && route.request().method() === "PATCH") {
-        board = { ...board, ...route.request().postDataJSON() }; await route.fulfill({ json: board }); return;
+        const patch = route.request().postDataJSON(); patches.push(patch);
+        board = { ...board, ...patch }; await route.fulfill({ json: board }); return;
       }
       const data = path === "/api/boards" ? [board]
         : path === "/api/settings" ? { confirmRunStart: false, cardDetailsLayout: "dialog", theme: "default" }
@@ -46,6 +48,10 @@ test("a capped board shows the reason, next slot, and a confirmed reset in the r
     await page.getByRole("combobox", { name: "Auto pickup daily start limit" }).selectOption("99");
     await page.getByText(/0 \/ 99 starts/).waitFor();
     assert.equal(board.pickupDailyLimit, 99);
+    const saved = page.waitForResponse(response => response.request().method() === "PATCH" && response.url().endsWith("/api/boards/board/settings"));
+    await page.getByRole("combobox", { name: "Auto pickup concurrency" }).selectOption("3");
+    await saved;
+    assert.deepEqual(patches, [{ pickupDailyLimit: 99 }, { pickupConcurrency: 3 }], "a limit change leaves the pickup toggle to the server");
     assert.equal(dialogs, 3, "raising the limit confirms even before a Ready card is polled");
   } finally { await browser.close(); await server.close(); }
 });
@@ -95,6 +101,18 @@ test("with limits off the start limit, budget and diff caps are hidden and never
     assert.equal(await dialog.getByRole("combobox", { name: "Auto pickup daily start limit" }).count(), 0);
     assert.equal(await dialog.getByRole("textbox", { name: "Auto pickup daily cost budget" }).count(), 0);
     assert.equal(await dialog.getByRole("spinbutton", { name: "Largest diff the agent reviewer takes (files)" }).count(), 0);
+    // Enabling pickup with limits off warns that nothing caps starts or spend, and sends only the toggle.
+    await dialog.getByRole("button", { name: "Turn off auto pickup" }).click();
+    const prompts: string[] = [];
+    page.on("dialog", prompt => { prompts.push(prompt.message()); void prompt.accept(); });
+    await dialog.getByRole("button", { name: "Turn on auto pickup" }).click();
+    await dialog.getByRole("button", { name: "Turn off auto pickup" }).waitFor();
+    assert.equal(prompts.length, 1);
+    assert.match(prompts[0], /Ready cards may start immediately/);
+    assert.match(prompts[0], /With Limits on, each limit that is set applies on its own/);
+    assert.match(prompts[0], /cost budget stops new starts once spend reaches it, without stopping runs already in progress/);
+    assert.match(prompts[0], /With Limits off, nothing caps automatic starts or spend/);
+    assert.doesNotMatch(prompts[0], /\d/, "the prompt quotes no polled concurrency or limit");
     await dialog.getByRole("button", { name: "Turn limits on" }).click();
     await dialog.getByRole("combobox", { name: "Auto pickup daily start limit" }).waitFor();
     await dialog.getByRole("spinbutton", { name: "Largest diff the agent reviewer takes (files)" }).waitFor();
@@ -105,7 +123,7 @@ test("with limits off the start limit, budget and diff caps are hidden and never
     await runCost.fill("");
     await runCost.blur();
     await page.waitForFunction(() => (document.querySelector('input[aria-label="Cost limit per run (USD)"]') as HTMLInputElement | null)?.defaultValue === "");
-    assert.deepEqual(patches, [{ runTimeoutMinutes: 90 }, { limitsEnabled: true }, { runCostLimit: 2.5 }, { runCostLimit: null }], "a refused value is never sent");
+    assert.deepEqual(patches, [{ runTimeoutMinutes: 90 }, { autoPickupEnabled: false }, { autoPickupEnabled: true }, { limitsEnabled: true }, { runCostLimit: 2.5 }, { runCostLimit: null }], "a refused value is never sent");
   } finally { await browser.close(); await server.close(); }
 });
 

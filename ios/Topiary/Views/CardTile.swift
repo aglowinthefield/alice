@@ -92,7 +92,7 @@ struct CardTile: View {
         }
         if card.attemptCount > 1 { add(Badge(text: "\(card.attemptCount) attempts", icon: "arrow.counterclockwise", color: T.amber)) }
         if card.planOnly == true { add(Badge(text: "Plan", color: T.mutedFg)) }
-        if card.startQueued == true { add(Badge(text: "Queued, starts after restart", color: T.amber)) }
+        if let label = card.startQueuedLabel { add(Badge(text: label, color: T.amber)) }
         return out
     }
 

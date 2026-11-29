@@ -1029,10 +1029,17 @@ export class Board {
   private reviewWait(card: Omit<Card, "reviewWait" | "reviewQueue" | "reviewAction" | "startQueued" | "startQueuedForSlot">, repoBoard: RepoBoard | undefined, run = this.listRuns(card.id)[0]): ReviewWait | null {
     if (card.status !== "review" || !repoBoard) return null;
     if (run?.status !== "review") return null;
-    // A reviewer send-back the run limit refused waits in `queued_starts` for a slot (see `AutoReview.process`).
+    const wait = this.reviewWaitBesidesRerun(card, repoBoard, run);
+    // A reviewer send-back (see `AutoReview.process`) or a person's requested changes (the request-changes route) that the
+    // run limit refused waits in `queued_starts` for a slot. While the pushed PR waits on GitHub, AutoPickup holds it.
+    if (wait === "github") return wait;
     const job = this.getAutoReviewJob(run.id);
-    if (!card.prState && job?.state === "needs_human" && job.changes !== "" && job.handoff === "" &&
+    const sentBack = !card.prState && job?.state === "needs_human" && job.changes !== "" && job.handoff === "";
+    if ((sentBack || this.hasRequestedChanges(card.id, run.id)) &&
       this.db.prepare("SELECT 1 FROM queued_starts WHERE cardId=? AND untilSlot=1").get(card.id)) return "rerun_queued";
+    return wait;
+  }
+  private reviewWaitBesidesRerun(card: Omit<Card, "reviewWait" | "reviewQueue" | "reviewAction" | "startQueued" | "startQueuedForSlot">, repoBoard: RepoBoard, run: Run): ReviewWait | null {
     if (repoBoard.integration === "github-pr") {
       // Before a pull request exists, an agent review in progress or queued is the agent's turn.
       if (!card.prState && (this.getAutoReviewJob(run.id)?.state === "running" || this.awaitsAutoReview(repoBoard, card.id, run))) return "agent_review";

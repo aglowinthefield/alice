@@ -9,7 +9,7 @@ import { execFile, execFileSync } from "node:child_process";
 import { homedir, hostname } from "node:os";
 import { randomUUID } from "node:crypto";
 import { join, extname, isAbsolute, resolve, sep } from "node:path";
-import { Board, StaleChecklistError, closeReasons, isCloseReason, parseCardSource, parsePriority, CardChangedError, type Card } from "./board.js";
+import { Board, RunLimitError, StaleChecklistError, closeReasons, isCloseReason, parseCardSource, parsePriority, CardChangedError, type Card } from "./board.js";
 import { buildStats } from "./stats.js";
 import { renderMetrics } from "./metrics.js";
 import { turboCacheUsage } from "./turbo-summary.js";
@@ -807,8 +807,14 @@ const server = createServer(async (req, res) => {
           else {
             try { worker.start(board.getCard(id)!, "manual", "", undefined, true); }
             catch (error) {
-              const message = error instanceof Error ? error.message : String(error);
-              board.noteCard(id, `Changes are requested, but Topiary could not start the new attempt: ${message}. Run it again to send Pi your feedback.`);
+              // At a run limit the attempt waits for a slot, as automatic work does; AutoPickup starts it once a run finishes.
+              if (error instanceof RunLimitError) {
+                board.queueStart(id, { why: "with your requested changes" });
+                board.noteCard(id, "Changes requested; the next attempt starts when a run slot frees.");
+              } else {
+                const message = error instanceof Error ? error.message : String(error);
+                board.noteCard(id, `Changes are requested, but Topiary could not start the new attempt: ${message}. Run it again to send Pi your feedback.`);
+              }
             }
           }
           send(res, 200, comments); return;

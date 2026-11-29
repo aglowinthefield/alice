@@ -595,6 +595,145 @@ echo '${JSON.stringify({ type: "agent_settled", aborted: false })}'
   }
 });
 
+/**
+ * Serves a board at a 1-run limit: each title in `reviewed` has one attempt in Review, and a "Blocker" run holds the only
+ * slot until `release()`. The fake Pi logs every prompt to `prompts()`.
+ */
+async function atRunLimit(reviewed: string[], scenario: (server: {
+  request: (path: string, method?: string, input?: unknown) => Promise<{ status: number; data: any }>;
+  cards: { id: string; base: string }[];
+  boardId: string;
+  db: DatabaseSync;
+  release: () => void;
+  prompts: () => string;
+  until: (what: string, check: () => Promise<boolean>) => Promise<void>;
+  runs: (base: string) => Promise<{ id: string; status: string }[]>;
+  listed: (id: string) => Promise<{ reviewWait: string | null; startQueuedForSlot: boolean }>;
+  history: (base: string) => Promise<string[]>;
+  requestChanges: (base: string, comment: string) => Promise<void>;
+}) => Promise<void>) {
+  const home = mkdtempSync(join(tmpdir(), "topiary-reqlimit-"));
+  const repo = join(home, "code", "alpha");
+  mkdirSync(repo, { recursive: true });
+  execFileSync("git", ["init", "-q", repo]);
+  execFileSync("git", ["-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "initial"]);
+  const log = join(home, "prompts.log"), release = join(home, "release"), fakePi = join(home, "fake-pi");
+  writeFileSync(log, "");
+  writeFileSync(fakePi, `#!/bin/sh
+echo "$@" >> '${log}'
+case "$*" in *Blocker*) while [ ! -f '${release}' ]; do sleep 0.05; done;; esac
+echo '${JSON.stringify({ type: "agent_settled", aborted: false })}'
+`);
+  chmodSync(fakePi, 0o755);
+  const port = await freePort();
+  const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
+    cwd: process.cwd(),
+    env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, USERPROFILE: home, TOPIARY_DATA_DIR: join(home, "data"), TOPIARY_PORT: String(port), TOPIARY_PI_BIN: fakePi, TOPIARY_WT_BIN: join(home, "no-wt") },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let output = "", db: DatabaseSync | undefined;
+  child.stderr?.on("data", chunk => { output += chunk.toString(); });
+  try {
+    const url = `http://127.0.0.1:${port}`;
+    async function request(path: string, method = "GET", input?: unknown) {
+      const response = await fetch(`${url}/api${path}`, { method, headers: input ? { "Content-Type": "application/json" } : undefined, body: input ? JSON.stringify(input) : undefined });
+      return { status: response.status, data: await response.json() };
+    }
+    await serverStarted(url, child, () => output);
+    const boardId = (await request("/boards", "POST", { repo })).data.id as string;
+    const until = async (what: string, check: () => Promise<boolean>) => {
+      const deadline = Date.now() + 15_000;
+      while (!(await check())) {
+        if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}: ${output}`);
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+    };
+    const runs = async (base: string) => (await request(`${base}/runs`)).data as { id: string; status: string }[];
+    const started = async (title: string) => {
+      const card = (await request(`/boards/${boardId}/cards`, "POST", { title, body: "" })).data as { id: string };
+      const base = `/boards/${boardId}/cards/${card.id}`;
+      await request(`${base}/status`, "POST", { status: "ready" });
+      assert.equal((await request(`${base}/start`, "POST")).status, 202);
+      return { id: card.id, base };
+    };
+    const cards = [];
+    for (const title of reviewed) {
+      const card = await started(title);
+      await until(`${title} to reach review`, async () => (await runs(card.base))[0]?.status === "review");
+      cards.push(card);
+    }
+    const blocker = await started("Blocker");
+    await until("the blocker to run", async () => (await runs(blocker.base))[0]?.status === "running");
+    assert.equal((await request(`/boards/${boardId}/settings`, "PATCH", { autoPickupEnabled: true, pickupConcurrency: 1 })).status, 200);
+    db = new DatabaseSync(join(home, "data", "topiary.sqlite"));
+    await scenario({
+      request, cards, boardId, db, until, runs,
+      release: () => writeFileSync(release, ""),
+      prompts: () => readFileSync(log, "utf8"),
+      listed: async id => ((await request(`/boards/${boardId}/cards`)).data as { id: string; reviewWait: string | null; startQueuedForSlot: boolean }[]).find(item => item.id === id)!,
+      history: async base => ((await request(`${base}/history`)).data as { text: string }[]).map(entry => entry.text),
+      requestChanges: async (base, comment) => {
+        const fingerprint = (await request(`${base}/review?fingerprint=1`)).data.fingerprint;
+        assert.equal((await request(`${base}/comments`, "POST", { fingerprint, path: "", line: 0, body: comment })).status, 201);
+        assert.equal((await request(`${base}/request-changes`, "POST", { fingerprint })).status, 200);
+      },
+    });
+  } finally {
+    db?.close(); // An open handle keeps board.sqlite locked on Windows.
+    if (child.exitCode === null) {
+      child.kill("SIGTERM");
+      await new Promise(resolve => child.once("close", resolve));
+    }
+    rmSync(home, { recursive: true, force: true });
+  }
+}
+
+test("requesting changes at the run limit queues the next attempt, which starts with the comments once a slot frees", async () => {
+  await atRunLimit(["Rework"], async ({ cards: [card], release, prompts, until, runs, listed, history, requestChanges }) => {
+    await requestChanges(card.base, "please rename the helper");
+    assert.equal((await listed(card.id)).startQueuedForSlot, true, "the attempt waits for a slot");
+    assert.equal((await listed(card.id)).reviewWait, "rerun_queued", "it is not the person's turn");
+    assert.equal((await runs(card.base)).length, 1, "no attempt starts while the board is full");
+    assert.ok((await history(card.base)).includes("Changes requested; the next attempt starts when a run slot frees."));
+    assert.ok(!(await history(card.base)).some(text => /could not start the new attempt/.test(text)));
+
+    release();
+    await until("the queued attempt to reach review", async () => { const latest = await runs(card.base); return latest.length === 2 && latest[0].status === "review"; });
+    assert.match(prompts(), /please rename the helper/);
+    assert.ok((await history(card.base)).some(text => /Attempt 2 started with your requested changes/.test(text)));
+    assert.equal((await listed(card.id)).startQueuedForSlot, false);
+  });
+});
+
+test("a queued attempt for requested changes does not start while the card's pushed PR waits on GitHub", async () => {
+  // "Witness" is queued after "Rework", so once Witness starts, auto pickup has passed over Rework with a free slot.
+  await atRunLimit(["Rework", "Witness"], async ({ cards: [card, witness], boardId, db, release, prompts, until, runs, listed, requestChanges, history }) => {
+    db.prepare("UPDATE boards SET integration='github-pr' WHERE id=?").run(boardId);
+    // The pushed PR failed its checks, so it is not waiting on GitHub and changes can be requested.
+    db.prepare("UPDATE cards SET prState='OPEN', prChecks='failing', prPushedRunId=? WHERE id=?").run((await runs(card.base))[0].id, card.id);
+    assert.equal((await listed(card.id)).reviewWait, null);
+    await requestChanges(card.base, "please rename the helper");
+    await requestChanges(witness.base, "witness comment");
+    assert.equal((await listed(card.id)).reviewWait, "rerun_queued");
+
+    // The checks run again on GitHub: the PR waits there, and that shows over the queued rerun.
+    db.prepare("UPDATE cards SET prChecks='pending' WHERE id=?").run(card.id);
+    assert.equal((await listed(card.id)).reviewWait, "github");
+    release();
+    await until("the witness's queued attempt to start", async () => (await runs(witness.base)).length === 2);
+    assert.equal((await runs(card.base)).length, 1, "no attempt starts beside the PR waiting on GitHub");
+    assert.equal((await listed(card.id)).startQueuedForSlot, true, "the attempt stays queued");
+    assert.deepEqual(db.prepare("SELECT state, body FROM review_comments WHERE cardId=?").all(card.id).map(row => ({ ...row })), [{ state: "requested", body: "please rename the helper" }], "the comments stay requested");
+    assert.doesNotMatch(prompts(), /please rename the helper/);
+
+    // The checks fail again: the PR no longer waits, so the queued attempt starts. (It then fails to fetch the PR
+    // branch, since this repository has no origin; the test above covers the comments reaching Pi.)
+    db.prepare("UPDATE cards SET prChecks='failing' WHERE id=?").run(card.id);
+    await until("the queued attempt to start", async () => (await history(card.base)).includes("Attempt 2 started with your requested changes"));
+    assert.equal((await listed(card.id)).startQueuedForSlot, false);
+  });
+});
+
 test("requesting changes while the pushed PR waits on GitHub keeps the comments and starts nothing, even during a drain", async () => {
   const home = mkdtempSync(join(tmpdir(), "topiary-reqwait-"));
   const repo = join(home, "code", "alpha");

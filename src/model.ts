@@ -10,7 +10,7 @@ import type { Card, CardPriority, CardStatus } from "../shared/wire.js";
 import type { RepoColor, RepoIcon } from "./repo-appearance.js";
 import type { Tone } from "./components/ui/badge";
 
-export type { Card, ReviewAction, ReviewWait, Run } from "../shared/wire.js";
+export type { Card, ReviewWait, Run } from "../shared/wire.js";
 export {
   agentApproved,
   cardActivity,
@@ -213,7 +213,7 @@ export const priorityTone = (value: number) =>
         ? "text-amber-400"
         : "text-muted-foreground";
 // Stable sort: equal priorities keep the server's existing order.
-export const byPriority = <T extends { priority?: number }>(items: T[]) =>
+const byPriority = <T extends { priority?: number }>(items: T[]) =>
   [...items].sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0));
 export const cardSorts = {
   priority: "Priority",

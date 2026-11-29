@@ -16,8 +16,8 @@ import { conflictHotspotCards, conflictHotspotDays, type ConflictHotspot } from 
 import { classifyRuns, type RunKind } from "../src/run-kinds.js";
 import { repoColors, repoIcons, retiredRepoIcons, type RepoColor, type RepoIcon } from "../src/repo-appearance.js";
 import type { StatsInput } from "./stats.js";
-import type { Card, CardPriority, CardPullRequest, CardSource, CardStatus, ReviewAction, ReviewWait, Run, UsageFields } from "../shared/wire.js";
-export type { Card, CardPriority, CardPullRequest, CardSource, CardStatus, ReviewAction, ReviewWait, Run, UsageFields };
+import type { Card, CardPriority, CardSource, CardStatus, ReviewAction, ReviewWait, Run, UsageFields } from "../shared/wire.js";
+export type { Card, CardPriority, CardSource, CardStatus, ReviewAction, ReviewWait, Run };
 export { reviewActionLabels } from "../shared/card-state.js";
 export type RepoBoard = { id: string; repo: string; icon: RepoIcon; color: RepoColor; remoteUrl: string; autoReviewEnabled: boolean; autoReviewEnabledAt: string | null; limitsEnabled: boolean; autoReviewConcurrency: number; autoReviewMaxFiles: number; autoReviewMaxPatchChars: number; autoPickupEnabled: boolean; pickupConcurrency: number; pickupDailyLimit: number; autoPickupStarts: number; autoPickupNextAt: string | null; autoPickupEnabledAt: string | null; autoPickupError: string; agentModels: BoardAgentModels; pickupCostBudget: number | null; cost24h: number; autoPickupBudgetReached: boolean; integration: IntegrationMode; integrationError: string; integrationWarning: string; integrationSyncedAt: string | null; integrationChosen: boolean; githubMainProtected: boolean | null; integrationNote: string; pushMainAfterMerge: boolean; autoPullRequestEnabled: boolean; autoPullRequestEnabledAt: string | null; sharedCaches: SharedCache[];
   /** Days a card may sit in Review before the board marks it stale and the push digest lists it; 0 is off. */
@@ -51,9 +51,9 @@ const usageValues = (usage: Usage) => usageColumns.map(column => usage[column]);
 // A card's usage sums its attempts and agent reviews; usageIncomplete is 1 when an older one has no record.
 // Stored as an integer so pickup and lanes can ORDER BY it; higher runs first.
 // A whole number from -100 to 100 (default 0). The names are shorthands for the CLI and API.
-export const cardPriorities = { low: -10, normal: 0, high: 50, urgent: 100 } as const;
-export type CardPriorityName = keyof typeof cardPriorities;
-export const PRIORITY_MIN = -100, PRIORITY_MAX = 100;
+const cardPriorities = { low: -10, normal: 0, high: 50, urgent: 100 } as const;
+type CardPriorityName = keyof typeof cardPriorities;
+const PRIORITY_MIN = -100, PRIORITY_MAX = 100;
 export function parsePriority(value: unknown): CardPriority {
   if (typeof value === "string" && Object.hasOwn(cardPriorities, value)) return cardPriorities[value as CardPriorityName];
   if (typeof value === "number" && Number.isInteger(value) && value >= PRIORITY_MIN && value <= PRIORITY_MAX) return value;
@@ -81,7 +81,7 @@ export function parseCardSource(value: unknown): CardSource | undefined {
  * The source an idempotency key's prefix implies, or null when it implies none. Only prefixes one path writes count:
  * `topiary-local-` keys came from a bulk copy of plan, follow-up and typed cards alike, so they say nothing.
  */
-export function sourceFromKey(key: string | null): CardSource | null {
+function sourceFromKey(key: string | null): CardSource | null {
   const prefix = key?.match(/^(hermes|plan|follow-up|sentinel|request):/)?.[1];
   return prefix === "request" ? "pr-comment" : prefix ?? null;
 }
@@ -90,7 +90,7 @@ export type CardRef = { id: string; title: string; status: CardStatus };
 // A dependency is finished once it is Done or archived. Until then the dependent card is blocked.
 const finishedStatuses = "('done', 'archived')";
 /** Unstarted blocked cards wait; a card that already has attempts has its worktree and may retry. */
-export const waitsOnDependencies = (card: Pick<Card, "blocked" | "attempts">) => card.blocked && card.attempts === 0;
+const waitsOnDependencies = (card: Pick<Card, "blocked" | "attempts">) => card.blocked && card.attempts === 0;
 type CardRow = Omit<Card, "dependsOn" | "blocked" | "reviewWait" | "reviewQueue" | "reviewAction" | "startQueued" | "startQueuedForSlot" | "locallyMerged" | "planOnly" | "createdCardIds" | "failureSummary"> & { createdCardIds: string | null; dependsOn: string; blocked: number; locallyMerged: number; planOnly: number; failedError: string | null; failedKind: string | null };
 /** A file on a card. `messageId` is set when it was sent with a discussion message. */
 export type Attachment = { id: string; cardId: string; messageId: string | null; name: string; type: string; size: number; createdAt: string };
@@ -118,7 +118,7 @@ export type AutoReviewJob = { cardId: string; runId: string; state: "running" | 
   /** Goes up on every saved tick and whenever a review replaces the list, so a save sent for an older one is refused. */
   humanChecksRevision: number } & UsageFields;
 export type MergeFailure = { cardId: string; files: string[]; details: string };
-export { conflictHotspotCards, conflictHotspotDays, type ConflictHotspot };
+export { conflictHotspotDays, type ConflictHotspot };
 // Conflict events older than this are pruned; only the hotspot window reads them.
 const conflictEventRetentionDays = 30;
 export type ReviewComment = { id: string; cardId: string; runId: string; fingerprint: string; path: string; line: number; fileLine: number | null; kind: "add" | "remove" | "context"; code: string; body: string; state: "draft" | "requested"; createdAt: string };
@@ -172,7 +172,7 @@ function chatChoice(choice: unknown): AgentModel {
   return { model: model || defaultChatModel.model, thinking: thinking || defaultChatModel.thinking };
 }
 /** A chat's title from its first message: the first line, cut to 80 characters. */
-export function chatTitle(message: string): string {
+function chatTitle(message: string): string {
   const line = message.trim().split("\n")[0].trim();
   return line.length > 80 ? `${line.slice(0, 79)}…` : line;
 }

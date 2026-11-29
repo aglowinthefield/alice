@@ -1,19 +1,20 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
+import { isManualStop } from "./failure-summary.js";
 
 /**
- * Opt-in usage telemetry: counters only, sent as OTLP/HTTP JSON metrics to ALICE_TELEMETRY_ENDPOINT.
+ * Opt-in usage telemetry: counters only, sent as OTLP/HTTP JSON metrics to TOPIARY_TELEMETRY_ENDPOINT.
  * docs/telemetry.md lists every field. Counts gather in memory and go out in one batch per interval; a send that fails
  * is dropped, never retried, and never reaches the request or run that produced the count.
  */
 
-/** Every counter Alice sends. */
-export const telemetryCounters = ["alice.runs.started", "alice.runs.finished", "alice.runs.failed", "alice.runs.stopped", "alice.merges", "alice.pull_requests.opened", "alice.doctor.failures", "alice.server.errors"] as const;
+/** Every counter Topiary sends. */
+const telemetryCounters = ["topiary.runs.started", "topiary.runs.finished", "topiary.runs.failed", "topiary.runs.stopped", "topiary.merges", "topiary.pull_requests.opened", "topiary.doctor.failures", "topiary.server.errors"] as const;
 export type TelemetryCounter = typeof telemetryCounters[number];
 
-/** `alice doctor` check names. Board checks are named after their repository path, so they all count as "board". */
-export const doctorCheckNames = ["node", "git", "git identity", "pi", "pi models", "worktrunk", "gh", "data dir", "server lock", "server", "board", "alice", "alice server"] as const;
+/** `topiary doctor` check names. Board checks are named after their repository path, so they all count as "board". */
+const doctorCheckNames = ["node", "git", "git identity", "pi", "pi models", "worktrunk", "gh", "data dir", "server lock", "server", "board", "topiary", "topiary server"] as const;
 export type DoctorCheckName = typeof doctorCheckNames[number];
 
 /** The only data point attributes, by counter. Anything else is never recorded. */
@@ -35,7 +36,7 @@ export type TelemetryOptions = {
   now?: () => number;
 };
 
-/** OTel's os.type values for the platforms Alice runs on. */
+/** OTel's os.type values for the platforms Topiary runs on. */
 function osType(platform: NodeJS.Platform): string {
   return platform === "win32" ? "windows" : platform === "darwin" || platform === "linux" || platform === "freebsd" || platform === "openbsd" ? platform : "other";
 }
@@ -46,7 +47,7 @@ export function errorType(error: unknown): string {
   return /^[A-Za-z][A-Za-z0-9]{0,63}$/.test(name) ? name : "Error";
 }
 
-/** Maps a doctor check name to the reported one, or undefined for a name Alice does not know. */
+/** Maps a doctor check name to the reported one, or undefined for a name Topiary does not know. */
 export function doctorCheck(name: unknown): DoctorCheckName | undefined {
   if (typeof name !== "string") return undefined;
   const normalized = name.startsWith("board ") ? "board" : name;
@@ -171,8 +172,8 @@ export class Telemetry {
     });
     return {
       resourceMetrics: [{
-        resource: { attributes: [string("service.name", "alice"), string("service.version", this.options.version), string("os.type", osType(this.options.platform ?? process.platform)), string("alice.install.id", this.id())] },
-        scopeMetrics: [{ scope: { name: "alice" }, metrics }],
+        resource: { attributes: [string("service.name", "topiary"), string("service.version", this.options.version), string("os.type", osType(this.options.platform ?? process.platform)), string("topiary.install.id", this.id())] },
+        scopeMetrics: [{ scope: { name: "topiary" }, metrics }],
       }],
     };
   }
@@ -182,8 +183,8 @@ export class Telemetry {
  * Classifies a finished run for telemetry: Review is finished, an operator's Stop is stopped, anything else failed.
  * The Worker records a stop as a failure whose error names the "manual stop" it sent.
  */
-export function runOutcome(run: { status: string; error: string | null }): "alice.runs.finished" | "alice.runs.failed" | "alice.runs.stopped" | null {
-  if (run.status === "review") return "alice.runs.finished";
+export function runOutcome(run: { status: string; error: string | null }): "topiary.runs.finished" | "topiary.runs.failed" | "topiary.runs.stopped" | null {
+  if (run.status === "review") return "topiary.runs.finished";
   if (run.status !== "failed") return null;
-  return /Alice sent SIGTERM: manual stop/.test(run.error ?? "") ? "alice.runs.stopped" : "alice.runs.failed";
+  return isManualStop(run.error) ? "topiary.runs.stopped" : "topiary.runs.failed";
 }

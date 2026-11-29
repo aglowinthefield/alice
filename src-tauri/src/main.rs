@@ -154,7 +154,7 @@ fn create_remote(app: &tauri::AppHandle, url: url::Url) -> Result<WebviewWindow,
     let popup_app = app.clone();
     let download_app = app.clone();
     let builder = WebviewWindowBuilder::new(app, "remote", WebviewUrl::External(url))
-        .title("Alice")
+        .title("Topiary")
         // The page paints its own title bar on macOS and Windows; see docs/desktop.md.
         // WebView2 runs this before <html> exists, so on Windows it waits for the element.
         .initialization_script(format!(
@@ -221,7 +221,7 @@ fn create_remote(app: &tauri::AppHandle, url: url::Url) -> Result<WebviewWindow,
             false
         })
         .build()
-        .map_err(|error| format!("Cannot open the Alice window: {error}"))?;
+        .map_err(|error| format!("Cannot open the Topiary window: {error}"))?;
     let close_app = app.clone();
     remote.on_window_event(move |event| {
         if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -233,7 +233,7 @@ fn create_remote(app: &tauri::AppHandle, url: url::Url) -> Result<WebviewWindow,
             api.prevent_close();
             if let Some(window) = remote_window(&close_app) {
                 if let Err(error) = window.hide() {
-                    eprintln!("Cannot hide Alice: {error}");
+                    eprintln!("Cannot hide Topiary: {error}");
                 }
             }
             show_connection(&close_app);
@@ -256,7 +256,7 @@ fn open_settings(app: &tauri::AppHandle) {
         return;
     }
     if let Err(error) = remote.show().and_then(|_| remote.set_focus()) {
-        eprintln!("Cannot show Alice: {error}");
+        eprintln!("Cannot show Topiary: {error}");
     }
 }
 
@@ -271,11 +271,11 @@ fn install_menu(app: &mut tauri::App) -> tauri::Result<()> {
         true,
         None::<&str>,
     )?;
-    let reload = MenuItem::with_id(app, "reload", "Reload Alice", true, Some("CmdOrCtrl+R"))?;
-    let browser = MenuItem::with_id(app, "browser", "Open Alice in browser", true, None::<&str>)?;
+    let reload = MenuItem::with_id(app, "reload", "Reload Topiary", true, Some("CmdOrCtrl+R"))?;
+    let browser = MenuItem::with_id(app, "browser", "Open Topiary in browser", true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
     let quit = PredefinedMenuItem::quit(app, None)?;
-    let mut alice_items: Vec<&dyn tauri::menu::IsMenuItem<_>> =
+    let mut topiary_items: Vec<&dyn tauri::menu::IsMenuItem<_>> =
         vec![&settings, &connection_item, &reload, &browser, &separator];
     // A custom menu replaces the default one, so restore macOS's Cmd+H items.
     #[cfg(target_os = "macos")]
@@ -286,14 +286,14 @@ fn install_menu(app: &mut tauri::App) -> tauri::Result<()> {
         PredefinedMenuItem::separator(app)?,
     );
     #[cfg(target_os = "macos")]
-    alice_items.extend([
+    topiary_items.extend([
         &hide as &dyn tauri::menu::IsMenuItem<_>,
         &hide_others,
         &show_all,
         &hide_separator,
     ]);
-    alice_items.push(&quit);
-    let alice = Submenu::with_items(app, "Alice", true, &alice_items)?;
+    topiary_items.push(&quit);
+    let topiary = Submenu::with_items(app, "Topiary", true, &topiary_items)?;
     let edit = Submenu::with_items(
         app,
         "Edit",
@@ -317,14 +317,14 @@ fn install_menu(app: &mut tauri::App) -> tauri::Result<()> {
             &PredefinedMenuItem::fullscreen(app, None)?,
         ],
     )?;
-    app.set_menu(Menu::with_items(app, &[&alice, &edit, &window])?)?;
+    app.set_menu(Menu::with_items(app, &[&topiary, &edit, &window])?)?;
     app.on_menu_event(|app, event| match event.id().as_ref() {
         "connection" => show_connection(app),
         "settings" => open_settings(app),
         "reload" => {
             if let Some(window) = remote_window(app) {
                 if let Err(error) = window.reload() {
-                    eprintln!("Cannot reload Alice: {error}");
+                    eprintln!("Cannot reload Topiary: {error}");
                     show_connection(app);
                 }
             }
@@ -356,7 +356,7 @@ fn main() {
                 .flatten();
             let connection =
                 WebviewWindowBuilder::new(app, "connection", WebviewUrl::App("index.html".into()))
-                    .title("Connect to Alice")
+                    .title("Connect to Topiary")
                     // Shown only when there is no saved server or it cannot be reached.
                     .visible(false)
                     .inner_size(620.0, 620.0)
@@ -393,5 +393,5 @@ fn main() {
             Ok(())
         })
         .run(tauri::generate_context!())
-        .expect("Alice desktop failed to start");
+        .expect("Topiary desktop failed to start");
 }

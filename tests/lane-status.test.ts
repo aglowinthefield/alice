@@ -45,7 +45,7 @@ test("each lane keeps its label and a readable status dot in both palettes and w
         const lane = page.locator(`section[data-status="${status}"]`);
         assert.equal(await lane.getByRole("heading", { name: labels[status] ?? status[0].toUpperCase() + status.slice(1), exact: true }).isVisible(), true);
         const { dot, surface } = await lane.evaluate(element => {
-          const dot = element.querySelector(".lane-status-dot")!;
+          const dot = element.querySelector('h2 [data-slot="badge"] > span')!;
           return { dot: getComputedStyle(dot).backgroundColor, surface: getComputedStyle(document.body).backgroundColor };
         });
         colors.add(dot);
@@ -65,7 +65,7 @@ test("each lane keeps its label and a readable status dot in both palettes and w
       await page.getByRole("button", { name: "Collapse Done lane" }).click();
       const collapsed = page.getByRole("button", { name: "Expand Done lane" });
       assert.equal(await collapsed.getByText("Done", { exact: true }).isVisible(), true);
-      assert.equal(await collapsed.locator(".lane-status-dot").count(), 1);
+      assert.equal(await collapsed.locator('[data-slot="badge"] > span').count(), 1);
       await collapsed.click();
     }
   } finally { await page.close(); }

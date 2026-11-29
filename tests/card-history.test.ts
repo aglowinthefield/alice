@@ -8,7 +8,7 @@ import { Board } from "../server/board.js";
 import { cardHistory } from "../server/card-history.js";
 
 const withBoard = (fn: (board: Board, dir: string) => void) => {
-  const dir = mkdtempSync(join(tmpdir(), "alice-test-"));
+  const dir = mkdtempSync(join(tmpdir(), "topiary-test-"));
   try { const board = new Board(join(dir, "board.sqlite")); try { fn(board, dir); } finally { board.close(); } }
   finally { rmSync(dir, { recursive: true, force: true }); }
 };
@@ -38,7 +38,7 @@ test("a failed run records its error, and a status change made outside a named p
     board.setStatus(card.id, "ready");
     const run = board.claim(card.id);
     board.finish(run.id, "failed", "Pi exited (1)");
-    board.noteCard(card.id, "The agent reviewer sent this back, but Alice could not start the new attempt: limit");
+    board.noteCard(card.id, "The agent reviewer sent this back, but Topiary could not start the new attempt: limit");
     const events = board.listCardEvents(card.id);
     assert.equal(events.at(-2)?.reason, "Attempt 1 failed: Pi exited (1)");
     assert.deepEqual([events.at(-1)?.toStatus, events.at(-1)?.reason.slice(0, 20)], [null, "The agent reviewer s"]);
@@ -59,7 +59,7 @@ test("history rebuilds runs from before events were recorded and labels agent re
     raw.exec("DELETE FROM card_events");
     raw.close();
     const old = { ...board.getCard(card.id)!, createdAt: "2026-01-01T00:00:00.000Z" };
-    const job = { cardId: card.id, runId: run.id, state: "needs_human" as const, details: "Sent back to the implementer: fix the budget check", fingerprint: "", startedAt: "2026-01-01T00:00:01.000Z", finishedAt: "2026-01-01T00:00:02.000Z", agent: "", interruptions: 0, requeued: 0, changes: "[]", handoff: "", handoffPending: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, cost: 0 };
+    const job = { cardId: card.id, runId: run.id, state: "needs_human" as const, details: "Sent back to the implementer: fix the budget check", fingerprint: "", startedAt: "2026-01-01T00:00:01.000Z", finishedAt: "2026-01-01T00:00:02.000Z", agent: "", interruptions: 0, requeued: 0, changes: "[]", handoff: "", handoffPending: 0, humanChecks: "", humanChecksTicked: "", humanChecksRevision: 0, humanChecksGeneration: 0, reviewedBase: "", reviewedTree: "", inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, cost: 0 };
     const history = cardHistory(old, board.listCardEvents(card.id), board.listRuns(card.id), [job]);
     assert.deepEqual(history.map(h => h.text), ["Card created", "Agent reviewer requested changes of attempt 1", "Attempt 1 started", "Attempt 1 finished; waiting for review"]);
     assert.equal(history[1].detail, "fix the budget check");
@@ -103,7 +103,7 @@ test("a close whose reason cannot be saved leaves the card where it was", () => 
 });
 
 test("an upgrade interrupted after adding closeReason finishes on the next start", () => {
-  const dir = mkdtempSync(join(tmpdir(), "alice-test-"));
+  const dir = mkdtempSync(join(tmpdir(), "topiary-test-"));
   try {
     const file = join(dir, "board.sqlite");
     let board = new Board(file);
@@ -124,7 +124,7 @@ test("an upgrade interrupted after adding closeReason finishes on the next start
 });
 
 test("closes recorded before reasons existed count as closes without a reason", () => {
-  const dir = mkdtempSync(join(tmpdir(), "alice-test-"));
+  const dir = mkdtempSync(join(tmpdir(), "topiary-test-"));
   try {
     const file = join(dir, "board.sqlite");
     let board = new Board(file);

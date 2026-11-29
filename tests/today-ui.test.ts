@@ -36,7 +36,7 @@ async function open(options: { cards: TestCard[]; settings?: Record<string, unkn
   // `failCreate` fails the next create before it makes a card. `resolve-create` answers a key's card or adds the key to
   // `closed`, and a create under a closed key is refused.
   const state: { cards: TestCard[]; createdStatus?: string; made: Map<string, unknown>; closed: Set<string>; dropReply?: boolean; failCreate?: boolean } = { cards: options.cards, made: new Map(), closed: new Set() };
-  await page.addInitScript(visit => { if (!sessionStorage.getItem("seeded")) { localStorage.setItem("alice-last-visit", visit); sessionStorage.setItem("seeded", "1"); } }, lastVisit);
+  await page.addInitScript(visit => { if (!sessionStorage.getItem("seeded")) { localStorage.setItem("topiary-last-visit", visit); sessionStorage.setItem("seeded", "1"); } }, lastVisit);
   await page.route("**/api/**", async route => {
     const request = route.request(), path = new URL(request.url()).pathname;
     requests.push({ method: request.method(), path, input: request.postDataJSON() });
@@ -242,19 +242,19 @@ test("review queue walks Review cards oldest first and moves on once a card leav
     await page.getByRole("button", { name: "Review 3 cards" }).click();
     const dialog = page.getByRole("dialog");
     await dialog.getByRole("heading", { name: "Card first" }).waitFor();
-    assert.match(await dialog.getByRole("status", { name: "Review queue" }).innerText(), /1 of 3/);
+    assert.match(await dialog.getByRole("status", { name: "Review queue" }).innerText(), /1 of 3/i);
     await dialog.getByRole("button", { name: "Next card" }).click();
     await dialog.getByRole("heading", { name: "Card second" }).waitFor();
     // Approving elsewhere (or here) moves the card to Done; the queue follows on the next poll.
     state.cards = state.cards.map(item => item.id === "second" ? { ...item, status: "done" } : item);
     await dialog.getByRole("heading", { name: "Card third" }).waitFor({ timeout: 10000 });
-    assert.match(await dialog.getByRole("status", { name: "Review queue" }).innerText(), /3 of 3/);
+    assert.match(await dialog.getByRole("status", { name: "Review queue" }).innerText(), /3 of 3/i);
     await dialog.getByRole("button", { name: "Finish" }).click();
     await page.getByRole("dialog").waitFor({ state: "detached" });
   } finally { await page.close(); }
 });
 
-test("the review queue shows a follow-up archived after it was dropped as Dropped, not as new", async () => {
+test("the review queue shows a follow-up archived after it was dropped as Started, not as new", async () => {
   const { page } = await open({ cards: [card("parent", "/code/alpha", "review", "2026-03-01T10:00:00.000Z")] });
   try {
     // Today's card list leaves archived cards out, so the follow-up's card is only in the follow-ups lookup.
@@ -264,7 +264,63 @@ test("the review queue shows a follow-up archived after it was dropped as Droppe
       route.fulfill({ json: [{ ...card("dropped", "/code/alpha", "archived", "2026-03-01T11:00:00.000Z"), attempts: 0, idempotencyKey: "follow-up:run:0" }] }));
     await page.getByRole("button", { name: "Review 1 card" }).click();
     const row = page.getByRole("dialog").getByTestId("follow-up");
-    await row.getByText("Dropped").waitFor();
+    // Archived counts as started even with no run, since Today never sees archived cards to tell otherwise.
+    await row.getByText("Started", { exact: true }).waitFor();
+    assert.equal(await row.getByRole("button").count(), 0);
+  } finally { await page.close(); }
+});
+
+test("the review queue shows a follow-up made and archived between polls as Started, not still new", async () => {
+  const { page } = await open({ cards: [card("parent", "/code/alpha", "review", "2026-03-01T10:00:00.000Z")] });
+  try {
+    let lookup: unknown[] = [];
+    const run = { id: "run", cardId: "parent", attempt: 1, status: "review", report: "Done.\n\n## Follow-ups\n- Run the backfill", output: "", error: null, startedAt: "2026-03-01", finishedAt: "2026-03-01", turns: 1, turnsIncomplete: 0, startedBy: "manual", agent: "", lastActivityAt: null, ciFix: 0, failureKind: null, recoveryOf: null, retryScheduled: 0, changedFiles: null };
+    await page.route("**/api/boards/board-a/cards/parent/runs", route => route.fulfill({ json: [run] }));
+    await page.route("**/api/boards/board-a/cards/parent/follow-ups?runId=run", route => route.fulfill({ json: lookup }));
+    await page.getByRole("button", { name: "Review 1 card" }).click();
+    const row = page.getByRole("dialog").getByTestId("follow-up");
+    await row.getByRole("button", { name: "Add to Triage" }).waitFor();
+    // Made and archived elsewhere: Today's card list never holds it, so only the follow-up lookup can say so.
+    lookup = [{ ...card("follow", "/code/alpha", "archived", "2026-03-01T11:00:00.000Z"), title: "Run the backfill", attempts: 0, idempotencyKey: "follow-up:run:0" }];
+    await row.getByText("Started", { exact: true }).waitFor();
+    assert.equal(await row.getByRole("button").count(), 0);
+  } finally { await page.close(); }
+});
+
+test("the review queue turns a Dropped follow-up to Started once it is archived, without reopening the report", async () => {
+  const followUp = { ...card("follow", "/code/alpha", "done", "2026-03-01T11:00:00.000Z"), title: "Run the backfill", attempts: 0, idempotencyKey: "follow-up:run:0" };
+  const { page, state } = await open({ cards: [card("parent", "/code/alpha", "review", "2026-03-01T10:00:00.000Z"), followUp] });
+  try {
+    let lookup = [followUp];
+    const run = { id: "run", cardId: "parent", attempt: 1, status: "review", report: "Done.\n\n## Follow-ups\n- Run the backfill", output: "", error: null, startedAt: "2026-03-01", finishedAt: "2026-03-01", turns: 1, turnsIncomplete: 0, startedBy: "manual", agent: "", lastActivityAt: null, ciFix: 0, failureKind: null, recoveryOf: null, retryScheduled: 0, changedFiles: null };
+    await page.route("**/api/boards/board-a/cards/parent/runs", route => route.fulfill({ json: [run] }));
+    await page.route("**/api/boards/board-a/cards/parent/follow-ups?runId=run", route => route.fulfill({ json: lookup }));
+    await page.getByRole("button", { name: "Review 1 card" }).click();
+    const row = page.getByRole("dialog").getByTestId("follow-up");
+    await row.getByText("Dropped", { exact: true }).waitFor();
+    // Archived elsewhere while the report stays open: it leaves Today's list, and only the lookup says it is archived.
+    lookup = [{ ...followUp, status: "archived" }];
+    state.cards = state.cards.filter(item => item.id !== "follow");
+    await row.getByText("Started", { exact: true }).waitFor();
+    assert.equal(await row.getByRole("button").count(), 0);
+  } finally { await page.close(); }
+});
+
+test("the review queue shows a follow-up dropped and archived between polls as Started, not still in Triage", async () => {
+  const followUp = { ...card("follow", "/code/alpha", "triage", "2026-03-01T11:00:00.000Z"), title: "Run the backfill", attempts: 0, idempotencyKey: "follow-up:run:0" };
+  const { page, state } = await open({ cards: [card("parent", "/code/alpha", "review", "2026-03-01T10:00:00.000Z"), followUp] });
+  try {
+    let lookup = [followUp];
+    const run = { id: "run", cardId: "parent", attempt: 1, status: "review", report: "Done.\n\n## Follow-ups\n- Run the backfill", output: "", error: null, startedAt: "2026-03-01", finishedAt: "2026-03-01", turns: 1, turnsIncomplete: 0, startedBy: "manual", agent: "", lastActivityAt: null, ciFix: 0, failureKind: null, recoveryOf: null, retryScheduled: 0, changedFiles: null };
+    await page.route("**/api/boards/board-a/cards/parent/runs", route => route.fulfill({ json: [run] }));
+    await page.route("**/api/boards/board-a/cards/parent/follow-ups?runId=run", route => route.fulfill({ json: lookup }));
+    await page.getByRole("button", { name: "Review 1 card" }).click();
+    const row = page.getByRole("dialog").getByTestId("follow-up");
+    await row.getByText("In Triage").waitFor();
+    // Someone drops and archives it elsewhere: Today's list just stops including it, and never saw it in Done.
+    lookup = [{ ...followUp, status: "archived" }];
+    state.cards = state.cards.filter(item => item.id !== "follow");
+    await row.getByText("Started", { exact: true }).waitFor();
     assert.equal(await row.getByRole("button").count(), 0);
   } finally { await page.close(); }
 });
@@ -380,7 +436,7 @@ test("Review cards past their board's threshold are marked stale and listed in T
     await page.getByRole("link", { name: "Kanban" }).click();
     const lane = page.locator("section[data-status]");
     await lane.getByText("Card fresh", { exact: true }).waitFor();
-    assert.deepEqual(await lane.getByTestId("stale-badge").allInnerTexts(), ["Stale 4d"]);
+    assert.deepEqual(await lane.getByTestId("stale-badge").allTextContents(), ["Stale 4d"]);
   } finally { await page.close(); }
 });
 
@@ -396,16 +452,27 @@ test("an agent-approved card reads as approved, apart from a hand-off that needs
     await page.getByRole("button", { name: "alpha", exact: true }).click();
     await page.getByRole("link", { name: "Kanban" }).click();
     const badge = (title: string) => page.locator("section[data-status]").getByRole("button", { name: new RegExp(title) }).getByTestId("activity-badge");
-    await expectText(() => badge("Card approved").innerText(), "Agent approved");
-    await expectText(() => badge("Card handed-off").innerText(), "Needs you");
+    await expectText(() => badge("Card approved").textContent().then(String), "Agent approved");
+    await expectText(() => badge("Card handed-off").textContent().then(String), "Needs you");
     await page.locator("section[data-status]").getByText("Card approved", { exact: true }).click();
-    await expectText(() => page.getByTestId("review-action-chip").innerText(), "Agent approved");
+    await expectText(() => page.getByTestId("review-action-chip").textContent().then(String), "Agent approved");
     await page.keyboard.press("Escape");
     await page.locator("section[data-status]").getByText("Card handed-off", { exact: true }).click();
-    await expectText(() => page.getByTestId("review-action-chip").innerText(), "Needs you");
+    await expectText(() => page.getByTestId("review-action-chip").textContent().then(String), "Needs you");
   } finally { await page.close(); }
 });
 const expectText = (read: () => Promise<string>, expected: string) => eventually(() => read().then(text => text.trim()), expected);
+
+test("With no repositories, Today says to add one and links the trust model", async () => {
+  const { page } = await open({ cards: [], boards: [] });
+  try {
+    const needs = section(page, "Needs you");
+    await needs.getByText("Add a repository from the sidebar to start.").waitFor();
+    const link = needs.getByRole("link", { name: "What a run can do on this machine" });
+    assert.equal(await link.getAttribute("href"), "https://github.com/aglowinthefield/topiary/blob/main/docs/security.md");
+    assert.equal(await needs.getByText("Nothing needs you.").count(), 0);
+  } finally { await page.close(); }
+});
 
 test("Run again on current main asks first when run starts need confirming; cancelling sends nothing", async () => {
   const reviewSince = new Date(Date.now() - 5 * 24 * 60 * 60_000).toISOString();
@@ -417,18 +484,18 @@ test("Run again on current main asks first when run starts need confirming; canc
   try {
     await page.locator("html[data-density=cozy]").waitFor({ state: "attached" });
     const rerun = section(page, "Stale in review").getByRole("button", { name: "Run again on current main" });
-    const answer = (accept: boolean) => new Promise<string>(resolve => page.once("dialog", dialog => {
-      resolve(dialog.message());
-      void (accept ? dialog.accept() : dialog.dismiss());
-    }));
-    const dismissed = answer(false);
+    // The question opens in the page, since it links the trust model and the browser's own box can't.
+    const dialog = page.getByRole("dialog");
+    const asked = dialog.waitFor().then(() => dialog.innerText());
     // A start that skips the question fails here at once, instead of waiting for a dialog that never opens.
     const skipped = page.waitForRequest(request => request.method() === "POST" && request.url().endsWith("/start")).then(() => "started without asking", () => "");
     await rerun.click();
-    assert.match(await Promise.race([dismissed, skipped]), /Start Pi on "Card old" on current main\? This run may use paid model tokens/);
-    const accepted = answer(true);
+    assert.match(await Promise.race([asked, skipped]), /Start Pi on "Card old" on current main\? This run may use paid model tokens\. Pi runs with the Topiary server account's files and credentials\./);
+    assert.match(await dialog.getByRole("link", { name: "What a run can do on this machine" }).getAttribute("href") ?? "", /docs\/security\.md$/);
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await dialog.waitFor({ state: "hidden" });
     await rerun.click();
-    await accepted;
+    await dialog.getByRole("button", { name: "Start run" }).click();
     const starts = () => Promise.resolve(requests.filter(item => item.method === "POST").map(item => [item.path, item.input]));
     // Only the confirmed click reached the server; the cancelled one would have come first.
     await eventually(starts, [["/api/boards/board-a/cards/old/start", { currentMain: true }]]);

@@ -115,7 +115,7 @@ test("every repo in the sidebar shows one condensed row of backlog, in progress 
         .locator(`[data-group="${group}"] svg.lane-status-icon`)
         .evaluate((el) => getComputedStyle(el).color);
       const laneColor = await page
-        .locator(`section[data-status="${status}"] .lane-status-dot`)
+        .locator(`section[data-status="${status}"] h2 [data-slot="badge"] > span`)
         .evaluate((el) => getComputedStyle(el).backgroundColor);
       assert.equal(
         iconColor,

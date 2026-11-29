@@ -48,7 +48,7 @@ test("Cards in any lane can be multi-selected and moved with the dropdown, here 
     await done.getByRole("checkbox", { name: "Select one card" }).check();
     await done.getByRole("checkbox", { name: "Select three card" }).check();
     await done.getByText("2 selected").waitFor();
-    assert.equal(await done.getByRole("checkbox", { name: "Select all" }).evaluate(el => (el as HTMLInputElement).indeterminate), true);
+    assert.equal(await done.getByRole("checkbox", { name: "Select all" }).getAttribute("aria-checked"), "mixed");
     await target.selectOption({ label: "Archive" });
     await archive.click();
     await done.getByRole("button", { name: /two card/ }).waitFor();

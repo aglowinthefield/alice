@@ -39,11 +39,7 @@ import {
 } from "../shared/pi.js";
 
 /** Review cards past their board's stale threshold, oldest first: what the daily push digest lists. */
-export const staleReviewCards = (
-  cards: Card[],
-  boards: Board[],
-  now = Date.now(),
-) =>
+const staleReviewCards = (cards: Card[], boards: Board[], now = Date.now()) =>
   cards
     .filter((card) => {
       const board = boards.find((item) => item.repo === card.repo);

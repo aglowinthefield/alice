@@ -114,7 +114,7 @@ struct BoardScreen: View {
         ]
         if split {
             result.append(Lane(id: "agent", title: "Agent reviewing", icon: "cpu", color: T.status(.review),
-                               cards: pick { $0.status == .review && ($0.reviewWait == .agent_review || $0.reviewWait == .ci_fix) }, status: .review))
+                               cards: pick { $0.status == .review && ($0.reviewWait == .agent_review || $0.reviewWait == .ci_fix || $0.reviewWait == .rerun_queued) }, status: .review))
             result.append(Lane(id: "github", title: "Waiting on GitHub", icon: "arrow.triangle.pull", color: T.status(.review),
                                cards: pick { $0.status == .review && $0.reviewWait == .github }, status: .review))
         }

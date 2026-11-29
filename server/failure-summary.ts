@@ -12,10 +12,20 @@ const providerSummaries: Record<ProviderFailureKind, string> = {
 };
 
 const RUN_TIMEOUT = /Topiary sent SIGTERM: (\d+)-minute run timeout/;
+/** The worker leads a run's error with this when the run went over its cost limit, whatever else stopped it. */
+const COST_LIMIT = /^Run cost limit of \$[\d.]+ exceeded: spent (\$[\d.]+)/;
 
-/** True when Topiary killed the run at its run timeout (see the worker's `finish` call), not for any other failure. */
+/** True when the operator stopped the run: the worker's error names the "manual stop" it recorded. */
+export function isManualStop(error: string | null): boolean {
+  return !!error && /Topiary sent SIGTERM: manual stop/.test(error);
+}
+
+/**
+ * True when Topiary killed the run at its run timeout (see the worker's `finish` call), not for any other failure. A run
+ * that also went over its cost limit while it shut down counts as over its cost limit, so the next attempt starts afresh.
+ */
 export function isRunTimeout(error: string | null): boolean {
-  return !!error && RUN_TIMEOUT.test(error);
+  return !!error && !COST_LIMIT.test(error) && RUN_TIMEOUT.test(error);
 }
 
 /**
@@ -24,13 +34,16 @@ export function isRunTimeout(error: string | null): boolean {
  */
 export function summarizeFailure(input: { error: string | null; failureKind: string | null; prState?: string | null }): string | null {
   const { error, failureKind } = input;
+  // A Stop explains the card even when the stream also reported a provider failure; the run keeps that kind for Recover.
+  if (isManualStop(error)) return "Stopped by hand";
   if (isProviderFailureKind(failureKind)) return providerSummaries[failureKind];
   if (!error) return input.prState === "CLOSED" ? "PR closed unmerged" : null;
+  const overCost = error.match(COST_LIMIT);
+  if (overCost) return `Over cost limit: ${overCost[1]} spent`;
   const timeout = error.match(RUN_TIMEOUT);
   const stuck = error.match(/; stuck in ([\w-]+) for (\d+) min/);
   if (timeout && stuck && Number(stuck[2]) >= 1) return `Timed out: ${stuck[1]} ran ${stuck[2]} min`;
   if (timeout) return `Timed out after ${timeout[1]} min`;
-  if (/Topiary sent SIGTERM: manual stop/.test(error)) return "Stopped by hand";
   if (/Topiary sent SIGTERM: server received SIGTERM|^Server restarted while this run was active/.test(error)) return "Server restarted mid-run";
   if (/termination source unknown/.test(error)) return "Killed by unknown signal";
   if (error.startsWith("Worktrunk pre-start hooks")) return "Worktree setup failed";

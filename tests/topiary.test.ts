@@ -74,7 +74,8 @@ async function fixture(boards: object[] = [board]) {
     }
     else if (/^\/api\/boards\/board-one\/cards\/card-one\/dependencies\/[\w-]+$/.test(path) && req.method === "DELETE") data = { ...cards[0], dependsOn: [], blocked: false };
     else if (path === `/api/boards/${board.id}/conflicts`) data = [{ cardId: "card-one", details: "merge conflict" }];
-    else if (path === `/api/boards/${board.id}/settings` && req.method === "PATCH") data = { ...board, ...(input as object) };
+    // Like the server, a PATCH changes only the fields it names on the stored board.
+    else if (path === `/api/boards/${board.id}/settings` && req.method === "PATCH") data = boards[0] = { ...boards[0], ...(input as object) };
     else if (path === `/api/boards/${board.id}/auto-pickup/reset-limit` && req.method === "POST") data = { ...board, autoPickupStarts: 0, autoPickupNextAt: null };
     else { res.writeHead(404); res.end(JSON.stringify({ error: "Not found" })); return; }
     res.end(JSON.stringify(data));
@@ -231,8 +232,9 @@ test("pickup enable needs consent; disable and concurrency changes use settings 
     const disabled = await f.run("pickup", "off");
     assert.equal(disabled.code, 0, disabled.stderr);
     assert.deepEqual(f.requests.filter(r => r.method === "PATCH").map(r => r.input), [
-      { autoPickupEnabled: true, pickupConcurrency: 2, pickupDailyLimit: 99 },
-      { autoPickupEnabled: false, pickupConcurrency: 2, pickupDailyLimit: 6 },
+      { autoPickupEnabled: true, autoPickupToggle: true, pickupConcurrency: 2, pickupDailyLimit: 99 },
+      // Without flags only the toggle is sent, so the board's cached limits never overwrite newer ones.
+      { autoPickupEnabled: false },
     ]);
   } finally { await f.close(); }
 });
@@ -255,10 +257,10 @@ test("open prints and opens the board or a card by its short ID, through $BROWSE
     const printed = await f.run("open", "card-one", "--print");
     assert.match(printed.stdout, /\/board\/board-one\/card\/card-one\n$/);
     assert.notEqual((await f.run("cards", "--print")).code, 0, "--print only goes with open");
-    // The browser runs detached; wait for both opens to land. On Windows each goes through node and sh, which can take
+    // The browser runs detached, so the two opens can land in either order; wait for both. On Windows each goes through node and sh, which can take
     // a while; the deadline only keeps a browser that never runs from hanging the test.
     for (const deadline = Date.now() + 30_000; Date.now() < deadline && (!existsSync(log) || readFileSync(log, "utf8").trim().split("\n").length < 2);) await new Promise(resolve => setTimeout(resolve, 20));
-    assert.deepEqual(readFileSync(log, "utf8").trim().split("\n").map(url => new URL(url).pathname), ["/board/board-one", "/board/board-one/card/card-one"]);
+    assert.deepEqual(readFileSync(log, "utf8").trim().split("\n").map(url => new URL(url).pathname).sort(), ["/board/board-one", "/board/board-one/card/card-one"]);
   } finally {
     if (saved === undefined) delete process.env.BROWSER; else process.env.BROWSER = saved;
     rmSync(dir, { recursive: true, force: true });
@@ -341,9 +343,9 @@ test("a daily pickup limit of 0 means no limit in output and settings", async ()
     const limit = await unlimited.run("pickup", "on", "--limit", "4", "--yes");
     assert.match(limit.stdout, /\d+\/4 starts in 24h/);
     assert.deepEqual(unlimited.requests.filter(r => r.method === "PATCH").map(r => r.input), [
-      { autoPickupEnabled: true, pickupConcurrency: 2, pickupDailyLimit: 0 },
-      { autoPickupEnabled: false, pickupConcurrency: 2, pickupDailyLimit: 0 },
-      { autoPickupEnabled: true, pickupConcurrency: 2, pickupDailyLimit: 4 },
+      { autoPickupEnabled: true },
+      { autoPickupEnabled: false },
+      { autoPickupEnabled: true, autoPickupToggle: true, pickupDailyLimit: 4 },
     ]);
   } finally { await unlimited.close(); }
 });
@@ -384,7 +386,10 @@ test("pickup shows 24-hour spend and sets or clears an optional cost budget", as
     assert.match((await f.run("runs", "card-one", "--budget", "5")).stderr, /only valid with pickup/);
     assert.equal((await f.run("pickup", "on", "--budget", "$12.5", "--yes")).code, 0);
     assert.equal((await f.run("pickup", "off", "--budget", "off")).code, 0);
-    assert.deepEqual(f.requests.filter(r => r.method === "PATCH").map(r => (r.input as { pickupCostBudget?: unknown }).pickupCostBudget), [12.5, null]);
+    assert.deepEqual(f.requests.filter(r => r.method === "PATCH").map(r => r.input), [
+      { autoPickupEnabled: true, autoPickupToggle: true, pickupCostBudget: 12.5 },
+      { autoPickupEnabled: false, autoPickupToggle: true, pickupCostBudget: null },
+    ]);
   } finally { await f.close(); }
 });
 

@@ -38,7 +38,7 @@ export type LiveActivity = { tool: string; turn: number; since: string };
 /**
  * Why a Review card is not waiting for a person: an agent is reviewing it (or is about to), Topiary is about to send
  * its failing CI back to Pi, or its PR is waiting on GitHub (checks, merge queue, the merge reaching main). A rerun the
- * agent reviewer asked for that is waiting for a free run slot (`rerun_queued`) is the agent's turn too.
+ * agent reviewer or a person asked for that is waiting for a free run slot (`rerun_queued`) is the agent's turn too.
  */
 export type ReviewWait = "agent_review" | "ci_fix" | "github" | "rerun_queued";
 /**
@@ -58,7 +58,7 @@ export type ReviewAction =
  * `prPushedRunId` is the run whose work Approve last pushed to the PR; a newer run needs Approve again.
  * `prCiPending` is set while Topiary holds a CI failure to send back to Pi (waiting for the other checks to settle).
  */
-export type CardPullRequest = {
+type CardPullRequest = {
   prOverrideUrl: string | null;
   prNumber: number | null;
   prUrl: string | null;

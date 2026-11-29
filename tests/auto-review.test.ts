@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Board } from "../server/board.js";
 import { Integration } from "../server/integration.js";
-import { AutoReview, promptDiff, reviewerPrompt, reviewerVerdict } from "../server/auto-review.js";
+import { AutoReview, personaPaths, promptDiff, reviewerPrompt, reviewerVerdict } from "../server/auto-review.js";
 import { RunLimitError, StaleChecklistError } from "../server/board.js";
 import { AutoPickup } from "../server/auto-pickup.js";
 import { Worker } from "../server/worker.js";
@@ -749,6 +749,28 @@ test("the reviewer prompt has it run checks itself and hand person-only evidence
   assert.match(text, /answer needs_human and name the check; do not send it back/);
   assert.match(text, /Card body: Run verify:pr and attach screenshots\n\nDIFF$/);
   assert.doesNotMatch(text, /verification command/);
+});
+
+test("with personas, the reviewer sends work back only for checks, criteria, tests, scope or a cited invariant", () => {
+  const dir = mkdtempSync(join(tmpdir(), "topiary-personas-"));
+  try {
+    assert.deepEqual(personaPaths(dir), []);
+    mkdirSync(join(dir, "docs", "personas"), { recursive: true });
+    writeFileSync(join(dir, "docs", "personas", "topiary.md"), "# Topiary");
+    writeFileSync(join(dir, "docs", "personas", "notes.txt"), "not a persona");
+    assert.deepEqual(personaPaths(dir), ["docs/personas/topiary.md"]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+
+  const bound = reviewerPrompt({ title: "t", body: "b" }, "DIFF", {}, false, ["docs/personas/topiary.md"]);
+  assert.match(bound, /Read the repository's personas first: docs\/personas\/topiary\.md/);
+  assert.match(bound, /a broken invariant, cited by its id/);
+  assert.match(bound, /Follow-ups: …/);
+  assert.doesNotMatch(bound, /Look for correctness regressions/);
+  assert.doesNotMatch(bound, /\(a bug, a failing check/);
+
+  const open = reviewerPrompt({ title: "t", body: "b" }, "DIFF");
+  assert.match(open, /Look for correctness regressions/);
+  assert.doesNotMatch(open, /personas/);
 });
 
 test("the reviewer sees the implementer's report and the card's attachments, so attached screenshots count as evidence", async () => {

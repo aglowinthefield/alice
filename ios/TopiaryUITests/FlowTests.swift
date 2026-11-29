@@ -102,7 +102,8 @@ final class FlowTests: XCTestCase {
     /// trust model, and that Cancel leaves the new card Ready with no attempt. Restores the setting afterwards.
     @MainActor func testRunConfirmationCancel() async throws {
         let boardId = try XCTUnwrap(Self.setting("BOARD").flatMap { $0.isEmpty ? nil : $0 }, "set TOPIARY_BOARD to a scratch board")
-        let settings = try XCTUnwrap(try await serverJSON("/settings") as? [String: Any])
+        let settingsJSON = try await serverJSON("/settings")
+        let settings = try XCTUnwrap(settingsJSON as? [String: Any])
         let was = settings["confirmRunStart"] as? Bool ?? false
         _ = try await serverJSON("/settings", method: "PATCH", body: ["confirmRunStart": true])
         addTeardownBlock { [self] in _ = try? await serverJSON("/settings", method: "PATCH", body: ["confirmRunStart": was]) }

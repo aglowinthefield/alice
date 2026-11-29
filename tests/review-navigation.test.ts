@@ -878,9 +878,12 @@ test("cancelling the run confirmation by keyboard returns focus to Start Pi run 
     await page.keyboard.press("Escape");
     await confirm.waitFor({ state: "hidden" });
     await page.waitForFunction(button => button === document.activeElement, await start.elementHandle(), { timeout: 2000 });
-    // From the body, this Tab would leave the side panel and close it.
-    await page.keyboard.press("Tab");
-    assert.equal(await page.getByRole("button", { name: "Start Pi run" }).isVisible(), true);
+    // From the body, this Tab would leave the side panel and close it. WebKit on macOS, like Safari, tabs only between
+    // form fields, so Tab there can skip past every button and out of the panel. The focus check above covers WebKit.
+    if (browser.browserType().name() !== "webkit") {
+      await page.keyboard.press("Tab");
+      assert.equal(await page.getByRole("button", { name: "Start Pi run" }).isVisible(), true);
+    }
     assert.equal(starts, 0);
   } finally { await page.close(); }
 });

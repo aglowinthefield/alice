@@ -2,7 +2,7 @@ import type { Board, Run } from "./board.js";
 import type { LiveActivity } from "./pi-events.js";
 
 /**
- * One row of `GET /api/running`. `queued` rows have a null `startedAt`. `continues` says Alice carries on with the card
+ * One row of `GET /api/running`. `queued` rows have a null `startedAt`. `continues` says Topiary carries on with the card
  * by itself afterwards, so it is not waiting for you; only a PR draft written at Review, for the Approve dialog, has it
  * false.
  */
@@ -21,7 +21,7 @@ export type RunningSources = {
 };
 
 /**
- * What Alice does on every visible board without the operator, for `alice running`. Going now: runs, reviewer agents,
+ * What Topiary does on every visible board without the operator, for `topiary running`. Going now: runs, reviewer agents,
  * PR drafts and automatic pushes (`pr`). An automatic opening is one row in its current phase: queued while it waits
  * for a drafting slot, a PR draft while its draft is written, and `pr` once it pushes. Queued as well: hook fixes
  * waiting for a run slot, PR drafts waiting for a drafting slot, and cards waiting to have their PR opened

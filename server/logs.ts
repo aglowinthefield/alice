@@ -3,6 +3,7 @@ import { dirname } from "node:path";
 import { format } from "node:util";
 
 import type { LogEntry, LogLevel } from "../shared/wire.js";
+import { redact, redactValue } from "./secrets.js";
 export type { LogEntry, LogLevel };
 
 const methods = { debug: "debug", log: "info", info: "info", warn: "warn", error: "error" } as const;
@@ -43,7 +44,7 @@ export class LogBuffer {
   }
 
   add(level: LogLevel, message: string) {
-    const entry = { seq: ++this.seq, at: new Date().toISOString(), level, message };
+    const entry = { seq: ++this.seq, at: new Date().toISOString(), level, message: redact(message) };
     this.entries.push(entry); this.write(entry);
     if (this.entries.length > this.limit) this.entries.splice(0, this.entries.length - this.limit);
   }
@@ -53,11 +54,19 @@ export class LogBuffer {
     return this.entries.filter(entry => entry.seq > after);
   }
 
-  /** Wraps the console methods so every line they print is also recorded here. */
+  /**
+   * Wraps the console methods so every line they print is also recorded here, with secrets hidden in both. Arguments
+   * are redacted before formatting, which would escape a secret's quotes and newlines inside an object.
+   */
   captureConsole(target: Console = console) {
     for (const [method, level] of Object.entries(methods) as [keyof typeof methods, LogLevel][]) {
       const original = target[method].bind(target);
-      target[method] = (...args: unknown[]) => { this.add(level, format(...args)); original(...args); };
+      target[method] = (...args: unknown[]) => {
+        let line: string;
+        try { line = redact(format(...args.map(arg => redactValue(arg)))); } catch { line = redact(format(...args)); }
+        this.add(level, line);
+        original(line);
+      };
     }
   }
 }

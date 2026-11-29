@@ -13,7 +13,7 @@ import { AutoReview, sendBackReason } from "../server/auto-review.js";
 import { runningWork } from "../server/running.js";
 
 function fixture() {
-  const dir = mkdtempSync(join(tmpdir(), "alice-pickup-")), repo = join(dir, "repo"), data = join(dir, "data"), fakePi = join(dir, "fake-pi");
+  const dir = mkdtempSync(join(tmpdir(), "topiary-pickup-")), repo = join(dir, "repo"), data = join(dir, "data"), fakePi = join(dir, "fake-pi");
   mkdirSync(repo); execFileSync("git", ["init", "-q", "-b", "main", repo]);
   writeFileSync(join(repo, "README.md"), "fixture\n");
   execFileSync("git", ["-C", repo, "add", "."]);
@@ -422,7 +422,7 @@ test("a reviewer send-back at the run limit is queued and starts with the reques
     assert.ok(item.board.listCardEvents(sent.id).some(event => event.reason === `Attempt 2 started ${sendBackReason}`));
     await waitFor(() => item.board.getRun(second.id)?.status === "review");
     const prompts = readFileSync(join(item.dir, "prompts"), "utf8");
-    assert.match(prompts.slice(prompts.lastIndexOf(`Task from Alice card ${sent.id}`)), /agent reviewer.*Cover the empty case/);
+    assert.match(prompts.slice(prompts.lastIndexOf(`Task from Topiary card ${sent.id}`)), /agent reviewer.*Cover the empty case/);
   } finally { await item.close(); }
 });
 

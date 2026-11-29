@@ -85,7 +85,7 @@ const plural = (count, word) => count ? `${count} ${word}${count === 1 ? "" : "s
  * Every board at once, for `running`. `work` is `/api/running`, the server's scheduler state: the runs, agent reviews,
  * PR drafts and automatic PR openings going now, shown longest first, and those it has queued (hook fixes waiting for a
  * run slot, drafts waiting for a drafting slot, cards waiting to have their PR opened). Then the cards waiting for you,
- * as Today lists them, leaving out cards Alice carries on with (`continues`: all of `work` but a PR draft written at
+ * as Today lists them, leaving out cards Topiary carries on with (`continues`: all of `work` but a PR draft written at
  * Review for the Approve dialog) and cards whose start is queued; and how many will start without you: those queued
  * items, Ready cards pickup will choose (on boards with pickup on and no integration error, not waiting on a
  * dependency before a first attempt), queued starts and agent reviews in line. A card counts once per kind, so a

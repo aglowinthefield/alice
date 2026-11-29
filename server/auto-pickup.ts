@@ -4,7 +4,7 @@ import { sendBackReason } from "./auto-review.js";
 import type { Worker } from "./worker.js";
 
 // The database claim is the final concurrency/cap guard. This timer only chooses eligible Ready cards, and Review
-// cards whose refused push or reviewer send-back waits for a slot; it never resumes interrupted runs or restarts failed ones, which wait in their lanes without holding up other cards. Like the start
+// cards whose refused push, reviewer send-back or requested changes wait for a slot; it never resumes interrupted runs or restarts failed ones, which wait in their lanes without holding up other cards. Like the start
 // limit, a reached cost budget only makes pickup wait; spend already running is never stopped.
 export class AutoPickup {
   private timer?: ReturnType<typeof setInterval>;
@@ -25,10 +25,14 @@ export class AutoPickup {
         this.board.noteCard(card.id, `Could not send the refused push's hook output to the agent: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
-    // So does a reviewer send-back the run limit refused: the card is mid-review, and the reviewer's changes wait on its run.
+    // So does a reviewer send-back or a person's requested changes the run limit refused: the card is mid-review, and the
+    // changes wait on its run.
     for (const { card, why } of this.board.listSlotQueuedStarts()) {
       // Approved or rejected meanwhile: nothing is left to start. Any claimed run already consumed the entry.
       if (!["ready", "failed", "review"].includes(card.status)) { this.board.cancelQueuedStart(card.id); continue; }
+      // Same guard as /start: a revision must not run beside a pushed PR that waits on GitHub. The entry and the
+      // requested changes stay until the checks finish.
+      if (card.reviewWait === "github") continue;
       const repoBoard = this.board.boardForRepo(card.repo);
       if ((repoBoard?.autoPickupEnabled && atRunCapacity(repoBoard, this.board.runningCount(card.repo))) || this.board.atMachineCapacity()) continue;
       try {
@@ -39,7 +43,7 @@ export class AutoPickup {
         // A reviewer send-back that cannot start becomes a handoff, so the card's draft pull request carries the findings.
         const runId = this.board.listRuns(card.id)[0]?.id;
         if (why === sendBackReason && card.status === "review" && runId) this.board.handOffSendBack(runId, "no rerun could be started");
-        this.board.noteCard(card.id, `Alice could not start the queued attempt: ${error instanceof Error ? error.message : String(error)}. Run it again, or review it yourself.`);
+        this.board.noteCard(card.id, `Topiary could not start the queued attempt: ${error instanceof Error ? error.message : String(error)}. Run it again, or review it yourself.`);
       }
     }
     for (const repoBoard of this.board.listBoards().filter(item => item.autoPickupEnabled)) {

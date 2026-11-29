@@ -80,7 +80,7 @@ async function withBoard(run: (open: () => Promise<Page>, fake: ReturnType<typeo
     // A fresh page each time, since the board opens the card a create made.
     await run(async () => {
       const page = await browser.newPage();
-      await page.addInitScript(() => localStorage.setItem("alice-view", "board"));
+      await page.addInitScript(() => localStorage.setItem("topiary-view", "board"));
       await page.route("**/api/**", fake.serve);
       await page.goto(server.resolvedUrls!.local[0]);
       await page.getByRole("button", { name: "repo", exact: true }).click();

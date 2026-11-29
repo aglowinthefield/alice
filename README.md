@@ -1,6 +1,6 @@
 # Topiary
 
-<img src="docs/images/topiary.png" alt="Topiary" width="160" align="right" />
+<img src="docs/images/topiary.png" alt="Topiary" width="96" align="right" />
 
 A local kanban board that hands coding tasks to [Pi](https://pi.dev) agents, one Git worktree per card. Nothing reaches your `main` branch until you approve it.
 

@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { chromium } from "playwright";
 import { createServer } from "vite";
 
-test("remote repository link is saved in repository settings and listed below the board heading", async () => {
+test("remote repository link is saved in repository settings and listed with the board heading", async () => {
   const server = await createServer({ server: { host: "127.0.0.1", port: 0, strictPort: false } });
   let browser;
   try {
@@ -54,7 +54,7 @@ test("remote repository link is saved in repository settings and listed below th
     assert.equal(await link.locator("svg.lucide-github").count(), 1);
     const headingBox = await page.locator("header h1").boundingBox();
     const linkBox = await link.boundingBox();
-    assert.ok(headingBox && linkBox && (linkBox.x >= headingBox.x + headingBox.width - 1 || linkBox.y >= headingBox.y + headingBox.height - 1), "link sits beside or below the heading, not over it");
+    assert.ok(headingBox && linkBox && (linkBox.x >= headingBox.x + headingBox.width - 1 || linkBox.y >= headingBox.y + headingBox.height - 1 || linkBox.y + linkBox.height <= headingBox.y + 1), "link sits beside, above or below the heading, not over it");
     assert.equal(await page.locator("header").getByText("/tmp/example", { exact: true }).count(), 0, "the repo path is not shown under the name");
 
     await page.reload();

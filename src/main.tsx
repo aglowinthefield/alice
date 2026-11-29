@@ -5,8 +5,6 @@ import { Fragment, useEffect, useRef, useState, type FormEvent } from "react";
 import {
   Archive,
   CircleCheck,
-  CirclePause,
-  Repeat,
   CircleX,
   Eye,
   Inbox,
@@ -20,11 +18,8 @@ import {
   Bot,
   GitMerge,
   GitPullRequest,
-  Hourglass,
-  CalendarClock,
   Pencil,
   Plus,
-  RotateCcw,
   Search,
   Settings2,
   Sun,
@@ -39,7 +34,6 @@ import {
   Kanban,
   Workflow,
   MessageSquare,
-  ShieldCheck,
   PanelLeftClose,
   PanelLeftOpen,
   Play,
@@ -50,7 +44,13 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { Button } from "./components/ui/button";
+import { Badge } from "./components/ui/badge";
+import { Card as HouseCard } from "./components/ui/card";
+import { Checkbox } from "./components/ui/checkbox";
+import { Input, Select } from "./components/ui/input";
 import { SidebarItem } from "./components/ui/navigation";
+import { PageHeader } from "./page-header.js";
+import { cn } from "./lib/utils";
 import { ConflictHotspots } from "./conflict-hotspots.js";
 import {
   Dialog,
@@ -128,6 +128,7 @@ import {
   reviewWaitText,
   type TopiarySettings,
   type Board,
+  statusTone,
   type Card,
   type CountKey,
   type MergeConflict,
@@ -396,10 +397,10 @@ function RemoteLink({ url }: { url: string }) {
       rel="noopener noreferrer"
       title={url}
       aria-label={`Remote repository: ${remote.label}`}
-      className="group inline-flex max-w-full items-center gap-2 rounded-sm border border-border bg-card px-3 py-1 text-xs text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      className="group inline-flex max-w-full items-center gap-1.5 text-ink-muted hover:text-ink"
     >
-      <Icon size={13} className="shrink-0" aria-hidden="true" />
-      <span className="truncate font-mono text-foreground">{remote.label}</span>
+      <Icon size={12} className="shrink-0" aria-hidden="true" />
+      <span className="truncate">{remote.label}</span>
       <ExternalLink
         size={12}
         className="shrink-0 opacity-60 group-hover:opacity-100"
@@ -610,7 +611,7 @@ function AgentModelFields({
           className="mt-3 grid grid-cols-[7rem_minmax(0,1fr)_auto] items-center gap-2 text-xs"
         >
           <span>{phaseLabels[row]}</span>
-          <input
+          <Input
             aria-label={`${phaseLabels[row]} model`}
             list={`${scope}-models`}
             value={field(row).model}
@@ -623,9 +624,10 @@ function AgentModelFields({
             }
             disabled={disabled}
             placeholder={placeholder(row)}
-            className="min-w-0 rounded-md border border-border bg-background px-3 py-2 font-mono text-xs"
+            className="font-mono text-xs"
           />
-          <select
+          <Select
+            className="w-auto"
             aria-label={`${phaseLabels[row]} thinking`}
             value={field(row).thinking}
             onChange={(event) =>
@@ -638,7 +640,6 @@ function AgentModelFields({
               })
             }
             disabled={disabled}
-            className="rounded-md border border-border bg-background px-2 py-1"
           >
             <option value="">{inheritOption(row)}</option>
             {thinkingLevels.map((level) => (
@@ -646,7 +647,7 @@ function AgentModelFields({
                 {level}
               </option>
             ))}
-          </select>
+          </Select>
         </div>
       ))}
       {modelError && (
@@ -2403,68 +2404,127 @@ export function App() {
             supportsPullRequests(currentBoard))
         }
       >
-        <header className="flex flex-wrap items-center justify-between gap-4 border-b border-border px-6 py-4 lg:px-10">
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-            <h1 className="flex items-center gap-3 text-[27px] font-semibold tracking-[-.05em]">
+        <PageHeader
+          above={
+            currentBoard ? (
+              <>
+                <span
+                  data-testid="integration-mode"
+                  tabIndex={0}
+                  aria-describedby="integration-mode-tip"
+                  className="group relative inline-flex cursor-help items-center gap-1.5 hover:text-ink"
+                >
+                  <span
+                    id="integration-mode-tip"
+                    role="tooltip"
+                    className="pointer-events-none absolute top-full left-0 z-50 mt-2 w-64 rounded-house bg-ink px-2 py-1 font-sans text-xs tracking-normal normal-case text-paper opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-visible:opacity-100 motion-reduce:transition-none"
+                  >
+                    {currentBoard.integration === "github-pr"
+                      ? "Approve opens a GitHub pull request. The card is Done once the PR merges."
+                      : "Approve merges into local main. Topiary does not push to the remote."}
+                  </span>
+                  {currentBoard.integration === "github-pr" ? (
+                    <GitPullRequest size={12} aria-hidden="true" />
+                  ) : (
+                    <GitMerge size={12} aria-hidden="true" />
+                  )}
+                  {currentBoard.integration === "github-pr"
+                    ? "GitHub pull requests"
+                    : "Local main"}
+                </span>
+                {currentBoard.remoteUrl && (
+                  <RemoteLink url={currentBoard.remoteUrl} />
+                )}
+              </>
+            ) : undefined
+          }
+          title={
+            <>
               {currentBoard && <RepoBadge board={currentBoard} />}
               {currentBoard
                 ? repoName(currentBoard.repo)
                 : "Choose a repository"}
               {currentBoard && (
-                <button
+                <Button
+                  variant="text"
                   aria-label={`Edit ${currentBoard.repo}`}
                   title="Edit repository"
-                  className="p-1 text-muted-foreground hover:text-foreground"
+                  className="self-center"
                   onClick={() => editBoard(currentBoard)}
                 >
-                  <Pencil size={15} />
-                </button>
+                  <Pencil />
+                </Button>
               )}
-            </h1>
-            {!currentBoard && (
-              <p className="mt-1 text-sm text-muted-foreground">
-                Add a Git repository to create its board.
-              </p>
-            )}
-            {currentBoard?.remoteUrl && (
-              <RemoteLink url={currentBoard.remoteUrl} />
-            )}
-            {currentBoard && (
-              <span
-                data-testid="integration-mode"
-                tabIndex={0}
-                aria-describedby="integration-mode-tip"
-                className="group relative inline-flex cursor-help items-center gap-1.5 rounded text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              >
-                <span
-                  id="integration-mode-tip"
-                  role="tooltip"
-                  className="pointer-events-none absolute left-0 top-full z-50 mt-2 w-64 translate-y-1 rounded-md border border-border bg-popover px-3 py-2 text-xs leading-relaxed text-popover-foreground opacity-0 shadow-lg transition duration-150 group-hover:translate-y-0 group-hover:opacity-100 group-focus-visible:translate-y-0 group-focus-visible:opacity-100"
-                >
-                  {currentBoard.integration === "github-pr"
-                    ? "Approve opens a GitHub pull request. The card is Done once the PR merges."
-                    : "Approve merges into local main. Topiary does not push to the remote."}
+            </>
+          }
+          below={
+            !currentBoard ? (
+              <span>Add a Git repository to create its board.</span>
+            ) : (
+              <>
+                <span>
+                  <strong className="text-ink">
+                    {loadedBoard === boardId
+                      ? cards.filter((c) => c.status !== "archived").length
+                      : "…"}
+                  </strong>{" "}
+                  cards
                 </span>
-                {currentBoard.integration === "github-pr" ? (
-                  <GitPullRequest size={13} aria-hidden="true" />
-                ) : (
-                  <GitMerge size={13} aria-hidden="true" />
+                <span>
+                  <strong className="text-ink">
+                    {cards.filter((c) => c.status === "triage").length}
+                  </strong>{" "}
+                  in triage
+                </span>
+                <span>
+                  <strong className="text-ink">
+                    {cards.filter((c) => c.status === "ready").length}
+                  </strong>{" "}
+                  ready
+                </span>
+                <span>
+                  <strong className="text-ink">{active}</strong> running
+                </span>
+                <span>
+                  <strong className="text-ink">
+                    {cards.filter(needsYourReview).length}
+                  </strong>{" "}
+                  awaiting review
+                </span>
+                {currentBoard.autoPickupEnabled && (
+                  <span className="text-pen">
+                    Auto pickup · {currentBoard.pickupConcurrency} at a time
+                  </span>
                 )}
-                {currentBoard.integration === "github-pr"
-                  ? "GitHub pull requests"
-                  : "Local main"}
-              </span>
-            )}
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="relative">
+                <span
+                  title="Model cost of attempts and agent reviews running or finished in the last 24 hours"
+                  className={
+                    currentBoard.autoPickupBudgetReached
+                      ? "text-status-warning"
+                      : ""
+                  }
+                >
+                  Last 24 hours: {formatCost(currentBoard.cost24h ?? 0)}
+                  {currentBoard.limitsEnabled &&
+                    typeof currentBoard.pickupCostBudget === "number" &&
+                    ` of ${formatCost(currentBoard.pickupCostBudget)} budget`}
+                </span>
+                <span className="hidden items-center gap-1.5 lg:flex">
+                  <CircleHelp size={12} aria-hidden="true" /> Runs may use paid
+                  model tokens
+                </span>
+              </>
+            )
+          }
+          actions={
+            <>
               <div className="relative">
                 <Search
                   size={14}
                   aria-hidden="true"
-                  className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground"
+                  className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-ink-muted"
                 />
-                <input
+                <Input
                   ref={searchRef}
                   type="search"
                   aria-label="Search cards"
@@ -2478,7 +2538,7 @@ export function App() {
                     if (query) setQuery("");
                     else event.currentTarget.blur();
                   }}
-                  className="h-9 w-56 rounded-md border border-input bg-background pl-8 pr-8 text-sm placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-search-cancel-button]:hidden"
+                  className="w-56 pr-8 pl-8 [&::-webkit-search-cancel-button]:hidden"
                 />
                 {query && (
                   <button
@@ -2488,111 +2548,55 @@ export function App() {
                       setQuery("");
                       searchRef.current?.focus();
                     }}
-                    className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-1 text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    className="absolute top-1/2 right-1.5 -translate-y-1/2 cursor-pointer rounded-house p-1 text-ink-muted hover:text-ink"
                   >
                     <X size={14} />
                   </button>
                 )}
+                {query.trim() && (
+                  <span
+                    role="status"
+                    aria-label="Search results"
+                    className="absolute top-full right-0 mt-1 text-xs whitespace-nowrap text-ink-muted"
+                  >
+                    {visibleCards.length} of {cards.length} cards
+                  </span>
+                )}
               </div>
-              {query.trim() && (
-                <span
-                  role="status"
-                  aria-label="Search results"
-                  className="absolute right-0 top-full mt-1 whitespace-nowrap text-xs text-muted-foreground"
-                >
-                  {visibleCards.length} of {cards.length} cards
-                </span>
-              )}
-            </div>
-            <Button
-              variant="main"
-              disabled={!boardId}
-              onClick={() => setCreating(true)}
-            >
-              <Plus size={16} /> New card
-            </Button>
-          </div>
-        </header>
-        <div className="flex flex-wrap gap-x-7 gap-y-2 border-b border-border px-6 py-2.5 text-xs text-muted-foreground lg:px-10">
-          <span>
-            <strong className="mr-1 font-mono text-foreground">
-              {loadedBoard === boardId
-                ? cards.filter((c) => c.status !== "archived").length
-                : "…"}
-            </strong>{" "}
-            cards
-          </span>
-          <span>
-            <strong className="mr-1 font-mono text-foreground">
-              {cards.filter((c) => c.status === "triage").length}
-            </strong>{" "}
-            in triage
-          </span>
-          <span>
-            <strong className="mr-1 font-mono text-foreground">
-              {cards.filter((c) => c.status === "ready").length}
-            </strong>{" "}
-            ready
-          </span>
-          <span>
-            <strong className="mr-1 font-mono text-foreground">{active}</strong>{" "}
-            running
-          </span>
-          <span>
-            <strong className="mr-1 font-mono text-foreground">
-              {cards.filter(needsYourReview).length}
-            </strong>{" "}
-            awaiting review
-          </span>
-          <div className="ml-auto flex items-center gap-4">
-            <select
-              aria-label="Sort cards"
-              disabled={!boardId}
-              value={cardSort}
-              onChange={(event) => {
-                if (isCardSort(event.target.value))
-                  setCardSort(event.target.value);
-              }}
-              className="rounded-md border border-input bg-background px-2 py-0.5 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              {Object.entries(cardSorts).map(([value, label]) => (
-                <option key={value} value={value}>
-                  Sort: {label}
-                </option>
-              ))}
-            </select>
-          </div>
-          {currentBoard?.autoPickupEnabled && (
-            <span className="text-primary">
-              Auto pickup · {currentBoard.pickupConcurrency} at a time
-            </span>
-          )}
-          {currentBoard && (
-            <span
-              title="Model cost of attempts and agent reviews running or finished in the last 24 hours"
-              className={
-                currentBoard.autoPickupBudgetReached
-                  ? "text-status-interrupted"
-                  : ""
-              }
-            >
-              Last 24 hours: {formatCost(currentBoard.cost24h ?? 0)}
-              {currentBoard.limitsEnabled &&
-                typeof currentBoard.pickupCostBudget === "number" &&
-                ` of ${formatCost(currentBoard.pickupCostBudget)} budget`}
-            </span>
-          )}
-          <span className="hidden items-center gap-1.5 lg:flex">
-            <CircleHelp size={13} /> Starting a run may use paid model tokens
-          </span>
-        </div>
+              <Select
+                aria-label="Sort cards"
+                disabled={!boardId}
+                value={cardSort}
+                onChange={(event) => {
+                  if (isCardSort(event.target.value))
+                    setCardSort(event.target.value);
+                }}
+                className="w-44"
+              >
+                {Object.entries(cardSorts).map(([value, label]) => (
+                  <option key={value} value={value}>
+                    Sort: {label}
+                  </option>
+                ))}
+              </Select>
+              <Button
+                variant="main"
+                disabled={!boardId}
+                onClick={() => setCreating(true)}
+              >
+                <Plus /> New card
+              </Button>
+            </>
+          }
+        />
         {currentBoard?.autoPickupEnabled &&
           currentBoard.limitsEnabled &&
           currentBoard.pickupDailyLimit > 0 &&
           currentBoard.autoPickupStarts >= currentBoard.pickupDailyLimit && (
-            <div
+            <HouseCard
+              tone="warning"
               role="alert"
-              className="mx-6 mt-5 rounded-md border border-status-interrupted/40 bg-status-interrupted/10 px-4 py-3 text-sm lg:mx-10"
+              className="mx-6 mb-4 text-sm lg:mx-10"
             >
               <strong>
                 Auto pickup waiting: {currentBoard.autoPickupStarts} /{" "}
@@ -2602,20 +2606,23 @@ export function App() {
               {currentBoard.autoPickupNextAt && (
                 <>Next slot around {date(currentBoard.autoPickupNextAt)}.</>
               )}
-              <button
-                className="ml-3 underline underline-offset-2"
+              <Button
+                variant="text"
+                size="sm"
+                className="ml-2"
                 disabled={busy}
                 onClick={() => currentBoard && resetPickupLimit(currentBoard)}
               >
                 Reset start limit
-              </button>
-            </div>
+              </Button>
+            </HouseCard>
           )}
         {currentBoard?.autoPickupEnabled &&
           currentBoard.autoPickupBudgetReached && (
-            <div
+            <HouseCard
+              tone="warning"
               role="alert"
-              className="mx-6 mt-5 rounded-md border border-status-interrupted/40 bg-status-interrupted/10 px-4 py-3 text-sm lg:mx-10"
+              className="mx-6 mb-4 text-sm lg:mx-10"
             >
               <strong>
                 Auto pickup waiting: daily cost budget reached (
@@ -2626,12 +2633,13 @@ export function App() {
               Auto pickup starts again when older spend leaves the 24-hour
               window. To start sooner, raise the budget in this repository's
               settings. Manual starts still work.
-            </div>
+            </HouseCard>
           )}
         {currentBoard?.autoPickupError && (
-          <div
+          <HouseCard
+            tone="danger"
             role="alert"
-            className="mx-6 mt-5 flex items-center justify-between gap-4 rounded-md border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive lg:mx-10"
+            className="mx-6 mb-4 flex items-center justify-between gap-4 text-sm lg:mx-10"
           >
             <span>Auto pickup paused: {currentBoard.autoPickupError}.</span>
             <Button
@@ -2657,14 +2665,15 @@ export function App() {
             >
               Resume auto pickup
             </Button>
-          </div>
+          </HouseCard>
         )}
         {currentBoard?.integration === "github-pr" &&
           (currentBoard.integrationError ||
             currentBoard.integrationWarning) && (
-            <div
+            <HouseCard
+              tone={currentBoard.integrationError ? "danger" : "warning"}
               role="alert"
-              className={`mx-6 mt-5 flex items-center justify-between gap-4 rounded-md border px-4 py-3 text-sm lg:mx-10 ${currentBoard.integrationError ? "border-destructive/30 bg-destructive/10 text-destructive" : "border-status-interrupted/40 bg-status-interrupted/10"}`}
+              className="mx-6 mb-4 flex items-center justify-between gap-4 text-sm lg:mx-10"
             >
               <span className="min-w-0 break-words">
                 <strong>
@@ -2695,14 +2704,14 @@ export function App() {
               >
                 Retry now
               </Button>
-            </div>
+            </HouseCard>
           )}
         {!selected && mergeConflicts.length > 0 && (
-          <div
+          <HouseCard
+            tone="danger"
             role="alert"
-            className="mx-6 mt-5 flex flex-wrap items-center gap-3 rounded-md border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm lg:mx-10"
+            className="mx-6 mb-4 flex flex-wrap items-center gap-3 text-sm lg:mx-10"
           >
-            <XCircle size={16} className="text-destructive" />
             <span>
               {mergeConflicts.length}{" "}
               {mergeConflicts.length === 1 ? "card has" : "cards have"} merge
@@ -2715,7 +2724,7 @@ export function App() {
             >
               View conflicts
             </Button>
-          </div>
+          </HouseCard>
         )}
         {!selected && currentBoard && view === "board" && (
           <ConflictHotspots
@@ -2740,32 +2749,29 @@ export function App() {
           />
         )}
         {moveNotice && (
-          <div
+          <HouseCard
             role="status"
             aria-label="Move notice"
-            className="mx-6 mt-4 flex items-center gap-2 rounded-md border border-border bg-card px-3 py-2 text-sm lg:mx-10"
+            className="mx-6 mb-4 flex items-center gap-2 text-sm lg:mx-10"
           >
             <span>{moveNotice}</span>
             <button
               type="button"
               aria-label="Dismiss move notice"
               onClick={() => setMoveNotice("")}
-              className="ml-auto rounded p-1 text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="ml-auto cursor-pointer rounded-house p-1 text-ink-muted hover:text-ink"
             >
               <X size={14} />
             </button>
-          </div>
+          </HouseCard>
         )}
         {boardId && loadedBoard !== boardId && (
-          <p
-            role="status"
-            className="px-6 pt-6 text-sm text-muted-foreground lg:px-10"
-          >
+          <p role="status" className="px-6 text-sm text-ink-muted lg:px-10">
             Loading cards…
           </p>
         )}
         <div
-          className={`overflow-x-auto p-6 lg:px-10 lg:pb-10 lg:pt-5 ${boardId && loadedBoard !== boardId ? "hidden" : ""}`}
+          className={`overflow-x-auto px-6 pt-2 pb-6 lg:px-10 lg:pb-10 ${boardId && loadedBoard !== boardId ? "hidden" : ""}`}
         >
           <div className="flex min-h-[500px] min-w-max gap-4">
             {(splitReview ? pullRequestLanes : columns).map((column) => {
@@ -2856,20 +2862,19 @@ export function App() {
                     endDrag();
                     moveCard(card, column.status, along);
                   }}
-                  className={`${collapsed ? "flex w-12" : "w-[280px]"} lane-drop shrink-0 rounded-xl transition-opacity`}
+                  className={`${collapsed ? "flex w-12" : "w-[280px]"} lane-drop shrink-0 rounded-house transition-opacity`}
                 >
                   {folded ? (
-                    <div className="flex min-h-48 w-full flex-col items-center gap-3 rounded-xl border border-dashed border-border/60 px-2 py-3 text-sm text-muted-foreground">
-                      <span
-                        aria-hidden="true"
-                        className="lane-status-dot mt-7 size-2.5 shrink-0 rounded-full"
-                      />
-                      <h2 className="[writing-mode:vertical-rl]">
-                        {column.label}
+                    <div className="flex min-h-48 w-full flex-col items-center gap-3 rounded-house border border-dashed border-hairline px-2 py-3 text-ink-muted">
+                      <h2 className="mt-7">
+                        <Badge
+                          tone={statusTone[column.status]}
+                          className="[writing-mode:vertical-rl]"
+                        >
+                          {column.label}
+                        </Badge>
                       </h2>
-                      <span className="rounded bg-secondary px-1 font-mono text-xs">
-                        0
-                      </span>
+                      <span className="small-print">0</span>
                     </div>
                   ) : collapsed ? (
                     <button
@@ -2877,24 +2882,23 @@ export function App() {
                       aria-label={`Expand ${column.label} lane`}
                       aria-expanded={false}
                       onClick={() => toggleLane(column.id, true)}
-                      className="flex min-h-48 w-full flex-col items-center gap-3 rounded-xl border border-dashed border-border/60 px-2 py-3 text-sm hover:border-primary/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      className="flex min-h-48 w-full cursor-pointer flex-col items-center gap-3 rounded-house border border-dashed border-hairline px-2 py-3 hover:border-ink"
                     >
                       <ChevronRight size={16} />
-                      <span
-                        aria-hidden="true"
-                        className="lane-status-dot size-2.5 shrink-0 rounded-full"
-                      />
-                      <span className="[writing-mode:vertical-rl]">
+                      <Badge
+                        tone={statusTone[column.status]}
+                        className="[writing-mode:vertical-rl]"
+                      >
                         {column.label}
-                      </span>
-                      <span className="rounded bg-secondary px-1 font-mono text-xs text-muted-foreground">
+                      </Badge>
+                      <span className="small-print text-ink-muted">
                         {laneCards.length}
                       </span>
                     </button>
                   ) : (
                     <>
                       <div
-                        className={`mb-2 flex min-h-6 items-center gap-2 px-1 ${idle ? "cursor-pointer" : ""}`}
+                        className={`mb-2 flex min-h-6 items-center gap-3 ${idle ? "cursor-pointer" : ""}`}
                         onClick={(event) => {
                           if (
                             idle &&
@@ -2903,16 +2907,16 @@ export function App() {
                             toggleLane(column.id, false);
                         }}
                       >
-                        <span
-                          aria-hidden="true"
-                          className="lane-status-dot size-2.5 shrink-0 rounded-full"
-                        />
-                        <h2 className="text-sm font-semibold">
-                          {column.label}
+                        <h2>
+                          <Badge tone={statusTone[column.status]}>
+                            {column.label}
+                          </Badge>
                         </h2>
-                        <span className="ml-auto rounded-md bg-secondary px-2 py-0.5 font-mono text-xs text-muted-foreground">
-                          {laneCards.length}
-                        </span>
+                        <i
+                          aria-hidden="true"
+                          className="flex-1 border-t border-ink"
+                        />
+                        <span className="small-print">{laneCards.length}</span>
                         {canSelect && !selecting && (
                           <button
                             type="button"
@@ -2922,7 +2926,7 @@ export function App() {
                               setLaneSelection(new Set());
                               setBulkTarget("");
                             }}
-                            className="rounded px-1.5 py-0.5 text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                            className="cursor-pointer rounded-house text-xs text-ink-muted underline decoration-ink-faint underline-offset-3 hover:text-ink"
                           >
                             Select
                           </button>
@@ -2932,7 +2936,7 @@ export function App() {
                           aria-label={`Collapse ${column.label} lane`}
                           aria-expanded={true}
                           onClick={() => toggleLane(column.id, false)}
-                          className="rounded p-1 text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                          className="-mr-1 cursor-pointer rounded-house p-0.5 text-ink-muted hover:text-ink"
                         >
                           <ChevronDown size={16} />
                         </button>
@@ -2943,7 +2947,7 @@ export function App() {
                         dragging.along.length > 0 && (
                           <p
                             role="status"
-                            className="mb-2 rounded-md border border-dashed border-[var(--lane-status-color)] px-2 py-1 text-xs"
+                            className="mb-2 rounded-house border border-dashed border-[var(--lane-status-color)] px-2 py-1 text-xs"
                           >
                             +{dragging.along.length}{" "}
                             {dragging.along.length === 1 ? "card" : "cards"} it
@@ -2951,36 +2955,34 @@ export function App() {
                           </p>
                         )}
                       {selecting && (
-                        <div
+                        <HouseCard
                           role="toolbar"
                           aria-label={`${column.label} card selection`}
-                          className="mb-3 flex flex-wrap items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-xs"
+                          className="mb-3 flex flex-wrap items-center gap-2 text-xs"
                         >
                           <label className="flex items-center gap-2">
-                            <input
-                              type="checkbox"
-                              className="accent-primary"
-                              checked={selectedInLane.length === laneIds.length}
-                              ref={(element) => {
-                                if (element)
-                                  element.indeterminate =
-                                    selectedInLane.length > 0 &&
-                                    selectedInLane.length < laneIds.length;
-                              }}
-                              onChange={(event) =>
+                            <Checkbox
+                              checked={
+                                selectedInLane.length === laneIds.length
+                                  ? true
+                                  : selectedInLane.length > 0
+                                    ? "indeterminate"
+                                    : false
+                              }
+                              onCheckedChange={(checked) =>
                                 setLaneSelection(
-                                  new Set(event.target.checked ? laneIds : []),
+                                  new Set(checked === true ? laneIds : []),
                                 )
                               }
                             />
                             Select all
                           </label>
-                          <span className="text-muted-foreground">
+                          <span className="small-print text-ink-muted">
                             {selectedInLane.length} selected
                           </span>
-                          <select
+                          <Select
                             aria-label="Move selected cards to"
-                            className="min-w-0 rounded-md border border-border bg-background px-2 py-1"
+                            className="min-w-0 flex-1"
                             disabled={busy || selectedCards.length === 0}
                             value={
                               bulkTargets.includes(bulkTarget as Status)
@@ -3003,7 +3005,7 @@ export function App() {
                                   ?.label ?? status}
                               </option>
                             ))}
-                          </select>
+                          </Select>
                           <div className="ml-auto flex gap-1">
                             <Button
                               size="sm"
@@ -3026,15 +3028,15 @@ export function App() {
                               Move
                             </Button>
                           </div>
-                        </div>
+                        </HouseCard>
                       )}
-                      <div className="space-y-1.5">
+                      <div className="space-y-2">
                         {laneCards.map((item) => {
                           const activity = cardActivity(item);
                           const content = (
                             <>
-                              <div className="flex items-start justify-between gap-2 empty:hidden [&:has(>span:empty)]:hidden mb-1.5">
-                                <span className="flex flex-wrap items-center gap-1.5">
+                              <div className="mb-1.5 flex items-start justify-between gap-2 empty:hidden [&:has(>span:empty)]:hidden">
+                                <span className="flex flex-wrap items-center gap-x-3 gap-y-1">
                                   {item.blocked && (
                                     <WaitingBadge
                                       waiting={waitingOn(item, cards)}
@@ -3076,38 +3078,35 @@ export function App() {
                                       <span
                                         data-testid="failure-summary"
                                         title="Why the latest attempt failed. Open the card for the full error."
-                                        className="flex items-center gap-1 rounded border border-status-failed/40 bg-status-failed/10 px-2 py-0.5 text-[11px] font-medium text-status-failed"
+                                        className="basis-full text-xs text-status-danger"
                                       >
-                                        <CircleX size={10} aria-hidden />
                                         {item.failureSummary}
                                       </span>
                                     )}
                                   {!!item.autoRetries && (
-                                    <span
+                                    <Badge
+                                      tone="warning"
                                       data-testid="auto-retry"
                                       title="Auto pickup retries a run that failed on a temporary provider or network error, at most 3 times"
-                                      className="flex items-center gap-1 rounded border border-status-interrupted/40 bg-status-interrupted/10 px-1.5 py-px text-[11px] leading-4 font-medium tabular-nums text-status-interrupted"
                                     >
-                                      <RotateCcw size={10} aria-hidden />
                                       Retry {item.autoRetries}/3
                                       {item.autoRetryAt &&
                                         item.status === "ready" &&
                                         ` · next ${new Date(item.autoRetryAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`}
-                                    </span>
+                                    </Badge>
                                   )}
                                   {item.attempts > 1 && (
-                                    <span
+                                    <Badge
+                                      tone="warning"
                                       data-testid="attempt-count"
                                       title={reworkSummary(item)}
-                                      className="flex items-center gap-1 rounded border border-status-interrupted/40 bg-status-interrupted/10 px-1.5 py-px text-[11px] leading-4 font-medium tabular-nums text-status-interrupted"
                                     >
-                                      <RotateCcw size={10} aria-hidden />
                                       {item.attempts} attempts
-                                    </span>
+                                    </Badge>
                                   )}
                                 </span>
                               </div>
-                              <div className="line-clamp-2 text-[13px] font-medium leading-[1.3] text-foreground">
+                              <div className="line-clamp-2 text-[13px] leading-[1.3] font-medium text-ink">
                                 {item.title}
                               </div>
                               {(() => {
@@ -3126,7 +3125,7 @@ export function App() {
                                 )
                                   return null;
                                 return (
-                                  <p className="mt-0.5 line-clamp-1 text-xs text-muted-foreground">
+                                  <p className="mt-0.5 line-clamp-1 text-xs text-ink-muted">
                                     {body}
                                   </p>
                                 );
@@ -3136,12 +3135,12 @@ export function App() {
                                 item.planOnly) && (
                                 <div className="mt-2 flex flex-wrap gap-1">
                                   {item.planOnly && (
-                                    <span
-                                      className="rounded border border-border px-1.5 py-px text-[11px] leading-4 font-medium text-muted-foreground"
+                                    <Badge
+                                      tone="other"
                                       title="This run produced a plan, not code"
                                     >
                                       Plan
-                                    </span>
+                                    </Badge>
                                   )}
                                   {settings?.showCardModels &&
                                     item.runAgent && (
@@ -3159,7 +3158,7 @@ export function App() {
                                     )}
                                 </div>
                               )}
-                              <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px] tabular-nums text-muted-foreground">
+                              <div className="small-print mt-2 flex items-center justify-between gap-2 text-ink-muted tabular-nums">
                                 <span className="flex min-w-0 items-center gap-1 truncate">
                                   <GitBranch size={10} className="shrink-0" />{" "}
                                   {repoName(item.repo)}
@@ -3184,7 +3183,7 @@ export function App() {
                                     <span
                                       data-testid="rework-cost"
                                       title={`Rework cost ${formatCost(item.reworkCost)} of ${formatCost(item.cost)}: runs after the first attempt`}
-                                      className="flex items-center gap-1 text-status-interrupted"
+                                      className="flex items-center gap-1 text-status-warning"
                                     >
                                       <Coins size={10} aria-hidden />
                                       {Math.round(
@@ -3205,23 +3204,39 @@ export function App() {
                               </div>
                             </>
                           );
-                          const cardClass =
-                            "group block w-full rounded-lg border bg-card px-3 py-2 text-left transition-colors hover:border-primary/40 hover:bg-accent/45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
+                          // Your review and failures carry a status stripe; the lane already says every other status.
+                          const tone = needsYourReview(item)
+                            ? "success"
+                            : item.status === "failed"
+                              ? "danger"
+                              : undefined;
+                          const surface =
+                            "transition-colors group-hover:bg-pen-wash motion-reduce:transition-none";
                           if (selecting) {
                             const checked = laneSelection.has(item.id);
                             return (
                               <label
                                 key={item.id}
-                                className={`${cardClass} relative cursor-pointer focus-within:ring-2 focus-within:ring-ring ${checked ? "border-primary/60" : "border-border/80"}`}
+                                className="group relative block cursor-pointer rounded-house text-left"
                               >
-                                <input
-                                  type="checkbox"
-                                  className="absolute top-2 right-3 size-4 accent-primary"
-                                  aria-label={`Select ${item.title}`}
-                                  checked={checked}
-                                  onChange={() => toggleLaneSelection(item.id)}
-                                />
-                                {content}
+                                <HouseCard
+                                  tone={tone}
+                                  className={cn(
+                                    surface,
+                                    "pr-9",
+                                    checked && "bg-pen-wash",
+                                  )}
+                                >
+                                  <Checkbox
+                                    className="absolute top-3 right-3"
+                                    aria-label={`Select ${item.title}`}
+                                    checked={checked}
+                                    onCheckedChange={() =>
+                                      toggleLaneSelection(item.id)
+                                    }
+                                  />
+                                  {content}
+                                </HouseCard>
                               </label>
                             );
                           }
@@ -3249,13 +3264,6 @@ export function App() {
                               data-card-tile={item.status}
                               data-card-id={item.id}
                               data-new={newCardIds.has(item.id) || undefined}
-                              data-stripe={
-                                needsYourReview(item)
-                                  ? "review"
-                                  : item.status === "failed"
-                                    ? "failed"
-                                    : undefined
-                              }
                               data-activity={activity ?? undefined}
                               data-turn={
                                 needsYourReview(item) ? "yours" : undefined
@@ -3271,14 +3279,16 @@ export function App() {
                                   ? true
                                   : undefined
                               }
-                              className={`${cardClass} card-activity border-border/80 ${targets.length > 0 ? "cursor-grab active:cursor-grabbing" : ""} data-[dragging]:opacity-50 data-[new]:border-primary data-[new]:ring-2 data-[new]:ring-primary/60`}
+                              className={`card-activity group block w-full rounded-house text-left ${targets.length > 0 ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"} data-[dragging]:opacity-50 data-[new]:outline-2 data-[new]:outline-offset-2 data-[new]:outline-pen`}
                             >
-                              {newCardIds.has(item.id) && (
-                                <span className="mb-1 inline-block rounded-sm bg-primary px-1.5 py-px text-[11px] leading-4 font-semibold text-primary-foreground">
-                                  New
-                                </span>
-                              )}
-                              {content}
+                              <HouseCard tone={tone} className={surface}>
+                                {newCardIds.has(item.id) && (
+                                  <span className="small-print mb-1 block text-pen">
+                                    New
+                                  </span>
+                                )}
+                                {content}
+                              </HouseCard>
                             </button>
                           );
                           if (item.id === firstYourTurn)
@@ -3287,13 +3297,11 @@ export function App() {
                                 <div
                                   role="separator"
                                   aria-label="Your turn"
-                                  className="flex items-center gap-2 px-1 text-[11px] font-semibold uppercase tracking-[.14em] text-foreground"
+                                  className="small-print flex items-center gap-3 text-ink"
                                 >
                                   Your turn
-                                  <span className="h-px flex-1 bg-status-review" />
-                                  <span className="font-mono">
-                                    {yourTurnCount}
-                                  </span>
+                                  <span className="flex-1 border-t border-status-success" />
+                                  <span>{yourTurnCount}</span>
                                 </div>
                                 {tile}
                               </Fragment>
@@ -3304,20 +3312,18 @@ export function App() {
                               <div
                                 role="separator"
                                 aria-label="Not your turn yet"
-                                className="flex items-center gap-2 px-1 pt-2 text-[11px] font-semibold uppercase tracking-[.14em] text-muted-foreground"
+                                className="small-print flex items-center gap-3 pt-2 text-ink-muted"
                               >
                                 Not your turn yet
-                                <span className="h-px flex-1 bg-border" />
-                                <span className="font-mono">
-                                  {waitingCards.length}
-                                </span>
+                                <span className="flex-1 border-t border-hairline" />
+                                <span>{waitingCards.length}</span>
                               </div>
                               {tile}
                             </Fragment>
                           );
                         })}
                         {laneCards.length === 0 && (
-                          <div className="rounded-xl border border-dashed border-border/60 px-4 py-10 text-center text-xs text-muted-foreground">
+                          <div className="rounded-house border border-dashed border-hairline px-4 py-10 text-center text-xs text-ink-muted">
                             {query.trim() ? "No matching cards." : "Drop here."}
                           </div>
                         )}
@@ -3584,7 +3590,7 @@ export function App() {
 
               <label className="mt-4 block text-xs">
                 Integration mode
-                <select
+                <Select
                   aria-label="Integration mode"
                   value={editingBoard.integration ?? "local"}
                   disabled={busy}
@@ -3606,11 +3612,11 @@ export function App() {
                       setEditingBoard(updated);
                     });
                   }}
-                  className="mt-2 block w-full rounded-md border border-border bg-background px-3 py-2 text-xs"
+                  className="mt-2 w-full"
                 >
                   <option value="local">Local merge</option>
                   <option value="github-pr">GitHub pull requests</option>
-                </select>
+                </Select>
               </label>
 
               {editingBoard.integrationNote && (
@@ -3868,7 +3874,8 @@ export function App() {
                 <>
                   <label className="mt-3 flex items-center gap-2 text-xs">
                     Automatic starts per 24 hours{" "}
-                    <select
+                    <Select
+                      className="w-auto"
                       aria-label="Auto pickup daily start limit"
                       value={pickupBoard.pickupDailyLimit}
                       disabled={busy}
@@ -3900,7 +3907,6 @@ export function App() {
                           updateBoard(updated);
                         });
                       }}
-                      className="rounded-md border border-border bg-background px-2 py-1"
                     >
                       <option value={0}>No limit</option>
                       {Array.from({ length: 99 }, (_, index) => index + 1).map(
@@ -3910,7 +3916,7 @@ export function App() {
                           </option>
                         ),
                       )}
-                    </select>
+                    </Select>
                   </label>
                   <p className="mt-2 text-xs text-muted-foreground">
                     {pickupBoard.pickupDailyLimit === 0
@@ -4078,7 +4084,8 @@ export function App() {
               </p>
               <label className="mt-4 flex items-center gap-2 text-xs">
                 Concurrent runs{" "}
-                <select
+                <Select
+                  className="w-auto"
                   aria-label="Auto pickup concurrency"
                   value={pickupBoard.pickupConcurrency}
                   disabled={busy}
@@ -4098,14 +4105,13 @@ export function App() {
                       updateBoard(updated);
                     });
                   }}
-                  className="rounded-md border border-border bg-background px-2 py-1"
                 >
                   {[1, 2, 3, 4].map((limit) => (
                     <option key={limit} value={limit}>
                       {limit}
                     </option>
                   ))}
-                </select>
+                </Select>
               </label>
               <Button
                 className="mt-3"
@@ -4162,7 +4168,8 @@ export function App() {
               </p>
               <label className="mt-3 flex items-center gap-2 text-xs">
                 Agent reviews at the same time
-                <select
+                <Select
+                  className="w-auto"
                   aria-label="Agent review concurrency"
                   value={editingBoard.autoReviewConcurrency ?? 1}
                   disabled={busy}
@@ -4181,14 +4188,13 @@ export function App() {
                       );
                     })
                   }
-                  className="rounded-md border border-border bg-background px-2 py-1"
                 >
                   {[1, 2, 3, 4].map((count) => (
                     <option key={count} value={count}>
                       {count}
                     </option>
                   ))}
-                </select>
+                </Select>
               </label>
               <Button
                 className="mt-3"
@@ -4501,14 +4507,16 @@ function PullRequestBadge({
   card: Card;
   onOpen?: () => void;
 }) {
-  const tone =
-    card.prState === "MERGED"
-      ? "border-status-review/40 bg-status-review/10 text-status-review"
-      : card.prState === "CLOSED" || card.prChecks === "failing"
-        ? "border-status-failed/40 bg-status-failed/10 text-status-failed"
-        : "border-border text-muted-foreground";
   return (
-    <span
+    <Badge
+      tone={
+        card.prState === "MERGED"
+          ? "success"
+          : card.prState === "CLOSED" || card.prChecks === "failing"
+            ? "danger"
+            : "neutral"
+      }
+      hollow={card.prState === "OPEN" && card.prChecks === "pending"}
       data-testid="pr-badge"
       role={onOpen ? "link" : undefined}
       onClick={
@@ -4527,32 +4535,27 @@ function PullRequestBadge({
       ]
         .filter(Boolean)
         .join(" \u00b7 ")}
-      className={`rounded border px-1.5 py-px font-mono text-[11px] leading-4 font-medium ${tone}`}
     >
       PR #{card.prNumber}
       {card.prChecks && card.prState === "OPEN"
         ? ` \u00b7 ${card.prChecks}`
         : ""}
-    </span>
+    </Badge>
   );
 }
 function OriginMainBadge({ state }: { state: "pushed" | "local" }) {
   return (
-    <span
+    <Badge
+      tone={state === "pushed" ? "success" : "warning"}
       data-testid="origin-main-badge"
       title={
         state === "pushed"
           ? "The merge commit is on origin/main, as of the last fetch"
           : "Merged into local main only; origin/main did not have it at the last fetch. Push main to publish it"
       }
-      className={`rounded border px-1.5 py-px text-[11px] leading-4 font-medium ${
-        state === "pushed"
-          ? "border-status-review/40 bg-status-review/10 text-status-review"
-          : "border-status-interrupted/40 bg-status-interrupted/10 text-status-interrupted"
-      }`}
     >
       {state === "pushed" ? "On origin/main" : "Merged locally, not pushed"}
-    </span>
+    </Badge>
   );
 }
 /** Says a Review card is your turn, who has it if not, or that a running agent may be stuck or has been quiet. */
@@ -4565,43 +4568,34 @@ function ActivityBadge({
 }) {
   if (card.status === "interrupted")
     return (
-      <span
-        data-testid="activity-badge"
-        className="flex items-center gap-1 rounded border border-border px-1.5 py-px text-[11px] leading-4 font-medium text-muted-foreground"
-      >
-        <CirclePause size={10} aria-hidden />
+      <Badge tone="warning" data-testid="activity-badge">
         Interrupted
-      </span>
+      </Badge>
     );
   if (card.status === "review" && card.reviewWait)
     return (
-      <span
+      <Badge
+        tone="neutral"
+        hollow={activity === "working"}
         data-testid="activity-badge"
-        className="flex items-center gap-1 rounded border border-border px-1.5 py-px text-[11px] leading-4 font-medium text-muted-foreground"
       >
-        {activity === "working" ? (
-          <LoaderCircle size={10} className="animate-spin" aria-hidden />
-        ) : (
-          <Hourglass size={10} aria-hidden />
-        )}
         {reviewWaitText(card)}
-      </span>
+      </Badge>
     );
-  // An agent approval only waits for your Approve, so it reads quieter than a hand-off with a finding.
   if (agentApproved(card))
     return (
-      <span
+      <Badge
+        tone="success"
         data-testid="activity-badge"
         title="The agent reviewer approved this attempt; Approve merges it"
-        className="flex items-center gap-1 rounded border border-status-review px-1.5 py-px text-[11px] leading-4 font-medium text-foreground"
       >
-        <ShieldCheck size={10} aria-hidden />
         {reviewActionText(card)}
-      </span>
+      </Badge>
     );
   if (needsYourReview(card))
     return (
-      <span
+      <Badge
+        tone="success"
         data-testid="activity-badge"
         title={
           card.reviewAction === "accept_findings"
@@ -4612,36 +4606,33 @@ function ActivityBadge({
                 ? "The agent reviewer left this attempt for you; see its Reviews tab"
                 : "Ready for your review"
         }
-        className="flex items-center gap-1 rounded border border-status-review bg-status-review px-1.5 py-px text-[11px] leading-4 font-semibold text-background"
       >
-        <Eye size={10} aria-hidden />
         {reviewActionText(card) || "Your turn"}
-      </span>
+      </Badge>
     );
   if (card.status === "running" && card.stuck)
     return (
-      <span
+      <Badge
+        tone="warning"
         data-testid="activity-badge"
         title={`The run ${card.stuck}. Topiary told the agent to try a different approach. Check the attempt log, and stop the run if it repeats the same steps.`}
-        className="flex items-center gap-1 rounded border border-status-interrupted/40 bg-status-interrupted/10 px-1.5 py-px text-[11px] leading-4 font-medium text-status-interrupted"
       >
-        <Repeat size={10} aria-hidden />
         May be stuck
-      </span>
+      </Badge>
     );
   if (activity !== "quiet" || !card.lastActivityAt) return null;
   const minutes = Math.round(
     (Date.now() - Date.parse(card.lastActivityAt)) / 60_000,
   );
   return (
-    <span
+    <Badge
+      tone="warning"
+      hollow
       data-testid="activity-badge"
       title="The agent has not reported anything for a while. A long command can be quiet. If it stays quiet, check the attempt log."
-      className="flex items-center gap-1 rounded border border-status-interrupted/40 bg-status-interrupted/10 px-1.5 py-px text-[11px] leading-4 font-medium text-status-interrupted"
     >
-      <CirclePause size={10} aria-hidden />
       Quiet {minutes}m
-    </span>
+    </Badge>
   );
 }
 
@@ -4649,26 +4640,26 @@ function ActivityBadge({
 function StaleBadge({ card }: { card: Card }) {
   const days = reviewAgeDays(card) ?? 0;
   return (
-    <span
+    <Badge
+      tone="warning"
       data-testid="stale-badge"
       title={`In Review for ${days} ${days === 1 ? "day" : "days"}, so main has probably changed. Approve it, run it again on current main, or close it.`}
-      className="flex items-center gap-1 rounded border border-status-interrupted/40 bg-status-interrupted/10 px-1.5 py-px text-[11px] leading-4 font-medium tabular-nums text-status-interrupted"
     >
-      <CalendarClock size={10} aria-hidden />
       Stale {days}d
-    </span>
+    </Badge>
   );
 }
 
 function WaitingBadge({ waiting }: { waiting: Card[] }) {
   return (
-    <span
+    <Badge
+      tone="info"
+      hollow
       data-testid="waiting-badge"
       title={`Starts after ${waiting.map((item) => item.title).join(", ")} ${waiting.length === 1 ? "is" : "are"} Done`}
-      className="rounded border border-status-running/40 bg-status-running/10 px-1.5 py-px text-[11px] leading-4 font-medium text-status-running"
     >
       Waiting on {waiting.length}
-    </span>
+    </Badge>
   );
 }
 function PriorityNumber({ priority }: { priority: Priority }) {

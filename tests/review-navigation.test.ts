@@ -628,7 +628,7 @@ test("a save that arrives after a re-review replaced the list is refused and the
     await group.getByRole("checkbox", { name: "Open it on a phone" }).check();
     await saving;
     // Meanwhile the run is reviewed again and the new review leaves a different list on the same run.
-    Object.assign(job, { humanChecks: JSON.stringify(["Check the iPad layout"]), humanChecksTicked: "", humanChecksRevision: job.humanChecksRevision + 2 });
+    Object.assign(job, { humanChecks: JSON.stringify(["Check the iPad layout"]), humanChecksTicked: "", humanChecksRevision: job.humanChecksRevision + 2, humanChecksGeneration: 3 });
     const ipad = group.getByRole("checkbox", { name: "Check the iPad layout" });
     await ipad.waitFor(); // A poll with the newer revision replaced the list on screen.
     assert.equal(await ipad.isChecked(), false, "the old click does not tick the new list");
@@ -639,5 +639,206 @@ test("a save that arrives after a re-review replaced the list is refused and the
     assert.equal(await ipad.isChecked(), false);
     assert.equal(await group.getByRole("checkbox", { name: "Open it on a phone" }).count(), 0);
     assert.equal(job.humanChecksTicked, "", "the server kept the new list unticked");
+  } finally { await page.close(); }
+});
+
+/** A finished review of the card's run that left `checks` for a person, at checklist revision and generation 1. */
+const reviewWithChecks = (checks: string[]) => ({ cardId: "card", runId: "run", state: "needs_human", details: "Agent requested human review: screens need a look", fingerprint: "",
+  startedAt: "2026-01-01", finishedAt: "2026-01-01" as string | null, agent: "", interruptions: 0, requeued: 0, changes: "", humanChecks: JSON.stringify(checks), humanChecksTicked: "", humanChecksRevision: 1, humanChecksGeneration: 1 });
+
+test("an unsaved tick does not show on the identical list a re-review left", async () => {
+  const page = await browser.newPage();
+  const job = reviewWithChecks(["Open it on a phone"]);
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  let arrived!: () => void;
+  const saving = new Promise<void>(resolve => { arrived = resolve; });
+  const refused: number[] = [];
+  try {
+    await checklistCard(page, job, async tick => {
+      arrived();
+      await held; // The save is slow to reach the server.
+      try { return saveLikeServer(job, tick); }
+      catch (error) { refused.push((error as { status: number }).status); throw error; }
+    });
+    const group = page.getByRole("group", { name: "Checks for you" });
+    const box = group.getByRole("checkbox", { name: "Open it on a phone" });
+    await box.check();
+    await saving;
+    await group.getByText("1 of 1 done").waitFor();
+    // The run is reviewed again and the new review leaves the same text, unticked, at a newer revision.
+    Object.assign(job, { humanChecksTicked: "", humanChecksRevision: job.humanChecksRevision + 2, humanChecksGeneration: job.humanChecksGeneration + 2 });
+    await group.getByText("0 of 1 done").waitFor({ timeout: 5000 }); // The next poll drops the old list's unsaved tick.
+    assert.equal(await box.isChecked(), false, "the old click does not show on the new list");
+    release();
+    await page.getByText(/checklist changed since you opened it/).first().waitFor();
+    assert.deepEqual(refused, [409]);
+    await painted(page);
+    assert.equal(await box.isChecked(), false);
+    assert.equal(job.humanChecksTicked, "", "the server kept the new list unticked");
+  } finally { await page.close(); }
+});
+
+test("a click on the list a re-review left is saved while a save from the old list is still pending", async () => {
+  const page = await browser.newPage();
+  const job = reviewWithChecks(["Open it on a phone"]);
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  let arrived!: () => void;
+  const saving = new Promise<void>(resolve => { arrived = resolve; });
+  const ticks: Tick[] = [];
+  const refused: number[] = [];
+  try {
+    await checklistCard(page, job, async tick => {
+      ticks.push(tick);
+      if (ticks.length === 1) { arrived(); await held; } // The old list's save is slow to reach the server.
+      try { return saveLikeServer(job, tick); }
+      catch (error) { refused.push((error as { status: number }).status); throw error; }
+    });
+    const group = page.getByRole("group", { name: "Checks for you" });
+    await group.getByRole("checkbox", { name: "Open it on a phone" }).check();
+    await saving;
+    Object.assign(job, { humanChecks: JSON.stringify(["Check the iPad layout"]), humanChecksTicked: "", humanChecksRevision: job.humanChecksRevision + 2, humanChecksGeneration: job.humanChecksGeneration + 2 });
+    const ipad = group.getByRole("checkbox", { name: "Check the iPad layout" });
+    await ipad.waitFor();
+    const saved = page.waitForResponse(response => response.url().endsWith("/human-checks") && response.status() === 200, { timeout: 5000 });
+    await ipad.check();
+    await saved; // The new click does not wait behind the old list's save.
+    assert.deepEqual(ticks.at(-1), { runId: "run", revision: 3, index: 0, ticked: true }, "the click names the new list's revision");
+    assert.equal(job.humanChecksTicked, "[0]");
+    await group.getByText("1 of 1 done").waitFor();
+    const refusal = page.waitForResponse(response => response.url().endsWith("/human-checks") && response.status() === 409);
+    release();
+    await refusal;
+    await painted(page);
+    assert.deepEqual(refused, [409], "the old list's save is refused");
+    assert.equal(await ipad.isChecked(), true, "the refusal does not undo the new click");
+    assert.equal(await page.getByText(/checklist changed since you opened it/).count(), 0, "no error for a list the person already moved on from");
+    await page.reload();
+    const reloaded = page.getByRole("group", { name: "Checks for you" }).getByRole("checkbox", { name: "Check the iPad layout" });
+    await reloaded.waitFor();
+    assert.equal(await reloaded.isChecked(), true, "the server kept the new click");
+  } finally { await page.close(); }
+});
+
+test("a save answered after a re-review started does not bring the old review and its checklist back", async () => {
+  const page = await browser.newPage();
+  const job = reviewWithChecks(["Open it on a phone"]);
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  let arrived!: () => void;
+  const saving = new Promise<void>(resolve => { arrived = resolve; });
+  try {
+    await checklistCard(page, job, async tick => {
+      const saved = saveLikeServer(job, tick); // The server saves the tick, but its answer is slow to come back.
+      arrived();
+      await held;
+      return saved;
+    });
+    await page.getByRole("tab", { name: /^Reviews?\b/ }).click();
+    await page.getByText("Agent review: needs you").waitFor();
+    await page.getByRole("group", { name: "Checks for you" }).getByRole("checkbox", { name: "Open it on a phone" }).check();
+    await saving;
+    // The run is reviewed again: starting the review clears the list and moves the revision on.
+    Object.assign(job, { state: "running", details: "Reading the diff", finishedAt: null, humanChecks: "", humanChecksTicked: "", humanChecksRevision: job.humanChecksRevision + 1, humanChecksGeneration: job.humanChecksGeneration + 1 });
+    await page.getByText("Agent review: checking").waitFor({ timeout: 5000 });
+    const answered = page.waitForResponse(response => response.url().endsWith("/human-checks"));
+    release();
+    await answered;
+    await painted(page);
+    assert.equal(await page.getByText("Agent review: checking").count(), 1, "the review stays running");
+    assert.equal(await page.getByText("Agent review: needs you").count(), 0, "the late answer does not restore the old review");
+    assert.equal(await page.getByRole("group", { name: "Checks for you" }).count(), 0, "nor its checklist");
+    assert.equal(await page.getByText("Reading the diff").count(), 1);
+  } finally { await page.close(); }
+});
+
+
+test("a poll that shows a committed save keeps later clicks in the same queue, so every save lands in click order", async () => {
+  const page = await browser.newPage();
+  const job = reviewWithChecks(["Open it on a phone", "Open it on a tablet", "Open it on a desktop"]);
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  let arrived!: () => void;
+  const saving = new Promise<void>(resolve => { arrived = resolve; });
+  const ticks: Tick[] = [];
+  const refused: number[] = [];
+  try {
+    await checklistCard(page, job, async tick => {
+      ticks.push(tick);
+      try {
+        const saved = saveLikeServer(job, tick);
+        if (ticks.length === 1) { arrived(); await held; } // The server saved the first tick, but its answer is slow.
+        return saved;
+      } catch (error) { refused.push((error as { status: number }).status); throw error; }
+    });
+    const group = page.getByRole("group", { name: "Checks for you" });
+    const [phone, tablet, desktop] = ["phone", "tablet", "desktop"].map(name => group.getByRole("checkbox", { name: `Open it on a ${name}` }));
+    await phone.check();
+    await saving;
+    await tablet.check(); // Waits behind the first save.
+    // A poll reads the job with the first save committed, at a newer revision but the same generation.
+    await page.waitForResponse(async response => response.url().endsWith("/auto-review") && (await response.json())[0]?.humanChecksRevision === 2, { timeout: 5000 });
+    await painted(page);
+    assert.equal(await tablet.isChecked(), true, "the poll does not hide the tick still waiting");
+    await desktop.check();
+    assert.equal(ticks.length, 1, "the third click waits in the same queue");
+    const third = page.waitForResponse(response => response.url().endsWith("/human-checks") && response.request().postDataJSON().index === 2);
+    release();
+    await third;
+    await group.getByText("3 of 3 done").waitFor();
+    assert.deepEqual(ticks.map(({ index, revision }) => ({ index, revision })), [{ index: 0, revision: 1 }, { index: 1, revision: 2 }, { index: 2, revision: 3 }], "each save names the revision the one before it returned");
+    assert.deepEqual(refused, []);
+    assert.equal(job.humanChecksTicked, "[0,1,2]");
+    await page.reload();
+    await page.getByRole("group", { name: "Checks for you" }).getByText("3 of 3 done").waitFor();
+  } finally { await page.close(); }
+});
+
+test("a click on the list a re-review left is saved while the reload after the old list's refused save is still pending", async () => {
+  const page = await browser.newPage();
+  const job = reviewWithChecks(["Open it on a phone"]);
+  // Polls answer at once until `hold` is set; then each one reads the job and waits for its own release.
+  let hold = false;
+  const held: (() => void)[] = [];
+  let onHeld: (() => void) | undefined;
+  const heldCount = (count: number) => new Promise<void>(resolve => {
+    onHeld = () => { if (held.length >= count) resolve(); };
+    onHeld();
+  });
+  const ticks: Tick[] = [];
+  try {
+    await checklistCard(page, job, async tick => { ticks.push(tick); return saveLikeServer(job, tick); }, async () => {
+      if (!hold) return;
+      await new Promise<void>(resolve => { held.push(resolve); onHeld?.(); });
+    });
+    const group = page.getByRole("group", { name: "Checks for you" });
+    const phone = group.getByRole("checkbox", { name: "Open it on a phone" });
+    await phone.waitFor();
+    hold = true;
+    await heldCount(1); // A regular poll read the old list and waits.
+    // The run is reviewed again before the person's click reaches the server.
+    Object.assign(job, { humanChecks: JSON.stringify(["Check the iPad layout"]), humanChecksTicked: "", humanChecksRevision: job.humanChecksRevision + 2, humanChecksGeneration: job.humanChecksGeneration + 2 });
+    const refusal = page.waitForResponse(response => response.url().endsWith("/human-checks") && response.status() === 409);
+    await phone.check({ force: true, noWaitAfter: true }).catch(() => {}); // Its save is refused, so the box flips back.
+    await refusal;
+    await heldCount(2); // The reload after the refusal read the new list and waits.
+    hold = false;
+    held[0](); // The old poll answers; the next regular poll shows the replacement.
+    const ipad = group.getByRole("checkbox", { name: "Check the iPad layout" });
+    await ipad.waitFor({ timeout: 5000 });
+    const reached = page.waitForRequest(request => request.url().endsWith("/human-checks") && request.postDataJSON().revision === 3, { timeout: 3000 });
+    await ipad.check();
+    await reached; // The new click does not wait for the old batch's reload.
+    assert.equal(ticks.length, 2);
+    await group.getByText("1 of 1 done").waitFor();
+    held[1](); // The reload answers at last.
+    await painted(page);
+    assert.equal(await ipad.isChecked(), true);
+    assert.equal(job.humanChecksTicked, "[0]");
+    await page.reload();
+    const reloaded = page.getByRole("group", { name: "Checks for you" }).getByRole("checkbox", { name: "Check the iPad layout" });
+    await reloaded.waitFor();
+    assert.equal(await reloaded.isChecked(), true, "the server kept the click on the new list");
   } finally { await page.close(); }
 });

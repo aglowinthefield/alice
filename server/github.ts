@@ -7,6 +7,7 @@ import type { Board, Card, RepoBoard } from "./board.js";
 import { githubRepo, parsePullRequestUrl } from "./github-url.js";
 import { githubMarkdown } from "./github-markdown.js";
 import { loopGuards } from "./repo-limits.js";
+import { redact } from "./secrets.js";
 
 // GitHub pull request integration. On a `github-pr` board a card is Done once its PR has merged on GitHub
 // and the merge commit is on origin/main. Local main is only ever fast-forwarded to origin/main.
@@ -35,7 +36,7 @@ const listFields = "number,url,state,mergedAt,mergeCommit,headRefName,headRefOid
 
 type Exec = { stdout: string; stderr: string };
 function run(bin: string, args: string[], cwd?: string, timeout = 60_000): Promise<Exec> {
-  const started = Date.now(), label = `${bin} ${args.filter(arg => !arg.startsWith("body=") && !arg.includes("\n")).slice(0, 6).join(" ").slice(0, 120)}`;
+  const started = Date.now(), label = redact(`${bin} ${args.filter(arg => !arg.startsWith("body=") && !arg.includes("\n")).slice(0, 6).join(" ").slice(0, 120)}`);
   return new Promise((resolve, reject) => {
     execFile(...command(bin, args), { cwd, timeout, maxBuffer: 16 * 1024 * 1024, encoding: "utf8", env: { ...process.env, GH_PROMPT_DISABLED: "1", GIT_TERMINAL_PROMPT: "0" } }, (error, stdout, stderr) => {
       console.debug(`[gh] ${error ? "FAILED" : "ok"} ${Date.now() - started}ms ${label}`);
@@ -265,9 +266,9 @@ export class GitHub {
   async ready(repo: string, number: number): Promise<void> {
     await this.gh(["pr", "ready", String(number), "--repo", repo]);
   }
-  /** Posts a comment on a PR. */
+  /** Posts a comment on a PR. The body may quote an agent's report, so it is redacted. */
   async comment(repo: string, number: number, body: string): Promise<void> {
-    await this.gh(["pr", "comment", String(number), "--repo", repo, "--body", body]);
+    await this.gh(["pr", "comment", String(number), "--repo", repo, "--body", redact(body)]);
   }
   /** A PR's recent comments, reviews and inline review comments, in one GraphQL call. */
   async prComments(repo: string, number: number): Promise<PrComment[]> {
@@ -288,9 +289,9 @@ export class GitHub {
   async reactToNode(nodeId: string): Promise<void> {
     await this.gh(["api", "graphql", "-f", "query=mutation($id: ID!, $content: ReactionContent!) { addReaction(input: {subjectId: $id, content: $content}) { reaction { content } } }", "-f", `id=${nodeId}`, "-f", `content=${acknowledgedReaction.toUpperCase()}`]);
   }
-  /** Opens a PR (a draft one when asked) and returns its URL. `gh` errors (title rules, permissions) are thrown verbatim. */
+  /** Opens a PR (a draft one when asked) and returns its URL. The title and body are redacted. `gh` errors (title rules, permissions) are thrown verbatim. */
   async create(repo: string, branch: string, title: string, body: string, draft = false): Promise<string> {
-    const output = await this.gh(["pr", "create", "--repo", repo, "--head", branch, "--base", "main", "--title", title, "--body", body, ...(draft ? ["--draft"] : [])]);
+    const output = await this.gh(["pr", "create", "--repo", repo, "--head", branch, "--base", "main", "--title", redact(title), "--body", redact(body), ...(draft ? ["--draft"] : [])]);
     const url = output.trim().split("\n").reverse().find(line => parsePullRequestUrl(line.trim()));
     if (!url) throw new Error(`gh pr create did not print a pull request URL: ${output.trim().slice(0, 500)}`);
     return url.trim();
@@ -693,9 +694,13 @@ export class GitHubSync {
       return true;
     }
   }
+  /**
+   * The fix run starts once the sync gets to it, and only if the card is still in Review: a card that left Review
+   * meanwhile (the operator stopped a fix run, say) is a person's, and any failures it kept wait for the run they start.
+   */
   private startRework(card: Card): { rework: () => unknown } {
     const rework = this.rework!;
-    return { rework: () => rework(this.board.getCard(card.id)!) };
+    return { rework: () => { const fresh = this.board.getCard(card.id); return fresh?.status === "review" ? rework(fresh) : undefined; } };
   }
   /**
    * Removes a Done card's worktree and branch. A squash merge leaves the branch unmerged by Git ancestry, so

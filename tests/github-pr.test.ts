@@ -16,6 +16,7 @@ import { worktrunkVersion } from "../server/platform.js";
 import { diffSummary, draftPrompt, draftPullRequest, maxDraftPatchChars, readPullRequestRules, type PullRequestRules } from "../server/pr-draft.js";
 import type { Card, Run } from "../server/board.js";
 import { semanticTitleProblem } from "../src/pr-title.js";
+import { addWebhookSecret } from "../server/secrets.js";
 
 // A local bare repository plays origin and a fake `gh` on PATH plays GitHub. The fake keeps its pull requests
 // in prs.json, logs each call to calls.log, fails every call but --version while auth-fail exists, and fails the batched
@@ -783,6 +784,23 @@ test("github-pr: a failing pre-push hook's stdout and stderr both reach the erro
   } finally { f.cleanup(); }
 });
 
+test("github-pr: a pre-push hook that prints the Discord webhook and fails leaves it out of push progress and the error", async () => {
+  const f = fixture(), token = "push_hook_secret_token_for_the_test", hook = `https://discord.com/api/webhooks/3/${token}`;
+  try {
+    addWebhookSecret(hook);
+    const card = await reviewedCard(f);
+    writeFileSync(join(f.repo, ".git", "hooks", "pre-push"), `#!/bin/sh\necho 'Posting to ${hook}' >&2\necho 'token ${token} is set'\nexit 1\n`);
+    chmodSync(join(f.repo, ".git", "hooks", "pre-push"), 0o755);
+    const integration = new Integration(f.board, f.data);
+    const error = await integration.openPullRequest(f.board.getCard(card.id)!, integration.review(f.board.getCard(card.id)!).fingerprint, f.github).catch((e: unknown) => e);
+    assert.ok(error instanceof PushHookError);
+    const progress = integration.pushProgress(card.id)!;
+    assert.ok(progress.log.includes("Posting to [redacted]") && progress.log.includes("token [redacted] is set"), progress.log.join("\n"));
+    for (const text of [progress.log.join("\n"), progress.error ?? "", error.message, error.output]) assert.ok(!text.includes(token), text);
+    assert.match(progress.error ?? "", /Posting to \[redacted\]/);
+  } finally { f.cleanup(); }
+});
+
 test("github-pr: without gh, or when gh is signed out, the board shows an error and does nothing", async () => {
   const f = fixture();
   try {
@@ -1179,6 +1197,49 @@ test("github-pr: CI fix runs retry a start that failed, stop at the limit, and l
     assert.equal(f.comments().filter(c => /Topiary has stopped sending it back/.test(c.body)).length, 1, "said once");
     assert.match(f.board.getCard(card.id)!.prError ?? "", /after 3 automatic fix runs/, "the reason stays on the card");
     assert.equal(f.board.getCard(card.id)!.reviewWait, null, "past the limit, CI is yours to fix");
+  } finally { f.cleanup(); }
+});
+
+test("github-pr: a CI fix the operator stops after an output block during a sync is not restarted, and its failures wait for a manual run", async () => {
+  const f = fixture();
+  const prompts = join(f.dir, "prompts"), once = join(f.dir, "once");
+  const blocked = JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage: "This request was blocked as it seems to violate Anthropic's Terms of Service restrictions on reverse engineering or duplicating model outputs." } });
+  // The first fix call is blocked by the provider and waits for Stop; any later call records its prompt and settles.
+  const fixPi = join(f.dir, "pi-fix");
+  writeFileSync(fixPi, `#!/bin/sh\nfor last; do :; done\nif [ -f '${once}' ]; then printf '%s\\n---\\n' "$last" >> '${prompts}'; printf '%s\\n' '{"type":"agent_settled","aborted":false}'; exit 0; fi\ntouch '${once}'\nprintf '%s\\n' '${blocked.replace(/'/g, "'\\''")}'\nexec sleep 30\n`);
+  chmodSync(fixPi, 0o755);
+  const worker = new Worker(f.board, f.data, fixPi);
+  const started: string[] = [];
+  let midSync = async () => {};
+  // The sync lists its Review cards first, then asks GitHub for their PRs; the Stop lands in between.
+  const github = Object.assign(Object.create(f.github) as GitHub, { listPullRequests: async (repo: string) => { await midSync(); return f.github.listPullRequests(repo); } });
+  const sync = new GitHubSync(f.board, f.data, github, undefined, 60_000, card => { started.push(card.id); return worker.start(card, "manual", "to fix failing CI on the pull request"); });
+  try {
+    const card = await reviewedCard(f);
+    await approve(f, card.id);
+    const [pr] = f.prs();
+    const pushed = git(f.origin, "rev-parse", `refs/heads/topiary/${card.id}`);
+    const done = new Date(Date.now() - 1000).toISOString();
+    f.setPrs([{ ...pr, headRefOid: pushed, statusCheckRollup: [{ name: "lint", workflowName: "CI", status: "COMPLETED", conclusion: "FAILURE", startedAt: done, completedAt: done, detailsUrl: "https://ci.example/lint" }] }]);
+    midSync = async () => {
+      midSync = async () => {};
+      f.board.recordCiFailure(card.id, pushed, "FAILED lint: SENTINEL_CI_FAILURE");
+      const fix = worker.start(f.board.getCard(card.id)!, "manual", "to fix failing CI on the pull request");
+      await waitFor(() => f.board.getRun(fix.id)!.output.includes("Provider request failed"));
+      worker.stop(fix.id);
+      await waitFor(() => f.board.getRun(fix.id)!.status !== "running");
+    };
+    await sync.syncBoard(f.repoBoard.id);
+    assert.deepEqual(started, [], "the sync's Review snapshot does not restart the stopped fix");
+    assert.equal(f.board.listRuns(card.id).length, 2);
+    assert.equal(f.board.getCard(card.id)!.status, "failed");
+    assert.equal(f.board.getCard(card.id)!.failureSummary, "Stopped by hand");
+    assert.match(f.board.getCiFeedback(card.id)?.failures ?? "", /SENTINEL_CI_FAILURE/);
+    await sync.syncBoard(f.repoBoard.id);
+    assert.deepEqual(started, [], "a Failed card's PR starts no runs");
+    const manual = worker.start(f.board.getCard(card.id)!);
+    await waitFor(() => f.board.getRun(manual.id)!.status !== "running");
+    assert.match(readFileSync(prompts, "utf8"), /SENTINEL_CI_FAILURE/, "the operator's run gets the failures the stopped fix took");
   } finally { f.cleanup(); }
 });
 

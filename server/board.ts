@@ -284,7 +284,7 @@ export class Board {
     // 1 for a card made outside the board UI (CLI, chat, agents, scripts, plans) until the operator opens the board.
     // Cards that exist before this column are not new, and a card made in the board UI never is.
     if (!cardColumns.has("unseen")) this.db.exec("ALTER TABLE cards ADD COLUMN unseen INTEGER NOT NULL DEFAULT 0");
-    for (const column of ["prOverrideUrl TEXT", "prNumber INTEGER", "prUrl TEXT", "prState TEXT", "prChecks TEXT", "prError TEXT", "ciReworks INTEGER NOT NULL DEFAULT 0", "ciReworkSha TEXT", "prPushedRunId TEXT", "prCiPending INTEGER NOT NULL DEFAULT 0", "createdCardIds TEXT", "conflictRepairs INTEGER NOT NULL DEFAULT 0", "conflictRepairKey TEXT", "prCommentsSeen TEXT", "autoRetries INTEGER NOT NULL DEFAULT 0", "autoRetryAt TEXT", "prStatusComment TEXT"])
+    for (const column of ["prOverrideUrl TEXT", "prNumber INTEGER", "prUrl TEXT", "prState TEXT", "prChecks TEXT", "prError TEXT", "ciReworks INTEGER NOT NULL DEFAULT 0", "ciReworkSha TEXT", "prPushedRunId TEXT", "prCiPending INTEGER NOT NULL DEFAULT 0", "createdCardIds TEXT", "conflictRepairs INTEGER NOT NULL DEFAULT 0", "conflictRepairFailures INTEGER NOT NULL DEFAULT 0", "conflictRepairKey TEXT", "conflictRepairRunId TEXT", "conflictRepairMain TEXT", "prCommentsSeen TEXT", "autoRetries INTEGER NOT NULL DEFAULT 0", "autoRetryAt TEXT", "prStatusComment TEXT"])
       if (!cardColumns.has(column.split(" ")[0])) this.db.exec(`ALTER TABLE cards ADD COLUMN ${column}`);
     if (!cardColumns.has("prPushedRunId")) {
       // Before this column, a PR was opened from the latest run unless a CI fix run came after it. When a fix run may
@@ -690,21 +690,42 @@ export class Board {
   }
   /**
    * The PR conflicts with main and the conflict is small enough to repair unattended: count a repair round, keep the
-   * conflict for the next run, and remember `key` (the PR head) so the same conflict is sent back once.
+   * conflict for the next run, and remember `key` (the PR head) so the same conflict is sent back once. The repair
+   * waits for a run to claim it (`startCiFix`); an earlier repair still unjudged is dropped.
    */
   recordConflictRepair(cardId: string, key: string, headSha: string, files: string[], details: string): void {
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      this.db.prepare("UPDATE cards SET conflictRepairs=conflictRepairs+1, conflictRepairKey=? WHERE id=?").run(key, cardId);
+      this.db.prepare("UPDATE cards SET conflictRepairs=conflictRepairs+1, conflictRepairKey=?, conflictRepairRunId=NULL, conflictRepairMain=NULL WHERE id=?").run(key, cardId);
       this.recordMergeFailure(cardId, files, details);
       this.db.prepare("INSERT INTO ci_feedback(cardId, headSha, failures, createdAt, source) VALUES (?, ?, ?, ?, 'conflict') ON CONFLICT(cardId) DO UPDATE SET headSha=excluded.headSha, failures=excluded.failures, createdAt=excluded.createdAt, source='conflict'")
         .run(cardId, headSha, redact(details).slice(0, 20_000), now());
       this.db.exec("COMMIT");
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
   }
-  /** Marks a conflict as seen without repairing it (too big, or out of rounds). */
+  /** Marks a conflict as seen without repairing it (out of rounds). */
   markConflictHandled(cardId: string, key: string): void {
     this.db.prepare("UPDATE cards SET conflictRepairKey=? WHERE id=?").run(key, cardId);
+  }
+  /** The main tip `runId`, the run holding the card's conflict repair, repairs against: what it was told and is judged on. */
+  pinConflictRepair(cardId: string, runId: string, mainTip: string): void {
+    this.db.prepare("UPDATE cards SET conflictRepairMain=? WHERE id=? AND conflictRepairRunId=?").run(mainTip, cardId, runId);
+  }
+  /**
+   * `runId` hands its conflict repair on without an outcome: the provider kept it from acting, and its feedback goes
+   * to the next run, which claims the repair. The pinned main tip stays for a retry that reuses the same prompt.
+   */
+  releaseConflictRepair(cardId: string, runId: string): void {
+    this.db.prepare("UPDATE cards SET conflictRepairRunId=NULL WHERE id=? AND conflictRepairRunId=?").run(cardId, runId);
+  }
+  /**
+   * Records the outcome of the conflict repair `runId` holds, once: `failed` counts it toward
+   * `loopGuards.failedConflictRepairs`. Does nothing when `runId` holds no repair, so a run never settles a repair
+   * queued after it, and a second call changes nothing.
+   */
+  settleConflictRepair(cardId: string, runId: string, failed: boolean): void {
+    this.db.prepare("UPDATE cards SET conflictRepairFailures=conflictRepairFailures+?, conflictRepairRunId=NULL, conflictRepairMain=NULL WHERE id=? AND conflictRepairRunId=?")
+      .run(failed ? 1 : 0, cardId, runId);
   }
   /**
    * People asked Topiary for changes on the PR (`requests`, as JSON). Keeps them for the card's next run and moves the
@@ -752,11 +773,19 @@ export class Board {
       this.db.exec("COMMIT");
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
   }
-  /** Hands a run the waiting failures. A CI fix run is also marked, so its result is pushed without Approve; a hook fix waits for Approve. */
+  /**
+   * Hands a run the waiting failures. A CI fix run is also marked, so its result is pushed without Approve; a hook fix
+   * waits for Approve. A conflict repair belongs to the run from here: its outcome is that run's (`settleConflictRepair`).
+   */
   startCiFix(cardId: string, runId: string, source: CiFeedbackSource = "ci"): void {
-    // ciFix is 1 for a CI fix and 2 for a conflict repair; both are pushed without Approve.
-    if (source === "ci" || source === "conflict") this.db.prepare("UPDATE runs SET ciFix=? WHERE id=?").run(source === "conflict" ? 2 : 1, runId);
-    this.clearCiFeedback(cardId);
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      // ciFix is 1 for a CI fix and 2 for a conflict repair; both are pushed without Approve.
+      if (source === "ci" || source === "conflict") this.db.prepare("UPDATE runs SET ciFix=? WHERE id=?").run(source === "conflict" ? 2 : 1, runId);
+      if (source === "conflict") this.db.prepare("UPDATE cards SET conflictRepairRunId=? WHERE id=?").run(runId, cardId);
+      this.clearCiFeedback(cardId);
+      this.db.exec("COMMIT");
+    } catch (error) { this.db.exec("ROLLBACK"); throw error; }
   }
   /** Review cards whose refused push or commit is waiting for a run slot to go back to the agent (see `Worker.startHookFix`). */
   listWaitingHookFixes(): Card[] {
@@ -2006,6 +2035,9 @@ export class Board {
           : `Attempt ${run.attempt} failed${capped ? ` after ${card.autoRetries} automatic retries` : ""}: ${error ?? "unknown error"}`);
       }
       if (status === "review") this.clearMergeFailure(run.cardId);
+      // A conflict repair whose run failed (a fetch error, a stop, the time or cost limit) did not resolve its conflict.
+      // One that reached Review is judged once its result is on the pull request (`GitHubSync.judgeConflictRepair`).
+      if (status === "failed") this.settleConflictRepair(run.cardId, id, true);
       this.db.exec("COMMIT");
     } catch (err) { this.db.exec("ROLLBACK"); throw err; }
     this.notifyRun("finished", this.getRun(id)!);

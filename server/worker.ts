@@ -216,6 +216,10 @@ export class Worker {
     if (timedOut) this.board.append(run.id, continuing
       ? `Continuing attempt ${timedOut.attempt}'s Pi session ${run.sessionId}, which Topiary stopped at its run timeout.\n`
       : `Attempt ${timedOut.attempt} timed out, but its Pi session ${timedOut.sessionFile ? `file ${timedOut.sessionFile} is missing or unreadable` : "was never recorded"}, so this attempt starts a fresh session with the whole task.\n`);
+    // A pull request's conflict repair belongs to this run from its claim, so a failure on any path below (a fetch error,
+    // say) is the repair's outcome.
+    const repair = !!conflict && ciFeedback?.source === "conflict";
+    if (repair) this.board.startCiFix(card.id, run.id, "conflict");
     const prMode = this.board.integrationFor(card.repo) === "github-pr";
     let created = false;
     let mainMerged = "";
@@ -234,13 +238,15 @@ export class Worker {
     // A github-pr card conflicts with origin/main (fetched above), not with the local checkout's main.
     const mainRef = prMode ? "origin/main" : "main";
     const mainTip = conflict ? git(root, "rev-parse", mainRef) : null;
+    // The repair is judged against the tip it is told to merge, not the tip main had when it was queued.
+    if (repair) this.board.pinConflictRepair(card.id, run.id, mainTip!);
     // Topiary pushes this work through the repository's pre-push hook after Approve. A check the agent could have run
     // here otherwise surfaces only then, as another full round.
     const hookCheck = prMode || this.board.boardForRepo(card.repo)?.pushMainAfterMerge
       ? " After Approve, Topiary pushes this work through the repository's pre-push hook (find it with `git config core.hooksPath`, for example `.husky/pre-push`, or in `.git/hooks`). If there is one, run the checks it runs before you finish, and fix what they report, since a refused push sends the card back."
       : "";
     const instructions = conflict
-      ? `This is a merge-conflict repair attempt. Topiary could not merge this card into ${mainRef}. Conflicting files: ${JSON.stringify(conflict.files)}. Current ${mainRef} tip: ${mainTip}. Reconcile the reviewed card work with current ${mainRef}. You may merge ${mainRef} into the card worktree and stage and commit the resolution on the card branch only. Preserve both the card's intended behavior and unrelated changes already on main. Do not change main, push, create a PR, deploy, or post externally. Check the resolved work and report what you verified. ${ciFeedback?.source === "conflict" ? "Resolve every conflict that is mechanical, meaning the right result follows from the two sides without a product or design decision (both sides added lines, renamed or moved code, formatting, lockfiles you can regenerate, generated files you can rebuild). Run the checks that cover the files you touched. Topiary pushes your resolution to the pull request itself once you finish, so commit the merge and leave nothing unresolved. If a conflict needs a human decision (the two sides change the same behavior in incompatible ways, say), run `git merge --abort`, change nothing, and explain exactly what the decision is; Topiary posts your report on the pull request." : "Topiary will ask for human review and approval again; do not attempt to integrate it yourself."}`
+      ? `This is a merge-conflict repair attempt. Topiary could not merge this card into ${mainRef}. Conflicting files: ${JSON.stringify(conflict.files)}. Current ${mainRef} tip: ${mainTip}.${repair ? " Topiary checks your resolution against that commit." : ""} Reconcile the reviewed card work with current ${mainRef}. You may merge ${mainRef} into the card worktree and stage and commit the resolution on the card branch only. Preserve both the card's intended behavior and unrelated changes already on main. Do not change main, push, create a PR, deploy, or post externally. Check the resolved work and report what you verified. ${ciFeedback?.source === "conflict" ? "Resolve every conflict that is mechanical, meaning the right result follows from the two sides without a product or design decision (both sides added lines, renamed or moved code, formatting, lockfiles you can regenerate, generated files you can rebuild). Run the checks that cover the files you touched. Topiary pushes your resolution to the pull request itself once you finish, so commit the merge and leave nothing unresolved. If a conflict needs a human decision (the two sides change the same behavior in incompatible ways, say), run `git merge --abort`, change nothing, and explain exactly what the decision is; Topiary posts your report on the pull request." : "Topiary will ask for human review and approval again; do not attempt to integrate it yourself."}`
       : onCurrentMain
         ? currentMainRules(prMode) + hookCheck
         : "This is an implementation attempt. Do not stage, commit, push, create a PR, merge, deploy, or post externally unless the operator has independently authorized that action." + hookCheck;
@@ -260,9 +266,9 @@ export class Worker {
     const recoveryPrompt = freshNote ? `\n\n${freshNote.trim()}${earlierReport ? ` The last report an earlier attempt on this card wrote (it may be out of date):\n\n${earlierReport.slice(0, 4000)}` : ""}` : "";
     const prompt = `Task from Topiary card ${card.id}: ${card.title}\n\n${card.body}${recoveryPrompt}${currentMainPrompt}${filesPrompt ? `\n\n${filesPrompt}` : ""}${feedbackPrompt}${reviewerPrompt}${ciPrompt}${pushPrompt}${commitPrompt}${commentPrompt}\n\nWork in this dedicated worktree: ${worktree}. ${instructions} Follow this repository's own instructions. Stop and explain any blocker. ${evidence ? `${evidence} ` : ""}${NARRATION}At the end, state what changed, what you verified, and what remains. Do anything you can do in this worktree yourself and report it: run the checks, tests and scripts that verify your change, and before you finish run the repository's full local verification (the command its instructions give for reproducing all of CI) rather than only the narrow checks, naming any part you could not run, and finish small cleanups you noticed, instead of listing them. If there is work that should happen later but is not part of this card, or that you cannot do from here (it needs a push, credentials, a deploy, or a human decision), such as a migration to apply, list each as a bullet under a final "## Follow-ups" heading, each self-contained so someone can act on it without this conversation; Topiary turns them into triage cards. Omit the heading when there are none. If this card asks you to plan or break down a larger piece of work, do not implement it: finish your report with one fenced block tagged topiary-plan holding a JSON array of subtasks, each {"id":"short local id","title":"...","body":"self-contained instructions with acceptance criteria","dependsOn":["ids of subtasks that must finish first"]}, at most 20. Write each body as readable markdown, not one block of text: a one-line goal, then short sections or bullet lists (for example Steps, Acceptance), with backticks around file paths and commands. Make each subtask small enough for one agent run, and give subtasks that would edit the same files a dependsOn order so they do not conflict. A person reviews the plan, and Topiary turns it into cards that wait on their dependencies. In a planning report the plan is the deliverable: do not repeat plan items under Follow-ups, and keep questions, assumptions and decisions for the person in ordinary prose, not as Follow-ups. A Follow-up is only concrete work outside the plan that someone must do. A finished agent session requests review; it does not mark the card done.`;
     // Handed to this run; a later run should not see the same failures again.
-    if (ciPrompt || pushPrompt || commitPrompt || commentPrompt || (conflict && ciFeedback?.source === "conflict")) this.board.startCiFix(card.id, run.id, ciFeedback!.source);
+    if (ciPrompt || pushPrompt || commitPrompt || commentPrompt) this.board.startCiFix(card.id, run.id, ciFeedback!.source);
     const phase = conflict ? "conflict" : "work";
-    const handedOff = ciPrompt || pushPrompt || commitPrompt || commentPrompt || (conflict && ciFeedback?.source === "conflict") ? ciFeedback : undefined;
+    const handedOff = ciPrompt || pushPrompt || commitPrompt || commentPrompt || repair ? ciFeedback : undefined;
     // The continued session already holds the task, so it gets the continuation and only what is new since then.
     const continuation = continuing ? `${continuationMessage(timedOut!)}${currentMainPrompt}${filesPrompt ? `\n\n${filesPrompt}` : ""}${feedbackPrompt}${reviewerPrompt}${ciPrompt}${pushPrompt}${commitPrompt}${commentPrompt}` : null;
     const launch = () => this.launchPi(card, run, worktree, continuation ?? prompt, phase, handedOff, prompt);
@@ -557,6 +563,9 @@ export class Worker {
       const blocked = !ok && isOutputDuplicationBlock(terminalModelError) && taskPrompt.includes(NARRATION);
       const rejected = !ok && failureKind === "invalid-history";
       if (blocked && !reason) this.board.append(run.id, "\nAnthropic blocked this request as reverse engineering. Topiary will retry once in a fresh session without the narration instruction.\n");
+      // The provider kept this run from acting on its conflict repair, which goes on with the feedback below (to the
+      // retry, or the next run), so the run's failure is not the repair's outcome.
+      if ((blocked || rejected) && handedOff?.source === "conflict") this.board.releaseConflictRepair(card.id, run.id);
       // Pi exits 0 and settles even when the provider rejected its last request, so a provider failure leads the text
       // and the exit status only follows as detail; it must never read as a clean exit.
       const exit = `Pi exited (${signal ?? code ?? "unknown"})${termination}; ${settled ? "settled" : "no settlement event"}`;
@@ -617,7 +626,9 @@ export class Worker {
       this.board.noteCard(card.id, `Anthropic blocked attempt ${blocked.attempt} as reverse engineering; Topiary could not retry without narration: ${error instanceof Error ? error.message : String(error)}`);
       return;
     }
-    if (blocked.ciFix) this.board.startCiFix(card.id, run.id, blocked.ciFix === 2 ? "conflict" : "ci");
+    // Read afresh: `blocked` is the run as claimed, before `startCiFix` marked it a CI fix or conflict repair.
+    const ciFix = this.board.getRun(blocked.id)?.ciFix;
+    if (ciFix) this.board.startCiFix(card.id, run.id, ciFix === 2 ? "conflict" : "ci");
     this.board.append(run.id, `Retry of attempt ${blocked.attempt}, which Anthropic blocked as reverse engineering. This attempt runs in a fresh session without the narration instruction, so the live status line shows only tool activity.\n`);
     this.launchPi(card, run, worktree, prompt, phase, handedOff);
   }

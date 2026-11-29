@@ -70,7 +70,13 @@ type CardPullRequest = {
   prPushedRunId: string | null;
   prCiPending: number;
   conflictRepairs: number;
+  /** Conflict repairs that did not resolve their conflict; see `loopGuards.failedConflictRepairs`. */
+  conflictRepairFailures: number;
   conflictRepairKey: string | null;
+  /** The run holding the card's conflict repair until its outcome is recorded; null while one waits for a run. */
+  conflictRepairRunId: string | null;
+  /** The main tip that run repairs against. */
+  conflictRepairMain: string | null;
   prCommentsSeen: string | null;
   /** Topiary's status comment on the card's PR, as `owner/repo#number:commentId`; see `updatePullRequestStatus`. */
   prStatusComment: string | null;

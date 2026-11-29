@@ -41,10 +41,10 @@ test("Settings subscribes this browser to push notifications, and a clicked noti
     });
     await page.goto(new URL("/settings/general", server.resolvedUrls!.local[0]).href);
     const toggle = page.getByTestId("push-notifications");
-    await page.waitForFunction(() => !(document.querySelector('[data-testid="push-notifications"]') as HTMLInputElement | null)?.disabled);
+    await page.waitForFunction(() => !(document.querySelector('[data-testid="push-notifications"]') as HTMLButtonElement | null)?.disabled);
     assert.equal(await toggle.isChecked(), false);
     await toggle.click();
-    await page.waitForFunction(() => (document.querySelector('[data-testid="push-notifications"]') as HTMLInputElement).checked);
+    await page.waitForFunction(() => document.querySelector('[data-testid="push-notifications"]')?.getAttribute("aria-checked") === "true");
     assert.deepEqual(requests, [{ method: "POST", body: { endpoint: "https://push.example/browser", keys: { p256dh: "BPub", auth: "auth" } } }]);
 
     // The service worker posts this to an open tab when its notification is clicked.
@@ -53,9 +53,9 @@ test("Settings subscribes this browser to push notifications, and a clicked noti
     assert.equal(new URL(page.url()).pathname, "/board/board/card/c1");
 
     await page.evaluate(() => { history.pushState(null, "", "/settings/general"); window.dispatchEvent(new PopStateEvent("popstate")); });
-    await page.waitForFunction(() => (document.querySelector('[data-testid="push-notifications"]') as HTMLInputElement | null)?.checked === true);
+    await page.waitForFunction(() => document.querySelector('[data-testid="push-notifications"]')?.getAttribute("aria-checked") === "true");
     await page.getByTestId("push-notifications").click();
-    await page.waitForFunction(() => (document.querySelector('[data-testid="push-notifications"]') as HTMLInputElement).checked === false);
+    await page.waitForFunction(() => document.querySelector('[data-testid="push-notifications"]')?.getAttribute("aria-checked") === "false");
     assert.deepEqual(requests.at(-1), { method: "DELETE", body: { endpoint: "https://push.example/browser" } });
   } finally {
     await browser.close();

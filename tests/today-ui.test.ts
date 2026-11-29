@@ -190,13 +190,13 @@ test("review queue walks Review cards oldest first and moves on once a card leav
     await page.getByRole("button", { name: "Review 3 cards" }).click();
     const dialog = page.getByRole("dialog");
     await dialog.getByRole("heading", { name: "Card first" }).waitFor();
-    assert.match(await dialog.getByRole("status", { name: "Review queue" }).innerText(), /1 of 3/);
+    assert.match(await dialog.getByRole("status", { name: "Review queue" }).innerText(), /1 of 3/i);
     await dialog.getByRole("button", { name: "Next card" }).click();
     await dialog.getByRole("heading", { name: "Card second" }).waitFor();
     // Approving elsewhere (or here) moves the card to Done; the queue follows on the next poll.
     state.cards = state.cards.map(item => item.id === "second" ? { ...item, status: "done" } : item);
     await dialog.getByRole("heading", { name: "Card third" }).waitFor({ timeout: 10000 });
-    assert.match(await dialog.getByRole("status", { name: "Review queue" }).innerText(), /3 of 3/);
+    assert.match(await dialog.getByRole("status", { name: "Review queue" }).innerText(), /3 of 3/i);
     await dialog.getByRole("button", { name: "Finish" }).click();
     await page.getByRole("dialog").waitFor({ state: "detached" });
   } finally { await page.close(); }
@@ -384,7 +384,7 @@ test("Review cards past their board's threshold are marked stale and listed in T
     await page.getByRole("link", { name: "Kanban" }).click();
     const lane = page.locator("section[data-status]");
     await lane.getByText("Card fresh", { exact: true }).waitFor();
-    assert.deepEqual(await lane.getByTestId("stale-badge").allInnerTexts(), ["Stale 4d"]);
+    assert.deepEqual(await lane.getByTestId("stale-badge").allTextContents(), ["Stale 4d"]);
   } finally { await page.close(); }
 });
 
@@ -400,13 +400,13 @@ test("an agent-approved card reads as approved, apart from a hand-off that needs
     await page.getByRole("button", { name: "alpha", exact: true }).click();
     await page.getByRole("link", { name: "Kanban" }).click();
     const badge = (title: string) => page.locator("section[data-status]").getByRole("button", { name: new RegExp(title) }).getByTestId("activity-badge");
-    await expectText(() => badge("Card approved").innerText(), "Agent approved");
-    await expectText(() => badge("Card handed-off").innerText(), "Needs you");
+    await expectText(() => badge("Card approved").textContent().then(String), "Agent approved");
+    await expectText(() => badge("Card handed-off").textContent().then(String), "Needs you");
     await page.locator("section[data-status]").getByText("Card approved", { exact: true }).click();
-    await expectText(() => page.getByTestId("review-action-chip").innerText(), "Agent approved");
+    await expectText(() => page.getByTestId("review-action-chip").textContent().then(String), "Agent approved");
     await page.keyboard.press("Escape");
     await page.locator("section[data-status]").getByText("Card handed-off", { exact: true }).click();
-    await expectText(() => page.getByTestId("review-action-chip").innerText(), "Needs you");
+    await expectText(() => page.getByTestId("review-action-chip").textContent().then(String), "Needs you");
   } finally { await page.close(); }
 });
 const expectText = (read: () => Promise<string>, expected: string) => eventually(() => read().then(text => text.trim()), expected);

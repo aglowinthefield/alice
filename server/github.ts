@@ -7,6 +7,7 @@ import type { Board, Card, RepoBoard } from "./board.js";
 import { githubRepo, parsePullRequestUrl } from "./github-url.js";
 import { githubMarkdown } from "./github-markdown.js";
 import { loopGuards } from "./repo-limits.js";
+import { redact } from "./secrets.js";
 
 // GitHub pull request integration. On a `github-pr` board a card is Done once its PR has merged on GitHub
 // and the merge commit is on origin/main. Local main is only ever fast-forwarded to origin/main.
@@ -35,7 +36,7 @@ const listFields = "number,url,state,mergedAt,mergeCommit,headRefName,headRefOid
 
 type Exec = { stdout: string; stderr: string };
 function run(bin: string, args: string[], cwd?: string, timeout = 60_000): Promise<Exec> {
-  const started = Date.now(), label = `${bin} ${args.filter(arg => !arg.startsWith("body=") && !arg.includes("\n")).slice(0, 6).join(" ").slice(0, 120)}`;
+  const started = Date.now(), label = redact(`${bin} ${args.filter(arg => !arg.startsWith("body=") && !arg.includes("\n")).slice(0, 6).join(" ").slice(0, 120)}`);
   return new Promise((resolve, reject) => {
     execFile(...command(bin, args), { cwd, timeout, maxBuffer: 16 * 1024 * 1024, encoding: "utf8", env: { ...process.env, GH_PROMPT_DISABLED: "1", GIT_TERMINAL_PROMPT: "0" } }, (error, stdout, stderr) => {
       console.debug(`[gh] ${error ? "FAILED" : "ok"} ${Date.now() - started}ms ${label}`);
@@ -52,14 +53,14 @@ function run(bin: string, args: string[], cwd?: string, timeout = 60_000): Promi
     });
   });
 }
-export const git = async (repo: string, ...args: string[]) => (await run("git", ["-C", repo, ...args])).stdout.trim();
+const git = async (repo: string, ...args: string[]) => (await run("git", ["-C", repo, ...args])).stdout.trim();
 async function isAncestor(repo: string, ancestor: string, descendant: string): Promise<boolean> {
   try { await run("git", ["-C", repo, "merge-base", "--is-ancestor", ancestor, descendant]); return true; }
   catch (error) { if ((error as { exitCode?: unknown }).exitCode === 1) return false; throw error; }
 }
 
 /** Throws the reason `gh` cannot be used: not installed, or `gh auth status` fails. */
-export async function checkGh(ghBin: string): Promise<void> {
+async function checkGh(ghBin: string): Promise<void> {
   try { await run(ghBin, ["--version"], undefined, 15_000); }
   catch (error) { throw new Error(`GitHub CLI unavailable: ${(error as Error).message}`); }
   try { await run(ghBin, ["auth", "status", "--hostname", "github.com"], undefined, 15_000); }
@@ -106,7 +107,7 @@ const checkName = (check: Check) => check.context ?? [check.workflowName, check.
  * The newest run of each check. The rollup keeps every run on the head commit, so a check that was
  * cancelled and rerun, or that failed and then passed, appears more than once; only the newest counts.
  */
-export function latestChecks(pr: Pick<PullRequest, "statusCheckRollup">): Check[] {
+function latestChecks(pr: Pick<PullRequest, "statusCheckRollup">): Check[] {
   const latest = new Map<string, Check>();
   (pr.statusCheckRollup ?? []).forEach((check, index) => {
     const key = checkName(check) || `#${index}`, seen = latest.get(key);
@@ -130,7 +131,7 @@ export function fixableFailures(pr: Pick<PullRequest, "statusCheckRollup">): Che
 }
 
 /** GitHub Actions job id from a check's details link, when the check is an Actions job. */
-export function actionsJobId(check: Check): string | undefined {
+function actionsJobId(check: Check): string | undefined {
   return (check.detailsUrl || check.targetUrl || "").match(/\/actions\/runs\/\d+\/job\/(\d+)/)?.[1];
 }
 
@@ -183,14 +184,14 @@ const prCommentsQuery = `query($owner: String!, $name: String!, $number: Int!) {
 } } }`;
 
 /** The reaction Topiary leaves on a `/topiary` comment it has read. GitHub's set has no pie; eyes says "seen". */
-export const acknowledgedReaction = "eyes";
+const acknowledgedReaction = "eyes";
 
 /** How gh reports a missing or rejected sign-in on any command. */
 const signedOut = /HTTP 401|Bad credentials|not logged in|gh auth login/i;
 /** How long a passing `check()` is reused. `gh auth status` calls GitHub's API, which costs most of a second. */
 const checkTtlMs = 10 * 60_000;
 /** A gh call failed because gh is signed out. Board sync lets it through instead of filing it on one card. */
-export class GhSignedOutError extends Error {}
+class GhSignedOutError extends Error {}
 
 export class GitHub {
   private checkedAt = 0;
@@ -265,9 +266,9 @@ export class GitHub {
   async ready(repo: string, number: number): Promise<void> {
     await this.gh(["pr", "ready", String(number), "--repo", repo]);
   }
-  /** Posts a comment on a PR. */
+  /** Posts a comment on a PR. The body may quote an agent's report, so it is redacted. */
   async comment(repo: string, number: number, body: string): Promise<void> {
-    await this.gh(["pr", "comment", String(number), "--repo", repo, "--body", body]);
+    await this.gh(["pr", "comment", String(number), "--repo", repo, "--body", redact(body)]);
   }
   /** A PR's recent comments, reviews and inline review comments, in one GraphQL call. */
   async prComments(repo: string, number: number): Promise<PrComment[]> {
@@ -288,9 +289,9 @@ export class GitHub {
   async reactToNode(nodeId: string): Promise<void> {
     await this.gh(["api", "graphql", "-f", "query=mutation($id: ID!, $content: ReactionContent!) { addReaction(input: {subjectId: $id, content: $content}) { reaction { content } } }", "-f", `id=${nodeId}`, "-f", `content=${acknowledgedReaction.toUpperCase()}`]);
   }
-  /** Opens a PR (a draft one when asked) and returns its URL. `gh` errors (title rules, permissions) are thrown verbatim. */
+  /** Opens a PR (a draft one when asked) and returns its URL. The title and body are redacted. `gh` errors (title rules, permissions) are thrown verbatim. */
   async create(repo: string, branch: string, title: string, body: string, draft = false): Promise<string> {
-    const output = await this.gh(["pr", "create", "--repo", repo, "--head", branch, "--base", "main", "--title", title, "--body", body, ...(draft ? ["--draft"] : [])]);
+    const output = await this.gh(["pr", "create", "--repo", repo, "--head", branch, "--base", "main", "--title", redact(title), "--body", redact(body), ...(draft ? ["--draft"] : [])]);
     const url = output.trim().split("\n").reverse().find(line => parsePullRequestUrl(line.trim()));
     if (!url) throw new Error(`gh pr create did not print a pull request URL: ${output.trim().slice(0, 500)}`);
     return url.trim();
@@ -316,7 +317,7 @@ export function postPullRequestComment(github: GitHub, repo: string, number: num
 }
 
 /** Runs a reaction; one that fails is logged, never blocking the work it acknowledges. */
-export async function acknowledge(react: () => Promise<void>, what: string): Promise<void> {
+async function acknowledge(react: () => Promise<void>, what: string): Promise<void> {
   try { await react(); }
   catch (error) { console.error(`Could not react to ${what}: ${error instanceof Error ? error.message : String(error)}`); }
 }
@@ -687,9 +688,13 @@ export class GitHubSync {
       return true;
     }
   }
+  /**
+   * The fix run starts once the sync gets to it, and only if the card is still in Review: a card that left Review
+   * meanwhile (the operator stopped a fix run, say) is a person's, and any failures it kept wait for the run they start.
+   */
   private startRework(card: Card): { rework: () => unknown } {
     const rework = this.rework!;
-    return { rework: () => rework(this.board.getCard(card.id)!) };
+    return { rework: () => { const fresh = this.board.getCard(card.id); return fresh?.status === "review" ? rework(fresh) : undefined; } };
   }
   /**
    * Removes a Done card's worktree and branch. A squash merge leaves the branch unmerged by Git ancestry, so

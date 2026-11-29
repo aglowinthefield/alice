@@ -36,7 +36,7 @@ for (const integration of ["github-pr", "local"]) {
       const inLane = (name: string) => page.getByRole("region", { name: `${name} lane` }).getByRole("button", { name: / card/ }).evaluateAll(els => els.map(el => el.textContent?.match(/(mine|agent|fixing|github|broke|paused) card/)?.[1]));
       assert.deepEqual((await inLane("Failed")).sort(), ["broke", "paused"], "failed and interrupted share one lane");
       assert.equal(await page.getByRole("region", { name: "Interrupted lane" }).count(), 0);
-      assert.match(await page.getByRole("button", { name: /paused card/ }).innerText(), /Interrupted/);
+      assert.match(await page.getByRole("button", { name: /paused card/ }).innerText(), /Interrupted/i);
       if (integration === "github-pr") {
         assert.deepEqual(await inLane("Review"), ["mine"]);
         assert.deepEqual((await inLane("Agent reviewing")).sort(), ["agent", "fixing"]);

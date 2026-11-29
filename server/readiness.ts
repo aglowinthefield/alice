@@ -2,6 +2,7 @@ import type { Board, Card, Run } from "./board.js";
 import { CommitHookError, PushHookError, type Integration } from "./integration.js";
 import type { PullRequestDraft } from "./pr-draft.js";
 import { loopGuards } from "./repo-limits.js";
+import { redact, redactValue } from "./secrets.js";
 
 /**
  * How the repository's hooks went on the card's work when its run reached Review. "passed" names the commit whose
@@ -45,8 +46,9 @@ export class Readiness {
   private stored(runId: string): Stored {
     try { return JSON.parse(this.board.getReadiness(runId) ?? "{}") as Stored; } catch { return {}; }
   }
+  /** The draft and hook output are shown at Approve, so they are redacted before they are kept. */
   private save(run: Run, change: Stored): void {
-    this.board.setReadiness(run.id, run.cardId, JSON.stringify({ ...this.stored(run.id), ...change }));
+    this.board.setReadiness(run.id, run.cardId, JSON.stringify({ ...this.stored(run.id), ...redactValue(change) }));
   }
   private job(card: Card, run: Run): Job {
     let job = this.jobs.get(card.id);
@@ -58,7 +60,7 @@ export class Readiness {
     return job;
   }
   private step(job: Job, text: string): void {
-    job.progress.steps.push({ at: Date.now(), text });
+    job.progress.steps.push({ at: Date.now(), text: redact(text) });
     if (job.progress.steps.length > 200) job.progress.steps.shift();
   }
   /** Which parts a card gets at Review: none off github-pr boards, and no hooks where something pushes on its own. */
@@ -99,7 +101,8 @@ export class Readiness {
     const pending = (async () => {
       await this.draftSlot();
       try {
-        const draft = await this.deps.draft(card, run, text => this.step(job, text));
+        // An agent's draft can quote anything it saw, so it is redacted before it is kept or shown.
+        const draft = redactValue(await this.deps.draft(card, run, text => this.step(job, text)));
         if (draft.source === "agent" || !draft.problem) this.save(run, { draft });
         return draft;
       } finally { this.releaseDraftSlot(); }

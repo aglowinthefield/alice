@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { ChevronDown, ChevronRight, Clock3, CornerUpLeft } from "lucide-react";
+import { ChevronDown, ChevronRight, Clock3 } from "lucide-react";
 import { date } from "./api.js";
+import { Badge } from "./components/ui/badge.js";
 import { Button } from "./components/ui/button.js";
 import {
   atSendBackLimit,
@@ -69,14 +70,14 @@ export function SendBackBadge({
       ? " The agent still reviews the next attempt and can approve it, but if it asks for changes again, the card comes to you."
       : ` After ${maxReviewerSendBacks} send-backs, the reviewer's next request for changes comes to you.`;
   return (
-    <span
+    <Badge
+      tone={atLimit ? "success" : "warning"}
       data-testid="send-back-count"
       title={`The agent reviewer sent this card back to its implementer.${limit}\n${reasons.length ? reasons.join("\n") : "Open the card for the reviewer's reasons."}`}
-      className={`flex items-center gap-1 rounded border px-1.5 py-px text-[11px] leading-4 font-medium tabular-nums ${atLimit ? "border-status-review/50 bg-status-review/10 text-status-review" : "border-status-interrupted/40 bg-status-interrupted/10 text-status-interrupted"}`}
+      className="tabular-nums"
     >
-      <CornerUpLeft size={10} aria-hidden />
       {text}
-    </span>
+    </Badge>
   );
 }
 
@@ -103,7 +104,7 @@ export function AgentBadge({
 
 const OUTPUT_TAIL_LINES = 40;
 
-export function errorPrompt(
+function errorPrompt(
   run: Run,
   card?: Pick<Card, "title" | "repo"> | null,
 ): string {
@@ -133,13 +134,7 @@ export function errorPrompt(
 }
 
 // The card's spend split by why each run happened, plus its agent reviews, so the parts add up to the card total.
-export function CostSplit({
-  runs,
-  reviews,
-}: {
-  runs: Run[];
-  reviews: UsageFields[];
-}) {
+function CostSplit({ runs, reviews }: { runs: Run[]; reviews: UsageFields[] }) {
   const split = costByKind(runs, reviews);
   const parts = [
     ...split.kinds.map((part) => ({

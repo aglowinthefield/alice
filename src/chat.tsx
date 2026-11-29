@@ -15,6 +15,7 @@ import {
   type ThinkingLevel,
 } from "../shared/agent-models.js";
 import { Button } from "./components/ui/button";
+import { Select } from "./components/ui/input";
 import { CardLinks, Markdown } from "./markdown-view.js";
 import { formatRoute } from "./route.js";
 import type { Card, Chat, ChatLive, ChatMessage, ChatPart } from "./model.js";
@@ -51,7 +52,7 @@ const reconnectMs = 3000;
 const looking = () =>
   document.visibilityState === "visible" && document.hasFocus();
 /** Sums the unread turns over a board's chats. */
-export const unreadTotal = (chats: Pick<Chat, "unread">[]) =>
+const unreadTotal = (chats: Pick<Chat, "unread">[]) =>
   chats.reduce((sum, chat) => sum + (chat.unread ?? 0), 0);
 
 /** A small count of finished turns the operator has not seen. */
@@ -738,20 +739,20 @@ export function ChatView({
           {!collapsed && (
             <label className="flex items-center gap-1 px-1 text-xs text-muted-foreground">
               Group by
-              <select
+              <Select
                 aria-label="Group chats by"
                 value={grouping}
                 onChange={(event) =>
                   setGrouping(readGrouping(event.target.value))
                 }
-                className="min-w-0 flex-1 rounded-md border border-border bg-background px-1 py-0.5 text-foreground"
+                className="min-w-0 flex-1"
               >
                 {chatGroupings.map((option) => (
                   <option key={option.value} value={option.value}>
                     {option.label}
                   </option>
                 ))}
-              </select>
+              </Select>
             </label>
           )}
           {grouping === "date" && !collapsed
@@ -899,7 +900,8 @@ export function ChatView({
               placeholder={defaultChatModel.model}
               className="w-64 min-w-0 rounded-md border border-border bg-background px-2 py-1 font-mono"
             />
-            <select
+            <Select
+              className="w-auto"
               aria-label="Chat thinking"
               value={choice.thinking}
               disabled={chats === null || (!!chatId && !current)}
@@ -909,7 +911,6 @@ export function ChatView({
                   thinking: event.target.value as ThinkingLevel | "",
                 })
               }
-              className="rounded-md border border-border bg-background px-2 py-1"
             >
               <option value="">Default ({defaultChatModel.thinking})</option>
               {thinkingLevels.map((level) => (
@@ -917,7 +918,7 @@ export function ChatView({
                   {level}
                 </option>
               ))}
-            </select>
+            </Select>
             <span className="text-muted-foreground">
               {current ? "Used from this chat's next message" : "For new chats"}
             </span>

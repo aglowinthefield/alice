@@ -669,6 +669,8 @@ function AgentModelFields({
 export function App() {
   const [initialRoute] = useState(() => parseRoute(location.pathname));
   const [boards, setBoards] = useState<Board[]>([]);
+  /** True once `/api/boards` has answered (first load or a poll), so an empty `boards` means no repositories rather than still loading. */
+  const [boardsLoaded, setBoardsLoaded] = useState(false);
   const [boardId, setBoardId] = useState<string | null>(null);
   const [settings, setSettings] = useState<TopiarySettings | null>(null);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>(
@@ -1062,6 +1064,7 @@ export function App() {
     void api<Board[]>("/boards")
       .then((items) => {
         setBoards(items);
+        setBoardsLoaded(true);
         setBoardId(
           items.find((item) => item.id === initialRoute?.boardId)?.id ??
             items.find((item) => item.id === readTab("topiary-board"))?.id ??
@@ -1227,6 +1230,7 @@ export function App() {
             unlessSame((conflicts as MergeConflict[][]).flat()),
           );
           setBoards(unlessSame(nextBoards));
+          setBoardsLoaded(true);
           reopenCard(next as Card[]);
           return;
         }
@@ -1241,6 +1245,7 @@ export function App() {
         setLoadedBoard(boardId);
         setMergeConflicts(unlessSame(conflicts));
         setBoards(unlessSame(nextBoards));
+        setBoardsLoaded(true);
         reopenCard(next);
       } catch (err) {
         if (current) setError(String(err));
@@ -2198,6 +2203,7 @@ export function App() {
         <main className="page-fade min-w-0 flex-1">
           <Today
             boards={boards}
+            firstRun={boardsLoaded && !boards.length}
             cards={allCards}
             since={since}
             onOpen={(item) => setSelected(item.id)}

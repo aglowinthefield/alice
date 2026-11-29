@@ -13,7 +13,10 @@ import type { Tone } from "./components/ui/badge";
 export type { Card, ReviewWait, Run } from "../shared/wire.js";
 export {
   agentApproved,
+  atSendBackLimit,
   cardActivity,
+  maxReviewerSendBacks,
+  sendBackText,
   needsYouLabels,
   needsYouStatuses,
   needsYourReview,
@@ -80,6 +83,10 @@ export type Board = {
   autoPickupEnabledAt: string | null;
   autoPickupError: string;
   pickupCostBudget?: number | null;
+  /** Minutes before Topiary stops a run (shared/run-limits.ts); always applies. */
+  runTimeoutMinutes?: number;
+  /** USD one run may spend before Topiary stops it; null is off. A spend limit, so only applied while limits are on. */
+  runCostLimit?: number | null;
   cost24h?: number;
   autoPickupBudgetReached?: boolean;
   agentModels?: BoardAgentModels;

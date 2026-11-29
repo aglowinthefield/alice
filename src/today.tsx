@@ -16,6 +16,7 @@ import { Circled } from "./components/ui/pen-mark";
 import { cn } from "./lib/utils";
 import { date, newIdempotencyKey } from "./api.js";
 import { formatCost } from "./usage.js";
+import { trustModel } from "./confirm.js";
 import { repoName } from "./repo-appearance.js";
 import {
   needsYouLabels,
@@ -172,9 +173,27 @@ export function Today({
             {reviews === 1 ? "card" : "cards"}
           </Button>
         )}
-        {attention.length === 0 && (
-          <EmptyState mark="tick">Nothing needs you.</EmptyState>
-        )}
+        {attention.length === 0 &&
+          (boards.length ? (
+            <EmptyState mark="tick">Nothing needs you.</EmptyState>
+          ) : (
+            // First run: say what an agent can reach before the first repository goes in.
+            <EmptyState
+              mark="star"
+              action={
+                <a
+                  href={trustModel.href}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="text-sm text-primary underline underline-offset-2"
+                >
+                  {trustModel.label}
+                </a>
+              }
+            >
+              Add a repository from the sidebar to start.
+            </EmptyState>
+          ))}
         <CardList
           cards={attention}
           onOpen={onOpen}

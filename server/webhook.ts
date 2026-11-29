@@ -36,7 +36,7 @@ export class Webhook {
     board.onRun((event, run) => event === "finished" ? this.finished(run) : undefined);
   }
 
-  /** Interrupted runs say nothing: they were stopped on purpose. */
+  /** Interrupted runs (the server restarted mid-run) say nothing. A manual Stop finishes as failed and is posted. */
   async finished(run: Run): Promise<void> {
     const target = this.target();
     if (!target || (run.status !== "review" && run.status !== "failed")) return;

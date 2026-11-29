@@ -79,7 +79,8 @@ test("the telemetry toggle is hidden without an endpoint, and saves when shown",
   } finally { await page.close(); }
 });
 
-test("the webhook field saves URL and format in one request, also when Format is clicked straight after typing", async () => {
+/** Settings > General with the webhook empty. `patches` records every settings PATCH; `saved()` resolves on the next one. */
+async function webhookPage() {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   let current: Record<string, unknown> = { ...settings, webhookUrl: "", webhookFormat: "json" };
   const patches: unknown[] = [];
@@ -90,10 +91,14 @@ test("the webhook field saves URL and format in one request, also when Format is
     if (path === "/api/settings") return route.fulfill({ json: current });
     return route.fulfill({ json: [] });
   });
+  await page.goto(new URL("/settings/general", url).href);
   const saved = () => page.waitForRequest(request => request.method() === "PATCH" && new URL(request.url()).pathname === "/api/settings");
+  return { page, patches, saved, field: page.getByLabel("Webhook", { exact: true }), format: page.getByRole("combobox", { name: "Webhook format" }) };
+}
+
+test("the webhook field saves URL and format in one request, also when Format is clicked straight after typing", async () => {
+  const { page, patches, saved, field, format } = await webhookPage();
   try {
-    await page.goto(new URL("/settings/general", url).href);
-    const field = page.getByLabel("Webhook", { exact: true }), format = page.getByRole("combobox", { name: "Webhook format" });
     await field.fill("https://example.com/hooks/topiary");
     await format.click();
     assert.equal(await format.isEnabled(), true, "moving to Format does not save and disable it");
@@ -110,5 +115,20 @@ test("the webhook field saves URL and format in one request, also when Format is
       { webhookUrl: "https://example.com/hooks/other", webhookFormat: "discord" },
     ]);
     await page.getByText("ALICE_DISCORD_WEBHOOK_URL").waitFor();
+  } finally { await page.close(); }
+});
+
+test("clicking the Format label after typing a URL saves nothing until a format is chosen", async () => {
+  const { page, patches, saved, field, format } = await webhookPage();
+  try {
+    await field.fill("https://example.com/hooks/topiary");
+    await page.getByText("Format", { exact: true }).click();
+    assert.equal(await format.evaluate(element => element === document.activeElement), true, "the label moves focus to Format");
+    assert.equal(await format.isEnabled(), true);
+    assert.deepEqual(patches, []);
+    const request = saved();
+    await format.selectOption("discord");
+    await request;
+    assert.deepEqual(patches, [{ webhookUrl: "https://example.com/hooks/topiary", webhookFormat: "discord" }]);
   } finally { await page.close(); }
 });

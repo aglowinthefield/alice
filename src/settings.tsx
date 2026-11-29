@@ -439,6 +439,15 @@ function WebhookField({
       onBlur={(event) => {
         if (!event.currentTarget.contains(event.relatedTarget)) save(format);
       }}
+      // Pressing a label or the help text would blur the URL box before the label moves focus to its control, saving
+      // the URL alone. Keep focus where it is; the label still moves it on click.
+      onMouseDown={(event) => {
+        if (
+          !(event.target instanceof HTMLInputElement) &&
+          !(event.target instanceof HTMLSelectElement)
+        )
+          event.preventDefault();
+      }}
     >
       <label className="block">
         <span className="font-medium">Webhook</span>

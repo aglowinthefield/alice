@@ -39,7 +39,7 @@ async function serverFixture(format: WebhookTarget["format"]) {
   return { ...fixture, next, close: async () => { await new Promise(resolve => server.close(resolve)); fixture.close(); } };
 }
 
-test("posts finished and failed runs as JSON, and skips stopped ones", async () => {
+test("posts finished and failed runs as JSON, and skips interrupted ones", async () => {
   const { repo, next, run, close } = await serverFixture("json");
   let post = next();
   run("interrupted");

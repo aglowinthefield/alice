@@ -145,7 +145,7 @@ import { SettingsPage } from "./settings.js";
 import { Logs } from "./logs.js";
 import { applyTheme } from "./apply-theme.js";
 import { UpdateNotice } from "./update-notice.js";
-import { ConfirmHost, confirmAction } from "./confirm.js";
+import { ConfirmHost, confirmAction, confirmRun } from "./confirm.js";
 import {
   CommandPalette,
   modKey,
@@ -1595,8 +1595,9 @@ export function App() {
     if (
       to === "running" &&
       settings?.confirmRunStart &&
-      !(await confirmAction(
-        `Start Pi on ${ids.length} ${ids.length === 1 ? "card" : "cards"}? These runs may use paid model tokens and can edit their Git worktrees.`,
+      !(await confirmRun(
+        `Start Pi on ${ids.length} ${ids.length === 1 ? "card" : "cards"}? These runs may use paid model tokens.`,
+        ids.length === 1 ? "Start run" : "Start runs",
       ))
     )
       return;
@@ -1632,8 +1633,9 @@ export function App() {
       if (
         boards.find((item) => item.id === board)?.autoPickupEnabled &&
         settings?.confirmRunStart &&
-        !(await confirmAction(
+        !(await confirmRun(
           `Move ${total} cards to Ready ("${card.title}" and the ${along.length} ${along.length === 1 ? "card" : "cards"} it waits on)? Auto pickup is on, so they may start and use paid model tokens. Cards that wait on others start after them.`,
+          "Move to Ready",
         ))
       )
         return;
@@ -1654,8 +1656,8 @@ export function App() {
     if (to === "running") {
       if (
         settings?.confirmRunStart &&
-        !(await confirmAction(
-          `Start Pi on "${card.title}"? This run may use paid model tokens and can edit its Git worktree.`,
+        !(await confirmRun(
+          `Start Pi on "${card.title}"? This run may use paid model tokens.`,
         ))
       )
         return;
@@ -2215,8 +2217,8 @@ export function App() {
               if (
                 !target ||
                 (settings?.confirmRunStart &&
-                  !(await confirmAction(
-                    `Start Pi on "${item.title}" on current main? This run may use paid model tokens and can edit its Git worktree.`,
+                  !(await confirmRun(
+                    `Start Pi on "${item.title}" on current main? This run may use paid model tokens.`,
                   )))
               )
                 return;

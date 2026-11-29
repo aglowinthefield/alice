@@ -318,3 +318,45 @@ test("the side panel switches cards without leaking the previous card's review o
     await page.getByRole("dialog").waitFor({ state: "hidden" });
   } finally { await page.close(); }
 });
+
+test("cancelling the run confirmation by keyboard returns focus to Start Pi run and starts nothing", async () => {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  let starts = 0;
+  await page.route("**/api/**", async route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path.endsWith("/start")) { starts++; await route.fulfill({ json: {} }); return; }
+    const data: Record<string, unknown> = {
+      "/api/boards": [{ id: "board", repo: "/tmp/repo" }],
+      "/api/settings": { confirmRunStart: true, cardDetailsLayout: "side", theme: "dark", density: "cozy" },
+      "/api/boards/board/cards": [{ id: "ready", title: "Ready card", body: "", repo: "/tmp/repo", source: "manual", status: "ready", createdAt: "2026-01-01", updatedAt: "2026-01-01", turns: 0, turnsIncomplete: 0 }],
+      "/api/boards/board/conflicts": [],
+      "/api/boards/board/cards/ready/runs": [],
+      "/api/boards/board/cards/ready/approval": { pending: false },
+      "/api/boards/board/cards/ready/pr-draft": { startedAt: 0, steps: [], fingerprint: null },
+      "/api/boards/board/cards/ready/push-progress": null,
+      "/api/boards/board/cards/ready/history": [],
+      "/api/boards/board/cards/ready/comments": [],
+      "/api/boards/board/cards/ready/auto-review": [],
+    };
+    if (path === "/api/status") { await route.fulfill({ json: { draining: false, activeRuns: 0 } }); return; }
+    assert.ok(path in data, `Unexpected API request: ${path}`);
+    await route.fulfill({ json: data[path] });
+  });
+  try {
+    await page.goto(new URL("/board/board/card/ready", url).href);
+    // Density is applied in the same callback that stores the settings, so confirmRunStart is loaded once it shows.
+    await page.locator("html[data-density=cozy]").waitFor({ state: "attached" });
+    const start = page.getByRole("button", { name: "Start Pi run" });
+    await start.focus();
+    await page.keyboard.press("Enter");
+    const confirm = page.getByRole("dialog").filter({ hasText: "Start Pi on this card?" });
+    await confirm.waitFor();
+    await page.keyboard.press("Escape");
+    await confirm.waitFor({ state: "hidden" });
+    await page.waitForFunction(button => button === document.activeElement, await start.elementHandle(), { timeout: 2000 });
+    // From the body, this Tab would leave the side panel and close it.
+    await page.keyboard.press("Tab");
+    assert.equal(await page.getByRole("button", { name: "Start Pi run" }).isVisible(), true);
+    assert.equal(starts, 0);
+  } finally { await page.close(); }
+});

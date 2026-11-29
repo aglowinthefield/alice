@@ -86,7 +86,7 @@ export function worktrunkVersion(
 }
 
 /**
- * The POSIX shell for user-written command lines (a board's verification command) and Git hooks: `/bin/sh` off
+ * The POSIX shell for Git hooks: `/bin/sh` off
  * Windows, the `sh.exe` that ships with Git for Windows there. Undefined on Windows when none is found.
  */
 export function posixShell(

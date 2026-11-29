@@ -54,7 +54,7 @@ import {
   PushProgressPanel,
   type PushProgress,
 } from "./push-progress.js";
-import { confirmAction } from "./confirm.js";
+import { confirmAction, confirmRun } from "./confirm.js";
 
 type Props = {
   boardId: string;
@@ -366,6 +366,16 @@ export function CardDetails({
               event.target instanceof Element &&
               event.target.closest('[role="dialog"], [role="alertdialog"]')
             )
+              event.preventDefault();
+          }}
+          // Likewise, Escape pressed in a dialog it opened belongs to that dialog. Radix can count the side panel as the
+          // top layer then, and would close it under the open dialog.
+          data-card-details=""
+          onEscapeKeyDown={(event) => {
+            const owner =
+              event.target instanceof Element &&
+              event.target.closest('[role="dialog"], [role="alertdialog"]');
+            if (owner && !owner.hasAttribute("data-card-details"))
               event.preventDefault();
           }}
           style={
@@ -1160,8 +1170,8 @@ export function CardDetails({
                   onClick={async () => {
                     if (
                       settings?.confirmRunStart &&
-                      !(await confirmAction(
-                        "Start Pi on this card? This run may use paid model tokens and can edit its Git worktree.",
+                      !(await confirmRun(
+                        "Start Pi on this card? This run may use paid model tokens.",
                       ))
                     )
                       return;

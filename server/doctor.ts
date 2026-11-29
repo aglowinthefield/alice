@@ -23,7 +23,7 @@ export function run(bin: string, args: string[], timeout = 20_000, env: NodeJS.P
   }));
 }
 
-export const firstLine = (text: string) => text.split("\n").find(line => line.trim())?.trim() ?? "";
+const firstLine = (text: string) => text.split("\n").find(line => line.trim())?.trim() ?? "";
 
 function nodeCheck(): DoctorCheck {
   const major = Number(process.versions.node.split(".")[0]);

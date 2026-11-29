@@ -10,7 +10,7 @@ export const runKindLabels: Record<RunKind, string> = {
   rerun: "Manual rerun",
 };
 
-export const runKindOrder: RunKind[] = [
+const runKindOrder: RunKind[] = [
   "first",
   "send_back",
   "ci_fix",
@@ -33,7 +33,7 @@ type EventFacts = { toStatus: string | null; reason: string };
  * of `worker.start`), the operator's requested review comments on the run before it, and the run fields.
  * Older runs without a recorded start line fall back to the run fields alone.
  */
-export function classifyRun(
+function classifyRun(
   run: RunFacts,
   previous: RunFacts | undefined,
   startReason: string,

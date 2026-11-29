@@ -58,7 +58,7 @@ export type ReviewAction =
  * `prPushedRunId` is the run whose work Approve last pushed to the PR; a newer run needs Approve again.
  * `prCiPending` is set while Topiary holds a CI failure to send back to Pi (waiting for the other checks to settle).
  */
-export type CardPullRequest = {
+type CardPullRequest = {
   prOverrideUrl: string | null;
   prNumber: number | null;
   prUrl: string | null;

@@ -4,7 +4,7 @@ import type { DoneFilter, VisualState } from "./graph.js";
 import { type Look, readLook } from "./look.js";
 
 /** Short name of each drawing state, for the counts and the legend. */
-export const stateNames: Record<VisualState, string> = {
+const stateNames: Record<VisualState, string> = {
   working: "Working",
   quiet: "Quiet",
   agent_review: "Agent reviewing",
@@ -34,7 +34,7 @@ const stateHints: Record<VisualState, string> = {
 };
 
 /** The order states are listed in, from most to least in motion. */
-export const stateOrder: VisualState[] = [
+const stateOrder: VisualState[] = [
   "working",
   "quiet",
   "agent_review",

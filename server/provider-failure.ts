@@ -14,7 +14,7 @@
 import type { ProviderFailureKind } from "../shared/wire.js";
 export type { ProviderFailureKind };
 
-export const PROVIDER_FAILURE_KINDS: readonly ProviderFailureKind[] = ["invalid-history", "output-blocked", "billing", "auth", "invalid-request", "rate-limit", "transient", "unknown"];
+const PROVIDER_FAILURE_KINDS: readonly ProviderFailureKind[] = ["invalid-history", "output-blocked", "billing", "auth", "invalid-request", "rate-limit", "transient", "unknown"];
 
 export function isProviderFailureKind(value: unknown): value is ProviderFailureKind {
   return typeof value === "string" && (PROVIDER_FAILURE_KINDS as readonly string[]).includes(value);

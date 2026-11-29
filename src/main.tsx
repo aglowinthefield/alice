@@ -73,7 +73,7 @@ import {
   type BoardAgentModels,
   type ThinkingLevel,
 } from "../shared/agent-models.js";
-import { AgentBadge, reworkSummary } from "./attempts.js";
+import { AgentBadge, reworkSummary, SendBackBadge } from "./attempts.js";
 import { reworkHeavy } from "./run-kinds.js";
 import { formatCost } from "./usage.js";
 import { CardDetails } from "./card-details.js";
@@ -3158,50 +3158,58 @@ export function App() {
                                     )}
                                 </div>
                               )}
-                              <div className="small-print mt-2 flex items-center justify-between gap-2 text-ink-muted tabular-nums">
-                                <span className="flex min-w-0 items-center gap-1 truncate">
-                                  <GitBranch size={10} className="shrink-0" />{" "}
-                                  {repoName(item.repo)}
-                                </span>
-                                <span
-                                  className="flex items-center gap-1"
-                                  title={
-                                    item.turnsIncomplete
-                                      ? "Estimated from older transcripts, so it can be wrong. Topiary counts new turns exactly."
-                                      : "Completed Pi turns across all attempts"
-                                  }
-                                >
-                                  <Clock3 size={10} />{" "}
-                                  {item.turnsIncomplete
-                                    ? item.turns
-                                      ? `~${item.turns}`
-                                      : "?"
-                                    : item.turns}
-                                </span>
-                                <span className="flex items-center gap-2">
-                                  {reworkHeavy(item) && (
-                                    <span
-                                      data-testid="rework-cost"
-                                      title={`Rework cost ${formatCost(item.reworkCost)} of ${formatCost(item.cost)}: runs after the first attempt`}
-                                      className="flex items-center gap-1 text-status-warning"
-                                    >
-                                      <Coins size={10} aria-hidden />
-                                      {Math.round(
-                                        ((item.reworkCost ?? 0) /
-                                          (item.cost ?? 1)) *
-                                          100,
-                                      )}
-                                      % rework
-                                    </span>
-                                  )}
-                                  {(item.priority ?? 0) !== 0 && (
-                                    <PriorityNumber priority={item.priority} />
-                                  )}
-                                  <span title={date(item.createdAt)}>
-                                    {ago(item.createdAt)}
+                              <footer
+                                data-testid="card-footer"
+                                className="mt-2 flex flex-col items-start gap-1.5"
+                              >
+                                <SendBackBadge card={item} />
+                                <div className="small-print flex w-full items-center justify-between gap-2 text-ink-muted tabular-nums">
+                                  <span className="flex min-w-0 items-center gap-1 truncate">
+                                    <GitBranch size={10} className="shrink-0" />{" "}
+                                    {repoName(item.repo)}
                                   </span>
-                                </span>
-                              </div>
+                                  <span
+                                    className="flex items-center gap-1"
+                                    title={
+                                      item.turnsIncomplete
+                                        ? "Estimated from older transcripts, so it can be wrong. Topiary counts new turns exactly."
+                                        : "Completed Pi turns across all attempts"
+                                    }
+                                  >
+                                    <Clock3 size={10} />{" "}
+                                    {item.turnsIncomplete
+                                      ? item.turns
+                                        ? `~${item.turns}`
+                                        : "?"
+                                      : item.turns}
+                                  </span>
+                                  <span className="flex items-center gap-2">
+                                    {reworkHeavy(item) && (
+                                      <span
+                                        data-testid="rework-cost"
+                                        title={`Rework cost ${formatCost(item.reworkCost)} of ${formatCost(item.cost)}: runs after the first attempt`}
+                                        className="flex items-center gap-1 text-status-warning"
+                                      >
+                                        <Coins size={10} aria-hidden />
+                                        {Math.round(
+                                          ((item.reworkCost ?? 0) /
+                                            (item.cost ?? 1)) *
+                                            100,
+                                        )}
+                                        % rework
+                                      </span>
+                                    )}
+                                    {(item.priority ?? 0) !== 0 && (
+                                      <PriorityNumber
+                                        priority={item.priority}
+                                      />
+                                    )}
+                                    <span title={date(item.createdAt)}>
+                                      {ago(item.createdAt)}
+                                    </span>
+                                  </span>
+                                </div>
+                              </footer>
                             </>
                           );
                           // Your review and failures carry a status stripe; the lane already says every other status.

@@ -689,7 +689,7 @@ export function App() {
     }, 150);
   };
   const [repoPath, setRepoPath] = useState("");
-  const [iconDraft, setIconDraft] = useState<RepoIcon>("topiary_smile");
+  const [iconDraft, setIconDraft] = useState<RepoIcon>(repoIcons[0]);
   const [colorDraft, setColorDraft] = useState<RepoColor>("violet");
   const [repoCheck, setRepoCheck] = useState<{
     path: string;
@@ -3421,7 +3421,7 @@ export function App() {
                 Choose an icon and color for this repository.
               </p>
               <div
-                className="mt-4 grid grid-cols-9 gap-2"
+                className="mt-4 grid grid-cols-8 gap-2"
                 role="group"
                 aria-label="Repository icon"
               >

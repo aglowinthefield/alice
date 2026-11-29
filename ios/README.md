@@ -12,7 +12,7 @@ xcodegen generate
 open Topiary.xcodeproj
 ```
 
-On first launch enter the server address, for example `mochi:4317`. The server only accepts Host names listed in `TOPIARY_ALLOWED_HOSTS`, so add that name there.
+On first launch enter the server address, for example `mochi:4317`. The server only accepts Host names listed in `TOPIARY_ALLOWED_HOSTS`, so add that name there. If the server has a `TOPIARY_TOKEN`, enter it in the Token field. The app sends it only after finding the server, and over plain HTTP only when the address starts with `http://`. Once the server accepts it, the app keeps it in the Keychain for that scheme, host and port, and Settings can replace it. Tapping an attachment downloads it with the token and opens it in Quick Look.
 
 `scripts/sim.sh` builds on a remote Mac over ssh and launches the simulator (`MAC_HOST`, default `visitingstar`). Launch arguments such as `-serverURL`, `-startRoute today|settings|board:<id>` and `-startCard <id>` open a screen directly.
 

@@ -58,6 +58,28 @@ pub fn same_origin(server: &Url, target: &Url) -> bool {
     matches!(target.scheme(), "http" | "https") && target.origin() == server.origin()
 }
 
+/// Where a page, popup or download from a window showing the server goes.
+#[derive(Debug, PartialEq)]
+pub enum Destination {
+    /// The server's own: stays in its webview, which holds the sign-in cookie.
+    Webview,
+    /// The Settings > Server link: the native connection window.
+    Connection,
+    /// Anything else, or anything while no server is connected: the system browser.
+    Browser,
+}
+
+/// Every window that shows the server, popups included, decides with this, so a popup follows the main window's rules.
+pub fn destination(server: Option<&Url>, target: &Url) -> Destination {
+    match server {
+        Some(origin) if same_origin(origin, target) && target.path() == "/__desktop/connection" => {
+            Destination::Connection
+        }
+        Some(origin) if same_origin(origin, target) => Destination::Webview,
+        _ => Destination::Browser,
+    }
+}
+
 pub fn connection_page(url: &Url) -> bool {
     matches!(
         url.as_str(),
@@ -118,6 +140,11 @@ struct Status {
     _active_runs: u64,
 }
 
+#[derive(serde::Deserialize)]
+struct Refusal {
+    code: String,
+}
+
 /// Probes every candidate at once and returns the first one, in order, that answers.
 /// When none do, the error from a server that answered beats a connection failure.
 pub async fn probe_first(candidates: Vec<Url>) -> Result<Url, String> {
@@ -156,18 +183,26 @@ pub async fn probe(url: &Url) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     let status = client.get(url.join("api/status").map_err(|error| error.to_string())?)
         .send().await.map_err(|error| format!("Cannot reach Topiary. Check the address, TLS certificate, and Tailnet connection. {error}"))?;
-    if status.status() == reqwest::StatusCode::FORBIDDEN {
+    // A server with TOPIARY_TOKEN refuses the status API with its token_required code. Its hosted UI asks for the
+    // token, and the webview keeps the cookie.
+    let protected = status.status() == reqwest::StatusCode::UNAUTHORIZED;
+    if protected {
+        let refusal = status.json::<Refusal>().await;
+        if !refusal.is_ok_and(|refusal| refusal.code == "token_required") {
+            return Err("Topiary returned HTTP 401. Use a direct private server address; login redirects are not supported.".into());
+        }
+    } else if status.status() == reqwest::StatusCode::FORBIDDEN {
         return Err(
             "Topiary rejected this hostname. Add it to TOPIARY_ALLOWED_HOSTS on the server.".into(),
         );
-    }
-    if !status.status().is_success() {
+    } else if !status.status().is_success() {
         return Err(format!("Topiary returned HTTP {}. Use a direct private server address; login redirects are not supported.", status.status()));
+    } else {
+        status
+            .json::<Status>()
+            .await
+            .map_err(|_| "This address did not return Topiary's status API.".to_string())?;
     }
-    status
-        .json::<Status>()
-        .await
-        .map_err(|_| "This address did not return Topiary's status API.".to_string())?;
     let page = client
         .get(url.clone())
         .send()
@@ -183,7 +218,10 @@ pub async fn probe(url: &Url) -> Result<(), String> {
                 .next()
                 .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/html"))
         });
-    if !page.status().is_success() || !html {
+    // Signed out, a protected server answers its page with the sign-in form, 401 and HTML, only when it hosts the UI.
+    let shown = page.status().is_success()
+        || (protected && page.status() == reqwest::StatusCode::UNAUTHORIZED);
+    if !shown || !html {
         return Err("The server is reachable but is not serving the Topiary UI. Build it and set TOPIARY_SERVE_UI=1 on the server.".into());
     }
     Ok(())
@@ -239,7 +277,10 @@ mod tests {
             urls("mochi.example.ts.net:4318", false),
             ["https://mochi.example.ts.net:4318/"]
         );
-        assert_eq!(urls("topiary.example:443", false), ["https://topiary.example/"]);
+        assert_eq!(
+            urls("topiary.example:443", false),
+            ["https://topiary.example/"]
+        );
         assert_eq!(
             urls("127.0.0.1", false),
             ["https://127.0.0.1:4317/", "http://127.0.0.1:4317/"]
@@ -259,6 +300,11 @@ mod tests {
         assert!(same_origin(
             &origin,
             &Url::parse("https://topiary.example:8443/board/1").unwrap()
+        ));
+        // Attachment downloads and Open original stay in the signed-in webview.
+        assert!(same_origin(
+            &origin,
+            &Url::parse("https://topiary.example:8443/api/boards/b/cards/c/attachments/a").unwrap()
         ));
         for target in [
             "http://topiary.example:8443/",
@@ -288,6 +334,33 @@ mod tests {
         assert!(browser_url(
             &Url::parse("https://github.com/example/repo").unwrap()
         ));
+    }
+
+    #[test]
+    fn server_windows_and_their_popups_keep_server_pages_and_send_the_rest_to_the_browser() {
+        let server = server_url("https://topiary.example:8443", false).unwrap();
+        let at = |target: &str| destination(Some(&server), &Url::parse(target).unwrap());
+        // Open original and attachment downloads stay signed in.
+        assert_eq!(
+            at("https://topiary.example:8443/api/boards/b/cards/c/attachments/a"),
+            Destination::Webview
+        );
+        assert_eq!(
+            at("https://topiary.example:8443/__desktop/connection"),
+            Destination::Connection
+        );
+        // A popup opened on the server that then follows a link off it hands that page to the browser.
+        for target in [
+            "https://github.com/example/repo/pull/1",
+            "http://topiary.example:8443/",
+            "https://topiary.example/",
+        ] {
+            assert_eq!(at(target), Destination::Browser, "{target}");
+        }
+        assert_eq!(
+            destination(None, &Url::parse("https://topiary.example:8443/").unwrap()),
+            Destination::Browser
+        );
     }
 
     #[test]
@@ -397,6 +470,41 @@ mod tests {
         ])
         .await
         .is_ok());
+        // A token-protected server that hosts the UI: the page is its sign-in form.
+        assert!(check(vec![
+            (
+                "401 Unauthorized",
+                "application/json",
+                r#"{"code":"token_required","error":"needs its token"}"#
+            ),
+            (
+                "401 Unauthorized",
+                "text/html; charset=utf-8",
+                "<!doctype html>"
+            )
+        ])
+        .await
+        .is_ok());
+        // A token-protected server without the UI answers its page with JSON, so it is no desktop destination.
+        assert!(check(vec![
+            (
+                "401 Unauthorized",
+                "application/json",
+                r#"{"code":"token_required","error":"needs its token"}"#
+            ),
+            (
+                "401 Unauthorized",
+                "application/json",
+                r#"{"code":"token_required"}"#
+            )
+        ])
+        .await
+        .unwrap_err()
+        .contains("TOPIARY_SERVE_UI"));
+        assert!(check(vec![("401 Unauthorized", "text/html", "login")])
+            .await
+            .unwrap_err()
+            .contains("401"));
         assert!(check(vec![("403 Forbidden", "application/json", "{}")])
             .await
             .unwrap_err()

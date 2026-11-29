@@ -164,7 +164,7 @@ struct MarkdownView: View {
             }
         case .image(let alt, let path):
             if let api = store.api {
-                AsyncImage(url: URL(string: path, relativeTo: api.baseURL)?.absoluteURL) { phase in
+                ServerImage(api: api, url: URL(string: path, relativeTo: api.baseURL)?.absoluteURL) { phase in
                     switch phase {
                     case .success(let image): image.resizable().scaledToFit().clipShape(RoundedRectangle(cornerRadius: 6))
                     case .failure: Text(alt.isEmpty ? "Image" : alt).font(.ui(12)).foregroundStyle(T.mutedFg)

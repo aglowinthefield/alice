@@ -5,25 +5,38 @@ import Foundation
 /// The server only answers requests whose Host is loopback or listed in `TOPIARY_ALLOWED_HOSTS`,
 /// so the base URL must use one of those names (for example `http://mochi:4317`).
 /// URLSession sends no Origin header, which the server's mutation check accepts.
+/// A server started with `TOPIARY_TOKEN` wants it on every request; see `ServerLogin` and `TokenStore`.
 struct APIError: LocalizedError {
     let status: Int
     let message: String
+    /// The server's machine-readable reason, such as `token_required`.
+    var code: String? = nil
     var errorDescription: String? { message }
 }
 
 final class APIClient: @unchecked Sendable {
     let baseURL: URL
     private let session: URLSession
+    /// The server's TOPIARY_TOKEN, sent as a Bearer header on requests to its own origin (scheme, host and port) only.
+    private let token: String?
     private let decoder: JSONDecoder
     private let encoder = JSONEncoder()
 
     /// Tests pass a configuration whose protocol classes answer in place of a server.
-    init(baseURL: URL, configuration config: URLSessionConfiguration = .default) {
+    init(baseURL: URL, configuration config: URLSessionConfiguration = .default, token: String? = nil) {
         self.baseURL = baseURL
+        self.token = token
         config.timeoutIntervalForRequest = 30
         config.waitsForConnectivity = false
         session = URLSession(configuration: config)
         decoder = JSONDecoder()
+    }
+
+    /// "scheme://host:port", the key a token belongs to. A missing port is the scheme's default.
+    static func origin(_ url: URL) -> String? {
+        guard let scheme = url.scheme?.lowercased(), let host = url.host?.lowercased() else { return nil }
+        let port = url.port ?? (scheme == "https" ? 443 : 80)
+        return "\(scheme)://\(host):\(port)"
     }
 
     func url(_ path: String) -> URL {
@@ -55,13 +68,27 @@ final class APIClient: @unchecked Sendable {
     }
 
     func data(_ path: String) async throws -> Data {
-        let (data, response) = try await session.data(from: url(path))
+        try await data(from: url(path))
+    }
+
+    /// Any URL, such as an image in a card's Markdown. Only this server's own URLs get the token.
+    func data(from url: URL) async throws -> Data {
+        let (data, response) = try await session.data(for: request(url))
         try check(response, data)
         return data
     }
 
+    /// An event stream from the server, such as a chat's, line by line. `idle` is how long it may go quiet.
+    func lines(_ path: String, idle: TimeInterval) async throws -> AsyncLineSequence<URLSession.AsyncBytes> {
+        var request = self.request(url(path))
+        request.timeoutInterval = idle
+        let (bytes, response) = try await session.bytes(for: request)
+        try check(response, Data())
+        return bytes.lines
+    }
+
     private func send<T: Decodable, B: Encodable>(_ path: String, method: String, body: B?) async throws -> T {
-        var request = URLRequest(url: url(path))
+        var request = self.request(url(path))
         request.httpMethod = method
         if let body {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -76,11 +103,17 @@ final class APIClient: @unchecked Sendable {
         }
     }
 
+    private func request(_ url: URL) -> URLRequest {
+        var request = URLRequest(url: url)
+        if let token, let origin = Self.origin(url), origin == Self.origin(baseURL) { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        return request
+    }
+
     private func check(_ response: URLResponse, _ data: Data) throws {
         guard let http = response as? HTTPURLResponse else { return }
         guard !(200..<300).contains(http.statusCode) else { return }
-        let message = (try? JSONDecoder().decode(ErrorBody.self, from: data))?.error
-        throw APIError(status: http.statusCode, message: message ?? "Request failed (\(http.statusCode))")
+        let body = try? JSONDecoder().decode(ErrorBody.self, from: data)
+        throw APIError(status: http.statusCode, message: body?.error ?? "Request failed (\(http.statusCode))", code: body?.code)
     }
 
     private static func describe(_ error: Error) -> String {
@@ -93,7 +126,7 @@ final class APIClient: @unchecked Sendable {
         }
     }
 
-    private struct ErrorBody: Decodable { let error: String? }
+    private struct ErrorBody: Decodable { let error: String?; let code: String? }
     struct Empty: Codable {}
 }
 

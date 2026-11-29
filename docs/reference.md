@@ -368,7 +368,7 @@ A repository can also set **Card retries**, a model ladder for card runs: a card
 
 ## Server, data, and restarts
 
-- The server listens only on `127.0.0.1` and has no authentication. Don't expose it on a network.
+- The server listens on `127.0.0.1` by default. On any other address it needs a `TOPIARY_TOKEN`; see [Hosting on another machine](#hosting-on-another-machine). Don't expose it to the public internet.
 - Data and worktrees live in `~/.local/share/topiary/`. To change this, set `TOPIARY_DATA_DIR`. You can also set `TOPIARY_PORT`, `TOPIARY_PI_BIN` to use a different `pi` binary, and `TOPIARY_WT_BIN` to use a different `wt` binary. Set `TOPIARY_WT_BIN=` (empty) to turn off Worktrunk hooks. Paste a Discord channel webhook into Settings (or set `TOPIARY_DISCORD_WEBHOOK_URL`, which applies when Settings has none) and Topiary posts a message when a run finishes: the card title and the run summary for a card ready for review, or the error for a failed run. Stopped runs are not posted. The URL is a secret: Settings hides it, and it must be a discord.com webhook. **Notify this browser when a card needs you** in Settings turns on Web Push for that browser: a notification when a card becomes your turn in Review (nothing else, such as the agent reviewer or GitHub CI, still holds it) or fails, even with no Topiary tab open. Clicking one opens the card. At most once a day, and only when some Review card has sat there longer than its board's **Days in Review before a card is stale** (board settings, 3 by default, 0 for off), a digest lists those cards and opens Today, where each has Approve, **Run again on current main** (a run that first brings the work up to date with main) and Close; the board marks them **Stale**. Each browser turns it on separately, it needs HTTPS or localhost (see [HTTPS on a tailnet](#https-on-a-tailnet)), and cards that already needed you are not replayed. Brave needs **Use Google services for push messaging** turned on (Settings → Privacy and security); without it, and in Chromium builds without Google services, subscribing fails with "push service error". The server checks every 10 seconds and keeps its push key in `push-vapid.json` in the data directory. Set `TOPIARY_TELEMETRY_ENDPOINT` to an OTLP/HTTP endpoint to show an opt-in Settings toggle for anonymous usage counts; nothing is sent without both. [docs/telemetry.md](telemetry.md) lists every field. Set `TOPIARY_METRICS=1` to serve Prometheus metrics on `/metrics` for your own scraper; [docs/metrics.md](metrics.md) lists them.
 - On Windows, Topiary finds `pi`, `wt` and `gh` through `PATH` and `PATHEXT`, and runs npm's `pi.cmd` shim as `node cli.js`. Repository paths can be `C:\\code\\app` or `~\\code\\app`. Data lives in `%USERPROFILE%\\.local\\share\\topiary`. A run's **Stop** ends Pi but not any processes Pi started. An auto-review verification command runs under `cmd.exe`, so write it for that shell.
 - The new-card dialog uploads its files before the card exists, as raw bodies to `POST /api/boards/:board/uploads?name=` (the same form as attachment uploads), then lists the returned IDs in the create's `uploads`. The card is made with its files in its lane by that one request, so pickup can't start it before its files are there, and closing the dialog mid-upload leaves no card. An upload is claimed once, by a card on its own board; one nobody claims is removed after a day or at the next startup.
@@ -400,7 +400,7 @@ The browser takes UI changes from a merge as hot updates, so the board and an op
 
 ## Hosting on another machine
 
-By default the server binds to 127.0.0.1 and only accepts local `Host` and `Origin` headers. To run it on an always-on box, put it on a private network such as Tailscale (Topiary has no login of its own):
+By default the server binds to 127.0.0.1 and only accepts local `Host` and `Origin` headers. To run it on an always-on box, put it on a private network such as Tailscale and give it a token:
 
 ```sh
 topiary service install --host <tailnet IP>
@@ -408,7 +408,16 @@ topiary service install --host <tailnet IP>
 
 Then add `TOPIARY_ALLOWED_HOSTS=mochi,mochi.tailnet.ts.net` to `~/.config/topiary/topiary.env` and run `topiary service restart`.
 
-`TOPIARY_HOST` is the bind address (prefer the tailnet IP). `TOPIARY_ALLOWED_HOSTS` lists extra hostnames, without ports, accepted in `Host` and `Origin`. From another machine, `TOPIARY_URL=mochi TOPIARY_ALLOW_REMOTE=1 topiary ...` reaches it. Like the desktop and iOS apps, an address without a scheme tries HTTPS, then HTTP, and one without a port uses 4317. Repository paths and merges are on the server's disk.
+Install with `--host` writes a random `TOPIARY_TOKEN` into that file and makes it readable only by you. An env file from an older install keeps its mode, often readable by everyone (0644), so run `chmod 600 ~/.config/topiary/topiary.env` before you add a token to it. The server won't start on a non-loopback `TOPIARY_HOST` without a token: it exits and says why. `TOPIARY_ALLOW_NO_TOKEN=1` starts it anyway, for a network where every device is yours. The token protects one person's server, not a team's: there are no accounts, and anyone who has it has full access. Once it is set, every request needs it, from loopback too, because `tailscale serve` and other proxies connect from 127.0.0.1. Set one on a loopback bind as well if a proxy exposes it.
+
+- The browser and the desktop app show a sign-in page that asks for the token once, then keep it in an HttpOnly cookie for 400 days. Clear the site's cookies to sign out. The page's form posts the token, so it never appears in a URL, and it works without JavaScript. A server started without `TOPIARY_SERVE_UI=1` shows no page and answers 401 JSON instead.
+- A sign-in over HTTPS, directly or through a proxy that sends `X-Forwarded-Proto: https` (as `tailscale serve` does), sets a Secure cookie that the browser never sends over plain HTTP. The plain HTTP address needs its own sign-in.
+- The CLI sends `TOPIARY_TOKEN` from its environment as `Authorization: Bearer <token>`. Agents that Topiary starts inherit it from the server.
+- The iOS app has a Token field on its connect screen and in Settings. It keeps each token in the Keychain for one origin (scheme, host and port), so another port or scheme on the same host never gets it. It finds the server's address without sending a token, and sends one, typed or saved, over plain HTTP only when the address starts with `http://`. A token that the server refuses leaves the saved one in place. Attachment images, previews and the chat stream go through the same signed-in client.
+- Make one with `openssl rand -hex 32`. A token is 16 to 256 characters, each a letter, a digit or one of `. _ ~ + / = -`, so it fits a Bearer header and a cookie unchanged. The server refuses to start with any other token. To change it, edit the env file and run `topiary service restart`, and sign every client in again.
+- Over plain HTTP the token crosses the network unencrypted, like everything else Topiary sends. A tailnet encrypts it; elsewhere, put HTTPS in front.
+
+`TOPIARY_HOST` is the bind address (prefer the tailnet IP). `TOPIARY_ALLOWED_HOSTS` lists extra hostnames, without ports, accepted in `Host` and `Origin`. From another machine, `TOPIARY_URL=mochi TOPIARY_ALLOW_REMOTE=1 TOPIARY_TOKEN=<token> topiary ...` reaches it. Like the desktop and iOS apps, an address without a scheme tries HTTPS, then HTTP, and one without a port uses 4317. Repository paths and merges are on the server's disk.
 
 ### HTTPS on a tailnet
 
@@ -426,7 +435,7 @@ Then open `https://<machine>.<tailnet>.ts.net`. Add that name to `TOPIARY_ALLOWE
 
 `topiary service install` runs this checkout in the background: a systemd user service on Linux, or a launchd agent on macOS. It starts at login, restarts after a crash, and checks for updates every 2 minutes. It builds the UI first if `dist/` is missing.
 
-- Settings go in `~/.config/topiary/topiary.env`. Install creates the file once with `TOPIARY_SERVE_UI=1` and `TOPIARY_HOST` (`--host`, default `127.0.0.1`) and never overwrites.
+- Settings go in `~/.config/topiary/topiary.env`. Install creates the file once, readable only by you, with `TOPIARY_SERVE_UI=1`, `TOPIARY_HOST` (`--host`, default `127.0.0.1`) and, for any other host, a random `TOPIARY_TOKEN`. It never overwrites the file.
 - `topiary service restart` applies a changed env file. It waits for active runs to finish, as an update does.
 - `status` and `logs` show the server's state and its last 200 log lines. `stop` and `uninstall` end active runs at once, so they need `--yes`. Uninstall keeps the env file and the data directory.
 - On Linux the service starts at login. To start it at boot and keep it running after logout, run `loginctl enable-linger`; install says so when it is off.

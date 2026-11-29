@@ -50,6 +50,7 @@ struct RootView: View {
 struct ConnectView: View {
     @EnvironmentObject private var store: AppStore
     @State private var address = ""
+    @State private var token = ""
     @State private var testing = false
     @State private var error: String?
 
@@ -61,6 +62,10 @@ struct ConnectView: View {
                 .font(.ui(14)).foregroundStyle(T.mutedFg)
             TextField("host:4317", text: $address)
                 .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
+                .padding(12).background(T.background, in: RoundedRectangle(cornerRadius: 7.5))
+                .overlay(RoundedRectangle(cornerRadius: 7.5).stroke(T.border))
+            SecureField("Token, if the server has one", text: $token)
+                .textInputAutocapitalization(.never).autocorrectionDisabled().textContentType(.password)
                 .padding(12).background(T.background, in: RoundedRectangle(cornerRadius: 7.5))
                 .overlay(RoundedRectangle(cornerRadius: 7.5).stroke(T.border))
             if let error { ErrorBox(title: "Can't connect", message: error) }
@@ -77,7 +82,7 @@ struct ConnectView: View {
 
     private func test() async {
         testing = true; error = nil
-        error = await store.tryConnect(address)
+        error = await store.tryConnect(address, token: token)
         testing = false
     }
 }

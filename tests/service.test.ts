@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { test } from "node:test";
@@ -40,6 +40,11 @@ test("service install writes the units and env file, starts a stopped server, an
     assert.ok(existsSync(join(units, "topiary-update.timer")));
     const envFile = join(h.dir, "config", "topiary", "topiary.env");
     assert.match(readFileSync(envFile, "utf8"), /^TOPIARY_HOST=100\.64\.0\.10$/m);
+    // The server refuses that address without a token, so install makes one and keeps the file to its owner.
+    assert.match(readFileSync(envFile, "utf8"), /^TOPIARY_TOKEN=[0-9a-f]{64}$/m);
+    assert.equal(statSync(envFile).mode & 0o777, 0o600);
+    assert.match(first.stdout, /holds a new TOPIARY_TOKEN/);
+    assert.match(service.envFileText("127.0.0.1"), /^# TOPIARY_TOKEN=$/m);
     assert.deepEqual(h.calls().filter(line => line.startsWith("systemctl")), [
       "systemctl --user daemon-reload",
       "systemctl --user enable --now topiary-update.timer",

@@ -37,6 +37,13 @@ import { LogBuffer } from "./logs.js";
 import { Updates, installScript, promoteStagedUi } from "./updates.js";
 import { PushNotifications } from "./push.js";
 import { Telemetry, doctorCheck, errorType, runOutcome } from "./telemetry.js";
+import { httpsRequest, requestToken, sessionCookie, signInPage, signInTarget, startRefusal, tokenMatches } from "./access.js";
+
+// Before taking the board's lock, so a refused start leaves nothing to clean up.
+const refusal = startRefusal(process.env);
+if (refusal) { console.error(refusal); process.exit(1); }
+/** With TOPIARY_TOKEN set, every request needs it, loopback ones too: `tailscale serve` and other proxies arrive from 127.0.0.1. */
+const accessToken = process.env.TOPIARY_TOKEN || "";
 
 // The Logs view reads this process's console output from here.
 const logs = new LogBuffer();
@@ -291,6 +298,8 @@ function repoRoot(value: unknown) {
   } catch { throw new Error(`Repository path is not an existing Git repository root: ${input}`); }
   return root;
 }
+/** Whether this server hosts the built web UI (npm start with TOPIARY_SERVE_UI=1), not only the API. */
+const servesUi = () => process.env.TOPIARY_SERVE_UI === "1" && existsSync(resolve("dist", "index.html"));
 function extraOrigin(origin: string): boolean {
   try { const u = new URL(origin); return (u.protocol === "http:" || u.protocol === "https:") && extraHosts.includes(u.hostname.toLowerCase()); } catch { return false; }
 }
@@ -301,8 +310,34 @@ const server = createServer(async (req, res) => {
     const path = new URL(req.url ?? "/", "http://localhost").pathname;
     if (req.method !== "GET") {
       const origin = req.headers.origin;
-      // The dev proxy preserves the public Host, which can differ from the internal listening port.
-      if (origin && !extraOrigin(origin) && ![`http://${req.headers.host}`, "http://127.0.0.1:5173", "http://localhost:5173", `http://127.0.0.1:${port}`, `http://localhost:${port}`, `http://topiary.localhost:${port}`].includes(origin)) { send(res, 403, { error: "Origin rejected" }); return; }
+      // The dev proxy preserves the public Host, which can differ from the internal listening port. Behind an HTTPS
+      // proxy such as tailscale serve, the page's own origin is https:// on that Host.
+      if (origin && !extraOrigin(origin) && ![`${httpsRequest(req) ? "https" : "http"}://${req.headers.host}`, "http://127.0.0.1:5173", "http://localhost:5173", `http://127.0.0.1:${port}`, `http://localhost:${port}`, `http://topiary.localhost:${port}`].includes(origin)) { send(res, 403, { error: "Origin rejected" }); return; }
+    }
+    if (accessToken) {
+      const page = (status: number, next: string, error?: string) => {
+        res.writeHead(status, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" });
+        res.end(signInPage(next, error));
+      };
+      // The sign-in page's form, posted by the browser itself: the token travels in the body, never the URL.
+      if (path === "/api/session" && req.method === "POST") {
+        if (!req.headers["content-type"]?.startsWith("application/x-www-form-urlencoded")) { send(res, 415, { error: "Sign in with the form at /api/sign-in" }); return; }
+        let text = "";
+        for await (const chunk of req) { text += chunk; if (text.length > 4_000) { send(res, 413, { error: "Request too large" }); return; } }
+        const form = new URLSearchParams(text), next = signInTarget(form.get("next"));
+        if (!tokenMatches(form.get("token") ?? undefined, accessToken)) { telemetry.count("topiary.server.errors", { "error.type": "Http401" }); page(401, next, "That is not this server's TOPIARY_TOKEN"); return; }
+        res.writeHead(303, { "Set-Cookie": sessionCookie(accessToken, httpsRequest(req)), Location: next, "Cache-Control": "no-store" });
+        res.end();
+        return;
+      }
+      // Always served, so the web app can send a 401 here under the Vite dev server too.
+      if (path === "/api/sign-in" && req.method === "GET") { page(200, "/"); return; }
+      if (!tokenMatches(requestToken(req), accessToken)) {
+        // A page load gets the sign-in form, but only where this server hosts the UI it leads to.
+        if (req.method === "GET" && !path.startsWith("/api/") && path !== "/metrics" && servesUi()) { page(401, req.url ?? "/"); return; }
+        send(res, 401, { code: "token_required", error: "This Topiary server needs its token. Send it as Authorization: Bearer <TOPIARY_TOKEN> (the CLI reads TOPIARY_TOKEN), or sign in at /api/sign-in." });
+        return;
+      }
     }
     // Match these paths before checking methods, then reuse the captures in the handlers.
     const pullMergeRoute = path.match(/^\/api\/boards\/([\w-]+)\/pull-requests\/(\d{1,9})\/merge$/);

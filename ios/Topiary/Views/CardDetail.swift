@@ -1,3 +1,4 @@
+import QuickLook
 import SwiftUI
 
 struct Empty: Encodable {}
@@ -60,6 +61,9 @@ struct CardDetailSheet: View {
     @State private var closing = false
     @State private var closingOther = false
     @State private var otherNote = ""
+    /// An attachment fetched through the app's client, shown with Quick Look, which can also share it.
+    @State private var preview: URL?
+    @State private var opening: String?
 
     struct Confirmation: Identifiable { let id = UUID(); let title: String; let message: String; let action: () async -> Void }
 
@@ -89,6 +93,7 @@ struct CardDetailSheet: View {
         }
         .onDisappear { model.stop() }
         .sheet(isPresented: $editing) { if let card { NewCardSheet(board: board, editing: card) } }
+        .quickLookPreview($preview)
         .alert(item: $confirm) { c in
             Alert(title: Text(c.title), message: Text(c.message), primaryButton: .default(Text("Continue")) { Task { await c.action() } }, secondaryButton: .cancel())
         }
@@ -246,19 +251,39 @@ struct CardDetailSheet: View {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 110), spacing: 8)], spacing: 8) {
                 ForEach(model.attachments) { a in
                     if let api = store.api {
-                        let url = api.url("/boards/\(route.boardId)/cards/\(a.cardId)/attachments/\(a.id)")
-                        Link(destination: url) {
+                        // A Link would open Safari, which has no token, so the server would answer 401.
+                        Button { Task { await open(a, api: api) } } label: {
                             if a.isImage {
-                                AsyncImage(url: url) { $0.resizable().scaledToFill() } placeholder: { T.muted }
-                                    .frame(height: 90).clipShape(RoundedRectangle(cornerRadius: 6))
+                                ServerImage(api: api, url: api.url(attachmentPath(a))) { phase in
+                                    if case .success(let image) = phase { image.resizable().scaledToFill() } else { T.muted }
+                                }
+                                .frame(height: 90).clipShape(RoundedRectangle(cornerRadius: 6))
                             } else {
                                 Label(a.name, systemImage: "paperclip").font(.ui(12)).lineLimit(2)
                                     .padding(8).frame(maxWidth: .infinity, minHeight: 90).background(T.muted, in: RoundedRectangle(cornerRadius: 6))
                             }
                         }
+                        .buttonStyle(.plain).disabled(opening != nil).opacity(opening == a.id ? 0.5 : 1)
                     }
                 }
             }
+        }
+    }
+
+    private func attachmentPath(_ a: Attachment) -> String { "/boards/\(route.boardId)/cards/\(a.cardId)/attachments/\(a.id)" }
+
+    /// Downloads the attachment with the server's token into a temporary file under its own name, then previews it.
+    @MainActor private func open(_ a: Attachment, api: APIClient) async {
+        opening = a.id
+        defer { opening = nil }
+        await store.act {
+            let data = try await api.data(attachmentPath(a))
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("attachments/\(a.id)", isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let name = (a.name as NSString).lastPathComponent
+            let file = folder.appendingPathComponent(name.isEmpty ? "attachment" : name)
+            try data.write(to: file, options: .atomic)
+            preview = file
         }
     }
 

@@ -142,7 +142,7 @@ npm run format         # fixes formatting in the covered frontend files
 ## Documentation
 
 - [Reference](docs/reference.md): every feature, setting, CLI command and environment variable.
-- **Safety:** Pi is told not to commit, push, or publish, but **that isn't a sandbox**. Only run agents on repositories you trust. The server has no authentication and listens on `127.0.0.1` only; see [Safety](docs/reference.md#safety) and [Hosting on another machine](docs/reference.md#hosting-on-another-machine).
+- **Safety:** Pi is told not to commit, push, or publish, but **that isn't a sandbox**. Only run agents on repositories you trust. The server listens on `127.0.0.1` by default, and on any other address only with a shared `TOPIARY_TOKEN`; see [Safety](docs/reference.md#safety) and [Hosting on another machine](docs/reference.md#hosting-on-another-machine).
 
 ## License
 

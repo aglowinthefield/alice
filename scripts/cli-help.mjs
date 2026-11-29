@@ -194,7 +194,8 @@ export const COMMANDS = [
 export const ENV = [
   ["TOPIARY_URL", "the server, e.g. 127.0.0.1:4317; the scheme and port 4317 may be left out"],
   ["TOPIARY_PORT", "the local server's port (default: 4317)"],
-  ["TOPIARY_ALLOW_REMOTE=1", "allow an TOPIARY_URL that is not this machine"],
+  ["TOPIARY_ALLOW_REMOTE=1", "allow a TOPIARY_URL that is not this machine"],
+  ["TOPIARY_TOKEN", "the server's token, for a server started with one"],
   ["NO_COLOR", "plain text on a terminal"],
 ];
 

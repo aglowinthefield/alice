@@ -21,11 +21,10 @@ final class ChatModel: ObservableObject {
             guard let self else { return }
             while !Task.isCancelled {
                 // SSE: the server pushes live/message/chat events; refetch on any of them.
-                var request = URLRequest(url: api.url(path(id, "/events?viewer=\(viewer)&looking=1")))
-                request.timeoutInterval = 3600
-                if let (bytes, _) = try? await URLSession.shared.bytes(for: request) {
+                // Through the app's client, so the stream carries the server's token.
+                if let lines = try? await api.lines(path(id, "/events?viewer=\(viewer)&looking=1"), idle: 3600) {
                     do {
-                        for try await line in bytes.lines where line.hasPrefix("data:") {
+                        for try await line in lines where line.hasPrefix("data:") {
                             if let d: ChatDetail = try? await api.get(path(id)) { current = d }
                         }
                     } catch {}

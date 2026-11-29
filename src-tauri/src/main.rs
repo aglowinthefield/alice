@@ -2,9 +2,16 @@
 
 mod server;
 
-use std::{path::PathBuf, sync::RwLock};
+use server::Destination;
+use std::{
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        RwLock,
+    },
+};
 use tauri::{
-    webview::{DownloadEvent, NewWindowResponse},
+    webview::{DownloadEvent, NewWindowFeatures, NewWindowResponse},
     Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
 };
 use tauri_plugin_opener::OpenerExt;
@@ -149,10 +156,91 @@ fn allow_window_controls(app: &tauri::AppHandle, url: &url::Url) -> Result<(), S
         .map_err(|error| error.to_string())
 }
 
-fn create_remote(app: &tauri::AppHandle, url: url::Url) -> Result<WebviewWindow, String> {
+/// Where `target` goes, judged against the connected server. Server pages, popups and downloads stay in a webview,
+/// which holds the server's sign-in cookie; the system browser has none and would get 401 from a server with
+/// TOPIARY_TOKEN.
+fn destination(app: &tauri::AppHandle, target: &url::Url) -> Destination {
+    let connection = app.state::<Connection>();
+    let origin = connection.origin.read();
+    match origin {
+        Ok(origin) => server::destination(origin.as_ref(), target),
+        Err(_) => Destination::Browser,
+    }
+}
+
+type ServerWindowBuilder<'a> = WebviewWindowBuilder<'a, tauri::Wry, tauri::AppHandle>;
+
+/// The navigation, popup and download rules of every window that shows the server, the main one and its popups alike.
+fn guard_server_window<'a>(
+    builder: ServerWindowBuilder<'a>,
+    app: &tauri::AppHandle,
+) -> ServerWindowBuilder<'a> {
     let navigation_app = app.clone();
     let popup_app = app.clone();
     let download_app = app.clone();
+    builder
+        .on_navigation(move |target| match destination(&navigation_app, target) {
+            Destination::Webview => true,
+            // The Settings > Server section links here: open the native connection window.
+            Destination::Connection => {
+                show_connection(&navigation_app);
+                false
+            }
+            Destination::Browser => {
+                open_in_browser(&navigation_app, target);
+                false
+            }
+        })
+        .on_new_window(
+            move |target, features| match destination(&popup_app, &target) {
+                // Open original on an attachment.
+                Destination::Webview => match open_popup(&popup_app, target, features) {
+                    Ok(window) => NewWindowResponse::Create { window },
+                    Err(error) => {
+                        eprintln!("Cannot open a Topiary popup: {error}");
+                        NewWindowResponse::Deny
+                    }
+                },
+                Destination::Connection => {
+                    show_connection(&popup_app);
+                    NewWindowResponse::Deny
+                }
+                Destination::Browser => {
+                    open_in_browser(&popup_app, &target);
+                    NewWindowResponse::Deny
+                }
+            },
+        )
+        .on_download(move |_, event| {
+            if let DownloadEvent::Requested { url, .. } = event {
+                // The webview saves a server file into Downloads under its suggested name, signed in.
+                if destination(&download_app, &url) == Destination::Webview {
+                    return true;
+                }
+                open_in_browser(&download_app, &url);
+            }
+            false
+        })
+}
+
+/// A popup from a server window. `window_features` makes it a related webview (the opener's WebKitGTK context, WKWebView
+/// configuration or WebView2 environment), so it shares the sign-in cookie; the guard gives it the same rules, which
+/// the platform's default popup would not have.
+fn open_popup(
+    app: &tauri::AppHandle,
+    url: url::Url,
+    features: NewWindowFeatures,
+) -> tauri::Result<WebviewWindow> {
+    static POPUPS: AtomicUsize = AtomicUsize::new(0);
+    let label = format!("popup-{}", POPUPS.fetch_add(1, Ordering::Relaxed));
+    let builder = WebviewWindowBuilder::new(app, label, WebviewUrl::External(url))
+        .title("Topiary")
+        .inner_size(960.0, 720.0)
+        .window_features(features);
+    guard_server_window(builder, app).build()
+}
+
+fn create_remote(app: &tauri::AppHandle, url: url::Url) -> Result<WebviewWindow, String> {
     let builder = WebviewWindowBuilder::new(app, "remote", WebviewUrl::External(url))
         .title("Topiary")
         // The page paints its own title bar on macOS and Windows; see docs/desktop.md.
@@ -174,7 +262,7 @@ fn create_remote(app: &tauri::AppHandle, url: url::Url) -> Result<WebviewWindow,
     // Windows gets no native frame: the page draws the strip and the minimise, maximise and close buttons.
     #[cfg(windows)]
     let builder = builder.decorations(false);
-    let remote = builder
+    let remote = guard_server_window(builder, app)
         // Keep HTML5 card dragging and file drops available in WebView2.
         .disable_drag_drop_handler()
         // GTK download handlers belong to their WebContext, not their window.
@@ -187,39 +275,6 @@ fn create_remote(app: &tauri::AppHandle, url: url::Url) -> Result<WebviewWindow,
         )
         .inner_size(1280.0, 860.0)
         .min_inner_size(720.0, 480.0)
-        .on_navigation(move |target| {
-            let allowed = navigation_app
-                .state::<Connection>()
-                .origin
-                .read()
-                .ok()
-                .and_then(|origin| {
-                    origin
-                        .as_ref()
-                        .map(|origin| server::same_origin(origin, target))
-                })
-                .unwrap_or(false);
-            if allowed && target.path() == "/__desktop/connection" {
-                // The Settings > Server section links here: open the native connection window.
-                show_connection(&navigation_app);
-                false
-            } else if allowed {
-                true
-            } else {
-                open_in_browser(&navigation_app, target);
-                false
-            }
-        })
-        .on_new_window(move |target, _| {
-            open_in_browser(&popup_app, &target);
-            NewWindowResponse::Deny
-        })
-        .on_download(move |_, event| {
-            if let DownloadEvent::Requested { url, .. } = event {
-                open_in_browser(&download_app, &url);
-            }
-            false
-        })
         .build()
         .map_err(|error| format!("Cannot open the Topiary window: {error}"))?;
     let close_app = app.clone();
@@ -272,7 +327,13 @@ fn install_menu(app: &mut tauri::App) -> tauri::Result<()> {
         None::<&str>,
     )?;
     let reload = MenuItem::with_id(app, "reload", "Reload Topiary", true, Some("CmdOrCtrl+R"))?;
-    let browser = MenuItem::with_id(app, "browser", "Open Topiary in browser", true, None::<&str>)?;
+    let browser = MenuItem::with_id(
+        app,
+        "browser",
+        "Open Topiary in browser",
+        true,
+        None::<&str>,
+    )?;
     let separator = PredefinedMenuItem::separator(app)?;
     let quit = PredefinedMenuItem::quit(app, None)?;
     let mut topiary_items: Vec<&dyn tauri::menu::IsMenuItem<_>> =

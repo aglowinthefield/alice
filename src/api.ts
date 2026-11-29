@@ -12,6 +12,11 @@ export async function api<T>(path: string, options?: RequestInit): Promise<T> {
     ...options,
     headers: options?.body ? { "Content-Type": "application/json" } : undefined,
   });
+  // The server's TOPIARY_TOKEN is missing or changed. /api/ reaches the server under the Vite dev proxy too.
+  if (response.status === 401) {
+    location.assign("/api/sign-in");
+    return new Promise<T>(() => {});
+  }
   const data = await response.json();
   if (!response.ok) {
     const failure = new Error(

@@ -64,12 +64,15 @@ async function serverUrl() {
   return candidates[answers.indexOf(true)] ?? candidates[1];
 }
 
+// A server started with TOPIARY_TOKEN answers 401 without it; see "Hosting on another machine" in docs/reference.md.
+const auth = () => process.env.TOPIARY_TOKEN ? { Authorization: `Bearer ${process.env.TOPIARY_TOKEN}` } : {};
+
 async function request(origin, path, method = "GET", input, timeoutMs = 10000) {
   let response;
   try {
     response = await fetch(new URL(path, origin), {
       method,
-      headers: input === undefined ? undefined : { "Content-Type": "application/json" },
+      headers: { ...auth(), ...(input === undefined ? {} : { "Content-Type": "application/json" }) },
       body: input === undefined ? undefined : JSON.stringify(input),
       signal: AbortSignal.timeout(timeoutMs),
     });
@@ -155,7 +158,7 @@ async function uploadAttachment(origin, base, file) {
   let response;
   try {
     response = await fetch(new URL(`${base}?name=${encodeURIComponent(basename(path))}`, origin), {
-      method: "POST", headers: { "Content-Type": type, "Content-Length": String(info.size) },
+      method: "POST", headers: { ...auth(), "Content-Type": type, "Content-Length": String(info.size) },
       body: Readable.toWeb(createReadStream(path)), duplex: "half",
     });
   } catch (error) {

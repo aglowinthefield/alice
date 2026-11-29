@@ -2,6 +2,7 @@
 // restarts on failure, and checks for updates every 2 minutes. systemd user units on Linux, launchd agents on macOS.
 // Settings live in one env file both service managers read, so reinstalling never loses them.
 import { spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { delimiter, dirname, join } from "node:path";
@@ -43,11 +44,14 @@ export function servicePath(paths, env = process.env) {
   return [...new Set(dirs.filter(Boolean))].join(delimiter);
 }
 
-export function envFileText(host) {
+/** The server refuses a non-loopback address without a token (server/access.ts), so one gets a fresh token. */
+export function envFileText(host, token = ["127.0.0.1", "localhost", "::1"].includes(host) ? "" : randomBytes(32).toString("hex")) {
   return `# Topiary server settings. The service reads this file when it starts; restart it after a change.
 # Every variable is described in docs/reference.md.
 TOPIARY_SERVE_UI=1
 TOPIARY_HOST=${host}
+# Clients send this: the browser asks for it once, the CLI reads TOPIARY_TOKEN, the apps have a Token field.
+${token ? "" : "# "}TOPIARY_TOKEN=${token}
 # TOPIARY_PORT=4317
 # Hostnames other than the bind address that may reach the server, comma-separated (for example a tailnet name).
 # TOPIARY_ALLOWED_HOSTS=
@@ -148,8 +152,9 @@ function ensureEnvFile(paths, host, log) {
     return;
   }
   mkdirSync(dirname(paths.envFile), { recursive: true });
-  writeFileSync(paths.envFile, envFileText(host || "127.0.0.1"));
-  log(`Wrote ${paths.envFile}.`);
+  const text = envFileText(host || "127.0.0.1");
+  writeFileSync(paths.envFile, text, { mode: 0o600 });
+  log(`Wrote ${paths.envFile}.${/^TOPIARY_TOKEN=./m.test(text) ? " It holds a new TOPIARY_TOKEN that your browser, CLI and apps need." : ""}`);
 }
 
 // The service serves dist/, and later updates build it themselves, so only a fresh checkout needs this.

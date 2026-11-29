@@ -120,3 +120,22 @@ struct Bordered<Content: View>: View {
 extension View {
     func screenBackground() -> some View { background(T.background.ignoresSafeArea()) }
 }
+
+/// AsyncImage for files on the Topiary server: it loads through the app's APIClient, so the request carries the server's
+/// token, which AsyncImage's own URLSession.shared request would not. Other sites' images load without it.
+struct ServerImage<Content: View>: View {
+    let api: APIClient
+    let url: URL?
+    @ViewBuilder let content: (AsyncImagePhase) -> Content
+    @State private var phase: AsyncImagePhase = .empty
+
+    var body: some View {
+        content(phase).task(id: url) {
+            guard let url else { phase = .failure(URLError(.badURL)); return }
+            do {
+                let data = try await api.data(from: url)
+                if let image = UIImage(data: data) { phase = .success(Image(uiImage: image)) } else { phase = .failure(URLError(.cannotDecodeContentData)) }
+            } catch { phase = .failure(error) }
+        }
+    }
+}

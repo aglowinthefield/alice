@@ -21,7 +21,7 @@ const processModules = [
 ];
 // Tests that launch Playwright without the `-ui.test.ts` suffix (grep -l playwright tests/*.ts).
 const browserTests = [
-  "attempt-path", "compline-theme", "density", "lane-status", "repo-appearance", "review-navigation",
+  "attempt-path", "compline-theme", "density", "lane-status", "remote-host", "repo-appearance", "review-navigation",
   "review-notification", "theme",
 ];
 const macosSensitive = [

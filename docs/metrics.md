@@ -2,7 +2,7 @@
 
 With `TOPIARY_METRICS=1`, Topiary serves Prometheus metrics on `GET /metrics` for a scraper you run. Unlike [usage telemetry](telemetry.md), Topiary sends nothing anywhere.
 
-These metrics carry repository paths and model names. Anyone who can reach Topiary's address can read them, the same as the rest of its API.
+These metrics carry repository paths and model names. Anyone who can reach Topiary's address can read them, the same as the rest of its API, unless the server has a `TOPIARY_TOKEN`.
 
 ## Turning it on
 
@@ -17,7 +17,12 @@ scrape_configs:
       - targets: [127.0.0.1:4317]
 ```
 
-If Topiary binds to another address with `TOPIARY_HOST`, scrape that address. Its host must be `127.0.0.1`, `localhost` or listed in `TOPIARY_ALLOWED_HOSTS`.
+If Topiary binds to another address with `TOPIARY_HOST`, scrape that address. Its host must be `127.0.0.1`, `localhost` or listed in `TOPIARY_ALLOWED_HOSTS`. With `TOPIARY_TOKEN` set, give the job the token:
+
+```yaml
+    authorization:
+      credentials: <TOPIARY_TOKEN>
+```
 
 ## How it is counted
 

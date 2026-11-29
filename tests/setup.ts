@@ -7,6 +7,9 @@ import { posixShell } from "../server/platform.js";
 // environment carries Topiary's own remote-hosting settings, which would bind the test server to another address.
 delete process.env.TOPIARY_HOST;
 delete process.env.TOPIARY_ALLOWED_HOSTS;
+// Agents and the CLI inherit the server's token, which would lock every test server behind it.
+delete process.env.TOPIARY_TOKEN;
+delete process.env.TOPIARY_ALLOW_NO_TOKEN;
 // A Topiary agent on a board with shared caches inherits them too; the worker tests check that only an enabled board sets them.
 delete process.env.TURBO_CACHE_DIR;
 delete process.env.TURBO_RUN_SUMMARY;

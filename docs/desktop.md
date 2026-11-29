@@ -9,9 +9,9 @@ The client targets macOS, Windows, and Linux. The Linux native build and smoke t
 1. Join the server's Tailnet or trusted private network.
 2. Open Topiary and enter the server address, such as `topiary.example.ts.net` or `100.64.0.10`. Without a port it uses 4317. Without a scheme it tries HTTPS first, then HTTP where HTTP is allowed. Do not include a board path.
 3. For HTTP outside loopback, explicitly allow unencrypted HTTP. Use HTTPS if traffic is not already protected by your private network. On a Tailnet, `tailscale serve --bg --https=4318 http://<tailnet-ip>:4317` puts HTTPS in front of Topiary; then enter `topiary.example.ts.net:4318`.
-4. Click **Connect**. The client checks `/api/status` and confirms that the root serves HTML before opening the server.
+4. Click **Connect**. The client checks `/api/status` and confirms that the root serves HTML before opening the server. A server with `TOPIARY_TOKEN` opens on its sign-in page, which asks for the token once; the webview keeps the cookie.
 
-The client remembers the last validated address and reconnects to it on launch. The connection window stays hidden unless there is no saved address or the server is unreachable, and it hides again once you connect. Press `Cmd/Ctrl+,` to open Settings, where **Server > Change server…** switches servers. `Cmd/Ctrl+R` reloads Topiary after a server restart. On macOS and Linux the **Topiary** menu also has **Connect to another server…** and **Open Topiary in browser**. Windows has no menu bar: the page draws the title bar and its minimize, maximize and close buttons, and closing the window quits the app. External links, popup links, and HTTP(S) downloads open in your system browser. Custom URL schemes and blob downloads are not supported.
+The client remembers the last validated address and reconnects to it on launch. The connection window stays hidden unless there is no saved address or the server is unreachable, and it hides again once you connect. Press `Cmd/Ctrl+,` to open Settings, where **Server > Change server…** switches servers. `Cmd/Ctrl+R` reloads Topiary after a server restart. On macOS and Linux the **Topiary** menu also has **Connect to another server…** and **Open Topiary in browser**. Windows has no menu bar: the page draws the title bar and its minimize, maximize and close buttons, and closing the window quits the app. Popups and downloads from your server stay in Topiary, which holds its sign-in: **Open original** opens its own window, and a download goes to your Downloads folder. Such a window follows the same rules: a link in it that leaves your server opens in your system browser, as do links, popups and downloads elsewhere. Custom URL schemes and blob downloads are not supported.
 
 The server must serve both the API and frontend at the same origin. On the server, build the web UI and run with `TOPIARY_SERVE_UI=1`. For example, after replacing the example Tailnet address and hostname:
 
@@ -19,13 +19,14 @@ The server must serve both the API and frontend at the same origin. On the serve
 npm run build
 TOPIARY_SERVE_UI=1 \
   TOPIARY_HOST=100.64.0.10 \
+  TOPIARY_TOKEN=<output of openssl rand -hex 32> \
   TOPIARY_ALLOWED_HOSTS=topiary.example.ts.net \
   npm start
 ```
 
 Use your existing service manager for a persistent server. Binding to a Tailnet address avoids exposing the listener on every network interface. HTTPS requires an HTTPS endpoint in front of Topiary, such as Tailscale Serve.
 
-Topiary has no application authentication. The desktop client does not add any. Keep the server behind Tailnet access controls or another trusted boundary, not on the public internet. The first version supports direct connections, not interactive proxy login redirects, client certificates, self-signed certificates, or subpath deployments. The native health check does not share browser cookies.
+Topiary refuses a non-loopback address without `TOPIARY_TOKEN`, one shared secret rather than accounts. Keep the server behind Tailnet access controls or another trusted boundary, not on the public internet. The first version supports direct connections, not interactive proxy login redirects, client certificates, self-signed certificates, or subpath deployments. The native health check does not share browser cookies.
 
 If the server returns 403, add the hostname to `TOPIARY_ALLOWED_HOSTS`. If the API works but the UI does not, enable `TOPIARY_SERVE_UI=1` and build the frontend. A server going offline after connection can show the webview's error page. On macOS and Linux the native connection menu remains available; on Windows, close and reopen the app to get the connection window.
 

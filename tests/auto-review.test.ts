@@ -586,9 +586,9 @@ test("on a pull-request board an agent approval opens the pull request, and the 
     item.board.setAutoReview(item.repoBoard.id, true);
     await new Promise(resolve => setTimeout(resolve, 5));
     const current = item.reviewedCard();
-    const opened: { cardId: string; fingerprint: string }[] = [];
-    const auto = new AutoReview(item.board, new Integration(item.board, item.data), join(item.dir, "fake-pi"), undefined, async (card, fingerprint) => {
-      opened.push({ cardId: card.id, fingerprint });
+    const opened: { cardId: string; work: string }[] = [];
+    const auto = new AutoReview(item.board, new Integration(item.board, item.data), join(item.dir, "fake-pi"), undefined, async (card, work) => {
+      opened.push({ cardId: card.id, work });
       item.board.recordPullRequest(card.id, { number: 7, url: "https://github.com/example/repo/pull/7", state: "OPEN" });
       item.board.recordPullRequestPush(card.id, current.run.id);
       return item.board.getCard(card.id)!;
@@ -596,7 +596,7 @@ test("on a pull-request board an agent approval opens the pull request, and the 
     await auto.tick();
     const job = item.board.getAutoReviewJob(current.run.id), card = item.board.getCard(current.card.id)!;
     assert.deepEqual(opened.map(entry => entry.cardId), [current.card.id]);
-    assert.match(opened[0].fingerprint, /^[a-f0-9]{64}$/);
+    assert.match(opened[0].work, new RegExp(`^${current.run.id}:${git(item.repo, "rev-parse", "main")}:[0-9a-f]{40}$`), "the push gets the run, merge base and tree the review started from");
     assert.equal(job?.state, "pull_request");
     assert.equal(job?.details, "Diff is small and correct\n\nOpened https://github.com/example/repo/pull/7");
     assert.equal(card.status, "review");

@@ -88,11 +88,35 @@ function worktreeProblem(facts: WorktreeFacts, repo: string, worktree: string, c
 }
 /**
  * What auto-review needs of a diff: the changed paths and, when asked, the patch's size. No patches are held and no size cap applies.
- * `work` names the reviewed run and its tree. `git add -A` leaves out untracked files Git ignores, so build output does not
- * change it; every tracked file counts, ignored or not. Unlike `fingerprint`, it ignores where local main is.
+ * `work` names the reviewed run, its merge base with main and its full tree: what automated delivery checks before it
+ * pushes. `git add -A` leaves out untracked files Git ignores, so build output does not change it; every tracked file
+ * counts, ignored or not. Unlike `fingerprint`, it ignores where local main is, so main moving on past the merge base
+ * does not change it.
  */
 export type ReviewSummary = { fingerprint: string; work: string; paths: string[]; patchChars: number | null; unsupported: boolean };
-export type ReviewDiff = { fingerprint: string; files: { path: string; patch: string }[] };
+export type ReviewDiff = { fingerprint: string; work: string; files: { path: string; patch: string }[] };
+/**
+ * The tree an automated push must match, from a snapshot index `tree` was just written from. `add -A` trusts the
+ * assume-unchanged flag copied from the worktree's index, so an edit to such a file would not show; those files are
+ * read from disk again here. Skip-worktree files (sparse checkouts) are not on disk and keep their entries. The
+ * operator's fingerprint keeps `tree`, so the flag still hides those files from the review diff as before.
+ */
+function deliveryTree(worktree: string, index: string, tree: string): string {
+  const assumed = gitCommand(worktree, ["ls-files", "-v", "-z"], index, true, 512 * 1024 * 1024).split("\0")
+    .filter(entry => /^[a-z] /.test(entry) && entry[0] !== "s").map(entry => entry.slice(2));
+  if (!assumed.length) return tree;
+  for (let i = 0; i < assumed.length; i += 500) {
+    const paths = assumed.slice(i, i + 500);
+    // A fresh entry has no stat cache, so `add` hashes the file; a deleted file stays removed.
+    gitCommand(worktree, ["rm", "--cached", "-q", "--", ...paths], index);
+    const present = paths.filter(path => { try { lstatSync(join(worktree, path)); return true; } catch { return false; } });
+    if (present.length) gitCommand(worktree, ["add", "-f", "--", ...present], index);
+  }
+  return gitCommand(worktree, ["write-tree"], index);
+}
+
+/** The work to push no longer matches what was reviewed or snapshotted; nothing was pushed. */
+export class StaleSnapshotError extends Error {}
 export class IntegrationConflictError extends Error {
   readonly code = "merge_conflict";
   constructor(readonly cardId: string, readonly files: string[], readonly details: string) {
@@ -373,8 +397,9 @@ export class Integration {
       gitCommand(worktree, ["add", "-A"], index);
       const tree = gitCommand(worktree, ["write-tree"], index);
       const fingerprint = createHash("sha256").update(JSON.stringify({ run: run.id, main, base, tree })).digest("hex");
-      const work = `${run.id}:${tree}`;
-      if (!includeFiles && !summary) return { fingerprint, work, tree, main, files: [] as ReviewDiff["files"], paths: [] as string[], patchChars: null as number | null, unsupported: false };
+      const workTree = deliveryTree(worktree, index, tree);
+      const work = `${run.id}:${base}:${workTree}`;
+      if (!includeFiles && !summary) return { fingerprint, work, workTree, tree, base, main, files: [] as ReviewDiff["files"], paths: [] as string[], patchChars: null as number | null, unsupported: false };
       const paths = gitCommand(worktree, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", base, tree], undefined, true).split("\0").filter(Boolean);
       if (summary) {
         let patchChars: number | null = null;
@@ -386,7 +411,7 @@ export class Integration {
         // Binary files, symlinks and submodules need a person; modes and numstat show them without reading patches.
         const raw = paths.length ? gitCommand(worktree, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--raw", "--numstat", "--no-color", base, tree], undefined, true, 64 * 1024 * 1024) : "";
         const unsupported = /^:(120000|160000) |^:\d+ (120000|160000) |^-\t-\t/m.test(raw);
-        return { fingerprint, work, tree, main, files: [] as ReviewDiff["files"], paths, patchChars, unsupported };
+        return { fingerprint, work, workTree, tree, base, main, files: [] as ReviewDiff["files"], paths, patchChars, unsupported };
       }
       if (paths.length > 200) throw new Error("Review has more than 200 changed files; inspect the worktree outside Topiary");
       // One diff for every file, split at each header, instead of one git process per file. Git lists files
@@ -395,7 +420,7 @@ export class Integration {
       const patches = gitCommand(worktree, diffArgs, undefined, true).split(/^(?=diff --git )/m).filter(Boolean);
       const files = paths.map((path, i) => ({ path, patch: patches.length === paths.length ? patches[i].trim() : gitCommand(worktree, [...diffArgs, "--", path]) }));
       if (files.reduce((size, file) => size + file.patch.length, 0) > 2_000_000) throw new Error("Review diff exceeds 2 MB; inspect the worktree outside Topiary");
-      return { fingerprint, work, tree, main, files, paths, patchChars: null as number | null, unsupported: false };
+      return { fingerprint, work, workTree, tree, base, main, files, paths, patchChars: null as number | null, unsupported: false };
     } finally { rmSync(temp, { recursive: true, force: true }); }
   }
 
@@ -422,15 +447,19 @@ export class Integration {
   // Cheap staleness check: the fingerprint alone, without building any patches.
   reviewFingerprint(card: Card): string { return this.snapshot(card, false).fingerprint; }
 
-  /** The fingerprint and the work it covers (run and tree), from one snapshot. */
-  reviewState(card: Card): { fingerprint: string; work: string } {
+  /**
+   * The fingerprint and the work it covers (run, merge base and tree), from one snapshot. With `runId`, refuses unless
+   * that run is still the card's newest, so a push meant for one run cannot snapshot the run that replaced it.
+   */
+  reviewState(card: Card, runId?: string): { fingerprint: string; work: string } {
     const { fingerprint, work } = this.snapshot(card, false);
+    if (runId && !work.startsWith(`${runId}:`)) throw new StaleSnapshotError("A newer run replaced the one this push was for, so nothing was pushed");
     return { fingerprint, work };
   }
 
   /** The paths that differ between two `work` values, to say what changed. Empty when the run changed or Git cannot tell. */
   workChanges(card: Card, before: string, after: string): string[] {
-    const [run, from] = before.split(":"), [nextRun, to] = after.split(":");
+    const [run, , from] = before.split(":"), [nextRun, , to] = after.split(":");
     if (run !== nextRun || !from || !to) return [];
     try { return gitCommand(this.location(card).worktree, ["diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", from, to], undefined, true).split("\0").filter(Boolean); }
     catch { return []; }
@@ -450,8 +479,8 @@ export class Integration {
   }
 
   review(card: Card): ReviewDiff {
-    const { fingerprint, files } = this.snapshot(card, true);
-    return { fingerprint, files };
+    const { fingerprint, work, files } = this.snapshot(card, true);
+    return { fingerprint, work, files };
   }
 
   // A merge parent proves the branch was deliberately integrated. An old, unchanged
@@ -653,17 +682,21 @@ export class Integration {
    * title must pass the repository's semantic-PR check, when it has one, before anything is pushed.
    * `pushedBy` says who authorized the push, for the PR comment: the operator's Approve, an automatic CI fix, or
    * the agent reviewer's approval on a board with auto-review on. Only "operator" means a person reviewed it.
+   * `reviewed` is what the push must still match: the fingerprint of the diff the operator approved, or for an automated
+   * push the `work` snapshot (run, merge base, tree; see `reviewState`) taken when its review or draft started. Local
+   * main moving on meanwhile does not stop an automated push, and its merge base must be on origin/main after the fetch,
+   * so the pull request carries only the reviewed commits.
    * `prechecked` waits for the hook check that started when the run reached Review (see `checkHooks`) and returns
    * the commit whose pre-push hook passed, or null; pushing exactly that commit skips the hook.
    * `handoff` is the agent reviewer's findings when it left the card for a person: a new PR then opens as a draft and
    * the findings are posted on it.
    */
-  async openPullRequest(card: Card, reviewedFingerprint: string, github: GitHub, draft?: { title: string; body: string }, pushedBy: "operator" | "ci-fix" | "agent-review" | "auto-pull-request" = "operator", prechecked?: () => Promise<string | null>, handoff?: string): Promise<Card> {
+  async openPullRequest(card: Card, reviewed: string, github: GitHub, draft?: { title: string; body: string }, pushedBy: "operator" | "ci-fix" | "agent-review" | "auto-pull-request" = "operator", prechecked?: () => Promise<string | null>, handoff?: string): Promise<Card> {
     const repoBoard = this.board.boardForRepo(card.repo);
     if (repoBoard?.integration !== "github-pr") throw new Error("This board merges locally; use Approve and merge into local main");
     if (card.prOverrideUrl) throw new Error(`This card is linked to ${card.prOverrideUrl}. Topiary only pushes topiary/${card.id}; update that pull request yourself, or clear the link`);
-    const slug = boardGithubRepo(repoBoard);
-    return this.trackPush(card.id, async (step, push) => {
+    const slug = boardGithubRepo(repoBoard), automated = pushedBy !== "operator";
+    const pushing = this.trackPush(card.id, async (step, push) => {
       step("Checking GitHub access");
       await github.check();
       let passed: string | null = null;
@@ -675,7 +708,9 @@ export class Integration {
       if (this.board.hasRequestedChanges(card.id, run.id)) throw new Error("Changes requested; review a new attempt before approving");
       if (this.board.hasDraftReviewComments(card.id, run.id)) throw new Error("Submit or remove draft review comments before approving");
       const inspected = this.snapshot(card, false);
-      if (!reviewedFingerprint || inspected.fingerprint !== reviewedFingerprint) throw new Error("Worktree or main changed since review; refresh the diff before approving");
+      const changed = () => new StaleSnapshotError("The run, its merge base with main or its files changed after the review or draft started, so nothing was pushed");
+      if (automated && inspected.work !== reviewed) throw changed();
+      if (!automated && (!reviewed || inspected.fingerprint !== reviewed)) throw new StaleSnapshotError("Worktree or main changed since review; refresh the diff before approving");
       const branch = `topiary/${card.id}`;
       // An open PR keeps its title and body; only a new one must pass the repository's title check.
       const existing = await github.findByBranch(slug, branch);
@@ -687,8 +722,21 @@ export class Integration {
       if (draft && !title) throw new Error("Pull request title is required");
       step("Committing the reviewed work");
       const candidate = this.commitReviewed(card, worktree, inspected.tree);
+      // The GitHub lookup, the fetch and the pre-push hook all wait or run other code, so an automated push checks again
+      // after each: the card's newest run, every tracked file and the merge base, and that the commit to push is the
+      // branch tip holding exactly that tree.
+      const verify = () => {
+        if (!automated) return;
+        const now = this.snapshot(this.board.getCard(card.id) ?? card, false);
+        if (now.work !== reviewed || git(worktree, "rev-parse", "HEAD") !== candidate || git(worktree, "rev-parse", `${candidate}^{tree}`) !== now.workTree) throw changed();
+      };
       step("Fetching origin");
       await fetchOrigin(repo);
+      verify();
+      // GitHub shows the pull request against its merge base with origin/main. Any other base than the reviewed one
+      // shows changes the review never saw, such as an upstream commit merged in and then reverted.
+      const prBase = automated ? git(repo, "merge-base", candidate, "refs/remotes/origin/main") : "";
+      if (automated && prBase !== inspected.base) throw new Error(`The pull request would compare against ${prBase.slice(0, 12)} on origin/main, but the review compared against ${inspected.base.slice(0, 12)}, so it could show changes nobody reviewed. Nothing was pushed`);
       if (!git(repo, "rev-list", "refs/remotes/origin/main.." + candidate)) throw new Error("This card has no commits that are not already on origin/main");
       const state = remoteBranchState(repo, branch, candidate, null);
       if (state === "diverged") {
@@ -701,17 +749,28 @@ export class Integration {
         step(`Fast-forwarding the card worktree to origin/${branch}`);
         git(worktree, "merge", "--ff-only", "--quiet", `refs/remotes/origin/${branch}`);
       } else {
-        const checked = passed === candidate;
-        step(checked ? `Pushing ${branch} (its pre-push hook already passed when the run reached Review)` : `Pushing ${branch} (the repository's pre-push hooks run first)`);
         // A plain push: if the branch on GitHub moved after the fetch, Git still refuses instead of overwriting it.
-        try { await push(worktree, `${candidate}:refs/heads/${branch}`, checked ? ["--no-verify"] : []); }
-        catch (error) {
-          if (error instanceof PushError && error.hookFailed) throw new PushHookError(error, candidate);
-          // Origin's branch moved between the fetch and the push. Git refused rather than overwrite it; do not retry.
-          if (error instanceof PushError && /! \[(remote )?rejected\]|non-fast-forward|fetch first/.test(error.output))
-            throw new Error(`${branch} on origin changed while Topiary was pushing, so Git refused the push and nothing was overwritten. Approve again to merge the new commits into the card worktree\n\n${error.message}`);
-          throw error;
+        const send = async (flags: string[]) => {
+          try { await push(worktree, `${candidate}:refs/heads/${branch}`, flags); }
+          catch (error) {
+            if (error instanceof PushError && error.hookFailed) throw new PushHookError(error, candidate);
+            // Origin's branch moved between the fetch and the push. Git refused rather than overwrite it; do not retry.
+            if (error instanceof PushError && /! \[(remote )?rejected\]|non-fast-forward|fetch first/.test(error.output))
+              throw new Error(`${branch} on origin changed while Topiary was pushing, so Git refused the push and nothing was overwritten. Approve again to merge the new commits into the card worktree\n\n${error.message}`);
+            throw error;
+          }
+        };
+        let checked = passed === candidate;
+        if (automated && !checked) {
+          // An automated push runs the hooks first without sending anything, checks the work again, and only then
+          // sends the pinned commit, so a hook that edits files cannot slip changes past the check.
+          step(`Running the repository's pre-push hooks on ${branch} (a dry run sends nothing)`);
+          await send(["--dry-run"]);
+          verify();
+          checked = true;
         }
+        step(checked ? `Pushing ${branch} (its pre-push hook already passed${automated ? "" : " when the run reached Review"})` : `Pushing ${branch} (the repository's pre-push hooks run first)`);
+        await send(checked ? ["--no-verify"] : []);
       }
       step(hasOpenPr ? "Updating the pull request" : "Opening the pull request");
       const why = { "operator": "changes the operator reviewed and approved in Topiary", "ci-fix": "a fix for the failing CI, pushed automatically without human review", "agent-review": "changes Topiary's agent reviewer approved, pushed automatically without human review", "auto-pull-request": "changes pushed automatically when the run reached Review, without human review" }[pushedBy];
@@ -727,6 +786,13 @@ export class Integration {
       this.board.recordPullRequest(card.id, { number: pr.number, url: pr.url, state: "OPEN" });
       this.board.recordPullRequestPush(card.id, run.id);
       return this.board.getCard(card.id)!;
+    });
+    // A run whose work went stale under an automated push is not pushed automatically again; a later poll would
+    // otherwise snapshot the changed work and send it. Approve still can.
+    if (!automated) return pushing;
+    return pushing.catch(error => {
+      if (error instanceof StaleSnapshotError) this.board.stopAutoPush(card.id, reviewed.split(":")[0]);
+      throw error;
     });
   }
 
@@ -911,14 +977,14 @@ export class Integration {
   /** Commits the reviewed worktree on the card branch, if it has uncommitted changes, and returns the commit. */
   private commitReviewed(card: Card, worktree: string, reviewedTree: string): string {
     git(worktree, "add", "-A");
-    if (git(worktree, "write-tree") !== reviewedTree) throw new Error("Worktree changed since review; refresh the diff before approving");
+    if (git(worktree, "write-tree") !== reviewedTree) throw new StaleSnapshotError("Worktree changed since review; refresh the diff before approving");
     if (git(worktree, "diff", "--cached", "--name-only")) {
       git(worktree, "diff", "--cached", "--check");
       git(worktree, ...commitIdentityArgs(worktree), "commit", "-m", `Topiary card: ${card.title.slice(0, 70)}`);
     }
-    if (!clean(worktree)) throw new Error("Card worktree changed while committing; inspect it and retry");
+    if (!clean(worktree)) throw new StaleSnapshotError("Card worktree changed while committing; inspect it and retry");
     const candidate = git(worktree, "rev-parse", "HEAD");
-    if (git(worktree, "rev-parse", "HEAD^{tree}") !== reviewedTree) throw new Error("Committed work changed since review; refresh the diff before approving");
+    if (git(worktree, "rev-parse", "HEAD^{tree}") !== reviewedTree) throw new StaleSnapshotError("Committed work changed since review; refresh the diff before approving");
     return candidate;
   }
 

@@ -392,9 +392,12 @@ export class GitHubSync {
   fetchGraceMs = 5 * 60_000;
   /** Called after a card's pull request merges and the card is Done; brings the cards that depend on it up to date. */
   onMerged: (cardId: string) => Promise<unknown> = async () => {};
-  /** `rework` starts a fix run on a card whose PR failed CI; without it failures are only shown. */
+  /**
+   * `rework` starts a fix run on a card whose PR failed CI; without it failures are only shown. `autoApprove` pushes the
+   * CI fix run `runId` without Approve, and must refuse once another run has replaced it.
+   */
   constructor(private readonly board: Board, private readonly dataDir: string, private readonly github: GitHub, private readonly wtBin?: string, private readonly intervalMs = 60_000,
-    private readonly rework?: (card: Card) => unknown, private readonly autoApprove?: (card: Card) => Promise<unknown>) {}
+    private readonly rework?: (card: Card) => unknown, private readonly autoApprove?: (card: Card, runId: string) => Promise<unknown>) {}
   start(): void {
     if (this.timer) return;
     this.stopped = false;
@@ -665,10 +668,14 @@ export class GitHubSync {
   private async pushCiFix(card: Card, pr: PullRequest, repo: string): Promise<boolean> {
     const run = this.board.listRuns(card.id)[0];
     if (card.prOverrideUrl || card.status !== "review" || run?.status !== "review" || !run.ciFix || card.prPushedRunId === run.id) return false;
+    // An earlier push of this fix found its work changed and refused; pushing it now would send the changed work.
+    if (this.board.autoPushStopped(run.id)) return false;
     const worktree = join(this.dataDir, "worktrees", card.id);
     let unchanged: boolean;
     try { unchanged = await git(worktree, "rev-parse", "HEAD") === pr.headRefOid && !(await git(worktree, "status", "--porcelain")); }
     catch { return false; }
+    // A run started while Git answered replaces the fix, and only the fix may be pushed without Approve.
+    if (this.board.getCard(card.id)?.status !== "review" || this.board.listRuns(card.id)[0]?.id !== run.id) return false;
     if (unchanged) {
       // The PR already holds everything this run has, so the run counts as pushed and the card is the operator's turn.
       this.board.recordPullRequestPush(card.id, run.id);
@@ -680,7 +687,7 @@ export class GitHubSync {
     if (!this.autoApprove) return false;
     if (this.board.hasRequestedChanges(card.id, run.id) || this.board.hasDraftReviewComments(card.id, run.id) || this.board.getApproval(card.id)) return false;
     try {
-      await this.autoApprove(card);
+      await this.autoApprove(card, run.id);
       return true;
     } catch (error) {
       this.board.recordPullRequestError(card.id, `Topiary could not push the CI fix: ${error instanceof Error ? error.message : String(error)}. Review it and Approve to push it yourself.`);

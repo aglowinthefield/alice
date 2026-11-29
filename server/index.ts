@@ -77,15 +77,20 @@ const worker = new Worker(board, dataDir, piBin, process.env.TOPIARY_WT_BIN ?? "
 const integration = new Integration(board, dataDir);
 // github-pr boards: the PR draft and the repository's hooks run when a run reaches Review, so Approve only pushes.
 const readiness = new Readiness(board, integration, {
-  draft: (card, run, onProgress) => {
-    const patch = integration.review(card).files.map(file => `File: ${file.path}\n${file.patch}`).join("\n");
-    return draftPullRequest({ card, run, worktree: run.worktree!, patch, piBin, models: piModelArgs(board.agentModelFor(card.repo, "draft")), onProgress });
+  // The draft keeps the snapshot its patch came from, so an automated push only uses a draft of the work it sends.
+  draft: async (card, run, onProgress) => {
+    const { work, files } = integration.review(card);
+    const patch = files.map(file => `File: ${file.path}\n${file.patch}`).join("\n");
+    return { ...await draftPullRequest({ card, run, worktree: run.worktree!, patch, piBin, models: piModelArgs(board.agentModelFor(card.repo, "draft")), onProgress }), snapshot: work };
   },
   sendBack: (card, error) => sendBackHookFailure(card, error),
 });
-/** Approve's push on a github-pr board: skips the pre-push hook for a commit that passed it at Review. */
-const openPullRequest = (card: Card, fingerprint: string, draft?: { title: string; body: string }, pushedBy?: "operator" | "ci-fix" | "agent-review" | "auto-pull-request", handoff?: string) =>
-  integration.openPullRequest(card, fingerprint, github, draft, pushedBy, () => readiness.passedCommit(card.id), handoff);
+/**
+ * Approve's push on a github-pr board: skips the pre-push hook for a commit that passed it at Review. `reviewed` is the
+ * operator's fingerprint, or for an automated push the `work` snapshot from `integration.reviewState`.
+ */
+const openPullRequest = (card: Card, reviewed: string, draft?: { title: string; body: string }, pushedBy?: "operator" | "ci-fix" | "agent-review" | "auto-pull-request", handoff?: string) =>
+  integration.openPullRequest(card, reviewed, github, draft, pushedBy, () => readiness.passedCommit(card.id), handoff);
 board.onRun((event, run) => {
   if (event === "started") readiness.cancel(run.cardId);
   if (event === "finished" && run.worktree && board.boardForRepo(board.getCard(run.cardId)?.repo ?? "")?.sharedCaches.includes("turbo")) {
@@ -106,33 +111,33 @@ void (async () => {
   }
 })();
 /** Drafts a pull request title and body like the Approve dialog does. Takes minutes; callers recheck the card afterwards. */
-async function draftForPullRequest(card: Card, fingerprint: string, lead: string): Promise<{ title: string; body: string }> {
+async function draftForPullRequest(card: Card, work: string, lead: string): Promise<{ title: string; body: string }> {
   const run = board.listRuns(card.id)[0];
-  if (!run?.worktree || integration.reviewFingerprint(card) !== fingerprint) throw new Error("Work changed before the pull request could be drafted");
-  const draft = await readiness.draft(card);
+  if (!run?.worktree || integration.reviewState(card).work !== work) throw new Error("Work changed before the pull request could be drafted");
+  const draft = await readiness.draft(card, work);
   if (draft.problem) throw new Error(`${lead}: ${draft.problem}. Use Approve and open PR`);
   return draft;
 }
-async function pushDrafted(card: Card, fingerprint: string, draft: { title: string; body: string }, pushedBy: "agent-review" | "auto-pull-request", handoff?: string): Promise<Card> {
-  const opened = await sendBackRefusedPush(card, () => openPullRequest(card, fingerprint, draft, pushedBy, handoff));
+async function pushDrafted(card: Card, work: string, draft: { title: string; body: string }, pushedBy: "agent-review" | "auto-pull-request", handoff?: string): Promise<Card> {
+  const opened = await sendBackRefusedPush(card, () => openPullRequest(card, work, draft, pushedBy, handoff));
   void githubSync.syncBoard(board.boardForRepo(card.repo)!.id);
   return opened;
 }
 // On a github-pr board an agent approval opens the PR (drafted like the Approve dialog's), and the card waits on GitHub.
 const autoReview = new AutoReview(board, integration, piBin, card => worker.start(card, "manual", sendBackReason),
-  async (card, fingerprint) => {
-    const draft = await draftForPullRequest(card, fingerprint, "Agent approved, but the pull request draft needs a person");
+  async (card, work) => {
+    const draft = await draftForPullRequest(card, work, "Agent approved, but the pull request draft needs a person");
     // Drafting can take minutes; turning auto-review off meanwhile still stops the push, and a link to an external PR does too.
     const fresh = board.getCard(card.id);
     if (!board.boardForRepo(card.repo)?.autoReviewEnabled) throw new Error("Auto-review was disabled or its settings changed");
     if (!fresh || fresh.status !== "review" || fresh.prOverrideUrl) throw new Error("The card changed or was linked to a pull request during drafting");
-    return pushDrafted(fresh, fingerprint, draft, "agent-review");
+    return pushDrafted(fresh, work, draft, "agent-review");
   });
 // A github-pr board can open each card's pull request as soon as its run reaches Review. With auto-review on, it waits
 // for the agent reviewer and then opens a draft for a card the reviewer left to a person.
-const autoPullRequest = new AutoPullRequest(board, card => integration.reviewFingerprint(card),
-  (card, fingerprint) => draftForPullRequest(card, fingerprint, "The pull request draft needs a person"),
-  (card, fingerprint, draft, handoff) => pushDrafted(card, fingerprint, draft, "auto-pull-request", handoff));
+const autoPullRequest = new AutoPullRequest(board, card => integration.reviewState(card).work,
+  (card, work) => draftForPullRequest(card, work, "The pull request draft needs a person"),
+  (card, work, draft, handoff) => pushDrafted(card, work, draft, "auto-pull-request", handoff));
 // Local boards: whether each Done card's merge is on origin/main, read from the last fetch.
 const originMain = new OriginMain(board);
 const autoPickup = new AutoPickup(board, worker);
@@ -161,7 +166,7 @@ const github = new GitHub(process.env.TOPIARY_GH_BIN || "gh");
 const pullFeed = new PullRequestFeed(board, github);
 const githubSync = new GitHubSync(board, dataDir, github, process.env.TOPIARY_WT_BIN ?? "wt", Number(process.env.TOPIARY_GITHUB_SYNC_MS) || 60_000,
   card => worker.start(card, "manual", board.getCiFeedback(card.id)?.source === "comment" ? "to make the changes requested on the pull request" : "to fix failing CI on the pull request"),
-  card => sendBackRefusedPush(card, () => openPullRequest(card, integration.reviewFingerprint(card), undefined, "ci-fix")));
+  (card, runId) => sendBackRefusedPush(card, () => openPullRequest(card, integration.reviewState(card, runId).work, undefined, "ci-fix")));
 githubSync.onMerged = cardId => integration.updateDependents(cardId);
 /** The machine-wide agent limit in force and how many agents run now, for Settings and the CLI. */
 const agentSlots = () => { const { limit, active } = board.machineCapacity(); return { activeAgentsLimit: limit, activeAgents: active }; };

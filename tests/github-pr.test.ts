@@ -10,6 +10,7 @@ import { Worker } from "../server/worker.js";
 import { Integration, PushHookError, type CommitHookError } from "../server/integration.js";
 import { Readiness } from "../server/readiness.js";
 import { AutoReview } from "../server/auto-review.js";
+import { AutoPullRequest } from "../server/auto-pull-request.js";
 import { GitHub, GitHubSync, topiaryRequests, checksState, detectGithubIntegration, fastForwardMain, fixableFailures, linkedPullRequest, maxCiReworks, trimFailedLog, type PullRequest } from "../server/github.js";
 import { githubRepo, parsePullRequestUrl } from "../server/github-url.js";
 import { worktrunkVersion } from "../server/platform.js";
@@ -34,6 +35,7 @@ if (fs.existsSync(path.join(dir, "auth-fail"))) { console.error("You are not log
 if (args[0] === "auth" && args[1] === "status") { console.log("Logged in to github.com"); process.exit(0); }
 if (args[0] === "pr" && args[1] === "list") {
   const head = flag("--head");
+  if (head && fs.existsSync(path.join(dir, "on-head-list"))) require("node:child_process").execFileSync("sh", [path.join(dir, "on-head-list")], { stdio: "ignore" });
   if (!head && fs.existsSync(path.join(dir, "list-fail"))) { console.error("HTTP 504: 504 Gateway Timeout (https://api.github.com/graphql)"); process.exit(1); }
   console.log(JSON.stringify(prs.filter(pr => !head || pr.headRefName === head).reverse().map(pick)));
   process.exit(0);
@@ -224,7 +226,7 @@ test("github-pr: a draft opened for a reviewer handoff carries the findings in i
     f.board.sqlite.prepare("INSERT INTO auto_review_jobs(cardId,runId,state,startedAt,details,handoff,changes) VALUES (?,?,'needs_human','2020-01-01T00:00:00.000Z','x','The agent reviewer left this for a person:\n\nProduct call','')").run(card.id, run.id);
     writeFileSync(join(f.ghDir, "comment-error"), "");
     const integration = new Integration(f.board, f.data);
-    const opened = await integration.openPullRequest(card, integration.review(card).fingerprint, f.github, undefined, "auto-pull-request", undefined, f.board.autoReviewHandoff(run.id)!);
+    const opened = await integration.openPullRequest(card, integration.reviewState(card).work, f.github, undefined, "auto-pull-request", undefined, f.board.autoReviewHandoff(run.id)!);
     assert.match(f.prs()[0].body, /Product call/, "findings are in the body, so a failed comment cannot lose them");
     assert.equal((f.prs()[0] as { isDraft?: boolean }).isDraft, true);
     assert.equal(opened.prState, "OPEN");
@@ -249,7 +251,7 @@ test("github-pr: findings for an already open pull request that fail to post are
     f.board.sqlite.prepare("INSERT INTO auto_review_jobs(cardId,runId,state,startedAt,details,handoff,changes) VALUES (?,?,'needs_human','2020-01-01T00:00:00.000Z','x','Findings to post','')").run(card.id, run.id);
     writeFileSync(join(f.ghDir, "comment-error"), "");
     const again = f.board.getCard(card.id)!;
-    await integration.openPullRequest(again, integration.review(again).fingerprint, f.github, undefined, "auto-pull-request", undefined, "Findings to post");
+    await integration.openPullRequest(again, integration.reviewState(again).work, f.github, undefined, "auto-pull-request", undefined, "Findings to post");
     assert.equal(f.comments().some(item => /Findings to post/.test(item.body)), false);
     await f.sync.tick(true);
     assert.equal(f.comments().some(item => /Findings to post/.test(item.body)), false, "still failing, still pending");
@@ -272,6 +274,383 @@ test("github-pr: a PR is counted for telemetry when it is created, not when an o
     assert.deepEqual(delivered, ["pr"]);
     await integration.openPullRequest(f.board.getCard(card.id)!, integration.review(f.board.getCard(card.id)!).fingerprint, f.github);
     assert.deepEqual(delivered, ["pr"], "the second push reuses the open PR");
+  } finally { f.cleanup(); }
+});
+
+/** Commits on local main only, as another card merging locally or an update would. Changes nothing on origin. */
+function moveLocalMain(f: Fixture, name: string) {
+  writeFileSync(join(f.repo, name), `${name}\n`); git(f.repo, "add", name); git(f.repo, ...commitArgs, `local ${name}`);
+  return git(f.repo, "rev-parse", "main");
+}
+const nothingPushed = (f: Fixture, cardId: string) => {
+  assert.equal(git(f.origin, "branch", "--list", `topiary/${cardId}`), "", "nothing reached origin");
+  assert.deepEqual(f.prs(), [], "no pull request opened");
+};
+const changedSnapshot = /merge base with main or its files changed after the review or draft started, so nothing was pushed/;
+
+test("github-pr: an agent approval still opens its pull request when local main moved during the review and the draft", async () => {
+  const f = fixture();
+  const piBin = join(f.dir, "fake-reviewer");
+  const settled = [
+    JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: '{"verdict":"approve","reason":"Looks right"}' }] } }),
+    JSON.stringify({ type: "agent_settled", aborted: false }),
+  ].join("\n");
+  // The reviewer moves local main while it works, as another card's merge would.
+  writeFileSync(piBin, `#!/bin/sh\ngit -C '${f.repo}' -c user.name=Test -c user.email=test@example.invalid commit -q --allow-empty -m 'moved during review'\ncat <<'EVENTS'\n${settled}\nEVENTS\n`);
+  chmodSync(piBin, 0o755);
+  try {
+    const enabledAt = f.board.setAutoReview(f.repoBoard.id, true).autoReviewEnabledAt!;
+    while (new Date().toISOString() <= enabledAt) { /* The run must finish after auto-review was enabled. */ }
+    const card = await reviewedCard(f);
+    const run = f.board.listRuns(card.id)[0], before = git(f.repo, "rev-parse", "main");
+    const integration = new Integration(f.board, f.data);
+    let movedTo = "";
+    const auto = new AutoReview(f.board, integration, piBin, undefined, (current, work) => {
+      movedTo = moveLocalMain(f, "during-draft.txt");
+      return integration.openPullRequest(current, work, f.github, { title: "Add feature", body: "Drafted" }, "agent-review");
+    });
+    await auto.tick();
+    assert.notEqual(movedTo, before);
+    assert.equal(git(f.repo, "rev-list", "--count", `${before}..${movedTo}`), "2", "main moved during the review and again during the draft");
+    assert.equal(f.board.getAutoReviewJob(run.id)?.state, "pull_request", f.board.getAutoReviewJob(run.id)?.details);
+    assert.deepEqual(f.prs().map(pr => pr.headRefName), [`topiary/${card.id}`]);
+    assert.equal(git(f.origin, "show", `topiary/${card.id}:feature.txt`), `feature from ${card.id}`);
+    assert.equal(git(f.origin, "rev-parse", `topiary/${card.id}~`), git(f.origin, "rev-parse", "main"), "only the card's own commit is on the pull request");
+  } finally { f.cleanup(); }
+});
+
+test("github-pr: an automatic pull request still opens when local main moved while it was drafted", async () => {
+  const f = fixture();
+  try {
+    const enabledAt = f.board.setAutoPullRequest(f.repoBoard.id, true).autoPullRequestEnabledAt!;
+    while (new Date().toISOString() <= enabledAt) { /* The run must finish after automatic pull requests were enabled. */ }
+    const card = await reviewedCard(f);
+    const integration = new Integration(f.board, f.data);
+    const auto = new AutoPullRequest(f.board, current => integration.reviewState(current).work,
+      async () => { moveLocalMain(f, "during-draft.txt"); return { title: "Add feature", body: "Drafted" }; },
+      (current, work, draft, handoff) => integration.openPullRequest(current, work, f.github, draft, "auto-pull-request", undefined, handoff));
+    await auto.tick();
+    assert.equal(f.board.getCard(card.id)!.prError ?? null, null);
+    assert.deepEqual(f.prs().map(pr => pr.headRefName), [`topiary/${card.id}`]);
+  } finally { f.cleanup(); }
+});
+
+test("github-pr: an automated push stops before pushing when the run, the tree or the merge base changed", async () => {
+  const f = fixture();
+  try {
+    const card = await reviewedCard(f), worktree = f.board.listRuns(card.id)[0].worktree!;
+    const integration = new Integration(f.board, f.data);
+    const push = (snapshot: string) => integration.openPullRequest(f.board.getCard(card.id)!, snapshot, f.github, undefined, "auto-pull-request");
+    let snapshot = integration.reviewState(card).work;
+
+    // The tree: an edit after the snapshot.
+    writeFileSync(join(worktree, "feature.txt"), "edited after the snapshot\n");
+    await assert.rejects(push(snapshot), changedSnapshot);
+    nothingPushed(f, card.id);
+    writeFileSync(join(worktree, "feature.txt"), `feature from ${card.id}\n`);
+    assert.equal(integration.reviewState(card).work, snapshot, "the same files are the same snapshot again");
+
+    // The merge base: committing the work keeps the snapshot, but main taking that commit moves the merge base.
+    git(worktree, "add", "-A"); git(worktree, ...commitArgs, "card work");
+    assert.equal(integration.reviewState(card).work, snapshot, "committing the reviewed tree changes nothing");
+    git(f.repo, "merge", "-q", "--ff-only", `topiary/${card.id}`);
+    await assert.rejects(push(snapshot), changedSnapshot);
+    nothingPushed(f, card.id);
+    git(f.repo, "reset", "-q", "--hard", "origin/main");
+
+    // The run: a new run that writes the same files is still new work.
+    const rerun = new Worker(f.board, f.data, f.fakePi).start(f.board.getCard(card.id)!, "manual", "again");
+    await waitFor(() => f.board.getRun(rerun.id)?.status !== "running");
+    assert.equal(f.board.getRun(rerun.id)?.status, "review", f.board.getRun(rerun.id)?.error ?? "");
+    assert.equal(integration.reviewState(card).work.split(":").slice(1).join(":"), snapshot.split(":").slice(1).join(":"), "same merge base and tree");
+    await assert.rejects(push(snapshot), changedSnapshot);
+    nothingPushed(f, card.id);
+
+    snapshot = integration.reviewState(card).work;
+    await push(snapshot);
+    assert.deepEqual(f.prs().map(pr => pr.headRefName), [`topiary/${card.id}`], "a snapshot of the current run pushes");
+  } finally { f.cleanup(); }
+});
+
+test("github-pr: an automated push stops when its merge base is a commit origin/main lacks", async () => {
+  const f = fixture();
+  try {
+    const card = await reviewedCard(f), worktree = f.board.listRuns(card.id)[0].worktree!;
+    // The card builds on a commit only local main has, which the pull request would carry unreviewed.
+    const local = moveLocalMain(f, "local-only.txt");
+    git(worktree, "merge", "-q", "--ff-only", "main");
+    const integration = new Integration(f.board, f.data);
+    await assert.rejects(integration.openPullRequest(card, integration.reviewState(card).work, f.github, undefined, "auto-pull-request"),
+      new RegExp(`would compare against ${git(f.origin, "rev-parse", "main").slice(0, 12)} on origin/main, but the review compared against ${local.slice(0, 12)}`));
+    nothingPushed(f, card.id);
+  } finally { f.cleanup(); }
+});
+
+test("github-pr: editing a tracked ignored file stops an automated push, and untracked ignored output does not", async () => {
+  const f = fixture();
+  try {
+    git(f.upstream, "pull", "-q", "--ff-only", "origin", "main");
+    writeFileSync(join(f.upstream, ".gitignore"), "*.log\n");
+    writeFileSync(join(f.upstream, "kept.log"), "tracked\n");
+    git(f.upstream, "add", ".gitignore"); git(f.upstream, "add", "-f", "kept.log");
+    git(f.upstream, ...commitArgs, "track an ignored file"); git(f.upstream, "push", "-q", "origin", "main");
+    git(f.repo, "pull", "-q", "--ff-only");
+    const card = await reviewedCard(f), worktree = f.board.listRuns(card.id)[0].worktree!;
+    const integration = new Integration(f.board, f.data);
+    const snapshot = integration.reviewState(card).work;
+    const push = () => integration.openPullRequest(f.board.getCard(card.id)!, snapshot, f.github, undefined, "auto-pull-request");
+
+    writeFileSync(join(worktree, "kept.log"), "edited\n");
+    await assert.rejects(push(), changedSnapshot);
+    nothingPushed(f, card.id);
+    writeFileSync(join(worktree, "kept.log"), "tracked\n");
+
+    // A tracked file marked assume-unchanged is still read for delivery, while the operator's fingerprint keeps
+    // trusting the flag as before.
+    git(worktree, "update-index", "--assume-unchanged", "kept.log");
+    const fingerprint = integration.reviewFingerprint(card);
+    writeFileSync(join(worktree, "kept.log"), "edited behind the flag\n");
+    assert.equal(integration.reviewFingerprint(card), fingerprint, "the operator fingerprint is unchanged");
+    assert.notEqual(integration.reviewState(card).work, snapshot);
+    await assert.rejects(push(), changedSnapshot);
+    nothingPushed(f, card.id);
+    writeFileSync(join(worktree, "kept.log"), "tracked\n");
+
+    writeFileSync(join(worktree, "build.log"), "build output\n");
+    await push();
+    assert.deepEqual(f.prs().map(pr => pr.headRefName), [`topiary/${card.id}`]);
+    assert.deepEqual(git(f.origin, "ls-tree", "--name-only", `topiary/${card.id}`).split("\n").sort(), [".gitignore", "README.md", "feature.txt", "kept.log"], "build output is not pushed");
+  } finally { f.cleanup(); }
+});
+
+test("github-pr: an automated push stops when tracked content changes while origin is fetched", async () => {
+  const f = fixture();
+  try {
+    const card = await reviewedCard(f), worktree = f.board.listRuns(card.id)[0].worktree!;
+    const integration = new Integration(f.board, f.data);
+    const snapshot = integration.reviewState(card).work;
+    // Origin gains a commit, so the fetch updates origin/main, and the hook edits the card's file as it does.
+    f.landUpstream("other.txt");
+    const hook = join(f.repo, ".git", "hooks", "reference-transaction");
+    writeFileSync(hook, `#!/bin/sh\n[ "$1" = committed ] || exit 0\nif grep -q ' refs/remotes/origin/main$'; then echo 'edited during fetch' > '${join(worktree, "feature.txt")}'; fi\nexit 0\n`);
+    chmodSync(hook, 0o755);
+    await assert.rejects(integration.openPullRequest(card, snapshot, f.github, undefined, "auto-pull-request"), changedSnapshot);
+    assert.equal(readFileSync(join(worktree, "feature.txt"), "utf8"), "edited during fetch\n", "the edit landed during the fetch");
+    nothingPushed(f, card.id);
+  } finally { f.cleanup(); }
+});
+
+test("github-pr: an automated push stops when the merge base moves while GitHub is asked for the pull request", async () => {
+  const f = fixture();
+  try {
+    const card = await reviewedCard(f), worktree = f.board.listRuns(card.id)[0].worktree!;
+    git(worktree, "add", "-A"); git(worktree, ...commitArgs, "card work");
+    const integration = new Integration(f.board, f.data);
+    const snapshot = integration.reviewState(card).work;
+    // Local main takes the card's commit during the pull request lookup, which moves the merge base to it.
+    writeFileSync(join(f.ghDir, "on-head-list"), `git -C '${f.repo}' merge -q --ff-only 'topiary/${card.id}'\n`);
+    await assert.rejects(integration.openPullRequest(card, snapshot, f.github, undefined, "auto-pull-request"), changedSnapshot);
+    assert.equal(git(f.repo, "rev-parse", "main"), git(worktree, "rev-parse", "HEAD"), "main moved during the lookup");
+    nothingPushed(f, card.id);
+  } finally { f.cleanup(); }
+});
+
+test("github-pr: an automatic pull request does not reuse a draft written from older work", async () => {
+  const f = fixture();
+  try {
+    const enabledAt = f.board.setAutoPullRequest(f.repoBoard.id, true).autoPullRequestEnabledAt!;
+    while (new Date().toISOString() <= enabledAt) { /* The run must finish after automatic pull requests were enabled. */ }
+    const card = await reviewedCard(f), worktree = f.board.listRuns(card.id)[0].worktree!;
+    const integration = new Integration(f.board, f.data);
+    let drafts = 0;
+    // Drafts like the server: from the review diff, keeping the snapshot it read.
+    const readiness = new Readiness(f.board, integration, {
+      draft: async current => {
+        const { work, files } = integration.review(current);
+        drafts++;
+        return { title: "Add feature", body: `Describes: ${files.map(file => file.patch.split("\n").at(-1)).join(", ")}`, source: "agent", problem: "", templatePath: null, semantic: null, snapshot: work };
+      },
+      sendBack: () => true,
+    });
+    // The Approve dialog drafted the first version; then the work changed.
+    assert.match((await readiness.draft(card)).body, /feature from/);
+    writeFileSync(join(worktree, "feature.txt"), "second version\n");
+    const auto = new AutoPullRequest(f.board, current => integration.reviewState(current).work,
+      async (current, work) => readiness.draft(current, work),
+      (current, work, draft, handoff) => integration.openPullRequest(current, work, f.github, draft, "auto-pull-request", undefined, handoff));
+    await auto.tick();
+    assert.equal(drafts, 2, "the stale draft was written again");
+    assert.deepEqual(f.prs().map(pr => pr.body.split("\n")[0]), ["Describes: +second version"], "the pull request describes the pushed work");
+    assert.equal(git(f.origin, "show", `topiary/${card.id}:feature.txt`), "second version");
+  } finally { f.cleanup(); }
+});
+
+test("github-pr: a CI fix replaced by a manual run during its Git checks pushes neither", async () => {
+  const f = fixture();
+  const fixPi = join(f.dir, "pi-fix");
+  writeFileSync(fixPi, `#!/bin/sh\necho fixed >> feature.txt\nprintf '%s\\n' '{"type":"agent_settled","aborted":false}'\n`);
+  chmodSync(fixPi, 0o755);
+  const worker = new Worker(f.board, f.data, fixPi);
+  const integration = new Integration(f.board, f.data);
+  const sync = new GitHubSync(f.board, f.data, f.github, undefined, 60_000, card => worker.start(card),
+    (card, runId) => integration.openPullRequest(card, integration.reviewState(card, runId).work, f.github, undefined, "ci-fix"));
+  try {
+    const card = await reviewedCard(f), worktree = f.board.listRuns(card.id)[0].worktree!;
+    await approve(f, card.id);
+    const [pr] = f.prs();
+    const pushed = git(f.origin, "rev-parse", `refs/heads/topiary/${card.id}`);
+    const done = new Date(Date.now() - 1000).toISOString();
+    f.setPrs([{ ...pr, headRefOid: pushed, statusCheckRollup: [{ name: "lint", workflowName: "CI", status: "COMPLETED", conclusion: "FAILURE", startedAt: done, completedAt: done, detailsUrl: "https://ci.example/lint" }] }]);
+    await sync.syncBoard(f.repoBoard.id);
+    await waitFor(() => f.board.getCard(card.id)!.status === "review");
+    const fix = f.board.listRuns(card.id)[0];
+    assert.equal(fix.ciFix, 1);
+
+    // A git on PATH that holds the fix push's worktree status check until released.
+    const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+    const marker = join(f.dir, "block-status"), reached = join(f.dir, "status-reached"), release = join(f.dir, "status-release");
+    writeFileSync(join(f.dir, "bin", "git"), `#!/bin/sh\nif [ "$*" = "-C ${worktree} status --porcelain" ] && mv '${marker}' '${marker}.taken' 2>/dev/null; then : > '${reached}'; while [ ! -f '${release}' ]; do sleep 0.05; done; fi\nexec '${realGit}' "$@"\n`);
+    chmodSync(join(f.dir, "bin", "git"), 0o755);
+    writeFileSync(marker, "");
+    const syncing = sync.syncBoard(f.repoBoard.id);
+    await waitFor(() => existsSync(reached));
+    f.board.setStatus(card.id, "ready");
+    const manual = worker.start(f.board.getCard(card.id)!);
+    await waitFor(() => f.board.getRun(manual.id)?.status !== "running");
+    assert.equal(f.board.getRun(manual.id)?.status, "review", f.board.getRun(manual.id)?.error ?? "");
+    writeFileSync(release, "");
+    await syncing;
+
+    assert.equal(git(f.origin, "rev-parse", `refs/heads/topiary/${card.id}`), pushed, "neither the fix nor the manual run reached origin");
+    assert.equal(f.board.getCard(card.id)!.prPushedRunId === manual.id || f.board.getCard(card.id)!.prPushedRunId === fix.id, false, "no run is recorded as pushed");
+    assert.equal(f.board.getCard(card.id)!.prError ?? null, null, "the replaced fix was skipped, not attempted");
+  } finally { f.cleanup(); }
+});
+
+/** A fake reviewer agent that answers with the given verdict. */
+function fakeReviewer(f: Fixture, verdict: string) {
+  const piBin = join(f.dir, "fake-reviewer");
+  const settled = [
+    JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: verdict }] } }),
+    JSON.stringify({ type: "agent_settled", aborted: false }),
+  ].join("\n");
+  writeFileSync(piBin, `#!/bin/sh\ncat <<'EVENTS'\n${settled}\nEVENTS\n`);
+  chmodSync(piBin, 0o755);
+  return piBin;
+}
+/** Turns on agent review and automatic pull requests, then waits so a run finishing next counts for both. */
+function bothAutomations(f: Fixture) {
+  const reviewAt = f.board.setAutoReview(f.repoBoard.id, true).autoReviewEnabledAt!;
+  const pullAt = f.board.setAutoPullRequest(f.repoBoard.id, true).autoPullRequestEnabledAt!;
+  while (new Date().toISOString() <= (reviewAt > pullAt ? reviewAt : pullAt)) { /* Runs must finish after both were enabled. */ }
+}
+const autoPullRequestFor = (f: Fixture, integration: Integration, snapshots: string[] = []) => new AutoPullRequest(f.board, current => integration.reviewState(current).work,
+  async (_current, work) => { snapshots.push(work); return { title: "Add feature", body: "Drafted" }; },
+  (current, work, draft, handoff) => integration.openPullRequest(current, work, f.github, draft, "auto-pull-request", undefined, handoff));
+
+test("github-pr: with both automations on, a tree edit after the agent approved blocks its push and the automatic draft after it", async () => {
+  const f = fixture();
+  try {
+    bothAutomations(f);
+    const card = await reviewedCard(f), worktree = f.board.listRuns(card.id)[0].worktree!;
+    const integration = new Integration(f.board, f.data);
+    const review = new AutoReview(f.board, integration, fakeReviewer(f, '{"verdict":"approve","reason":"Looks right"}'), undefined, (current, work) => {
+      writeFileSync(join(worktree, "feature.txt"), "edited after approval\n");
+      return integration.openPullRequest(current, work, f.github, { title: "Add feature", body: "Drafted" }, "agent-review");
+    });
+    await review.tick();
+    assert.equal(f.board.getAutoReviewJob(f.board.listRuns(card.id)[0].id)?.state, "needs_human");
+    assert.match(f.board.getAutoReviewJob(f.board.listRuns(card.id)[0].id)!.details, changedSnapshot);
+    const snapshots: string[] = [];
+    await autoPullRequestFor(f, integration, snapshots).tick();
+    assert.deepEqual(snapshots, [], "no automatic draft starts for the stale run");
+    nothingPushed(f, card.id);
+  } finally { f.cleanup(); }
+});
+
+test("github-pr: an automatic draft after an agent hand-off pushes only the work the reviewer saw", async () => {
+  const f = fixture();
+  try {
+    bothAutomations(f);
+    const card = await reviewedCard(f), worktree = f.board.listRuns(card.id)[0].worktree!, run = f.board.listRuns(card.id)[0];
+    const integration = new Integration(f.board, f.data);
+    await new AutoReview(f.board, integration, fakeReviewer(f, '{"verdict":"needs_human","reason":"Product call"}')).tick();
+    const reviewed = f.board.getAutoReviewJob(run.id)!;
+    assert.equal(reviewed.state, "needs_human");
+    assert.equal(reviewed.work, integration.reviewState(card).work, "the review recorded the snapshot it started from");
+    writeFileSync(join(worktree, "feature.txt"), "edited after the hand-off\n");
+    const snapshots: string[] = [];
+    await autoPullRequestFor(f, integration, snapshots).tick();
+    assert.deepEqual(snapshots, [reviewed.work], "the draft carries the reviewed snapshot, not a new one");
+    assert.match(f.board.getCard(card.id)!.prError ?? "", changedSnapshot);
+    nothingPushed(f, card.id);
+  } finally { f.cleanup(); }
+});
+
+test("github-pr: an automated push stops when the branch would bring in and revert an upstream commit the review never saw", async () => {
+  const f = fixture();
+  try {
+    const card = await reviewedCard(f), worktree = f.board.listRuns(card.id)[0].worktree!;
+    // origin/main gains upstream.txt; local main does not. The card merges it and reverts it, so against local main
+    // the review shows only feature.txt, while the pull request would delete upstream.txt.
+    f.landUpstream("upstream.txt");
+    git(f.repo, "fetch", "-q", "origin");
+    git(worktree, "merge", "-q", "--ff-only", "origin/main");
+    git(worktree, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "revert", "--no-edit", "HEAD");
+    const integration = new Integration(f.board, f.data);
+    assert.deepEqual(integration.review(card).files.map(file => file.path), ["feature.txt"], "the review diff hides the revert");
+    await assert.rejects(integration.openPullRequest(card, integration.reviewState(card).work, f.github, undefined, "auto-pull-request"),
+      /would compare against [0-9a-f]{12} on origin\/main, but the review compared against [0-9a-f]{12}/);
+    nothingPushed(f, card.id);
+  } finally { f.cleanup(); }
+});
+
+test("github-pr: a pre-push hook that edits a tracked file and passes stops an automated push", async () => {
+  const f = fixture();
+  try {
+    const card = await reviewedCard(f), worktree = f.board.listRuns(card.id)[0].worktree!;
+    const hook = join(f.repo, ".git", "hooks", "pre-push");
+    writeFileSync(hook, `#!/bin/sh\necho 'formatted by the hook' >> '${join(worktree, "feature.txt")}'\nexit 0\n`);
+    chmodSync(hook, 0o755);
+    const integration = new Integration(f.board, f.data);
+    await assert.rejects(integration.openPullRequest(card, integration.reviewState(card).work, f.github, undefined, "auto-pull-request"), changedSnapshot);
+    assert.match(readFileSync(join(worktree, "feature.txt"), "utf8"), /formatted by the hook/, "the hook ran");
+    nothingPushed(f, card.id);
+  } finally { f.cleanup(); }
+});
+
+test("github-pr: a CI fix whose work changed under its push is not pushed by a later poll", async () => {
+  const f = fixture();
+  const fixPi = join(f.dir, "pi-fix");
+  writeFileSync(fixPi, `#!/bin/sh\necho fixed >> feature.txt\nprintf '%s\\n' '{"type":"agent_settled","aborted":false}'\n`);
+  chmodSync(fixPi, 0o755);
+  const worker = new Worker(f.board, f.data, fixPi);
+  const integration = new Integration(f.board, f.data);
+  const sync = new GitHubSync(f.board, f.data, f.github, undefined, 60_000, card => worker.start(card),
+    (card, runId) => integration.openPullRequest(card, integration.reviewState(card, runId).work, f.github, undefined, "ci-fix"));
+  try {
+    const card = await reviewedCard(f), worktree = f.board.listRuns(card.id)[0].worktree!;
+    await approve(f, card.id);
+    const [pr] = f.prs();
+    const pushed = git(f.origin, "rev-parse", `refs/heads/topiary/${card.id}`);
+    const done = new Date(Date.now() - 1000).toISOString();
+    f.setPrs([{ ...pr, headRefOid: pushed, statusCheckRollup: [{ name: "lint", workflowName: "CI", status: "COMPLETED", conclusion: "FAILURE", startedAt: done, completedAt: done, detailsUrl: "https://ci.example/lint" }] }]);
+    await sync.syncBoard(f.repoBoard.id);
+    await waitFor(() => f.board.getCard(card.id)!.status === "review");
+    const fix = f.board.listRuns(card.id)[0];
+    assert.equal(fix.ciFix, 1);
+    // The pre-push hook edits the card's file once and passes, so the first push finds its work changed.
+    const once = join(f.dir, "edit-once"), hook = join(f.repo, ".git", "hooks", "pre-push");
+    writeFileSync(once, "");
+    writeFileSync(hook, `#!/bin/sh\nif rm '${once}' 2>/dev/null; then echo 'edited by the hook' >> '${join(worktree, "feature.txt")}'; fi\nexit 0\n`);
+    chmodSync(hook, 0o755);
+
+    await sync.syncBoard(f.repoBoard.id);
+    assert.equal(existsSync(once), false, "the hook edited the work during the first push");
+    assert.match(f.board.getCard(card.id)!.prError ?? "", changedSnapshot);
+    await sync.syncBoard(f.repoBoard.id);
+    assert.equal(git(f.origin, "rev-parse", `refs/heads/topiary/${card.id}`), pushed, "neither poll pushed the changed work");
+    assert.equal(f.board.autoPushStopped(fix.id), true);
   } finally { f.cleanup(); }
 });
 
@@ -440,7 +819,7 @@ test("github-pr: an approval during which a parent merged does not open the PR u
     f.board.addDependency(child.id, parent.id);
     const integration = new Integration(f.board, f.data);
     f.sync.onMerged = id => integration.updateDependents(id);
-    const auto = new AutoReview(f.board, integration, piBin, undefined, (card, fingerprint) => integration.openPullRequest(card, fingerprint, f.github, undefined, "agent-review"));
+    const auto = new AutoReview(f.board, integration, piBin, undefined, (card, work) => integration.openPullRequest(card, work, f.github, undefined, "agent-review"));
 
     const first = auto.tick();
     await waitFor(() => existsSync(log));
@@ -1196,7 +1575,7 @@ test("github-pr: a CI fix run is pushed to the PR without Approve, but a run the
   const worker = new Worker(f.board, f.data, fixPi);
   const integration = new Integration(f.board, f.data);
   const sync = new GitHubSync(f.board, f.data, f.github, undefined, 60_000, card => worker.start(card),
-    card => integration.openPullRequest(card, integration.review(card).fingerprint, f.github, undefined, "ci-fix"));
+    (card, runId) => integration.openPullRequest(card, integration.reviewState(card, runId).work, f.github, undefined, "ci-fix"));
   try {
     const card = await reviewedCard(f);
     await approve(f, card.id);
@@ -1240,7 +1619,7 @@ test("github-pr: a CI fix run that changes nothing says so on the PR and the car
   const worker = new Worker(f.board, f.data, idlePi);
   const integration = new Integration(f.board, f.data);
   const sync = new GitHubSync(f.board, f.data, f.github, undefined, 60_000, card => worker.start(card),
-    card => integration.openPullRequest(card, integration.review(card).fingerprint, f.github, undefined, "ci-fix"));
+    (card, runId) => integration.openPullRequest(card, integration.reviewState(card, runId).work, f.github, undefined, "ci-fix"));
   try {
     const card = await reviewedCard(f);
     await approve(f, card.id);
@@ -1286,7 +1665,7 @@ test("github-pr: a small documentation conflict with main is repaired and pushed
   const worker = new Worker(f.board, f.data, repairPi);
   const integration = new Integration(f.board, f.data);
   const sync = new GitHubSync(f.board, f.data, f.github, undefined, 60_000, card => worker.start(card),
-    card => integration.openPullRequest(card, integration.review(card).fingerprint, f.github, undefined, "ci-fix"));
+    (card, runId) => integration.openPullRequest(card, integration.reviewState(card, runId).work, f.github, undefined, "ci-fix"));
   try {
     const { card, pr, pushed } = await conflictingPr(f, "docs/notes.md", "main\n");
     await sync.syncBoard(f.repoBoard.id);

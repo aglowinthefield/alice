@@ -4,16 +4,18 @@ import type { Board, Card } from "./board.js";
  * Opens the pull request for Review cards on github-pr boards that turned on automatic pull requests (see
  * `Board.listAutoPullRequestCandidates`), without waiting for Approve. `draft` writes the title and body, which can take
  * minutes; afterwards the card and board are reloaded and the push only happens if the card is still eligible. `push`
- * pushes like Approve does and returns the card. With auto-review on, the agent reviewer goes first; a run it handed to a
- * person gets a draft pull request, and `push` receives the reviewer's findings to post on it. A failure stays on the card's pull request error and History for a person.
+ * pushes like Approve does and returns the card. `snapshot` is taken before drafting starts (the run, merge base and
+ * tree; see `Integration.reviewState`), and both `draft` and `push` refuse when the card no longer matches it. With
+ * auto-review on, the agent reviewer goes first, and its run is pushed only as the reviewer saw it: the snapshot is the
+ * one its review started from, not a new one. A run it handed to a person gets a draft pull request, and `push` receives the reviewer's findings to post on it. A failure stays on the card's pull request error and History for a person.
  */
 export type PullRequestDraft = { title: string; body: string };
 export class AutoPullRequest {
   private active = new Set<string>();
   private timer: ReturnType<typeof setInterval> | undefined;
   private draining = false;
-  constructor(private board: Board, private fingerprint: (card: Card) => string, private draft: (card: Card, fingerprint: string) => Promise<PullRequestDraft>,
-    private push: (card: Card, fingerprint: string, draft: PullRequestDraft, handoff?: string) => Promise<Card>) {}
+  constructor(private board: Board, private snapshot: (card: Card) => string, private draft: (card: Card, snapshot: string) => Promise<PullRequestDraft>,
+    private push: (card: Card, snapshot: string, draft: PullRequestDraft, handoff?: string) => Promise<Card>) {}
   start(): void {
     this.timer = setInterval(() => { void this.tick(); }, 5000);
     void this.tick();
@@ -49,12 +51,15 @@ export class AutoPullRequest {
   }
   private async process(card: Card, runId: string): Promise<void> {
     try {
-      const fingerprint = this.fingerprint(card), optedInAt = this.board.boardForRepo(card.repo)?.autoPullRequestEnabledAt;
-      const drafted = await this.draft(card, fingerprint);
+      const repoBoard = this.board.boardForRepo(card.repo), optedInAt = repoBoard?.autoPullRequestEnabledAt;
+      const review = repoBoard?.autoReviewEnabled ? this.board.getAutoReviewJob(runId) : undefined;
+      // A review without a recorded snapshot matches nothing, so its run waits for Approve.
+      const snapshot = review ? review.work : this.snapshot(card);
+      const drafted = await this.draft(card, snapshot);
       const fresh = this.refreshed(card, runId, optedInAt);
       // A run the agent reviewer handed to a person opens as a draft, with its findings on the pull request.
       const handoff = this.board.boardForRepo(card.repo)?.autoReviewEnabled ? this.board.autoReviewHandoff(runId) ?? undefined : undefined;
-      const opened = await this.push(fresh, fingerprint, drafted, handoff);
+      const opened = await this.push(fresh, snapshot, drafted, handoff);
       if (opened.prUrl && opened.prState === "OPEN") {
         this.board.noteCard(card.id, handoff ? `Opened ${opened.prUrl} as a draft after the agent reviewer left the card for a person` : `Opened ${opened.prUrl} automatically when the run reached Review`);
         console.log(`Opened ${opened.prUrl} automatically for card ${card.id} in ${card.repo}`);

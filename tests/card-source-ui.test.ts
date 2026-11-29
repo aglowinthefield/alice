@@ -42,7 +42,10 @@ test("a follow-up added from a run report is created with source follow-up, and 
     await page.goto(new URL("/board/board", server.resolvedUrls!.local[0]).href);
     await page.getByRole("button", { name: "Expand Done lane" }).click();
     await page.getByRole("button", { name: /Ship the importer/ }).first().click();
+    // "In Triage" can show before the mocked create returns, so wait for the request itself.
+    const created = page.waitForResponse(response => response.request().method() === "POST" && new URL(response.url()).pathname === "/api/boards/board/cards");
     await page.getByRole("button", { name: "Add to Triage" }).click();
+    await created;
     await page.getByText("In Triage").waitFor();
     assert.equal(posts.length, 1);
     assert.deepEqual(posts[0], { title: "Add an index on cards.repo", body: "Add an index on `cards.repo`\n\nFollow-up from card card: Ship the importer", idempotencyKey: "follow-up:run:0", source: "follow-up" });

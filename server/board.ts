@@ -114,7 +114,9 @@ export type AutoReviewJob = { cardId: string; runId: string; state: "running" | 
   /** JSON list of the indexes into `humanChecks` a person has ticked for this run. */
   humanChecksTicked: string;
   /** Goes up on every saved tick and whenever a review replaces the list, so a save sent for an older one is refused. */
-  humanChecksRevision: number } & UsageFields;
+  humanChecksRevision: number;
+  /** The `work` snapshot the reviewer started from (see `Integration.reviewState`); an automatic push sends only that. */
+  work: string } & UsageFields;
 export type MergeFailure = { cardId: string; files: string[]; details: string };
 export { conflictHotspotCards, conflictHotspotDays, type ConflictHotspot };
 // Conflict events older than this are pruned; only the hotspot window reads them.
@@ -422,6 +424,7 @@ export class Board {
     if (!jobColumns.has("humanChecksRevision")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN humanChecksRevision INTEGER NOT NULL DEFAULT 0");
     if (!jobColumns.has("handoff")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN handoff TEXT NOT NULL DEFAULT ''");
     if (!jobColumns.has("handoffPending")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN handoffPending INTEGER NOT NULL DEFAULT 0");
+    if (!jobColumns.has("work")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN work TEXT NOT NULL DEFAULT ''");
     // Older attempts and reviews keep NULL usage so the UI shows "—" rather than an invented 0.
     for (const [table, columns] of [["runs", runColumns], ["auto_review_jobs", jobColumns]] as const)
       for (const definition of usageDefinitions.split(", "))
@@ -993,6 +996,17 @@ export class Board {
     return job?.state === "needs_human" && (job.changes === "" || job.handoff !== "") ? job.handoff || "The agent review did not reach a verdict." : null;
   }
   /** Records that Topiary is opening `runId`'s pull request on its own. False when the run is no longer a candidate. */
+  /**
+   * Ends automatic pushes of a run whose work went stale under one, so no later poll snapshots the changed work and
+   * sends it; only Approve pushes it now. Shares the table of automatic pull request attempts, one row per run.
+   */
+  stopAutoPush(cardId: string, runId: string): void {
+    this.db.prepare("INSERT OR IGNORE INTO auto_pull_requests(runId, cardId, at) VALUES (?, ?, ?)").run(runId, cardId, now());
+  }
+  /** Whether Topiary already tried, or stopped, an automatic push of this run. */
+  autoPushStopped(runId: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM auto_pull_requests WHERE runId=?").get(runId);
+  }
   claimAutoPullRequest(cardId: string, runId: string): boolean {
     if (!this.listAutoPullRequestCandidates().some(item => item.card.id === cardId && item.run.id === runId)) return false;
     return this.db.prepare("INSERT OR IGNORE INTO auto_pull_requests(runId, cardId, at) VALUES (?, ?, ?)").run(runId, cardId, now()).changes === 1;
@@ -1115,9 +1129,13 @@ export class Board {
       if (!candidate) throw new Error("Auto-review is not eligible for this card");
       // A requeued job keeps its row, so the interrupted attempt's spend and agent still count.
       this.db.prepare(`INSERT INTO auto_review_jobs(cardId,runId,state,startedAt,inputTokens,outputTokens,cacheReadTokens,cacheWriteTokens,cost) VALUES (?,?,'running',?,0,0,0,0,0)
-        ON CONFLICT(runId) DO UPDATE SET state='running', details='', fingerprint='', humanChecks='', humanChecksTicked='', humanChecksRevision=humanChecksRevision+1, startedAt=excluded.startedAt, finishedAt=NULL, requeued=0 WHERE requeued=1`).run(cardId, runId, now());
+        ON CONFLICT(runId) DO UPDATE SET state='running', details='', fingerprint='', work='', humanChecks='', humanChecksTicked='', humanChecksRevision=humanChecksRevision+1, startedAt=excluded.startedAt, finishedAt=NULL, requeued=0 WHERE requeued=1`).run(cardId, runId, now());
       this.db.exec("COMMIT");
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
+  }
+  /** Records the snapshot a running review started from. */
+  setAutoReviewWork(runId: string, work: string): void {
+    this.db.prepare("UPDATE auto_review_jobs SET work=? WHERE runId=? AND state='running'").run(work, runId);
   }
   finishAutoReview(runId: string, state: "needs_human" | "approved" | "merged" | "pull_request", details: string, fingerprint = "", changes?: { path: string; line?: number; comment: string }[], handoff = "",
     { humanChecks }: { humanChecks?: string[] } = {}): void {

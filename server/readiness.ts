@@ -12,8 +12,10 @@ import { loopGuards } from "./repo-limits.js";
  */
 export type HookCheck = { state: "queued" | "running" | "passed" | "failed" | "unchecked"; candidate: string | null; detail: string; hook?: "commit" | "push"; sentBack?: boolean };
 export type ReadinessProgress = { startedAt: number; steps: { at: number; text: string }[] };
-type Stored = { draft?: PullRequestDraft; hooks?: HookCheck };
-type Job = { runId: string; abort: AbortController; progress: ReadinessProgress; draft?: Promise<PullRequestDraft>; hooks?: Promise<void>; hookState?: HookCheck };
+/** A draft and the `work` snapshot its patch was read from (see `Integration.reviewState`). */
+export type ReadyDraft = PullRequestDraft & { snapshot?: string };
+type Stored = { draft?: ReadyDraft; hooks?: HookCheck };
+type Job = { runId: string; abort: AbortController; progress: ReadinessProgress; draft?: Promise<ReadyDraft>; hooks?: Promise<void>; hookState?: HookCheck };
 
 /** Hook failures in a row sent back to the agent from Review before Topiary leaves the next one for a person. */
 const maxHookSendBacks = loopGuards.hookSendBacks;
@@ -33,7 +35,7 @@ export class Readiness {
   private drafting = 0;
   private draftWaiters: (() => void)[] = [];
   constructor(private board: Board, private integration: Integration, private deps: {
-    draft: (card: Card, run: Run, onProgress: (step: string) => void) => Promise<PullRequestDraft>;
+    draft: (card: Card, run: Run, onProgress: (step: string) => void) => Promise<ReadyDraft>;
     /** Sends a refused hook's output to the agent as a new run. False when no run can start yet. */
     sendBack: (card: Card, error: PushHookError | CommitHookError) => boolean;
   }) {}
@@ -84,18 +86,25 @@ export class Readiness {
 
   /**
    * The PR title and body for the card's Review run: the stored draft, the one being written, or a new one. A draft
-   * the agent could not write is returned but not kept, so the next request tries again.
+   * the agent could not write is returned but not kept, so the next request tries again. An automated push passes the
+   * `snapshot` it will send: a stored or in-flight draft read from other work is not reused, and a new draft that
+   * no longer matches it is refused.
    */
-  draft(card: Card): Promise<PullRequestDraft> {
+  async draft(card: Card, snapshot?: string): Promise<ReadyDraft> {
     const run = this.board.listRuns(card.id)[0];
-    if (!run) return Promise.reject(new Error("The card has no run to open a pull request for"));
+    if (!run) throw new Error("The card has no run to open a pull request for");
     const stored = this.stored(run.id).draft;
-    if (stored) return Promise.resolve(stored);
+    if (stored && (!snapshot || stored.snapshot === snapshot)) return stored;
     const job = this.job(card, run);
-    return job.draft ?? this.startDraft(card, run, job);
+    if (!snapshot) return job.draft ?? this.startDraft(card, run, job);
+    const pending = job.draft && await job.draft.catch(() => undefined);
+    if (pending?.snapshot === snapshot) return pending;
+    const fresh = await this.startDraft(card, run, job);
+    if (fresh.snapshot !== snapshot) throw new Error("The work changed while the pull request was drafted");
+    return fresh;
   }
 
-  private startDraft(card: Card, run: Run, job: Job): Promise<PullRequestDraft> {
+  private startDraft(card: Card, run: Run, job: Job): Promise<ReadyDraft> {
     const pending = (async () => {
       await this.draftSlot();
       try {

@@ -144,10 +144,11 @@ export class AutoReview {
   /**
    * `sendBack` starts the implementing agent again on a card the reviewer requested changes to.
    * `openPullRequest` pushes the approved work on a github-pr board and opens (or updates) its PR, returning the card
-   * afterwards. Without it, an agent approval on a github-pr board is only advice and Approve stays with a person.
+   * afterwards. It gets the `work` snapshot taken when the review started, and pushes only while the card still matches
+   * it. Without it, an agent approval on a github-pr board is only advice and Approve stays with a person.
    */
   constructor(private board: Board, private integration: Integration, private piBin = "pi", private sendBack?: (card: Card) => unknown,
-    private openPullRequest?: (card: Card, fingerprint: string) => Promise<Card>) {}
+    private openPullRequest?: (card: Card, work: string) => Promise<Card>) {}
   start(): void {
     this.timer = setInterval(() => { void this.tick(); }, 5000);
     void this.tick();
@@ -201,7 +202,7 @@ export class AutoReview {
     /** The checks of an approval whose work was verified unchanged; kept if opening the pull request fails. */
     let approvedChecks: string[] | undefined;
     // Local main moves while a review runs (another card merges, an update fast-forwards it), which changes the
-    // fingerprint but not this card's work. Only a new run or a new tree stops the review; when only main moved,
+    // fingerprint but not this card's work. Only a new run, tree or merge base stops the review; when only main moved,
     // carry on with the fingerprint for the current main.
     const stillSameWork = (latest: Card, during: string) => {
       const now = this.integration.reviewState(latest);
@@ -217,6 +218,8 @@ export class AutoReview {
       const diff = this.integration.reviewSummary(card, needsPatchSize(repoBoard));
       fingerprint = diff.fingerprint;
       work = diff.work;
+      // An automatic pull request after this review (a draft for a hand-off) sends only the work reviewed here.
+      this.board.setAutoReviewWork(run.id, work);
       if (!diff.paths.length) throw new PublicReviewError("Nothing changed on this card, so there is nothing to review");
       const tooBig = reviewDiffRefusal(repoBoard, { files: diff.paths.length, patchChars: diff.patchChars });
       if (tooBig) throw new PublicReviewError(tooBig);
@@ -284,7 +287,7 @@ export class AutoReview {
       // The PR is where the work waits now: GitHub's checks and reviews decide the merge, and the card goes Done
       // when the PR merges. Pushing runs the repository's pre-push hook; a refusal goes back to the implementer.
       this.board.setAutoReviewProgress(run.id, "Agent approved; pushing the branch and opening the pull request…");
-      const opened = await this.openPullRequest(latest, fingerprint);
+      const opened = await this.openPullRequest(latest, work);
       if (opened.prState === "OPEN" && opened.prPushedRunId === run.id && opened.prUrl) {
         this.board.finishAutoReview(run.id, "pull_request", `${verdict.reason}\n\nOpened ${opened.prUrl}`, fingerprint, undefined, "", checks);
         console.log(`Auto-review opened ${opened.prUrl} for card ${card.id} in ${card.repo}`);

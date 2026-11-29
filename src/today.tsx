@@ -31,7 +31,7 @@ import {
   isStaleReview,
   reviewAgeDays,
 } from "./stale-review.js";
-import aliceLine from "./alice-line.png";
+import topiaryLine from "./topiary-line.png";
 
 /** Review cards past their board's stale threshold, oldest first: what the daily push digest lists. */
 export const staleReviewCards = (
@@ -56,7 +56,7 @@ export const staleReviewCards = (
 type Props = {
   boards: Board[];
   cards: Card[];
-  /** When you last opened Alice. Cards finished after it count as new. */
+  /** When you last opened Topiary. Cards finished after it count as new. */
   since: string;
   onOpen: (card: Card) => void;
   onReview: () => void;
@@ -75,12 +75,12 @@ type Props = {
   ) => Promise<Card | null>;
 };
 
-// Alice and her bubble stand to the right once the page is wide enough that they cover nothing; the column leaves them room.
+// Topiary and her bubble stand to the right once the page is wide enough that they cover nothing; the column leaves them room.
 const wide = "@min-[64rem]:block";
 const column =
   "relative z-10 w-full max-w-[640px] @min-[64rem]:w-[min(640px,calc(100%-300px))]";
 
-/** A card's short name for Alice to say: its leading ID (SIL-912, gh-6638/t1) or its quoted title. */
+/** A card's short name for Topiary to say: its leading ID (SIL-912, gh-6638/t1) or its quoted title. */
 const shortName = (card: Card) =>
   /^[A-Za-z]+-\d+(\/t\d+)?(?=[:\s]|$)/.exec(card.title)?.[0] ??
   `“${card.title.length > 40 ? `${card.title.slice(0, 39)}…` : card.title}”`;
@@ -110,8 +110,8 @@ export function Today({
   return (
     <div className="@container relative min-h-[calc(100vh_-_var(--titlebar-h))] overflow-hidden px-6 py-10 lg:pl-14">
       <Figure
-        src={aliceLine}
-        label="Alice"
+        src={topiaryLine}
+        label="Topiary"
         fade={["left"]}
         className={cn(
           "absolute top-8 -right-24 hidden h-[840px] w-[500px]",
@@ -290,7 +290,7 @@ function StaleRow({
   onClose,
 }: {
   card: Card;
-  /** The oldest card gets the pen circle round its age; Alice's bubble names it. */
+  /** The oldest card gets the pen circle round its age; Topiary's bubble names it. */
   oldest: boolean;
   threshold: number;
 } & Pick<Props, "onOpen" | "onApprove" | "onRunAgain" | "onClose">) {
@@ -349,7 +349,7 @@ function StaleRow({
   );
 }
 
-const captureKey = "alice-capture-board";
+const captureKey = "topiary-capture-board";
 
 function Capture({
   boards,

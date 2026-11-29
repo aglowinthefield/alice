@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Alice",
+  "productName": "Topiary",
   "version": "0.1.0",
-  "identifier": "dev.alice.desktop",
+  "identifier": "dev.topiary.desktop",
   "build": {
     "frontendDist": "../desktop"
   },

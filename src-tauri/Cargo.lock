@@ -18,7 +18,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "alice-desktop"
+name = "topiary-desktop"
 version = "0.1.0"
 dependencies = [
  "reqwest 0.12.28",

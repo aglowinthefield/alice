@@ -4,12 +4,12 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <link rel="icon" type="image/png" href="/favicon.png" />
-    <title>Alice</title>
+    <title>Topiary</title>
     <script>
       // Default is dark. Dark palettes put .dark on <html> for the house tokens; src/apply-theme.ts keeps it in step.
       document.documentElement.classList.add("dark");
       try {
-        const stored = localStorage.getItem("alice-theme") ?? "default";
+        const stored = localStorage.getItem("topiary-theme") ?? "default";
         // A "match system" setting has no palette; main.tsx tracks the OS after load.
         const system = { "default-system": ["light", "default"], "compline-system": ["compline-light", "compline"], "gruvbox-system": ["gruvbox-light", "gruvbox-dark"] }[stored];
         const theme = system ? system[matchMedia("(prefers-color-scheme: light)").matches ? 0 : 1] : stored;
@@ -17,7 +17,7 @@
           document.documentElement.dataset.theme = theme;
           document.documentElement.classList.toggle("dark", !/(^|-)light$/.test(theme));
         }
-        const density = localStorage.getItem("alice-density");
+        const density = localStorage.getItem("topiary-density");
         if (density === "compact" || density === "cozy") document.documentElement.dataset.density = density;
       } catch { /* Storage can be disabled. The database still supplies the theme. */ }
     </script>

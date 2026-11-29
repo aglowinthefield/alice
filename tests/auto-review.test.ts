@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { Board } from "../server/board.js";
 import { Integration } from "../server/integration.js";
 import { AutoReview, promptDiff, reviewerPrompt, reviewerVerdict } from "../server/auto-review.js";
-import { RunLimitError } from "../server/board.js";
+import { RunLimitError, StaleChecklistError } from "../server/board.js";
 import { AutoPickup } from "../server/auto-pickup.js";
 import { Worker } from "../server/worker.js";
 
@@ -19,7 +19,7 @@ const settle = (verdict: string) => [
   JSON.stringify({ type: "agent_settled", aborted: false }), "",
 ].join("\n");
 function fixture(verdict = '{"verdict":"approve","reason":"Diff is small and correct"}') {
-  const dir = mkdtempSync(join(tmpdir(), "alice-auto-review-")), repo = join(dir, "repo"), data = join(dir, "data");
+  const dir = mkdtempSync(join(tmpdir(), "topiary-auto-review-")), repo = join(dir, "repo"), data = join(dir, "data");
   mkdirSync(repo); mkdirSync(join(data, "worktrees"), { recursive: true });
   git(repo, "init", "-q", "-b", "main");
   writeFileSync(join(repo, "README.md"), "original\n"); git(repo, "add", "README.md");
@@ -34,7 +34,7 @@ function fixture(verdict = '{"verdict":"approve","reason":"Diff is small and cor
     const card = board.createCard({ repo, title: "Add a new line", body: "Include a regression test" });
     board.setStatus(card.id, "ready");
     const run = board.claim(card.id), worktree = join(data, "worktrees", card.id);
-    git(repo, "worktree", "add", "-qb", `alice/${card.id}`, worktree, "HEAD");
+    git(repo, "worktree", "add", "-qb", `topiary/${card.id}`, worktree, "HEAD");
     board.attach(run.id, process.pid, worktree);
     writeFileSync(join(worktree, "README.md"), `original\nnew ${card.id}\n`);
     board.finish(run.id, "review");
@@ -121,7 +121,7 @@ test("a failed card can be set back to Ready", () => {
   } finally { item.close(); }
 });
 
-test("the global tick reconciles a failed card merged outside Alice without enabling auto-review", async () => {
+test("the global tick reconciles a failed card merged outside Topiary without enabling auto-review", async () => {
   const item = fixture();
   try {
     const { card, run, worktree } = item.reviewedCard();
@@ -443,6 +443,105 @@ test("reviewer can request changes with concrete items, and malformed requests a
   assert.throws(() => reviewerVerdict(settle('{"verdict":"approve","reason":"x","changes":[{"path":"a","comment":"b"}]}')), /invalid or ambiguous/);
 });
 
+test("reviewer can leave a checklist only a person can do, and malformed lists are rejected", () => {
+  const checks = ["Open the card on an iPhone in dark mode", "Confirm staging sends the email"];
+  for (const verdict of ["approve", "needs_human"] as const)
+    assert.deepEqual(reviewerVerdict(settle(JSON.stringify({ verdict, reason: "Needs eyes", humanChecks: checks }))), { verdict, reason: "Needs eyes", humanChecks: checks });
+  assert.deepEqual(reviewerVerdict(settle('{"verdict":"needs_human","reason":"x","humanChecks":["  padded  "]}')).humanChecks, ["padded"]);
+  assert.deepEqual(reviewerVerdict(settle('{"verdict":"approve","reason":"x","humanChecks":[]}')), { verdict: "approve", reason: "x" }, "an empty list means nothing to check");
+  for (const bad of [
+    '"humanChecks":"check the screenshots"',
+    '"humanChecks":[1]',
+    '"humanChecks":["  "]',
+    `"humanChecks":${JSON.stringify(["x".repeat(200)])}`,
+    // Padding counts: a 200-character item is too long even though it trims to 190.
+    `"humanChecks":${JSON.stringify([`     ${"x".repeat(190)}     `])}`,
+    `"humanChecks":${JSON.stringify(Array.from({ length: 9 }, (_, index) => `check ${index}`))}`,
+  ]) assert.throws(() => reviewerVerdict(settle(`{"verdict":"needs_human","reason":"x",${bad}}`)), /invalid or ambiguous/, bad);
+  assert.equal(reviewerVerdict(settle(JSON.stringify({ verdict: "approve", reason: "x", humanChecks: ["x".repeat(199)] }))).humanChecks?.[0].length, 199);
+  assert.throws(() => reviewerVerdict(settle('{"verdict":"request_changes","reason":"x","changes":[{"path":"a","comment":"b"}],"humanChecks":["y"]}')), /invalid or ambiguous/,
+    "a send-back goes to the implementer, not a person");
+  assert.match(reviewerPrompt({ title: "t", body: "b" }, "diff"), /"humanChecks"/);
+});
+
+test("a hand-off's checks are stored on its run and ticks persist per run", async () => {
+  const item = fixture('{"verdict":"needs_human","reason":"Screens need a look","humanChecks":["Check dark mode","Check light mode"]}');
+  try {
+    item.board.setAutoReview(item.repoBoard.id, true);
+    await new Promise(resolve => setTimeout(resolve, 5));
+    const { card, run } = item.reviewedCard();
+    await item.auto.tick();
+    const job = item.board.getAutoReviewJob(run.id)!;
+    assert.equal(job.state, "needs_human");
+    assert.equal(job.details, "Agent requested human review: Screens need a look");
+    assert.deepEqual(JSON.parse(job.humanChecks), ["Check dark mode", "Check light mode"]);
+    assert.equal(job.humanChecksTicked, "");
+    // Every saved tick moves the revision on, and the next save has to name the new one.
+    let revision = job.humanChecksRevision;
+    const tick = (index: number, ticked: boolean) => {
+      const saved = item.board.tickHumanCheck(card.id, run.id, revision, index, ticked);
+      assert.equal(saved.humanChecksRevision, revision + 1);
+      revision = saved.humanChecksRevision;
+      return saved.humanChecksTicked;
+    };
+    assert.equal(tick(1, true), "[1]");
+    assert.equal(tick(0, true), "[0,1]");
+    assert.throws(() => item.board.tickHumanCheck(card.id, run.id, revision - 1, 1, false), StaleChecklistError, "a save made before the last one is refused");
+    assert.equal(item.board.getAutoReviewJob(run.id)!.humanChecksTicked, "[0,1]", "a refused save changes nothing");
+    assert.equal(tick(1, false), "[0]");
+    assert.throws(() => item.board.tickHumanCheck(card.id, run.id, revision, 2, true), /No such check/);
+    assert.throws(() => item.board.tickHumanCheck("other-card", run.id, revision, 0, true), /not found/);
+    assert.equal(item.board.getAutoReviewJob(run.id)!.humanChecksTicked, "[0]", "ticks survive a reload of the job");
+
+    // A restart cuts a review of this run off, and the requeued review replaces the checklist on the same run.
+    item.board.sqlite.prepare("UPDATE auto_review_jobs SET state='running' WHERE runId=?").run(run.id);
+    item.board.recoverAutoReviews();
+    writeFileSync(join(item.dir, "fake-pi"), `#!/bin/sh\ncat <<'EVENTS'\n${settle('{"verdict":"needs_human","reason":"New list","humanChecks":["Check the iPad layout"]}')}EVENTS\n`);
+    // Starting the re-review clears the list and moves the revision on, so a save sent now is refused at once.
+    item.board.beginAutoReview(card.id, run.id);
+    assert.ok(item.board.getAutoReviewJob(run.id)!.humanChecksRevision > revision);
+    assert.throws(() => item.board.tickHumanCheck(card.id, run.id, revision, 0, true), StaleChecklistError);
+    item.board.sqlite.prepare("UPDATE auto_review_jobs SET state='needs_human', requeued=1 WHERE runId=?").run(run.id);
+    await item.auto.tick();
+    const rereviewed = item.board.getAutoReviewJob(run.id)!;
+    assert.deepEqual(JSON.parse(rereviewed.humanChecks), ["Check the iPad layout"]);
+    assert.notEqual(rereviewed.humanChecksRevision, revision);
+    assert.throws(() => item.board.tickHumanCheck(card.id, run.id, revision, 0, true), /checklist changed/, "a tick from the old list is refused");
+    assert.equal(item.board.getAutoReviewJob(run.id)!.humanChecksTicked, "", "the new list starts unticked");
+    assert.equal(item.board.tickHumanCheck(card.id, run.id, rereviewed.humanChecksRevision, 0, true).humanChecksTicked, "[0]");
+  } finally { item.close(); }
+});
+
+test("an approval whose pull request draft is rejected keeps its checks and keeps the error private", async () => {
+  const item = fixture('{"verdict":"approve","reason":"Logic is right","humanChecks":["Try it on a phone"]}');
+  try {
+    pullRequestBoard(item);
+    await new Promise(resolve => setTimeout(resolve, 5));
+    const { run } = item.reviewedCard();
+    await new AutoReview(item.board, new Integration(item.board, item.data), join(item.dir, "fake-pi"), undefined,
+      async () => { throw new Error("Agent approved, but the pull request draft needs a person: title rejected SECRET-MARKER"); }).tick();
+    const job = item.board.getAutoReviewJob(run.id)!;
+    assert.equal(job.state, "needs_human");
+    assert.deepEqual(JSON.parse(job.humanChecks), ["Try it on a phone"]);
+    const handoff = item.board.autoReviewHandoff(run.id) ?? "";
+    assert.doesNotMatch(handoff, /SECRET-MARKER/);
+    assert.match(job.details, /SECRET-MARKER/, "raw diagnostics stay local");
+  } finally { item.close(); }
+});
+
+test("an approval keeps its checks for the person who presses Approve", async () => {
+  const item = fixture('{"verdict":"approve","reason":"Logic is right","humanChecks":["Try it on a phone"]}');
+  try {
+    item.board.setAutoReview(item.repoBoard.id, true);
+    await new Promise(resolve => setTimeout(resolve, 5));
+    const { run } = item.reviewedCard();
+    await item.auto.tick();
+    const job = item.board.getAutoReviewJob(run.id)!;
+    assert.equal(job.state, "approved");
+    assert.deepEqual(JSON.parse(job.humanChecks), ["Try it on a phone"]);
+  } finally { item.close(); }
+});
+
 test("reviewer progress reports elapsed time, turns, tool counts and narration without tool arguments", async () => {
   const { ReviewProgress } = await import("../server/auto-review.js");
   const progress = new ReviewProgress(0);
@@ -461,7 +560,7 @@ test("reviewer progress reports elapsed time, turns, tool counts and narration w
   assert.doesNotMatch(text, /SECRET/);
 });
 
-test("on a pull-request board an agent approval is advice when Alice cannot push: the card stays in Review with the verdict recorded", async () => {
+test("on a pull-request board an agent approval is advice when Topiary cannot push: the card stays in Review with the verdict recorded", async () => {
   const item = fixture();
   try {
     item.board.setRemoteUrl(item.repoBoard.id, "https://github.com/example/repo");
@@ -531,7 +630,7 @@ test("on a pull-request board a failed or refused push leaves the agent-approved
 });
 
 test("an older auto-review table is rebuilt to accept the pull_request state without losing jobs", () => {
-  const dir = mkdtempSync(join(tmpdir(), "alice-auto-review-schema-"));
+  const dir = mkdtempSync(join(tmpdir(), "topiary-auto-review-schema-"));
   try {
     const path = join(dir, "board.sqlite");
     new Board(path).close();
@@ -662,7 +761,7 @@ test("the reviewer sees the implementer's report and the card's attachments, so 
     const card = item.board.createCard({ repo: item.repo, title: "Restyle the palette", body: "Attach dark and light screenshots" });
     item.board.setStatus(card.id, "ready");
     const run = item.board.claim(card.id), worktree = join(item.data, "worktrees", card.id);
-    git(item.repo, "worktree", "add", "-qb", `alice/${card.id}`, worktree, "HEAD");
+    git(item.repo, "worktree", "add", "-qb", `topiary/${card.id}`, worktree, "HEAD");
     item.board.attach(run.id, process.pid, worktree);
     writeFileSync(join(worktree, "README.md"), "restyled\n");
     item.board.recordReport(run.id, "Restyled the palette. Screenshots attached for both themes.");

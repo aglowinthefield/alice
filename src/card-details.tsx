@@ -1,4 +1,4 @@
-import { useEffect, useState, type CSSProperties } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { checkBeforeReady, turnIntoPlans } from "./ready-check.js";
 import {
   Check,
@@ -40,7 +40,7 @@ import {
   needsYourReview,
   reviewActionLabels,
   type AutoReviewJob,
-  type AliceSettings,
+  type TopiarySettings,
   type Card,
   type MergeConflict,
   type ReviewComment,
@@ -66,7 +66,7 @@ type Props = {
   onOpenCard: (id: string) => void;
   /** Opens the repository's Pull requests page on this card's PR; absent when the remote has none. */
   onOpenPullRequest?: () => void;
-  settings: AliceSettings | null;
+  settings: TopiarySettings | null;
   conflict: MergeConflict | undefined;
   onClose: () => void;
   onEdit: (card: Card) => void;
@@ -100,6 +100,28 @@ export function CardDetails({
   const [runs, setRuns] = useState<Run[]>([]);
   const [comments, setComments] = useState<ReviewComment[]>([]);
   const [autoJobs, setAutoJobs] = useState<AutoReviewJob[]>([]);
+  /**
+   * Clicks waiting to be saved, per run. Saves go to the server one at a time in click order, each naming the
+   * checklist revision the last answer gave; the server refuses an older one (409). `ticked` and `checks` are what
+   * the person sees until the last save answers.
+   */
+  const tickQueues = useRef(
+    new Map<
+      string,
+      {
+        chain: Promise<void>;
+        pending: number;
+        revision: number;
+        checks: string;
+        ticked: string;
+        failed: boolean;
+      }
+    >(),
+  );
+  /** Unsaved ticks shown over the confirmed list, per run, only while the list is the one they were made on. */
+  const [unsaved, setUnsaved] = useState<
+    Record<string, { checks: string; ticked: string }>
+  >({});
   const [copiedCardId, setCopiedCardId] = useState<string | null>(null);
   const [closing, setClosing] = useState(false);
   const [expandedDetails, setExpandedDetails] = useState(false);
@@ -112,7 +134,7 @@ export function CardDetails({
     setReply("");
   }, [cardId]);
   const [sideWidth, setSideWidth] = useState(
-    () => Number(localStorage.getItem("alice-side-width")) || 900,
+    () => Number(localStorage.getItem("topiary-side-width")) || 900,
   );
   const [smallScreen, setSmallScreen] = useState(
     () => window.matchMedia("(max-width: 1023px)").matches,
@@ -177,7 +199,14 @@ export function CardDetails({
           setRuns(attempts);
           setApprovalPending(approval.pending);
           setComments(annotations);
-          setAutoJobs(jobs);
+          setAutoJobs((current) =>
+            jobs.map((job) =>
+              newerChecklist(
+                current.find((item) => item.runId === job.runId),
+                job,
+              ),
+            ),
+          );
         }
       } catch (err) {
         if (current) {
@@ -259,11 +288,18 @@ export function CardDetails({
     };
   }, [boardId, cardId, reviewFingerprint]);
   const currentComments = comments.filter((item) => item.cardId === cardId);
+  /** A run's job as the person sees it: the confirmed list with any unsaved ticks over it. */
+  const shownJob = (job: AutoReviewJob | undefined) => {
+    const pending = job && unsaved[job.runId];
+    return job && pending && pending.checks === (job.humanChecks ?? "")
+      ? { ...job, humanChecksTicked: pending.ticked }
+      : job;
+  };
   const reviewEntries = [...runs]
     .sort((a, b) => b.attempt - a.attempt)
     .map((run) => ({
       attempt: run.attempt,
-      job: autoJobs.find((job) => job.runId === run.id),
+      job: shownJob(autoJobs.find((job) => job.runId === run.id)),
       requested: currentComments.filter(
         (item) => item.runId === run.id && item.state === "requested",
       ),
@@ -308,6 +344,86 @@ export function CardDetails({
     };
   }, [boardId, cardId, busy, pushing]);
   const side = settings?.cardDetailsLayout === "side";
+  /** The agent review of the latest attempt, whose checks a person ticks before deciding. */
+  const latestJob = shownJob(autoJobs.find((job) => job.runId === runs[0]?.id));
+  /** Takes a run's job from a save or reload answer, unless the list on screen has a newer revision. */
+  const mergeJob = (job: AutoReviewJob) =>
+    setAutoJobs((jobs) =>
+      jobs.map((item) =>
+        item.runId === job.runId ? newerChecklist(item, job) : item,
+      ),
+    );
+  /** Shows the tick at once and saves it after any earlier ones; a refused or failed save reloads the run's list. */
+  const tickHumanCheck = (
+    job: AutoReviewJob,
+    index: number,
+    ticked: boolean,
+  ) => {
+    const runId = job.runId;
+    const previous = tickQueues.current.get(runId);
+    // With nothing pending, a new batch starts from the confirmed list on screen.
+    if (!previous?.pending)
+      tickQueues.current.set(runId, {
+        chain: previous?.chain ?? Promise.resolve(),
+        pending: 0,
+        revision: job.humanChecksRevision ?? 0,
+        checks: job.humanChecks ?? "",
+        ticked: job.humanChecksTicked ?? "",
+        failed: false,
+      });
+    const queue = tickQueues.current.get(runId)!;
+    const current = new Set<number>(
+      queue.ticked ? JSON.parse(queue.ticked) : [],
+    );
+    if (ticked) current.add(index);
+    else current.delete(index);
+    const shown = current.size
+      ? JSON.stringify([...current].sort((a, b) => a - b))
+      : "";
+    queue.ticked = shown;
+    queue.pending++;
+    const checks = queue.checks;
+    setUnsaved((all) => ({ ...all, [runId]: { checks, ticked: shown } }));
+    setError("");
+    queue.chain = queue.chain.then(async () => {
+      // After one save fails, the rest of the batch was made on a list that may be gone; the reload shows the truth.
+      if (!queue.failed) {
+        try {
+          const saved = await api<AutoReviewJob>(
+            `/boards/${boardId}/cards/${cardId}/human-checks`,
+            {
+              method: "POST",
+              body: JSON.stringify({
+                runId,
+                revision: queue.revision,
+                index,
+                ticked,
+              }),
+            },
+          );
+          queue.revision = saved.humanChecksRevision ?? queue.revision;
+          mergeJob(saved);
+        } catch (err) {
+          queue.failed = true;
+          const message = err instanceof Error ? err.message : String(err);
+          setError(message);
+          onError(message);
+        }
+      }
+      if (--queue.pending) return;
+      setUnsaved(({ [runId]: _done, ...rest }) => rest);
+      if (!queue.failed) return;
+      try {
+        const fresh = await api<AutoReviewJob[]>(
+          `/boards/${boardId}/cards/${cardId}/auto-review`,
+        );
+        const latest = fresh.find((item) => item.runId === runId);
+        if (latest) mergeJob(latest);
+      } catch {
+        // The next poll reloads the list.
+      }
+    });
+  };
   const action = async (fn: () => Promise<unknown>) => {
     setBusy(true);
     setError("");
@@ -398,7 +514,7 @@ export function CardDetails({
                     Math.max(520, window.innerWidth - event.clientX),
                   );
                   setSideWidth(width);
-                  localStorage.setItem("alice-side-width", String(width));
+                  localStorage.setItem("topiary-side-width", String(width));
                 }
               }}
               onKeyDown={(event) => {
@@ -413,7 +529,7 @@ export function CardDetails({
                       previous + (event.key === "ArrowLeft" ? 32 : -32),
                     ),
                   );
-                  localStorage.setItem("alice-side-width", String(width));
+                  localStorage.setItem("topiary-side-width", String(width));
                   return width;
                 });
               }}
@@ -586,8 +702,8 @@ export function CardDetails({
             card.locallyMerged && (
               <div className="mt-4 rounded-md border border-border p-3 text-xs">
                 <p>
-                  Alice merged this card into local main, not through a pull
-                  request. Publish as PR pushes the approved work to alice/
+                  Topiary merged this card into local main, not through a pull
+                  request. Publish as PR pushes the approved work to topiary/
                   {card.id}, opens a pull request, and moves the card back to
                   Review until the PR merges.
                 </p>
@@ -680,6 +796,19 @@ export function CardDetails({
                           )?.details
                         }
                       </p>
+                    </section>
+                  )}
+                {card?.status === "review" &&
+                  latestJob &&
+                  latestJob.state !== "running" &&
+                  humanChecks(latestJob).length > 0 && (
+                    <section className="mt-6 rounded-md border border-border px-4 py-3 text-sm">
+                      <HumanChecks
+                        job={latestJob}
+                        onToggle={(index, ticked) =>
+                          void tickHumanCheck(latestJob, index, ticked)
+                        }
+                      />
                     </section>
                   )}
                 {card?.status === "running" &&
@@ -905,7 +1034,7 @@ export function CardDetails({
                     <p className="mt-1 text-destructive">{runs[0].error}</p>
                     <p className="mt-2 text-xs text-muted-foreground">
                       Inspect the latest attempt and its worktree below before
-                      you retry. Alice merged no changes from this run.
+                      you retry. Topiary merged no changes from this run.
                     </p>
                     {runs[0].failureKind === "invalid-history" && (
                       <div className="mt-2 flex flex-wrap items-center gap-2">
@@ -936,7 +1065,18 @@ export function CardDetails({
               </>
             )}
             {tab === "reviews" && reviewEntries.length > 0 && (
-              <ReviewHistory entries={reviewEntries} />
+              <ReviewHistory
+                entries={reviewEntries}
+                onTick={
+                  card?.status === "review" &&
+                  latestJob &&
+                  latestJob.state !== "running"
+                    ? (index, ticked) =>
+                        void tickHumanCheck(latestJob, index, ticked)
+                    : undefined
+                }
+                tickRunId={latestJob?.runId}
+              />
             )}
             {tab === "attempts" &&
               (runs.length > 0 ? (
@@ -1046,7 +1186,7 @@ export function CardDetails({
                       {card.source}
                     </code>
                     {card.source === "manual" && (
-                      <span>(made before Alice recorded sources)</span>
+                      <span>(made before Topiary recorded sources)</span>
                     )}
                   </div>
                 )}
@@ -1263,7 +1403,7 @@ export function CardDetails({
                   if (
                     integration !== "github-pr" &&
                     !(await confirmAction(
-                      `Approve the reviewed diff and merge into local main for ${card.repo}? This commits unignored files. Git refuses to overwrite conflicting local changes. Alice checks Git conflicts and whitespace, but does not run tests or push.`,
+                      `Approve the reviewed diff and merge into local main for ${card.repo}? This commits unignored files. Git refuses to overwrite conflicting local changes. Topiary checks Git conflicts and whitespace, but does not run tests or push.`,
                     ))
                   )
                     return;
@@ -1359,8 +1499,8 @@ export function CardDetails({
             )}
             {changesRequested && (
               <span className="self-center text-xs text-muted-foreground">
-                Alice saved your requested changes, but the new attempt did not
-                start. Run again to send Pi your feedback.
+                Topiary saved your requested changes, but the new attempt did
+                not start. Run again to send Pi your feedback.
               </span>
             )}
             {card?.status === "review" &&
@@ -1498,7 +1638,7 @@ export function CardDetails({
                 onClick={async () => {
                   if (
                     await confirmAction(
-                      `Alice permanently deletes ${card.attachmentCount === 1 ? "the attachment" : `all ${card.attachmentCount} attachments`} of "${card.title}" from disk. You cannot undo this, even if you restore the card.`,
+                      `Topiary permanently deletes ${card.attachmentCount === 1 ? "the attachment" : `all ${card.attachmentCount} attachments`} of "${card.title}" from disk. You cannot undo this, even if you restore the card.`,
                       {
                         title: "Delete attachments?",
                         confirmLabel: "Delete attachments",
@@ -1634,7 +1774,7 @@ function PullRequestLink({
             #{card.prNumber}
           </a>
         ) : (
-          `none yet (looks for alice/${card.id})`
+          `none yet (looks for topiary/${card.id})`
         )}
         {onOpenPullRequest && (
           <>
@@ -2044,7 +2184,7 @@ function RunReport({
               </Button>
               {planFailed && (
                 <p className="mt-2 text-xs text-destructive">
-                  Alice could not create every card. Try again to create the
+                  Topiary could not create every card. Try again to create the
                   rest.
                 </p>
               )}
@@ -2147,6 +2287,87 @@ function RunReport({
   );
 }
 
+/**
+ * The job to keep when the server sends one: a checklist only replaces the one on screen when its revision is not
+ * older. Every save and every re-review moves the revision on, so a late poll or answer never undoes a newer list.
+ */
+function newerChecklist(
+  current: AutoReviewJob | undefined,
+  incoming: AutoReviewJob,
+): AutoReviewJob {
+  if (
+    !current ||
+    (incoming.humanChecksRevision ?? 0) >= (current.humanChecksRevision ?? 0)
+  )
+    return incoming;
+  return {
+    ...incoming,
+    humanChecks: current.humanChecks,
+    humanChecksTicked: current.humanChecksTicked,
+    humanChecksRevision: current.humanChecksRevision,
+  };
+}
+
+/** The checks the agent reviewer left for a person on this run, with whether each is ticked. */
+function humanChecks(
+  job: AutoReviewJob | undefined,
+): { text: string; ticked: boolean }[] {
+  try {
+    const ticked = new Set<number>(
+      job?.humanChecksTicked ? JSON.parse(job.humanChecksTicked) : [],
+    );
+    const checks: string[] = job?.humanChecks
+      ? JSON.parse(job.humanChecks)
+      : [];
+    return checks.map((text, index) => ({ text, ticked: ticked.has(index) }));
+  } catch {
+    return [];
+  }
+}
+
+/** The reviewer's checklist for a person. Without `onToggle` it only shows what was ticked. */
+function HumanChecks({
+  job,
+  onToggle,
+}: {
+  job: AutoReviewJob;
+  onToggle?: (index: number, ticked: boolean) => void;
+}) {
+  const checks = humanChecks(job);
+  if (!checks.length) return null;
+  const done = checks.filter((check) => check.ticked).length;
+  return (
+    <div aria-label="Checks for you" role="group">
+      <div className="flex items-baseline justify-between gap-3">
+        <span className="font-semibold">Checks for you</span>
+        <span className="tabular-nums text-muted-foreground">
+          {done} of {checks.length} done
+        </span>
+      </div>
+      <ul className="mt-1 space-y-1">
+        {checks.map((check, index) => (
+          <li key={index}>
+            <label className="flex items-start gap-2 leading-6">
+              <input
+                type="checkbox"
+                className="mt-1.5 size-3.5 shrink-0 accent-primary"
+                checked={check.ticked}
+                disabled={!onToggle}
+                onChange={(event) => onToggle?.(index, event.target.checked)}
+              />
+              <span
+                className={`min-w-0 wrap-anywhere ${check.ticked ? "text-muted-foreground" : "text-foreground/80"}`}
+              >
+                {check.text}
+              </span>
+            </label>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
 type FollowUpState = "new" | "scope" | "triage" | "started" | "dropped";
 const followUpLabels: Record<Exclude<FollowUpState, "new">, string> = {
   scope: "In scope",
@@ -2183,12 +2404,17 @@ function requestedChanges(
 
 function ReviewHistory({
   entries,
+  onTick,
+  tickRunId,
 }: {
   entries: {
     attempt: number;
     job?: AutoReviewJob;
     requested: ReviewComment[];
   }[];
+  /** Ticks a check on the run awaiting a decision; older runs' checklists only show what was ticked. */
+  onTick?: (index: number, ticked: boolean) => void;
+  tickRunId?: string;
 }) {
   if (!entries.length)
     return (
@@ -2227,6 +2453,14 @@ function ReviewHistory({
                 <p className="mt-1 whitespace-pre-wrap text-muted-foreground">
                   {job.details}
                 </p>
+              )}
+              {humanChecks(job).length > 0 && (
+                <div className="mt-2">
+                  <HumanChecks
+                    job={job}
+                    onToggle={job.runId === tickRunId ? onTick : undefined}
+                  />
+                </div>
               )}
             </div>
           )}

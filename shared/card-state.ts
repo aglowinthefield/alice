@@ -47,7 +47,7 @@ export const quietAfterMs = 5 * 60_000;
 
 /**
  * Whether work is happening on the card right now: an agent is `working`, the card is `waiting` on something
- * outside Alice, or a running agent has gone `quiet`. Null when nothing is in flight.
+ * outside Topiary, or a running agent has gone `quiet`. Null when nothing is in flight.
  */
 export function cardActivity(
   card: Pick<Card, "status" | "lastActivityAt" | "reviewWait" | "reviewQueue">,

@@ -147,7 +147,7 @@ test("theme picker changes board and reopened review, then loads the saved palet
     await diffRendered();
     assert.deepEqual(await palette(), light);
     assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), "light");
-    assert.equal(await page.locator('section[data-status="review"] .lane-status-dot').first().evaluate((el) => getComputedStyle(el).backgroundColor), "rgb(56, 104, 74)");
+    assert.equal(await page.locator('section[data-status="review"] h2 [data-slot="badge"] > span').first().evaluate((el) => getComputedStyle(el).backgroundColor), "rgb(56, 104, 74)");
     await page.getByRole("link", { name: "Settings" }).click();
     await page.getByRole("button", { name: "Appearance" }).click();
     await page.getByRole("group", { name: "Mode" }).getByRole("radio", { name: "Dark" }).check();

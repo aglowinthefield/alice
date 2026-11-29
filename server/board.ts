@@ -91,7 +91,9 @@ const finishedStatuses = "('done', 'archived')";
 const waitsOnDependencies = (card: Pick<Card, "blocked" | "attempts">) => card.blocked && card.attempts === 0;
 type CardRow = Omit<Card, "dependsOn" | "blocked" | "reviewWait" | "reviewQueue" | "reviewAction" | "startQueued" | "startQueuedForSlot" | "locallyMerged" | "planOnly" | "createdCardIds" | "failureSummary"> & { createdCardIds: string | null; dependsOn: string; blocked: number; locallyMerged: number; planOnly: number; failedError: string | null; failedKind: string | null };
 /** A file on a card. `messageId` is set when it was sent with a discussion message. */
-export type Attachment = { id: string; cardId: string; messageId: string | null; name: string; type: string; size: number; createdAt: string };
+export type Attachment = { id: string; cardId: string; messageId: string | null; name: string; type: string; size: number; createdAt: string;
+  /** The card's run whose agent saved this file with `topiary attach`; null for files a person uploaded. */
+  runId: string | null };
 export type DiscussionMessage = { id: string; cardId: string; role: "user" | "agent" | "error"; body: string; createdAt: string; attachments: Attachment[] };
 /** A board chat: a general agent session about one repo and its board. Pi keeps the conversation; Topiary keeps what to show. */
 /**
@@ -114,7 +116,9 @@ export type AutoReviewJob = { cardId: string; runId: string; state: "running" | 
   /** JSON list of the indexes into `humanChecks` a person has ticked for this run. */
   humanChecksTicked: string;
   /** Goes up on every saved tick and whenever a review replaces the list, so a save sent for an older one is refused. */
-  humanChecksRevision: number } & UsageFields;
+  humanChecksRevision: number;
+  /** Goes up only when a re-review is queued, starts or finishes, so a client knows a list was replaced even when its checks read the same. */
+  humanChecksGeneration: number } & UsageFields;
 export type MergeFailure = { cardId: string; files: string[]; details: string };
 export { conflictHotspotDays, type ConflictHotspot };
 // Conflict events older than this are pruned; only the hotspot window reads them.
@@ -209,8 +213,8 @@ export class Board {
       CREATE INDEX IF NOT EXISTS review_comments_card ON review_comments(cardId, runId, state);
       CREATE TABLE IF NOT EXISTS discussion_messages (id TEXT PRIMARY KEY, cardId TEXT NOT NULL REFERENCES cards(id), role TEXT NOT NULL CHECK(role IN ('user','agent','error')), body TEXT NOT NULL, createdAt TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS discussion_messages_card ON discussion_messages(cardId, createdAt);
-      -- Files the operator attached to a card, or to one of its discussion messages (messageId). The bytes live on disk; see server/attachments.ts.
-      CREATE TABLE IF NOT EXISTS attachments (id TEXT PRIMARY KEY, cardId TEXT NOT NULL REFERENCES cards(id), messageId TEXT REFERENCES discussion_messages(id), name TEXT NOT NULL, type TEXT NOT NULL, size INTEGER NOT NULL, createdAt TEXT NOT NULL);
+      -- Files attached to a card, or to one of its discussion messages (messageId), by the operator or by one of the card's runs (runId). The bytes live on disk; see server/attachments.ts.
+      CREATE TABLE IF NOT EXISTS attachments (id TEXT PRIMARY KEY, cardId TEXT NOT NULL REFERENCES cards(id), messageId TEXT REFERENCES discussion_messages(id), name TEXT NOT NULL, type TEXT NOT NULL, size INTEGER NOT NULL, createdAt TEXT NOT NULL, runId TEXT REFERENCES runs(id));
       CREATE INDEX IF NOT EXISTS attachments_card ON attachments(cardId, createdAt);
       CREATE INDEX IF NOT EXISTS cards_repo_status ON cards(repo, status);
       CREATE TABLE IF NOT EXISTS chats (id TEXT PRIMARY KEY, boardId TEXT NOT NULL, title TEXT NOT NULL, topic TEXT NOT NULL DEFAULT '', createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL, model TEXT NOT NULL DEFAULT '', thinking TEXT NOT NULL DEFAULT '', unread INTEGER NOT NULL DEFAULT 0);
@@ -315,6 +319,7 @@ export class Board {
     if (!migratedSettings.has("density")) this.db.exec("ALTER TABLE settings ADD COLUMN density TEXT NOT NULL DEFAULT 'default' CHECK(density IN ('compact', 'default', 'cozy'))");
     const boardColumns = new Set((this.db.prepare("PRAGMA table_info(boards)").all() as { name: string }[]).map(column => column.name));
     if (!boardColumns.has("staleReviewDays")) this.db.exec(`ALTER TABLE boards ADD COLUMN staleReviewDays INTEGER NOT NULL DEFAULT ${defaultStaleReviewDays}`);
+    if (!(this.db.prepare("PRAGMA table_info(attachments)").all() as { name: string }[]).some(column => column.name === "runId")) this.db.exec("ALTER TABLE attachments ADD COLUMN runId TEXT REFERENCES runs(id)");
     if (!boardColumns.has("sharedCaches")) this.db.exec("ALTER TABLE boards ADD COLUMN sharedCaches TEXT NOT NULL DEFAULT '[]'");
     if (!boardColumns.has("pushMainAfterMerge")) this.db.exec("ALTER TABLE boards ADD COLUMN pushMainAfterMerge INTEGER NOT NULL DEFAULT 0");
     if (!boardColumns.has("autoPullRequestEnabled")) this.db.exec("ALTER TABLE boards ADD COLUMN autoPullRequestEnabled INTEGER NOT NULL DEFAULT 0");
@@ -420,6 +425,7 @@ export class Board {
     if (!jobColumns.has("humanChecks")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN humanChecks TEXT NOT NULL DEFAULT ''");
     if (!jobColumns.has("humanChecksTicked")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN humanChecksTicked TEXT NOT NULL DEFAULT ''");
     if (!jobColumns.has("humanChecksRevision")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN humanChecksRevision INTEGER NOT NULL DEFAULT 0");
+    if (!jobColumns.has("humanChecksGeneration")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN humanChecksGeneration INTEGER NOT NULL DEFAULT 0");
     if (!jobColumns.has("handoff")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN handoff TEXT NOT NULL DEFAULT ''");
     if (!jobColumns.has("handoffPending")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN handoffPending INTEGER NOT NULL DEFAULT 0");
     // Older attempts and reviews keep NULL usage so the UI shows "—" rather than an invented 0.
@@ -850,17 +856,30 @@ export class Board {
     if (limits.maxPatchChars !== undefined) this.db.prepare("UPDATE boards SET autoReviewMaxPatchChars=? WHERE id=?").run(limits.maxPatchChars, id);
     return this.getBoard(id)!;
   }
-  setAutoPickup(id: string, enabled: boolean, concurrency: number, dailyLimit?: number, costBudget?: number | null): RepoBoard {
-    const current = this.getBoard(id);
-    if (!current) throw new Error("Board not found");
-    if (!Number.isSafeInteger(concurrency) || concurrency < 1 || concurrency > 4) throw new Error("Auto-pickup concurrency must be between 1 and 4");
-    const limit = dailyLimit ?? current.pickupDailyLimit;
-    if (!Number.isSafeInteger(limit) || limit < 0 || limit > 99) throw new Error("Auto-pickup daily start limit must be 0 (no limit) or between 1 and 99");
-    const budget = costBudget === undefined ? current.pickupCostBudget : costBudget;
-    if (budget !== null && (typeof budget !== "number" || !Number.isFinite(budget) || budget < 0.01 || budget > 10_000))
-      throw new Error("Auto-pickup daily cost budget must be off or between $0.01 and $10,000");
-    this.db.prepare("UPDATE boards SET autoPickupEnabled=?, pickupConcurrency=?, pickupDailyLimit=?, pickupCostBudget=?, autoPickupEnabledAt=?, autoPickupError='' WHERE id=?")
-      .run(enabled ? 1 : 0, concurrency, limit, budget === null ? null : Math.round(budget * 100) / 100, enabled ? (current.autoPickupEnabled ? current.autoPickupEnabledAt : now()) : null, id);
+  /**
+   * Sets pickup's toggle and limits; an omitted value keeps the stored one. Only the toggle writes
+   * `autoPickupEnabled`, `autoPickupEnabledAt` and `autoPickupError`: a limit change must not restart pickup that
+   * paused on an account failure, or wipe the reason it paused.
+   */
+  setAutoPickup(id: string, enabled?: boolean, concurrency?: number, dailyLimit?: number, costBudget?: number | null): RepoBoard {
+    // One transaction, so a toggle sent with limits (`pickup off --limit off`) never lands half applied.
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const current = this.getBoard(id);
+      if (!current) throw new Error("Board not found");
+      const runs = concurrency ?? current.pickupConcurrency;
+      if (!Number.isSafeInteger(runs) || runs < 1 || runs > 4) throw new Error("Auto-pickup concurrency must be between 1 and 4");
+      const limit = dailyLimit ?? current.pickupDailyLimit;
+      if (!Number.isSafeInteger(limit) || limit < 0 || limit > 99) throw new Error("Auto-pickup daily start limit must be 0 (no limit) or between 1 and 99");
+      const budget = costBudget === undefined ? current.pickupCostBudget : costBudget;
+      if (budget !== null && (typeof budget !== "number" || !Number.isFinite(budget) || budget < 0.01 || budget > 10_000))
+        throw new Error("Auto-pickup daily cost budget must be off or between $0.01 and $10,000");
+      this.db.prepare("UPDATE boards SET pickupConcurrency=?, pickupDailyLimit=?, pickupCostBudget=? WHERE id=?")
+        .run(runs, limit, budget === null ? null : Math.round(budget * 100) / 100, id);
+      if (enabled !== undefined) this.db.prepare("UPDATE boards SET autoPickupEnabled=?, autoPickupEnabledAt=?, autoPickupError='' WHERE id=?")
+        .run(enabled ? 1 : 0, enabled ? (current.autoPickupEnabled ? current.autoPickupEnabledAt : now()) : null, id);
+      this.db.exec("COMMIT");
+    } catch (error) { this.db.exec("ROLLBACK"); throw error; }
     return this.getBoard(id)!;
   }
   resetAutoPickupLimit(id: string): RepoBoard {
@@ -1015,7 +1034,8 @@ export class Board {
   requeueAutoReview(cardId: string, runId: string): boolean {
     const card = this.getCard(cardId), run = this.getRun(runId), repoBoard = card && this.boardForRepo(card.repo);
     if (!repoBoard?.autoReviewEnabled || !run) return false;
-    this.db.prepare("UPDATE auto_review_jobs SET requeued=1 WHERE runId=? AND state!='running'").run(runId);
+    // The checklist belongs to the review that no longer counts, so a save made on it before now is refused.
+    this.db.prepare("UPDATE auto_review_jobs SET requeued=1, humanChecksRevision=humanChecksRevision+1, humanChecksGeneration=humanChecksGeneration+1 WHERE runId=? AND state!='running'").run(runId);
     return this.awaitsAutoReview(repoBoard, cardId, run);
   }
   /** The run finished after auto-review was enabled and nothing (a person, an earlier job) has handled it yet. */
@@ -1029,10 +1049,17 @@ export class Board {
   private reviewWait(card: Omit<Card, "reviewWait" | "reviewQueue" | "reviewAction" | "startQueued" | "startQueuedForSlot">, repoBoard: RepoBoard | undefined, run = this.listRuns(card.id)[0]): ReviewWait | null {
     if (card.status !== "review" || !repoBoard) return null;
     if (run?.status !== "review") return null;
-    // A reviewer send-back the run limit refused waits in `queued_starts` for a slot (see `AutoReview.process`).
+    const wait = this.reviewWaitBesidesRerun(card, repoBoard, run);
+    // A reviewer send-back (see `AutoReview.process`) or a person's requested changes (the request-changes route) that the
+    // run limit refused waits in `queued_starts` for a slot. While the pushed PR waits on GitHub, AutoPickup holds it.
+    if (wait === "github") return wait;
     const job = this.getAutoReviewJob(run.id);
-    if (!card.prState && job?.state === "needs_human" && job.changes !== "" && job.handoff === "" &&
+    const sentBack = !card.prState && job?.state === "needs_human" && job.changes !== "" && job.handoff === "";
+    if ((sentBack || this.hasRequestedChanges(card.id, run.id)) &&
       this.db.prepare("SELECT 1 FROM queued_starts WHERE cardId=? AND untilSlot=1").get(card.id)) return "rerun_queued";
+    return wait;
+  }
+  private reviewWaitBesidesRerun(card: Omit<Card, "reviewWait" | "reviewQueue" | "reviewAction" | "startQueued" | "startQueuedForSlot">, repoBoard: RepoBoard, run: Run): ReviewWait | null {
     if (repoBoard.integration === "github-pr") {
       // Before a pull request exists, an agent review in progress or queued is the agent's turn.
       if (!card.prState && (this.getAutoReviewJob(run.id)?.state === "running" || this.awaitsAutoReview(repoBoard, card.id, run))) return "agent_review";
@@ -1115,13 +1142,13 @@ export class Board {
       if (!candidate) throw new Error("Auto-review is not eligible for this card");
       // A requeued job keeps its row, so the interrupted attempt's spend and agent still count.
       this.db.prepare(`INSERT INTO auto_review_jobs(cardId,runId,state,startedAt,inputTokens,outputTokens,cacheReadTokens,cacheWriteTokens,cost) VALUES (?,?,'running',?,0,0,0,0,0)
-        ON CONFLICT(runId) DO UPDATE SET state='running', details='', fingerprint='', humanChecks='', humanChecksTicked='', humanChecksRevision=humanChecksRevision+1, startedAt=excluded.startedAt, finishedAt=NULL, requeued=0 WHERE requeued=1`).run(cardId, runId, now());
+        ON CONFLICT(runId) DO UPDATE SET state='running', details='', fingerprint='', humanChecks='', humanChecksTicked='', humanChecksRevision=humanChecksRevision+1, humanChecksGeneration=humanChecksGeneration+1, startedAt=excluded.startedAt, finishedAt=NULL, requeued=0 WHERE requeued=1`).run(cardId, runId, now());
       this.db.exec("COMMIT");
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
   }
   finishAutoReview(runId: string, state: "needs_human" | "approved" | "merged" | "pull_request", details: string, fingerprint = "", changes?: { path: string; line?: number; comment: string }[], handoff = "",
     { humanChecks }: { humanChecks?: string[] } = {}): void {
-    this.db.prepare("UPDATE auto_review_jobs SET state=?, details=?, fingerprint=?, finishedAt=?, changes=?, handoff=?, humanChecks=?, humanChecksTicked='', humanChecksRevision=humanChecksRevision+1 WHERE runId=? AND state='running'")
+    this.db.prepare("UPDATE auto_review_jobs SET state=?, details=?, fingerprint=?, finishedAt=?, changes=?, handoff=?, humanChecks=?, humanChecksTicked='', humanChecksRevision=humanChecksRevision+1, humanChecksGeneration=humanChecksGeneration+1 WHERE runId=? AND state='running'")
       .run(state, details.slice(0, 4000), fingerprint, now(), changes ? JSON.stringify(changes) : "", handoff, humanChecks?.length ? JSON.stringify(humanChecks) : "", runId);
   }
   /** Ticks or unticks one of the checks the agent reviewer left for a person on this run. Ticks belong to the run. */
@@ -1481,10 +1508,11 @@ export class Board {
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
     return { ...message, attachments: this.listAttachments(cardId).filter(item => item.messageId === message.id) };
   }
-  addAttachment(input: { id: string; cardId: string; name: string; type: string; size: number }): Attachment {
-    const attachment = { ...input, messageId: null, createdAt: now() };
-    this.db.prepare("INSERT INTO attachments(id, cardId, messageId, name, type, size, createdAt) VALUES (?, ?, NULL, ?, ?, ?, ?)")
-      .run(attachment.id, attachment.cardId, attachment.name, attachment.type, attachment.size, attachment.createdAt);
+  /** `runId` is kept only when it names one of this card's runs; anything else saves an ordinary card upload. */
+  addAttachment({ runId, ...input }: { id: string; cardId: string; name: string; type: string; size: number; runId?: string | null }): Attachment {
+    const attachment = { ...input, messageId: null, createdAt: now(), runId: runId && this.getRun(runId)?.cardId === input.cardId ? runId : null };
+    this.db.prepare("INSERT INTO attachments(id, cardId, messageId, name, type, size, createdAt, runId) VALUES (?, ?, NULL, ?, ?, ?, ?, ?)")
+      .run(attachment.id, attachment.cardId, attachment.name, attachment.type, attachment.size, attachment.createdAt, attachment.runId);
     return attachment;
   }
   listAttachments(cardId: string): Attachment[] {

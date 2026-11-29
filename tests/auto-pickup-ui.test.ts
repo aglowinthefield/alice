@@ -81,14 +81,67 @@ test("with limits off the start limit, budget and diff caps are hidden and never
     assert.equal(await page.getByText(/budget/).count(), 0, "the header shows spend without a budget");
     await page.getByRole("button", { name: "Edit /tmp/topiary" }).click();
     const dialog = page.getByRole("dialog");
-    await dialog.getByText(/Off: no daily start limit, cost budget or review diff caps/).waitFor();
+    await dialog.getByText(/Off: no daily start limit, cost budget, per-run cost limit or review diff caps/).waitFor();
+    assert.equal(await dialog.getByRole("textbox", { name: "Cost limit per run (USD)" }).count(), 0, "the per-run cost limit is a spend limit");
+    const runTime = dialog.getByRole("spinbutton", { name: "Run time limit (minutes)" });
+    assert.equal(await runTime.inputValue(), "60", "the run time limit always applies and defaults to 60 minutes");
+    await runTime.fill("5");
+    await runTime.blur();
+    await page.getByText("Run time limit must be a whole number of minutes from 15 to 1440").first().waitFor();
+    assert.equal(await runTime.inputValue(), "60", "an out-of-range value is put back");
+    await runTime.fill("90");
+    await runTime.blur();
+    await page.waitForFunction(() => (document.querySelector('input[aria-label="Run time limit (minutes)"]') as HTMLInputElement | null)?.defaultValue === "90");
     assert.equal(await dialog.getByRole("combobox", { name: "Auto pickup daily start limit" }).count(), 0);
     assert.equal(await dialog.getByRole("textbox", { name: "Auto pickup daily cost budget" }).count(), 0);
     assert.equal(await dialog.getByRole("spinbutton", { name: "Largest diff the agent reviewer takes (files)" }).count(), 0);
     await dialog.getByRole("button", { name: "Turn limits on" }).click();
     await dialog.getByRole("combobox", { name: "Auto pickup daily start limit" }).waitFor();
     await dialog.getByRole("spinbutton", { name: "Largest diff the agent reviewer takes (files)" }).waitFor();
-    assert.deepEqual(patches, [{ limitsEnabled: true }]);
+    const runCost = dialog.getByRole("textbox", { name: "Cost limit per run (USD)" });
+    await runCost.fill("$2.50");
+    await runCost.blur();
+    await page.waitForFunction(() => (document.querySelector('input[aria-label="Cost limit per run (USD)"]') as HTMLInputElement | null)?.defaultValue === "2.5");
+    await runCost.fill("");
+    await runCost.blur();
+    await page.waitForFunction(() => (document.querySelector('input[aria-label="Cost limit per run (USD)"]') as HTMLInputElement | null)?.defaultValue === "");
+    assert.deepEqual(patches, [{ runTimeoutMinutes: 90 }, { limitsEnabled: true }, { runCostLimit: 2.5 }, { runCostLimit: null }], "a refused value is never sent");
+  } finally { await browser.close(); await server.close(); }
+});
+
+test("a run limit the server fails to save goes back to the stored value instead of showing a limit that isn't in force", async () => {
+  const server = await createServer({ server: { port: 0, strictPort: false } });
+  await server.listen();
+  const address = server.httpServer!.address();
+  assert.ok(address && typeof address !== "string");
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage();
+    const board = { id: "board", repo: "/tmp/topiary", autoPickupEnabled: false, pickupConcurrency: 2, limitsEnabled: true, pickupDailyLimit: 6,
+      autoPickupStarts: 0, autoPickupNextAt: null, pickupCostBudget: null, cost24h: 0, autoPickupBudgetReached: false, autoReviewMaxFiles: 40,
+      autoReviewMaxPatchChars: 100000, autoPickupError: "", autoReviewEnabled: false, runTimeoutMinutes: 60, runCostLimit: null };
+    const patches: unknown[] = [];
+    await page.route("**/api/**", async route => {
+      const path = new URL(route.request().url()).pathname;
+      if (path === "/api/boards/board/settings" && route.request().method() === "PATCH") {
+        patches.push(route.request().postDataJSON());
+        await route.fulfill({ status: 503, json: { error: "Topiary is restarting" } }); return;
+      }
+      await route.fulfill({ json: path === "/api/boards" ? [board] : path === "/api/settings" ? { confirmRunStart: false, cardDetailsLayout: "dialog", theme: "default" } : [] });
+    });
+    await page.goto(`http://127.0.0.1:${address.port}/board/board`);
+    await page.getByRole("button", { name: "Edit /tmp/topiary" }).click();
+    const dialog = page.getByRole("dialog");
+    const runCost = dialog.getByRole("textbox", { name: "Cost limit per run (USD)" });
+    await runCost.fill("2.50");
+    await runCost.blur();
+    await page.getByText("Topiary is restarting").first().waitFor();
+    await page.waitForFunction(() => (document.querySelector('input[aria-label="Cost limit per run (USD)"]') as HTMLInputElement | null)?.value === "");
+    const runTime = dialog.getByRole("spinbutton", { name: "Run time limit (minutes)" });
+    await runTime.fill("90");
+    await runTime.blur();
+    await page.waitForFunction(() => (document.querySelector('input[aria-label="Run time limit (minutes)"]') as HTMLInputElement | null)?.value === "60");
+    assert.deepEqual(patches, [{ runCostLimit: 2.5 }, { runTimeoutMinutes: 90 }], "both saves were tried");
   } finally { await browser.close(); await server.close(); }
 });
 

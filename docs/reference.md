@@ -55,7 +55,7 @@ To run a single production server instead, run `npm run build && TOPIARY_SERVE_U
 Then:
 
 1. Add a repository by entering its Git root, either an absolute path or a `~/` path. The repository needs at least one commit, because worktrees start from `HEAD`.
-2. Create a card. New cards start in **Ready**; tick **Start in Triage** to hold one you're unsure of.
+2. Create a card. New cards start in **Ready**; tick **Start in Triage** to hold one you're unsure of. To attach files, use **Attach files** or paste an image (such as a screenshot) into the form. A pasted screenshot is named `pasted-image-1.png`, `pasted-image-2.png` and so on. A paste that also has text, such as cells copied from a spreadsheet, pastes the text and attaches nothing.
 3. Start it. Starting a run uses paid model tokens, and with auto pickup on, Topiary starts Ready cards itself within the board's limits.
 4. When Pi finishes, the card moves to **Review**. Read the diff, then **Approve and merge into local main** (or **Approve and open PR** on a github-pr board) or **Request changes**.
 

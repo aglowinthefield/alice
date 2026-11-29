@@ -24,7 +24,9 @@ export type RepoBoard = { id: string; repo: string; icon: RepoIcon; color: RepoC
   staleReviewDays: number };
 /** `local` merges into local main on Approve; `github-pr` opens a PR and waits for it to merge on GitHub. */
 export type IntegrationMode = "local" | "github-pr";
-export type TopiarySettings = { confirmRunStart: boolean; notifyOnReview: boolean; cardDetailsLayout: "dialog" | "side"; theme: ThemeName; density: "compact" | "default" | "cozy"; showCardModels: boolean; agentModels: AgentModels; discordWebhookUrl: string; telemetryEnabled: boolean; maxActiveAgents: number };
+export type TopiarySettings = { confirmRunStart: boolean; notifyOnReview: boolean; cardDetailsLayout: "dialog" | "side"; theme: ThemeName; density: "compact" | "default" | "cozy"; showCardModels: boolean; agentModels: AgentModels;
+  /** Where run-finished and run-failed messages go, and whether they are plain JSON or Discord embeds; empty is off. */
+  webhookUrl: string; webhookFormat: "json" | "discord"; telemetryEnabled: boolean; maxActiveAgents: number };
 type BoardRow = { id: string; repo: string; icon: RepoIcon; color: RepoColor; remoteUrl: string; autoReviewEnabled: number; autoReviewEnabledAt: string | null; limitsEnabled: number; autoReviewConcurrency: number; autoReviewMaxFiles: number; autoReviewMaxPatchChars: number; autoPickupEnabled: number; pickupConcurrency: number; pickupDailyLimit: number; autoPickupResetRunRowid: number; autoPickupEnabledAt: string | null; autoPickupError: string; agentModels: string; pickupCostBudget: number | null; integration: IntegrationMode; integrationError: string; integrationWarning: string; integrationSyncedAt: string | null; integrationChosen: number; githubMainProtected: number | null; integrationNote: string; pushMainAfterMerge: number; autoPullRequestEnabled: number; autoPullRequestEnabledAt: string | null; sharedCaches: string; staleReviewDays: number };
 const toRepoBoard = (row: BoardRow, starts: string[], cost24h: number): RepoBoard => ({
   id: row.id, repo: row.repo, icon: row.icon, color: row.color, remoteUrl: row.remoteUrl,
@@ -300,7 +302,18 @@ export class Board {
     if (!migratedSettings.has("notifyOnReview")) this.db.exec("ALTER TABLE settings ADD COLUMN notifyOnReview INTEGER NOT NULL DEFAULT 0 CHECK(notifyOnReview IN (0, 1))");
     if (!migratedSettings.has("agentModels")) this.db.exec("ALTER TABLE settings ADD COLUMN agentModels TEXT NOT NULL DEFAULT '{}'");
     if (!migratedSettings.has("showCardModels")) this.db.exec("ALTER TABLE settings ADD COLUMN showCardModels INTEGER NOT NULL DEFAULT 0 CHECK(showCardModels IN (0, 1))");
+    // The Discord-only webhook became a general one. discordWebhookUrl stays, unused, so an older Topiary rolled back to still finds its URL.
     if (!migratedSettings.has("discordWebhookUrl")) this.db.exec("ALTER TABLE settings ADD COLUMN discordWebhookUrl TEXT NOT NULL DEFAULT ''");
+    if (!migratedSettings.has("webhookUrl") || !migratedSettings.has("webhookFormat")) {
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        if (!migratedSettings.has("webhookUrl")) this.db.exec("ALTER TABLE settings ADD COLUMN webhookUrl TEXT NOT NULL DEFAULT ''");
+        if (!migratedSettings.has("webhookFormat")) this.db.exec("ALTER TABLE settings ADD COLUMN webhookFormat TEXT NOT NULL DEFAULT 'json' CHECK(webhookFormat IN ('json', 'discord'))");
+        // A saved Discord URL keeps the Discord format. A webhook saved in the new setting is newer and wins.
+        this.db.exec("UPDATE settings SET webhookUrl=discordWebhookUrl, webhookFormat='discord' WHERE discordWebhookUrl<>'' AND webhookUrl=''");
+        this.db.exec("COMMIT");
+      } catch (error) { this.db.exec("ROLLBACK"); throw error; }
+    }
     if (!migratedSettings.has("telemetryEnabled")) this.db.exec("ALTER TABLE settings ADD COLUMN telemetryEnabled INTEGER NOT NULL DEFAULT 0 CHECK(telemetryEnabled IN (0, 1))");
     // Agents at once across every board; 0 means automatic (see machineAgentLimit in server/repo-limits.ts).
     if (!migratedSettings.has("maxActiveAgents")) this.db.exec("ALTER TABLE settings ADD COLUMN maxActiveAgents INTEGER NOT NULL DEFAULT 0");
@@ -485,8 +498,8 @@ export class Board {
   }
   close() { if (this.db.isOpen) this.db.close(); }
   getSettings(): TopiarySettings {
-    const row = this.db.prepare("SELECT confirmRunStart, notifyOnReview, cardDetailsLayout, theme, density, showCardModels, agentModels, discordWebhookUrl, telemetryEnabled, maxActiveAgents FROM settings WHERE id=1").get() as { maxActiveAgents: number; telemetryEnabled: number; discordWebhookUrl: string; confirmRunStart: number; notifyOnReview: number; cardDetailsLayout: TopiarySettings["cardDetailsLayout"]; theme: TopiarySettings["theme"]; density: TopiarySettings["density"]; showCardModels: number; agentModels: string };
-    return { confirmRunStart: row.confirmRunStart === 1, notifyOnReview: row.notifyOnReview === 1, cardDetailsLayout: row.cardDetailsLayout, theme: row.theme, density: row.density, showCardModels: row.showCardModels === 1, agentModels: parseAgentModels(row.agentModels), discordWebhookUrl: row.discordWebhookUrl, telemetryEnabled: row.telemetryEnabled === 1, maxActiveAgents: row.maxActiveAgents };
+    const row = this.db.prepare("SELECT confirmRunStart, notifyOnReview, cardDetailsLayout, theme, density, showCardModels, agentModels, webhookUrl, webhookFormat, telemetryEnabled, maxActiveAgents FROM settings WHERE id=1").get() as { maxActiveAgents: number; telemetryEnabled: number; webhookUrl: string; webhookFormat: TopiarySettings["webhookFormat"]; confirmRunStart: number; notifyOnReview: number; cardDetailsLayout: TopiarySettings["cardDetailsLayout"]; theme: TopiarySettings["theme"]; density: TopiarySettings["density"]; showCardModels: number; agentModels: string };
+    return { confirmRunStart: row.confirmRunStart === 1, notifyOnReview: row.notifyOnReview === 1, cardDetailsLayout: row.cardDetailsLayout, theme: row.theme, density: row.density, showCardModels: row.showCardModels === 1, agentModels: parseAgentModels(row.agentModels), webhookUrl: row.webhookUrl, webhookFormat: row.webhookFormat, telemetryEnabled: row.telemetryEnabled === 1, maxActiveAgents: row.maxActiveAgents };
   }
   updateSettings(settings: Partial<TopiarySettings>): TopiarySettings {
     const current = this.getSettings();
@@ -494,7 +507,7 @@ export class Board {
     const maxActiveAgents = settings.maxActiveAgents ?? current.maxActiveAgents;
     if (!Number.isSafeInteger(maxActiveAgents) || maxActiveAgents < 0 || maxActiveAgents > maxMachineAgents) throw new Error(`Agents at once must be 0 (automatic) or from 1 to ${maxMachineAgents}`);
     this.db.prepare("UPDATE settings SET maxActiveAgents=? WHERE id=1").run(maxActiveAgents);
-    this.db.prepare("UPDATE settings SET confirmRunStart=?, notifyOnReview=?, cardDetailsLayout=?, theme=?, density=?, showCardModels=?, agentModels=?, discordWebhookUrl=?, telemetryEnabled=? WHERE id=1").run((settings.confirmRunStart ?? current.confirmRunStart) ? 1 : 0, (settings.notifyOnReview ?? current.notifyOnReview) ? 1 : 0, settings.cardDetailsLayout ?? current.cardDetailsLayout, settings.theme ?? current.theme, settings.density ?? current.density, (settings.showCardModels ?? current.showCardModels) ? 1 : 0, JSON.stringify(agentModels), settings.discordWebhookUrl ?? current.discordWebhookUrl, (settings.telemetryEnabled ?? current.telemetryEnabled) ? 1 : 0);
+    this.db.prepare("UPDATE settings SET confirmRunStart=?, notifyOnReview=?, cardDetailsLayout=?, theme=?, density=?, showCardModels=?, agentModels=?, webhookUrl=?, webhookFormat=?, telemetryEnabled=? WHERE id=1").run((settings.confirmRunStart ?? current.confirmRunStart) ? 1 : 0, (settings.notifyOnReview ?? current.notifyOnReview) ? 1 : 0, settings.cardDetailsLayout ?? current.cardDetailsLayout, settings.theme ?? current.theme, settings.density ?? current.density, (settings.showCardModels ?? current.showCardModels) ? 1 : 0, JSON.stringify(agentModels), settings.webhookUrl ?? current.webhookUrl, settings.webhookFormat ?? current.webhookFormat, (settings.telemetryEnabled ?? current.telemetryEnabled) ? 1 : 0);
     return this.getSettings();
   }
   listRepos(): string[] { return this.listBoards().map(board => board.repo); }

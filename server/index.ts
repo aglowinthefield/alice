@@ -1,5 +1,5 @@
 import { dataDir as defaultDataDir } from "./data-dir.js";
-import { Discord, isDiscordWebhookUrl } from "./discord.js";
+import { Webhook, isWebhookUrl, webhookUrlRule, legacyWebhookVariables, webhookTarget } from "./webhook.js";
 import { readyFlags } from "../src/card-lint.js";
 import { isTheme, themeNames, type ThemeName } from "../src/themes.js";
 import { command } from "./platform.js";
@@ -165,8 +165,9 @@ const githubSync = new GitHubSync(board, dataDir, github, process.env.TOPIARY_WT
 githubSync.onMerged = cardId => integration.updateDependents(cardId);
 /** The machine-wide agent limit in force and how many agents run now, for Settings and the CLI. */
 const agentSlots = () => { const { limit, active } = board.machineCapacity(); return { activeAgentsLimit: limit, activeAgents: active }; };
-// Posts a message to a Discord channel when a run finishes. The webhook comes from Settings, or TOPIARY_DISCORD_WEBHOOK_URL when Settings has none.
-new Discord(board, () => board.getSettings().discordWebhookUrl || process.env.TOPIARY_DISCORD_WEBHOOK_URL);
+// Posts a message to the Settings webhook when a run finishes.
+new Webhook(board, () => webhookTarget(board.getSettings()));
+for (const name of legacyWebhookVariables) if (process.env[name]) console.warn(`${name} is deprecated and goes away in the next release. Paste the URL into Settings > Webhook with the Discord format instead.`);
 /**
  * Runs a push. When the repository's pre-push hook refuses it, the hook's output goes back to the card's coding agent
  * as a new run, like failed CI, and the card (now running) is returned. At the run limit the output waits for a free
@@ -352,13 +353,14 @@ const server = createServer(async (req, res) => {
     }
     if (path === "/api/settings" && req.method === "PATCH") {
       const input = await body(req);
-      if (!("confirmRunStart" in input) && !("notifyOnReview" in input) && !("cardDetailsLayout" in input) && !("theme" in input) && !("density" in input) && !("showCardModels" in input) && !("agentModels" in input) && !("discordWebhookUrl" in input) && !("telemetryEnabled" in input) && !("maxActiveAgents" in input)) throw new Error("Specify a setting to update");
+      if (!("confirmRunStart" in input) && !("notifyOnReview" in input) && !("cardDetailsLayout" in input) && !("theme" in input) && !("density" in input) && !("showCardModels" in input) && !("agentModels" in input) && !("webhookUrl" in input) && !("webhookFormat" in input) && !("telemetryEnabled" in input) && !("maxActiveAgents" in input)) throw new Error("Specify a setting to update");
       if ("confirmRunStart" in input && typeof input.confirmRunStart !== "boolean") throw new Error("confirmRunStart must be a boolean");
       if ("notifyOnReview" in input && typeof input.notifyOnReview !== "boolean") throw new Error("notifyOnReview must be a boolean");
       if ("cardDetailsLayout" in input && input.cardDetailsLayout !== "dialog" && input.cardDetailsLayout !== "side") throw new Error("cardDetailsLayout must be dialog or side");
       if ("theme" in input && !isTheme(input.theme)) throw new Error(`theme must be one of: ${themeNames.join(", ")}`);
       if ("density" in input && input.density !== "compact" && input.density !== "default" && input.density !== "cozy") throw new Error("density must be compact, default, or cozy");
-      if ("discordWebhookUrl" in input && (typeof input.discordWebhookUrl !== "string" || (input.discordWebhookUrl !== "" && !isDiscordWebhookUrl(input.discordWebhookUrl)))) throw new Error("discordWebhookUrl must be empty or a https://discord.com/api/webhooks/ URL");
+      if ("webhookUrl" in input && (typeof input.webhookUrl !== "string" || (input.webhookUrl !== "" && !isWebhookUrl(input.webhookUrl)))) throw new Error(`webhookUrl must be empty or ${webhookUrlRule}`);
+      if ("webhookFormat" in input && input.webhookFormat !== "json" && input.webhookFormat !== "discord") throw new Error("webhookFormat must be json or discord");
       if ("showCardModels" in input && typeof input.showCardModels !== "boolean") throw new Error("showCardModels must be a boolean");
       if ("telemetryEnabled" in input && typeof input.telemetryEnabled !== "boolean") throw new Error("telemetryEnabled must be a boolean");
       if ("maxActiveAgents" in input && !Number.isSafeInteger(input.maxActiveAgents)) throw new Error("maxActiveAgents must be an integer, 0 for automatic");
@@ -374,7 +376,8 @@ const server = createServer(async (req, res) => {
         density: "density" in input ? input.density as "compact" | "default" | "cozy" : undefined,
         showCardModels: "showCardModels" in input ? input.showCardModels as boolean : undefined,
         agentModels: "agentModels" in input ? validateAgentModels(input.agentModels) : undefined,
-        discordWebhookUrl: "discordWebhookUrl" in input ? input.discordWebhookUrl as string : undefined,
+        webhookUrl: "webhookUrl" in input ? input.webhookUrl as string : undefined,
+        webhookFormat: "webhookFormat" in input ? input.webhookFormat as "json" | "discord" : undefined,
         maxActiveAgents: "maxActiveAgents" in input ? input.maxActiveAgents as number : undefined,
       }), telemetryAvailable: telemetry.available, ...agentSlots() }); return;
     }

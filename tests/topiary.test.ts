@@ -563,7 +563,7 @@ test("doctor ends with INFO rows for the CLI's TOPIARY_* variables and the serve
     origin: new URL("http://mochi:4317"), local: false,
     fetchBoards: async () => [],
     fetchStatus: async () => ({ version: "1.2.3", hostname: "mochi", activeRuns: 2, draining: true }),
-    fetchSettings: async () => ({ agentModels: { work: { model: "claude", thinking: "high" }, review: { model: "", thinking: "" } }, telemetryAvailable: true, telemetryEnabled: false, discordWebhookUrl: "https://discord.example/hook/secret" }),
+    fetchSettings: async () => ({ agentModels: { work: { model: "claude", thinking: "high" }, review: { model: "", thinking: "" } }, telemetryAvailable: true, telemetryEnabled: false, webhookUrl: "https://discord.example/hook/secret", webhookFormat: "discord" }),
     cliPath: "/opt/topiary/scripts/topiary.mjs",
   });
   const lines = report(checks);
@@ -576,7 +576,7 @@ test("doctor ends with INFO rows for the CLI's TOPIARY_* variables and the serve
     "INFO\tserver runs\t2 active, draining for an update",
     "INFO\tserver models\twork claude (high), review default",
     "INFO\tserver telemetry\toff",
-    "INFO\tserver discord\twebhook set",
+    "INFO\tserver webhook\tdiscord webhook set",
   ]);
   assert.ok(!lines.some((line: string) => line.includes("secret")), "secret values never print");
   assert.equal(lines.at(-1), "2 passed, 0 warnings, 0 failed", "INFO rows stay out of the count");

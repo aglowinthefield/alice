@@ -109,13 +109,12 @@ export function SettingsPage({
                   </span>
                 </label>
                 <PushNotificationsField onError={setError} />
-                <DiscordWebhookField
-                  key={settings?.discordWebhookUrl ?? ""}
-                  value={settings?.discordWebhookUrl ?? ""}
+                <WebhookField
+                  key={`${settings?.webhookUrl} ${settings?.webhookFormat}`}
+                  url={settings?.webhookUrl ?? ""}
+                  format={settings?.webhookFormat ?? "json"}
                   disabled={!settings || busy}
-                  onSave={(discordWebhookUrl) =>
-                    saveSettings({ discordWebhookUrl })
-                  }
+                  onSave={saveSettings}
                 />
                 {settings?.telemetryAvailable && (
                   <label className="mt-6 flex items-start gap-3 border-t border-border pt-5 text-sm">
@@ -414,38 +413,67 @@ function VersionFooter() {
   );
 }
 
-function DiscordWebhookField({
-  value,
+/** URL and format save together, once focus leaves the field or the format changes, so picking a format right after typing a URL is one save. */
+function WebhookField({
+  url,
+  format,
   disabled,
   onSave,
 }: {
-  value: string;
+  url: string;
+  format: "json" | "discord";
   disabled: boolean;
-  onSave: (url: string) => void;
+  onSave: (update: {
+    webhookUrl: string;
+    webhookFormat: "json" | "discord";
+  }) => void;
 }) {
-  const [draft, setDraft] = useState(value);
+  const [draft, setDraft] = useState(url);
+  const save = (webhookFormat: "json" | "discord") => {
+    if (draft.trim() !== url || webhookFormat !== format)
+      onSave({ webhookUrl: draft.trim(), webhookFormat });
+  };
   return (
-    <label className="mt-6 block border-t border-border pt-5 text-sm">
-      <span className="font-medium">Discord webhook</span>
-      <input
-        type="password"
-        autoComplete="off"
-        spellCheck={false}
-        className="mt-3 block w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
-        placeholder="https://discord.com/api/webhooks/..."
-        value={draft}
-        disabled={disabled}
-        onChange={(event) => setDraft(event.target.value)}
-        onBlur={() => {
-          if (draft.trim() !== value) onSave(draft.trim());
-        }}
-      />
+    <div
+      className="mt-6 border-t border-border pt-5 text-sm"
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) save(format);
+      }}
+    >
+      <label className="block">
+        <span className="font-medium">Webhook</span>
+        <input
+          type="password"
+          autoComplete="off"
+          spellCheck={false}
+          className="mt-3 block w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
+          placeholder="https://example.com/hooks/topiary"
+          value={draft}
+          disabled={disabled}
+          onChange={(event) => setDraft(event.target.value)}
+        />
+      </label>
+      <label className="mt-3 flex items-center gap-3">
+        <span>Format</span>
+        <select
+          aria-label="Webhook format"
+          value={format}
+          disabled={disabled}
+          onChange={(event) => save(event.target.value as "json" | "discord")}
+          className="rounded-md border border-border bg-background px-2 py-1"
+        >
+          <option value="json">JSON</option>
+          <option value="discord">Discord</option>
+        </select>
+      </label>
       <span className="mt-1 block text-xs text-muted-foreground">
-        Topiary posts to this channel when a run finishes. If this is empty,
-        Topiary uses TOPIARY_DISCORD_WEBHOOK_URL. If both are empty, Topiary
-        does not post.
+        Topiary posts to this URL when a run is ready for review or fails.
+        Choose Discord for a Discord channel webhook. When this is empty and the
+        server sets TOPIARY_DISCORD_WEBHOOK_URL or ALICE_DISCORD_WEBHOOK_URL,
+        Topiary posts there in Discord format until the next release; otherwise
+        it does not post.
       </span>
-    </label>
+    </div>
   );
 }
 

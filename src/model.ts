@@ -126,7 +126,8 @@ export type TopiarySettings = {
   density: "compact" | "default" | "cozy";
   showCardModels?: boolean;
   agentModels?: AgentModels;
-  discordWebhookUrl?: string;
+  webhookUrl?: string;
+  webhookFormat?: "json" | "discord";
   telemetryEnabled?: boolean;
   /** Agents at once across every board; 0 means automatic. */
   maxActiveAgents?: number;

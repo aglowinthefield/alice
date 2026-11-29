@@ -842,3 +842,48 @@ test("a click on the list a re-review left is saved while the reload after the o
     assert.equal(await reloaded.isChecked(), true, "the server kept the click on the new list");
   } finally { await page.close(); }
 });
+
+test("cancelling the run confirmation by keyboard returns focus to Start Pi run and starts nothing", async () => {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  let starts = 0;
+  await page.route("**/api/**", async route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path.endsWith("/start")) { starts++; await route.fulfill({ json: {} }); return; }
+    const data: Record<string, unknown> = {
+      "/api/boards": [{ id: "board", repo: "/tmp/repo" }],
+      "/api/settings": { confirmRunStart: true, cardDetailsLayout: "side", theme: "dark", density: "cozy" },
+      "/api/boards/board/cards": [{ id: "ready", title: "Ready card", body: "", repo: "/tmp/repo", source: "manual", status: "ready", createdAt: "2026-01-01", updatedAt: "2026-01-01", turns: 0, turnsIncomplete: 0 }],
+      "/api/boards/board/conflicts": [],
+      "/api/boards/board/cards/ready/runs": [],
+      "/api/boards/board/cards/ready/approval": { pending: false },
+      "/api/boards/board/cards/ready/pr-draft": { startedAt: 0, steps: [], fingerprint: null },
+      "/api/boards/board/cards/ready/push-progress": null,
+      "/api/boards/board/cards/ready/history": [],
+      "/api/boards/board/cards/ready/comments": [],
+      "/api/boards/board/cards/ready/auto-review": [],
+    };
+    if (path === "/api/status") { await route.fulfill({ json: { draining: false, activeRuns: 0 } }); return; }
+    assert.ok(path in data, `Unexpected API request: ${path}`);
+    await route.fulfill({ json: data[path] });
+  });
+  try {
+    await page.goto(new URL("/board/board/card/ready", url).href);
+    // Density is applied in the same callback that stores the settings, so confirmRunStart is loaded once it shows.
+    await page.locator("html[data-density=cozy]").waitFor({ state: "attached" });
+    const start = page.getByRole("button", { name: "Start Pi run" });
+    await start.focus();
+    await page.keyboard.press("Enter");
+    const confirm = page.getByRole("dialog").filter({ hasText: "Start Pi on this card?" });
+    await confirm.waitFor();
+    await page.keyboard.press("Escape");
+    await confirm.waitFor({ state: "hidden" });
+    await page.waitForFunction(button => button === document.activeElement, await start.elementHandle(), { timeout: 2000 });
+    // From the body, this Tab would leave the side panel and close it. WebKit on macOS, like Safari, tabs only between
+    // form fields, so Tab there can skip past every button and out of the panel. The focus check above covers WebKit.
+    if (browser.browserType().name() !== "webkit") {
+      await page.keyboard.press("Tab");
+      assert.equal(await page.getByRole("button", { name: "Start Pi run" }).isVisible(), true);
+    }
+    assert.equal(starts, 0);
+  } finally { await page.close(); }
+});

@@ -73,7 +73,7 @@ import {
   type BoardAgentModels,
   type ThinkingLevel,
 } from "../shared/agent-models.js";
-import { AgentBadge, reworkSummary } from "./attempts.js";
+import { AgentBadge, reworkSummary, SendBackBadge } from "./attempts.js";
 import { reworkHeavy } from "./run-kinds.js";
 import { formatCost } from "./usage.js";
 import { CardDetails } from "./card-details.js";
@@ -151,7 +151,7 @@ import { SettingsPage } from "./settings.js";
 import { Logs } from "./logs.js";
 import { applyTheme } from "./apply-theme.js";
 import { UpdateNotice } from "./update-notice.js";
-import { ConfirmHost, confirmAction } from "./confirm.js";
+import { ConfirmHost, confirmAction, confirmRun } from "./confirm.js";
 import {
   CommandPalette,
   modKey,
@@ -675,6 +675,8 @@ function AgentModelFields({
 export function App() {
   const [initialRoute] = useState(() => parseRoute(location.pathname));
   const [boards, setBoards] = useState<Board[]>([]);
+  /** True once `/api/boards` has answered (first load or a poll), so an empty `boards` means no repositories rather than still loading. */
+  const [boardsLoaded, setBoardsLoaded] = useState(false);
   const [boardId, setBoardId] = useState<string | null>(null);
   const [settings, setSettings] = useState<TopiarySettings | null>(null);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>(
@@ -1068,6 +1070,7 @@ export function App() {
     void api<Board[]>("/boards")
       .then((items) => {
         setBoards(items);
+        setBoardsLoaded(true);
         setBoardId(
           items.find((item) => item.id === initialRoute?.boardId)?.id ??
             items.find((item) => item.id === readTab("topiary-board"))?.id ??
@@ -1233,6 +1236,7 @@ export function App() {
             unlessSame((conflicts as MergeConflict[][]).flat()),
           );
           setBoards(unlessSame(nextBoards));
+          setBoardsLoaded(true);
           reopenCard(next as Card[]);
           return;
         }
@@ -1247,6 +1251,7 @@ export function App() {
         setLoadedBoard(boardId);
         setMergeConflicts(unlessSame(conflicts));
         setBoards(unlessSame(nextBoards));
+        setBoardsLoaded(true);
         reopenCard(next);
       } catch (err) {
         if (current) setError(String(err));
@@ -1597,8 +1602,9 @@ export function App() {
     if (
       to === "running" &&
       settings?.confirmRunStart &&
-      !(await confirmAction(
-        `Start Pi on ${ids.length} ${ids.length === 1 ? "card" : "cards"}? These runs may use paid model tokens and can edit their Git worktrees.`,
+      !(await confirmRun(
+        `Start Pi on ${ids.length} ${ids.length === 1 ? "card" : "cards"}? These runs may use paid model tokens.`,
+        ids.length === 1 ? "Start run" : "Start runs",
       ))
     )
       return;
@@ -1634,8 +1640,9 @@ export function App() {
       if (
         boards.find((item) => item.id === board)?.autoPickupEnabled &&
         settings?.confirmRunStart &&
-        !(await confirmAction(
+        !(await confirmRun(
           `Move ${total} cards to Ready ("${card.title}" and the ${along.length} ${along.length === 1 ? "card" : "cards"} it waits on)? Auto pickup is on, so they may start and use paid model tokens. Cards that wait on others start after them.`,
+          "Move to Ready",
         ))
       )
         return;
@@ -1656,8 +1663,8 @@ export function App() {
     if (to === "running") {
       if (
         settings?.confirmRunStart &&
-        !(await confirmAction(
-          `Start Pi on "${card.title}"? This run may use paid model tokens and can edit its Git worktree.`,
+        !(await confirmRun(
+          `Start Pi on "${card.title}"? This run may use paid model tokens.`,
         ))
       )
         return;
@@ -2200,6 +2207,7 @@ export function App() {
         <main className="page-fade min-w-0 flex-1">
           <Today
             boards={boards}
+            firstRun={boardsLoaded && !boards.length}
             cards={allCards}
             since={since}
             onOpen={(item) => setSelected(item.id)}
@@ -2217,8 +2225,8 @@ export function App() {
               if (
                 !target ||
                 (settings?.confirmRunStart &&
-                  !(await confirmAction(
-                    `Start Pi on "${item.title}" on current main? This run may use paid model tokens and can edit its Git worktree.`,
+                  !(await confirmRun(
+                    `Start Pi on "${item.title}" on current main? This run may use paid model tokens.`,
                   )))
               )
                 return;
@@ -3156,50 +3164,58 @@ export function App() {
                                     )}
                                 </div>
                               )}
-                              <div className="small-print mt-2 flex items-center justify-between gap-2 text-ink-muted tabular-nums">
-                                <span className="flex min-w-0 items-center gap-1 truncate">
-                                  <GitBranch size={10} className="shrink-0" />{" "}
-                                  {repoName(item.repo)}
-                                </span>
-                                <span
-                                  className="flex items-center gap-1"
-                                  title={
-                                    item.turnsIncomplete
-                                      ? "Estimated from older transcripts, so it can be wrong. Topiary counts new turns exactly."
-                                      : "Completed Pi turns across all attempts"
-                                  }
-                                >
-                                  <Clock3 size={10} />{" "}
-                                  {item.turnsIncomplete
-                                    ? item.turns
-                                      ? `~${item.turns}`
-                                      : "?"
-                                    : item.turns}
-                                </span>
-                                <span className="flex items-center gap-2">
-                                  {reworkHeavy(item) && (
-                                    <span
-                                      data-testid="rework-cost"
-                                      title={`Rework cost ${formatCost(item.reworkCost)} of ${formatCost(item.cost)}: runs after the first attempt`}
-                                      className="flex items-center gap-1 text-status-warning"
-                                    >
-                                      <Coins size={10} aria-hidden />
-                                      {Math.round(
-                                        ((item.reworkCost ?? 0) /
-                                          (item.cost ?? 1)) *
-                                          100,
-                                      )}
-                                      % rework
-                                    </span>
-                                  )}
-                                  {(item.priority ?? 0) !== 0 && (
-                                    <PriorityNumber priority={item.priority} />
-                                  )}
-                                  <span title={date(item.createdAt)}>
-                                    {ago(item.createdAt)}
+                              <footer
+                                data-testid="card-footer"
+                                className="mt-2 flex flex-col items-start gap-1.5"
+                              >
+                                <SendBackBadge card={item} />
+                                <div className="small-print flex w-full items-center justify-between gap-2 text-ink-muted tabular-nums">
+                                  <span className="flex min-w-0 items-center gap-1 truncate">
+                                    <GitBranch size={10} className="shrink-0" />{" "}
+                                    {repoName(item.repo)}
                                   </span>
-                                </span>
-                              </div>
+                                  <span
+                                    className="flex items-center gap-1"
+                                    title={
+                                      item.turnsIncomplete
+                                        ? "Estimated from older transcripts, so it can be wrong. Topiary counts new turns exactly."
+                                        : "Completed Pi turns across all attempts"
+                                    }
+                                  >
+                                    <Clock3 size={10} />{" "}
+                                    {item.turnsIncomplete
+                                      ? item.turns
+                                        ? `~${item.turns}`
+                                        : "?"
+                                      : item.turns}
+                                  </span>
+                                  <span className="flex items-center gap-2">
+                                    {reworkHeavy(item) && (
+                                      <span
+                                        data-testid="rework-cost"
+                                        title={`Rework cost ${formatCost(item.reworkCost)} of ${formatCost(item.cost)}: runs after the first attempt`}
+                                        className="flex items-center gap-1 text-status-warning"
+                                      >
+                                        <Coins size={10} aria-hidden />
+                                        {Math.round(
+                                          ((item.reworkCost ?? 0) /
+                                            (item.cost ?? 1)) *
+                                            100,
+                                        )}
+                                        % rework
+                                      </span>
+                                    )}
+                                    {(item.priority ?? 0) !== 0 && (
+                                      <PriorityNumber
+                                        priority={item.priority}
+                                      />
+                                    )}
+                                    <span title={date(item.createdAt)}>
+                                      {ago(item.createdAt)}
+                                    </span>
+                                  </span>
+                                </div>
+                              </footer>
                             </>
                           );
                           // Your review and failures carry a status stripe; the lane already says every other status.

@@ -9,7 +9,12 @@ import {
   Square,
 } from "lucide-react";
 import { api } from "./api.js";
-import { AgentBadge, AttemptList, CostBadge } from "./attempts.js";
+import {
+  AgentBadge,
+  AttemptList,
+  CostBadge,
+  SendBackBadge,
+} from "./attempts.js";
 import { CardHistory, type CardHistoryEntry } from "./card-history.js";
 import { CardAttachments, RunAttachments } from "./attachments.js";
 import { DiscussionPanel } from "./discussion.js";
@@ -589,6 +594,7 @@ export function CardDetails({
                   {reviewActionLabels[card.reviewAction]}
                 </Badge>
               )}
+            {card && <SendBackBadge card={card} jobs={autoJobs} />}
             <span title={card?.repo} className="small-print text-ink-muted">
               {card?.repo.split("/").filter(Boolean).pop()}
             </span>

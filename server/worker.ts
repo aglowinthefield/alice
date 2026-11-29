@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { initialPiStreamState, INVALID_STREAM, reducePiLine, stuckTool, type LiveActivity, type PiEffect } from "./pi-events.js";
 import { piModelArgs, type AgentPhase } from "../shared/agent-models.js";
 import { attachmentsPrompt, evidencePrompt } from "./attachments.js";
-import { Board, RunLimitError, type Card, type CiFeedbackSource, type Run } from "./board.js";
+import { Board, ReviewRunningError, RunLimitError, type Card, type CiFeedbackSource, type Run } from "./board.js";
 import { classifyProviderFailure, describeProviderFailure, type ProviderFailureKind } from "./provider-failure.js";
 import { isRunTimeout } from "./failure-summary.js";
 import { compareWithOriginMain, fetchOriginBestEffort, hasOrigin } from "./origin.js";
@@ -283,7 +283,8 @@ export class Worker {
   }
   /**
    * Sends a refused push or commit, already recorded with `recordPushFailure`, back to the card's agent. Returns false when the
-   * repository is at its run limit or Topiary is draining for a restart: the hook's output stays recorded and
+   * repository is at its run limit, the card's agent review is still running (its approval made the push), or Topiary
+   * is draining for a restart: the hook's output stays recorded and
    * `AutoPickup` starts the run once it can. Any other failure drops the output, since nothing will retry it, and throws.
    */
   startHookFix(card: Card): boolean {
@@ -291,7 +292,8 @@ export class Worker {
     const hook = this.board.getCiFeedback(card.id)?.source === "commit" ? "commit hook" : "pre-push hook";
     try { this.start(card, "manual", `to fix the failing ${hook}`); return true; }
     catch (error) {
-      if (error instanceof RunLimitError) return false;
+      // The agent reviewer pushed this itself and has not released the card yet: start the fix once it has.
+      if (error instanceof RunLimitError || error instanceof ReviewRunningError) return false;
       this.board.clearCiFeedback(card.id);
       throw error;
     }

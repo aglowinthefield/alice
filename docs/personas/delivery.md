@@ -22,6 +22,10 @@ What this domain refuses. Each id is written in full as `delivery/I1` elsewhere.
 ## Proposed invariants
 
 - One card has at most one open pull request. A squash merge on GitHub once led to a duplicate (card bf84a44b); promote once sync refuses to open a second.
+- A ready pull request never carries an attempt nobody approved. GitHub sync pushes every attempt to an open PR, and one that neither you nor the agent reviewer approved turns the PR into a draft before the push (`GitHubSync.pushAttempt` in `server/github.ts`, `Integration.openPullRequest` in `server/integration.ts`). CI fixes and conflict repairs are the exception the operator allowed in advance. Promote once it has held through a release.
+
+- Topiary goes Done on a merged PR, removing the card's worktree and branch, only when the merge holds the worktree's newest work (I3). A squash merge of an older head while a newer attempt sat unpushed once queued that attempt for deletion; promote once a second path to Done exists.
+- An unattended push updates only the open PR it was asked for, and never opens a replacement or posts on another. A closed PR once got a replacement opened as ready with unapproved work.
 
 ## Standing questions
 

@@ -104,14 +104,17 @@ Outside that directory:
 | Both of the above are on | The reviewer goes first. Its approval opens the PR. When it hands the card to a person or runs out of reruns, Topiary still pushes and opens a **draft** PR with its findings. | The agent reviewer, then nobody |
 | CI fix run reaches Review | The fix, to the same PR | Topiary, up to 3 CI fixes per card |
 | Conflict repair run reaches Review (the PR conflicts with `main`) | The merge with `main`, to the same PR | Topiary, up to 3 repairs per card |
+| Any other attempt reaches Review while the card's PR is open | The attempt, to the same PR, once the agent reviewer is done with it. Unless the reviewer approved it, Topiary first turns the PR into a draft and posts the findings. | The agent reviewer, or nobody; a draft waits for you |
 | **Publish as PR** | The approved commit to `topiary/<card>` | You |
-| `/topiary` comment on the card's PR | Nothing on its own. The new attempt goes through review like any run. | You, or the agent reviewer if unattended review is on |
+| `/topiary` comment on the card's PR | Nothing on its own. The new attempt goes through review and is pushed like any other attempt on an open PR. | The agent reviewer, or nobody; a draft waits for you |
 
-Unattended review starts on for every board you add, so on a pull-request board an agent's approval pushes unless you turn it off. Turning it off doesn't stop CI fixes and conflict repairs from pushing to an open PR.
+Unattended review starts on for every board you add, so on a pull-request board an agent's approval pushes unless you turn it off. Turning it off doesn't stop Topiary pushing new attempts, CI fixes, and conflict repairs to an open PR.
 
-CI fixes and conflict repairs share one automatic push. It waits for you when the run has draft review comments or requested changes, or when an approval is already in progress.
+Every automatic push to an open PR waits for you when the run has draft review comments or requested changes, or when an approval is already in progress.
 
-Pushes use your Git credentials and run the repository's `pre-push` hook, apart from the exact commit that passed it at Review.
+Pushes use your Git credentials and run the repository's `pre-push` hook, apart from the exact commit that passed it at Review. When the hook refuses an automatic push, the output goes back to the agent as a new run at most 2 times in a row, counted with refusals at Review; then the card waits for you.
+
+An automatic push never brings in commits someone else pushed to `topiary/<card>`: it stops before committing anything, and the card and the PR say why. Only your Approve merges them into the card worktree. An automatic push updates only the open PR it was meant for and never opens a replacement, and a PR is marked ready only while its head is the approved commit.
 
 Every push is a plain push, so a remote branch holding commits Topiary lacks refuses it. Topiary never pushes to a PR you linked by hand.
 

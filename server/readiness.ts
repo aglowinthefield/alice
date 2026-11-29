@@ -174,7 +174,45 @@ export class Readiness {
     this.save(run, { hooks: result });
     job.hookState = result;
   }
-  /** Runs before `runId`, newest first, whose refused hook went back to the agent from Review. */
+  /**
+   * Runs a push to the card's pull request. When the pre-push hook refuses it, the output goes back to the agent as a new
+   * run, as a refusal at Review does, and both count toward one streak (runs/I2). After `maxHookSendBacks` refusals in a
+   * row went back, an `automatic` push starts nothing: the output stays on the run for a person (Approve shows it) and
+   * the refusal is thrown. A person's Approve still sends it back. Returns the card, running when it went back.
+   */
+  async pushOrSendBack(card: Card, automatic: boolean, push: () => Promise<Card>): Promise<Card> {
+    try {
+      const pushed = await push();
+      // Pushed after all (the operator fixed it by hand, say): an earlier refusal still waiting for a slot is stale.
+      const waiting = this.board.getCiFeedback(card.id)?.source;
+      if (waiting === "push" || waiting === "commit") this.board.clearCiFeedback(card.id);
+      return pushed;
+    } catch (error) {
+      if (!(error instanceof PushHookError)) throw error;
+      const run = this.board.listRuns(card.id)[0];
+      const refusal: HookCheck = { state: "failed", candidate: error.sha, detail: error.message, hook: "push", sentBack: false };
+      const streak = run ? this.sendBackStreak(card.id, run.id) : 0;
+      if (automatic && streak >= maxHookSendBacks) {
+        if (run) this.save(run, { hooks: refusal });
+        if (!run || this.board.firstTime([`hook-cap:${run.id}`]).length) this.board.noteCard(card.id, `The pre-push hook refused Topiary's automatic push. Topiary already sent it back ${streak} times in a row, so a person decides now; Approve shows the output.`);
+        throw error;
+      }
+      let started: boolean;
+      try { started = this.deps.sendBack(this.board.getCard(card.id) ?? card, error); }
+      catch (startError) {
+        if (run) this.save(run, { hooks: refusal });
+        throw new Error(`${error.message}\n\nTopiary could not send it back to the agent: ${startError instanceof Error ? startError.message : String(startError)}`);
+      }
+      // Started, or waiting for a slot with the output kept: either way it went back, and counts toward the streak.
+      if (run) this.save(run, { hooks: { ...refusal, sentBack: true } });
+      if (!started) {
+        this.board.noteCard(card.id, "The pre-push hook refused the push. Its output goes to the agent once a run can start (the repository is at its run limit, the agent review that pushed is finishing, or Topiary is restarting)");
+        throw new Error(`${error.message}\n\nTopiary cannot start a run yet (the repository is at its run limit, the agent review that pushed is finishing, or Topiary is restarting), so it sends this to the agent as soon as one can start.`);
+      }
+      return this.board.getCard(card.id)!;
+    }
+  }
+  /** Runs before `runId`, newest first, whose refused hook went back to the agent, from Review or from a push. */
   private sendBackStreak(cardId: string, runId: string): number {
     let streak = 0;
     for (const run of this.board.listRuns(cardId).filter(item => item.id !== runId)) {

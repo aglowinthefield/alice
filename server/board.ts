@@ -189,6 +189,8 @@ function chatTitle(message: string): string {
 
 /** A run could not start because the repository already has as many runs as its auto-pickup concurrency allows. */
 export class RunLimitError extends Error {}
+/** The card's agent review is running, so no run can start on it until the review finishes. */
+export class ReviewRunningError extends Error {}
 /** A checklist save named a revision that is no longer current: another save or a re-review changed the list. */
 export class StaleChecklistError extends Error {}
 /** A conditional change found the card in another status, or with other text, than the caller saw: someone changed it first. */
@@ -278,7 +280,7 @@ export class Board {
     // 1 for a card made outside the board UI (CLI, chat, agents, scripts, plans) until the operator opens the board.
     // Cards that exist before this column are not new, and a card made in the board UI never is.
     if (!cardColumns.has("unseen")) this.db.exec("ALTER TABLE cards ADD COLUMN unseen INTEGER NOT NULL DEFAULT 0");
-    for (const column of ["prOverrideUrl TEXT", "prNumber INTEGER", "prUrl TEXT", "prState TEXT", "prChecks TEXT", "prError TEXT", "ciReworks INTEGER NOT NULL DEFAULT 0", "ciReworkSha TEXT", "prPushedRunId TEXT", "prCiPending INTEGER NOT NULL DEFAULT 0", "createdCardIds TEXT", "conflictRepairs INTEGER NOT NULL DEFAULT 0", "conflictRepairKey TEXT", "prCommentsSeen TEXT", "autoRetries INTEGER NOT NULL DEFAULT 0", "autoRetryAt TEXT"])
+    for (const column of ["prOverrideUrl TEXT", "prNumber INTEGER", "prUrl TEXT", "prState TEXT", "prChecks TEXT", "prError TEXT", "ciReworks INTEGER NOT NULL DEFAULT 0", "ciReworkSha TEXT", "prPushedRunId TEXT", "prCiPending INTEGER NOT NULL DEFAULT 0", "createdCardIds TEXT", "conflictRepairs INTEGER NOT NULL DEFAULT 0", "conflictRepairKey TEXT", "prCommentsSeen TEXT", "autoRetries INTEGER NOT NULL DEFAULT 0", "autoRetryAt TEXT", "prDraftRunId TEXT", "prDraft INTEGER NOT NULL DEFAULT 0", "prForeignHead TEXT"])
       if (!cardColumns.has(column.split(" ")[0])) this.db.exec(`ALTER TABLE cards ADD COLUMN ${column}`);
     if (!cardColumns.has("prPushedRunId")) {
       // Before this column, a PR was opened from the latest run unless a CI fix run came after it. When a fix run may
@@ -452,6 +454,14 @@ export class Board {
     if (!jobColumns.has("humanChecksGeneration")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN humanChecksGeneration INTEGER NOT NULL DEFAULT 0");
     if (!jobColumns.has("handoff")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN handoff TEXT NOT NULL DEFAULT ''");
     if (!jobColumns.has("handoffPending")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN handoffPending INTEGER NOT NULL DEFAULT 0");
+    // Findings comments that failed to post, each bound to the PR it was written for ('' repo: the board's own). Rows
+    // from the older handoffPending flag move here once, bound to the PR their card had then.
+    if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pending_pr_comments'").get()) {
+      this.db.exec(`CREATE TABLE pending_pr_comments (runId TEXT PRIMARY KEY, cardId TEXT NOT NULL, repo TEXT NOT NULL, prNumber INTEGER NOT NULL, body TEXT NOT NULL, createdAt TEXT NOT NULL);
+        INSERT OR IGNORE INTO pending_pr_comments SELECT j.runId, j.cardId, '', c.prNumber, j.handoff, '${now()}' FROM auto_review_jobs j JOIN cards c ON c.id=j.cardId
+          WHERE j.handoffPending=1 AND c.prNumber IS NOT NULL AND j.handoff<>'';
+        UPDATE auto_review_jobs SET handoffPending=0 WHERE handoffPending=1;`);
+    }
     if (!jobColumns.has("reviewedBase")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN reviewedBase TEXT NOT NULL DEFAULT ''");
     if (!jobColumns.has("reviewedTree")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN reviewedTree TEXT NOT NULL DEFAULT ''");
     // Older attempts and reviews keep NULL usage so the UI shows "—" rather than an invented 0.
@@ -645,13 +655,22 @@ export class Board {
       .run(value || null, pr?.number ?? null, value || null, now(), cardId);
     return this.getCard(cardId)!;
   }
-  recordPullRequest(cardId: string, pr: { number: number; url: string; state: "OPEN" | "CLOSED" | "MERGED"; checks?: string | null; error?: string | null; ciPending?: boolean }): void {
-    this.db.prepare("UPDATE cards SET prNumber=?, prUrl=?, prState=?, prChecks=?, prError=?, prCiPending=? WHERE id=?")
-      .run(pr.number, pr.url, pr.state, pr.checks ?? null, pr.error ? redact(pr.error) : null, pr.ciPending ? 1 : 0, cardId);
+  /** Records what GitHub says about the card's PR. `draft` is left as it was when not given. */
+  recordPullRequest(cardId: string, pr: { number: number; url: string; state: "OPEN" | "CLOSED" | "MERGED"; checks?: string | null; error?: string | null; ciPending?: boolean; draft?: boolean }): void {
+    this.db.prepare("UPDATE cards SET prNumber=?, prUrl=?, prState=?, prChecks=?, prError=?, prCiPending=?, prDraft=COALESCE(?, prDraft) WHERE id=?")
+      .run(pr.number, pr.url, pr.state, pr.checks ?? null, pr.error ? redact(pr.error) : null, pr.ciPending ? 1 : 0, pr.draft === undefined ? null : pr.draft ? 1 : 0, cardId);
   }
   /** Approve pushed `runId`'s work to the card's PR. */
   recordPullRequestPush(cardId: string, runId: string): void {
     this.db.prepare("UPDATE cards SET prPushedRunId=? WHERE id=?").run(runId, cardId);
+  }
+  /** The PR's head when someone else pushed it and the card's worktree lacks it; null otherwise. */
+  recordForeignHead(cardId: string, head: string | null): void {
+    this.db.prepare("UPDATE cards SET prForeignHead=? WHERE id=? AND prForeignHead IS NOT ?").run(head, cardId, head);
+  }
+  /** Topiary made the card's PR a draft for `runId`, an attempt nobody approved; null once the PR is ready again. */
+  recordPullRequestDraft(cardId: string, runId: string | null): void {
+    this.db.prepare("UPDATE cards SET prDraftRunId=? WHERE id=?").run(runId, cardId);
   }
   recordPullRequestError(cardId: string, error: string): void {
     this.db.prepare("UPDATE cards SET prError=? WHERE id=?").run(redact(error).slice(0, 4000), cardId);
@@ -698,8 +717,8 @@ export class Board {
   }
   /**
    * People asked Topiary for changes on the PR (`requests`, as JSON). Keeps them for the card's next run and moves the
-   * comment cursor past them so each is sent once. Like a refused push, the result waits for Approve: unlike a CI
-   * failure, a request is not something the operator authorized in advance.
+   * comment cursor past them so each is sent once. The result is an ordinary attempt: GitHub sync pushes it once the
+   * agent reviewer is done with it, as a draft unless the reviewer approved it.
    */
   recordCommentRequests(cardId: string, headSha: string, requests: string, seen: string): void {
     this.db.exec("BEGIN IMMEDIATE");
@@ -712,11 +731,16 @@ export class Board {
   }
   /**
    * Records `keys` as done and returns the ones not done before: how Topiary's GitHub acknowledgements (a reaction on a
-   * `/topiary` comment, a note that a request is waiting) happen once however many passes see the same comment.
+   * `/topiary` comment, a note that a request is waiting) and its automatic push of an attempt happen once however many
+   * passes see the same thing.
    */
   firstTime(keys: string[]): string[] {
     const insert = this.db.prepare("INSERT OR IGNORE INTO pr_request_acks(commentId, at) VALUES (?, ?)");
     return keys.filter(key => insert.run(key, now()).changes > 0);
+  }
+  /** Undoes `firstTime` for `key`, for an action that turned out not to happen. */
+  forgetFirstTime(key: string): void {
+    this.db.prepare("DELETE FROM pr_request_acks WHERE commentId=?").run(key);
   }
   /** Comments up to `seen` need no action (or the first look at a PR): later ones are new. */
   markCommentsSeen(cardId: string, seen: string): void {
@@ -742,9 +766,9 @@ export class Board {
       this.db.exec("COMMIT");
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
   }
-  /** Hands a run the waiting failures. A CI fix run is also marked, so its result is pushed without Approve; a hook fix waits for Approve. */
+  /** Hands a run the waiting failures. A CI fix run is also marked, so its result is pushed as it is; a hook fix is reviewed like any attempt. */
   startCiFix(cardId: string, runId: string, source: CiFeedbackSource = "ci"): void {
-    // ciFix is 1 for a CI fix and 2 for a conflict repair; both are pushed without Approve.
+    // ciFix is 1 for a CI fix and 2 for a conflict repair; both are pushed without review.
     if (source === "ci" || source === "conflict") this.db.prepare("UPDATE runs SET ciFix=? WHERE id=?").run(source === "conflict" ? 2 : 1, runId);
     this.clearCiFeedback(cardId);
   }
@@ -806,6 +830,14 @@ export class Board {
       this.db.exec("COMMIT");
       return this.getCard(cardId)!;
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
+  }
+  /**
+   * The PR merged without the card's newest work, which is still in its worktree: the card does not go Done, and keeps
+   * its worktree and branch (delivery/I3). It is unlinked from the merged PR, so its newest attempt opens a new one.
+   */
+  recordPullRequestMergedWithout(cardId: string, reason: string): void {
+    this.db.prepare(`UPDATE cards SET prNumber=NULL, prUrl=NULL, prState=NULL, prChecks=NULL, prCiPending=0, prPushedRunId=NULL, prDraftRunId=NULL,
+      prDraft=0, prForeignHead=NULL, prError=? WHERE id=?`).run(redact(reason).slice(0, 4000), cardId);
   }
   /** A PR closed without merging needs the operator: the card fails with the reason. */
   closePullRequestUnmerged(cardId: string, text: string): Card {
@@ -1021,8 +1053,8 @@ export class Board {
    * `setAutoPullRequest`. With auto-review on, the agent reviewer goes first: its approval opens the PR itself, and a
    * card it sends back reruns, so only a run whose review ended in a hand-off to a person (or that no review covers,
    * because it finished before auto-review was turned on) is a candidate here, and its PR opens as a draft.
-   * Only a card's first PR is opened this way: updating a pushed PR still takes Approve (CI fixes excepted, which
-   * GitHub sync pushes). Each run is tried once, and a card at most `loopGuards.autoPullRequestPushes` times, so a pre-push
+   * Only a card's first PR is opened this way: GitHub sync pushes later attempts to the open PR (see
+   * `GitHubSync.pushAttempt`). Each run is tried once, and a card at most `loopGuards.autoPullRequestPushes` times, so a pre-push
    * hook that keeps refusing the agent's fixes cannot loop forever.
    */
   listAutoPullRequestCandidates(): { card: Card; run: Run }[] {
@@ -1105,12 +1137,15 @@ export class Board {
   }
   private reviewWaitBesidesRerun(card: Omit<Card, "reviewWait" | "reviewQueue" | "reviewAction" | "startQueued" | "startQueuedForSlot">, repoBoard: RepoBoard, run: Run): ReviewWait | null {
     if (repoBoard.integration === "github-pr") {
-      // Before a pull request exists, an agent review in progress or queued is the agent's turn.
-      if (!card.prState && (this.getAutoReviewJob(run.id)?.state === "running" || this.awaitsAutoReview(repoBoard, card.id, run))) return "agent_review";
+      // Before its push, an agent review of the attempt in progress or queued is the agent's turn.
+      if (card.prPushedRunId !== run.id && card.prState !== "MERGED" && (this.getAutoReviewJob(run.id)?.state === "running" || this.awaitsAutoReview(repoBoard, card.id, run))) return "agent_review";
       if (card.prState === "MERGED") return "github";
-      // A draft opened for a reviewer handoff stays the person's turn until they act on it (a newer run replaces it).
-      if (card.prState === "OPEN" && card.prPushedRunId === run.id && this.autoReviewHandoff(run.id) !== null) return null;
-      // A run newer than the pushed one (a CI fix, a rerun) waits for Approve to push it.
+      // Someone else pushed to the PR: the person brings those commits in with Approve, so it is their turn.
+      if (card.prState === "OPEN" && card.prForeignHead && !card.prOverrideUrl) return null;
+      // An open draft holding the newest attempt is the person's turn: Topiary made it for work nobody approved (a
+      // reviewer handoff, say, or a conflict repair on such a draft), or someone made it a draft on GitHub.
+      if (card.prState === "OPEN" && card.prPushedRunId === run.id && card.prDraft) return null;
+      // A run newer than the pushed one is the person's until GitHub sync pushes it (or they Approve it).
       if (card.prState !== "OPEN" || (!card.prOverrideUrl && card.prPushedRunId !== run.id)) return null;
       if (this.getCiFeedback(card.id)?.source === "conflict" || this.getCiFeedback(card.id)?.source === "comment") return "ci_fix";
       if (card.prChecks !== "failing") return "github";
@@ -1226,16 +1261,22 @@ export class Board {
   }
   /** The operator approved the draft opened for a handoff: the person has decided, so the handoff no longer waits. */
   resolveHandoff(runId: string): void {
-    this.db.prepare("UPDATE auto_review_jobs SET state='pull_request', handoffPending=0 WHERE runId=? AND state='needs_human'").run(runId);
+    this.db.prepare("UPDATE auto_review_jobs SET state='pull_request' WHERE runId=? AND state='needs_human'").run(runId);
+    // The person decided on these findings, so an unposted copy is no longer news.
+    this.dropPendingPrComment(runId);
   }
-  /** Marks the handoff's findings comment on an existing pull request as not yet posted, or as posted. */
-  setHandoffPending(runId: string, pending: boolean): void {
-    this.db.prepare("UPDATE auto_review_jobs SET handoffPending=? WHERE runId=?").run(pending ? 1 : 0, runId);
+  /** Keeps a findings comment that failed to post on `repo`#`prNumber` (a GitHub OWNER/REPO), for GitHub sync to retry there. */
+  queuePrComment(runId: string, cardId: string, repo: string, prNumber: number, body: string): void {
+    this.db.prepare("INSERT INTO pending_pr_comments(runId, cardId, repo, prNumber, body, createdAt) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(runId) DO UPDATE SET repo=excluded.repo, prNumber=excluded.prNumber, body=excluded.body")
+      .run(runId, cardId, repo, prNumber, redact(body), now());
   }
-  /** Findings comments whose posting failed, for pull requests on this repository, to be retried. */
-  listPendingHandoffs(repo: string): { runId: string; prNumber: number; handoff: string }[] {
-    return this.db.prepare(`SELECT j.runId AS runId, c.prNumber AS prNumber, j.handoff AS handoff FROM auto_review_jobs j JOIN cards c ON c.id=j.cardId
-      WHERE j.handoffPending=1 AND j.state='needs_human' AND c.repo=? AND c.prNumber IS NOT NULL AND c.prState='OPEN'`).all(repo) as { runId: string; prNumber: number; handoff: string }[];
+  /** Findings comments still to post for cards on this board, each with the PR it was written for. */
+  listPendingPrComments(repo: string): { runId: string; cardId: string; repo: string; prNumber: number; body: string }[] {
+    return this.db.prepare("SELECT p.runId, p.cardId, p.repo, p.prNumber, p.body FROM pending_pr_comments p JOIN cards c ON c.id=p.cardId WHERE c.repo=? ORDER BY p.createdAt")
+      .all(repo) as { runId: string; cardId: string; repo: string; prNumber: number; body: string }[];
+  }
+  dropPendingPrComment(runId: string): void {
+    this.db.prepare("DELETE FROM pending_pr_comments WHERE runId=?").run(runId);
   }
   /** What a running review is doing now; shown in the Reviews tab until it finishes. */
   setAutoReviewProgress(runId: string, details: string): void {
@@ -1823,7 +1864,7 @@ export class Board {
       if (waitsOnDependencies(card)) throw this.blockedError(cardId);
       if (this.getApproval(cardId)) throw new Error("Approval is in progress; retry Approve and merge into local main");
       if (this.db.prepare("SELECT 1 FROM auto_review_jobs WHERE cardId=? AND state='running' LIMIT 1").get(cardId))
-        throw new Error("Agent review is in progress; wait for its result before running Pi again");
+        throw new ReviewRunningError("Agent review is in progress; wait for its result before running Pi again");
       const repoBoard = this.listBoards().find(item => item.repo === card.repo);
       if (repoBoard?.autoPickupEnabled && atRunCapacity(repoBoard, this.runningCount(card.repo)))
         throw new RunLimitError(`Repository is at its ${repoBoard.pickupConcurrency}-run concurrency limit`);

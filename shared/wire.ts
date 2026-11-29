@@ -55,7 +55,10 @@ export type ReviewAction =
   | "needs_you";
 /**
  * The pull request linked to a card on a github-pr board. `prOverrideUrl` replaces the branch lookup.
- * `prPushedRunId` is the run whose work Approve last pushed to the PR; a newer run needs Approve again.
+ * `prPushedRunId` is the run whose work Topiary last pushed to the PR; GitHub sync pushes a newer one.
+ * `prDraftRunId` is the attempt nobody approved for which Topiary made the PR a draft; null once it is ready again.
+ * `prDraft` is 1 while GitHub last reported the PR as a draft.
+ * `prForeignHead` is the PR head when someone else pushed it and the card's worktree lacks it; null otherwise.
  * `prCiPending` is set while Topiary holds a CI failure to send back to Pi (waiting for the other checks to settle).
  */
 type CardPullRequest = {
@@ -68,6 +71,9 @@ type CardPullRequest = {
   ciReworks: number;
   ciReworkSha: string | null;
   prPushedRunId: string | null;
+  prDraftRunId: string | null;
+  prDraft: number;
+  prForeignHead: string | null;
   prCiPending: number;
   conflictRepairs: number;
   conflictRepairKey: string | null;

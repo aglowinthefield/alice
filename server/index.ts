@@ -14,7 +14,7 @@ import { buildStats } from "./stats.js";
 import { renderMetrics } from "./metrics.js";
 import { turboCacheUsage } from "./turbo-summary.js";
 import { PoisonedSessionError, Worker } from "./worker.js";
-import { CommitHookError, Integration, IntegrationConflictError, PushHookError } from "./integration.js";
+import { CommitHookError, Integration, IntegrationConflictError, PushHookError, type PushedBy } from "./integration.js";
 import { OriginMain } from "./origin-main.js";
 import { AutoReview, sendBackReason } from "./auto-review.js";
 import { AutoPickup } from "./auto-pickup.js";
@@ -29,7 +29,7 @@ import { attachmentPath, attachmentsPrompt, removeAttachmentFiles, removeCardAtt
 
 import { PullRequestFeed } from "./pull-request-feed.js";
 import { cardHistory } from "./card-history.js";
-import { GitHub, GitHubSync, boardGithubRepo, detectGithubIntegration } from "./github.js";
+import { GitHub, GitHubSync, boardGithubRepo, detectGithubIntegration, type SyncPushTarget } from "./github.js";
 import { acquireLock } from "./lock.js";
 import { parseDiff } from "../src/diff-lines.js";
 import { parseModelList, piModelArgs, validateAgentModels } from "../shared/agent-models.js";
@@ -92,8 +92,8 @@ const readiness = new Readiness(board, integration, {
   sendBack: (card, error) => sendBackHookFailure(card, error),
 });
 /** Approve's push on a github-pr board: skips the pre-push hook for a commit that passed it at Review. */
-const openPullRequest = (card: Card, fingerprint: string, draft?: { title: string; body: string }, pushedBy?: "operator" | "ci-fix" | "agent-review" | "auto-pull-request", handoff?: string) =>
-  integration.openPullRequest(card, fingerprint, github, draft, pushedBy, () => readiness.passedCommit(card.id), handoff);
+const openPullRequest = (card: Card, fingerprint: string, draft?: { title: string; body: string }, pushedBy?: PushedBy, handoff?: string, sync?: SyncPushTarget) =>
+  integration.openPullRequest(card, fingerprint, github, draft, pushedBy, () => readiness.passedCommit(card.id), handoff, sync);
 board.onRun((event, run) => {
   if (event === "started") readiness.cancel(run.cardId);
   if (event === "finished" && run.worktree && board.boardForRepo(board.getCard(run.cardId)?.repo ?? "")?.sharedCaches.includes("turbo")) {
@@ -122,7 +122,7 @@ async function draftForPullRequest(card: Card, fingerprint: string, lead: string
   return draft;
 }
 async function pushDrafted(card: Card, fingerprint: string, draft: { title: string; body: string }, pushedBy: "agent-review" | "auto-pull-request", handoff?: string): Promise<Card> {
-  const opened = await sendBackRefusedPush(card, () => openPullRequest(card, fingerprint, draft, pushedBy, handoff));
+  const opened = await readiness.pushOrSendBack(card, true, () => openPullRequest(card, fingerprint, draft, pushedBy, handoff));
   void githubSync.syncBoard(board.boardForRepo(card.repo)!.id);
   return opened;
 }
@@ -169,39 +169,13 @@ const github = new GitHub(process.env.TOPIARY_GH_BIN || "gh");
 const pullFeed = new PullRequestFeed(board, github);
 const githubSync = new GitHubSync(board, dataDir, github, process.env.TOPIARY_WT_BIN ?? "wt", Number(process.env.TOPIARY_GITHUB_SYNC_MS) || 60_000,
   card => worker.start(card, "manual", board.getCiFeedback(card.id)?.source === "comment" ? "to make the changes requested on the pull request" : "to fix failing CI on the pull request"),
-  card => sendBackRefusedPush(card, () => openPullRequest(card, integration.reviewFingerprint(card), undefined, "ci-fix")));
+  (card, target, findings) => readiness.pushOrSendBack(card, true,
+    () => openPullRequest(card, "", undefined, findings === undefined ? "ci-fix" : "attempt", findings, target)));
 githubSync.onMerged = cardId => integration.updateDependents(cardId);
 /** The machine-wide agent limit in force and how many agents run now, for Settings and the CLI. */
 const agentSlots = () => { const { limit, active } = board.machineCapacity(); return { activeAgentsLimit: limit, activeAgents: active }; };
 // Posts a message to a Discord channel when a run finishes. The webhook comes from Settings, or TOPIARY_DISCORD_WEBHOOK_URL when Settings has none.
 new Discord(board, () => board.getSettings().discordWebhookUrl || envDiscordWebhook);
-/**
- * Runs a push. When the repository's pre-push hook refuses it, the hook's output goes back to the card's coding agent
- * as a new run, like failed CI, and the card (now running) is returned. At the run limit the output waits for a free
- * slot, and the push error says so. If the run cannot start for another reason, the push error stands.
- */
-async function sendBackRefusedPush(card: Card, push: () => Promise<Card>): Promise<Card> {
-  try {
-    const pushed = await push();
-    // Pushed after all (the operator fixed it by hand, say): an earlier refusal still waiting for a slot is stale.
-    const waiting = board.getCiFeedback(card.id)?.source;
-    if (waiting === "push" || waiting === "commit") board.clearCiFeedback(card.id);
-    return pushed;
-  }
-  catch (error) {
-    if (!(error instanceof PushHookError)) throw error;
-    let started: boolean;
-    try { started = sendBackHookFailure(card, error); }
-    catch (startError) {
-      throw new Error(`${error.message}\n\nTopiary could not send it back to the agent: ${startError instanceof Error ? startError.message : String(startError)}`);
-    }
-    if (!started) {
-      board.noteCard(card.id, "The pre-push hook refused the push. Its output goes to the agent once a run can start (the repository is at its run limit, or Topiary is restarting)");
-      throw new Error(`${error.message}\n\nTopiary cannot start a run yet (the repository is at its run limit, or Topiary is restarting), so it sends this to the agent as soon as one can start.`);
-    }
-    return board.getCard(card.id)!;
-  }
-}
 /** Keeps a refused hook's output for the card's next run and starts it; false when no run can start yet. */
 function sendBackHookFailure(card: Card, error: PushHookError | CommitHookError): boolean {
   return error instanceof PushHookError ? worker.sendBackHookFailure(card, "push", error.sha, error.output) : worker.sendBackHookFailure(card, "commit", "", error.output);
@@ -893,7 +867,7 @@ const server = createServer(async (req, res) => {
           if (repoBoard.integration === "github-pr") {
             if ((title !== undefined || prBody !== undefined) && (typeof title !== "string" || !title.trim() || title.length > 250 || typeof prBody !== "string" || prBody.length > 20_000))
               throw new Error("Pull request title (up to 250 characters) and body (up to 20,000) are required");
-            const card = await sendBackRefusedPush(item, () => openPullRequest(item, fingerprint, typeof title === "string" ? { title, body: prBody as string } : undefined));
+            const card = await readiness.pushOrSendBack(item, false, () => openPullRequest(item, fingerprint, typeof title === "string" ? { title, body: prBody as string } : undefined));
             void githubSync.syncBoard(repoBoard.id);
             send(res, 200, card); return;
           }

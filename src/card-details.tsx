@@ -1478,13 +1478,19 @@ export function CardDetails({
                   );
                 }}
               >
-                {integration === "github-pr" && card.prState === "OPEN"
-                  ? `Approve and update PR #${card.prNumber}`
-                  : integration === "github-pr"
-                    ? draftStarted
-                      ? "Reopen PR draft"
-                      : "Approve and open PR"
-                    : "Approve and merge into local main"}
+                {integration === "github-pr" &&
+                card.prState === "OPEN" &&
+                card.prDraft &&
+                card.prDraftRunId &&
+                card.prPushedRunId === runs[0]?.id
+                  ? `Approve and mark PR #${card.prNumber} ready`
+                  : integration === "github-pr" && card.prState === "OPEN"
+                    ? `Approve and update PR #${card.prNumber}`
+                    : integration === "github-pr"
+                      ? draftStarted
+                        ? "Reopen PR draft"
+                        : "Approve and open PR"
+                      : "Approve and merge into local main"}
               </Button>
             )}
             {card?.status === "review" && currentReview && (

@@ -367,7 +367,7 @@ export class AutoReview {
         this.board.finishAutoReview(run.id, "pull_request", `${verdict.reason}\n\nOpened ${opened.prUrl}`, fingerprint, undefined, "", checks);
         console.log(`Auto-review opened ${opened.prUrl} for card ${card.id} in ${card.repo}`);
       } else {
-        this.board.finishAutoReview(run.id, "needs_human", `Agent approved, but the push did not reach a pull request (the pre-push hook may have sent it back to the implementer): ${verdict.reason}`, fingerprint, undefined, "", checks);
+        this.board.finishAutoReview(run.id, "needs_human", `Agent approved, but the push did not reach a pull request (the pre-push hook may have sent it back to the implementer): ${verdict.reason}`, fingerprint, undefined, "The agent reviewer approved this attempt, but Topiary's push of it did not reach the pull request, so a person should check it.", checks);
       }
     } catch (error) {
       const reason = error instanceof Error ? error.message : "Unknown auto-review failure";

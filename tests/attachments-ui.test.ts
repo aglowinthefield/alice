@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { chromium, type Locator, type Page } from "playwright";
+import { createServer as createHttpServer } from "node:http";
 import { createServer } from "vite";
 
 /**
@@ -391,9 +392,25 @@ test("clicking an image in an agent report opens the lightbox over the report's 
   } finally { await browser.close(); await server.close(); }
 });
 
-test("pasting an image into the new card form attaches it, and uploads it once the card exists", async () => {
+test("pasting an image into the new card form attaches it, and the card is created with it", async () => {
   const server = await createServer({ server: { host: "127.0.0.1", port: 0, strictPort: false } });
   await server.listen();
+  // WebKit's request interception reports an empty body for a File upload, so uploads go on to this server to be read.
+  const uploads: { name: string; type: string; body: Buffer }[] = [];
+  const recorder = createHttpServer((request, response) => {
+    // WebKit sends the forwarded request cross-origin, preflight included.
+    response.setHeader("Access-Control-Allow-Origin", "*");
+    response.setHeader("Access-Control-Allow-Headers", "content-type");
+    if (request.method === "OPTIONS") return void response.writeHead(204).end();
+    const chunks: Buffer[] = [];
+    request.on("data", chunk => chunks.push(chunk));
+    request.on("end", () => {
+      uploads.push({ name: new URL(request.url!, "http://recorder").searchParams.get("name") ?? "", type: request.headers["content-type"] ?? "", body: Buffer.concat(chunks) });
+      response.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ id: `u${uploads.length}` }));
+    });
+  });
+  await new Promise<void>(resolve => recorder.listen(0, "127.0.0.1", resolve));
+  const recorderPort = (recorder.address() as { port: number }).port;
   const browser = await chromium.launch();
   try {
     const page = await browser.newPage();
@@ -415,16 +432,16 @@ test("pasting an image into the new card form attaches it, and uploads it once t
       "/api/boards/board/cards/card/pr-draft": { startedAt: 0, steps: [], fingerprint: null },
       "/api/status": { draining: false, activeRuns: 0 },
     };
-    const uploads: { name: string; type: string; body: Buffer }[] = [];
+    const creates: { uploads: string[] }[] = [];
     await page.route("**/api/**", async route => {
       const request = route.request();
       const url = new URL(request.url());
-      if (request.method() === "POST" && url.pathname === "/api/boards/board/cards") return route.fulfill({ json: card });
-      if (request.method() === "POST" && url.pathname === "/api/boards/board/cards/card/attachments") {
-        const body = request.postDataBuffer() ?? Buffer.alloc(0);
-        uploads.push({ name: url.searchParams.get("name") ?? "", type: request.headers()["content-type"] ?? "", body });
-        return route.fulfill({ json: { id: `a${uploads.length}`, cardId: "card", messageId: null, name: url.searchParams.get("name"), type: "image/png", size: body.length, createdAt: "2026-01-01" } });
+      if (request.method() === "POST" && url.pathname === "/api/boards/board/cards") {
+        creates.push(request.postDataJSON());
+        return route.fulfill({ json: card });
       }
+      if (request.method() === "POST" && url.pathname === "/api/boards/board/uploads")
+        return route.continue({ url: `http://127.0.0.1:${recorderPort}${url.pathname}${url.search}` });
       assert.ok(url.pathname in data, `Unexpected API request: ${request.method()} ${url.pathname}`);
       await route.fulfill({ json: data[url.pathname] });
     });
@@ -437,13 +454,14 @@ test("pasting an image into the new card form attaches it, and uploads it once t
     const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64");
     const shot = (marker: number) => Buffer.concat([png, Buffer.from([marker])]);
     // A clipboard paste the way a browser delivers a screenshot: one image file named "image.png", optionally with
-    // text, dispatched to whatever element has focus.
-    const paste = (marker: number, text = "") => page.evaluate(({ bytes, text }) => {
+    // text, dispatched to whatever element has focus, or to the page body.
+    const paste = (marker: number, text = "", target: "focus" | "body" = "focus") => page.evaluate(({ bytes, text, target }) => {
       const data = new DataTransfer();
       data.items.add(new File([Uint8Array.from(bytes)], "image.png", { type: "image/png" }));
       if (text) data.setData("text/plain", text);
-      (document.activeElement ?? document.body).dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
-    }, { bytes: [...shot(marker)], text });
+      const element = target === "body" ? document.body : (document.activeElement ?? document.body);
+      element.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+    }, { bytes: [...shot(marker)], text, target });
     await description.focus();
     const dialog = page.getByRole("dialog", { name: "New card" });
     const pending = async () => (await dialog.getByRole("button", { name: /^Remove / }).evaluateAll(buttons => buttons.map(button => button.getAttribute("aria-label")!.replace(/^Remove /, ""))));
@@ -457,9 +475,9 @@ test("pasting an image into the new card form attaches it, and uploads it once t
     // Removing the first and pasting again must not repeat pasted-image-2.
     await dialog.getByRole("button", { name: "Remove pasted-image-1.png" }).click();
     await dialog.getByText(/pasted-image-1\.png/).waitFor({ state: "detached" });
-    // The focused Remove button is gone, so focus is on the dialog itself, outside the form. Paste there as is.
-    assert.deepEqual(await page.evaluate(() => ({ dialog: document.activeElement?.getAttribute("role"), inForm: !!document.activeElement?.closest("form") })), { dialog: "dialog", inForm: false });
-    await paste(3);
+    // The Remove button is gone, so focus is outside the form: on the dialog in Chromium, on the page body in Safari,
+    // which doesn't focus a clicked button. Paste on the body, the furthest from the form.
+    await paste(3, "", "body");
     await dialog.getByText(/pasted-image-1\.png/).waitFor();
     const names = await pending();
     assert.deepEqual(names, ["pasted-image-2.png", "pasted-image-1.png"]);
@@ -471,5 +489,6 @@ test("pasting an image into the new card form attaches it, and uploads it once t
     assert.deepEqual(uploads.map(item => item.type), ["image/png", "image/png"]);
     assert.ok(uploads[0].body.equals(shot(2)), "pasted-image-2.png has the second paste's bytes");
     assert.ok(uploads[1].body.equals(shot(3)), "pasted-image-1.png has the third paste's bytes");
-  } finally { await browser.close(); await server.close(); }
+    assert.deepEqual(creates.map(item => item.uploads), [["u1", "u2"]], "one create claims both pasted files");
+  } finally { await browser.close(); await server.close(); recorder.close(); }
 });

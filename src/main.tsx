@@ -4779,14 +4779,10 @@ function CardForm({
   const pending = useRef(false);
   const [submitting, setSubmitting] = useState(false);
   const [failure, setFailure] = useState("");
-  const form = useRef<HTMLFormElement>(null);
-  // A new card takes a pasted image anywhere in its dialog, not only inside the form: removing an attachment
-  // unmounts the focused button, and the dialog then moves focus to its own content element.
+  // A new card takes a pasted image wherever focus is while its modal dialog is open, not only inside the form:
+  // after Remove, focus is on the dialog, or on the page body in Safari, which doesn't focus a clicked button.
   useEffect(() => {
     if (initial) return;
-    const dialog =
-      form.current?.closest<HTMLElement>('[role="dialog"]') ?? form.current;
-    if (!dialog) return;
     const paste = (event: ClipboardEvent) => {
       const pasted = event.clipboardData
         ? pastedImages(event.clipboardData)
@@ -4799,8 +4795,8 @@ function CardForm({
         ...namePastedImages(pasted, previous),
       ]);
     };
-    dialog.addEventListener("paste", paste);
-    return () => dialog.removeEventListener("paste", paste);
+    document.addEventListener("paste", paste);
+    return () => document.removeEventListener("paste", paste);
   }, [initial]);
   function submit(event: FormEvent) {
     event.preventDefault();
@@ -4826,7 +4822,6 @@ function CardForm({
     "w-full rounded-md border border-border bg-background px-3 py-2.5 text-sm text-foreground outline-none placeholder:text-muted-foreground focus:border-primary";
   return (
     <form
-      ref={form}
       onSubmit={submit}
       onKeyDown={(event) => {
         if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {

@@ -7,18 +7,18 @@ struct RepoBadge: View {
     var size: CGFloat = 32
 
     var body: some View {
-        let name = icon ?? "topiary_smile"
+        let name = icon ?? "juniper"
         ZStack {
             RoundedRectangle(cornerRadius: size * 0.31).fill(T.repoColor(color).opacity(0.16))
             if let image = Self.image(name) {
-                Image(uiImage: image).interpolation(.none).resizable().scaledToFit().padding(size * 0.15)
+                Image(uiImage: image).resizable().scaledToFit().padding(size * 0.15)
             }
         }
         .frame(width: size, height: size)
     }
 
     static func image(_ name: String) -> UIImage? {
-        for n in [name, "topiary_smile"] {
+        for n in [name, "juniper"] {
             if let path = Bundle.main.path(forResource: n, ofType: "png", inDirectory: "Icons") { return UIImage(contentsOfFile: path) }
         }
         return nil
@@ -31,7 +31,7 @@ struct BrandIcon: View {
         ZStack {
             RoundedRectangle(cornerRadius: size * 0.28).fill(T.card)
             RoundedRectangle(cornerRadius: size * 0.28).stroke(T.border)
-            if let image = RepoBadge.image("topiary") {
+            if let image = RepoBadge.image("juniper") {
                 Image(uiImage: image).resizable().scaledToFit().padding(size * 0.1)
             }
         }

@@ -38,6 +38,14 @@ import { Updates, installScript, promoteStagedUi } from "./updates.js";
 import { PushNotifications } from "./push.js";
 import { Telemetry, doctorCheck, errorType, runOutcome } from "./telemetry.js";
 import { machineChecks } from "./doctor.js";
+import { addEnvSecrets, addWebhookSecret } from "./secrets.js";
+
+// Secret values in this environment are hidden from logs, stored transcripts and PR bodies. Agents, hooks and every
+// other child inherit this environment, and none of them needs the webhook, so it leaves the environment here.
+const envDiscordWebhook = process.env.TOPIARY_DISCORD_WEBHOOK_URL;
+delete process.env.TOPIARY_DISCORD_WEBHOOK_URL;
+addEnvSecrets();
+addWebhookSecret(envDiscordWebhook);
 
 // The Logs view reads this process's console output from here.
 const logs = new LogBuffer();
@@ -167,7 +175,7 @@ githubSync.onMerged = cardId => integration.updateDependents(cardId);
 /** The machine-wide agent limit in force and how many agents run now, for Settings and the CLI. */
 const agentSlots = () => { const { limit, active } = board.machineCapacity(); return { activeAgentsLimit: limit, activeAgents: active }; };
 // Posts a message to a Discord channel when a run finishes. The webhook comes from Settings, or TOPIARY_DISCORD_WEBHOOK_URL when Settings has none.
-new Discord(board, () => board.getSettings().discordWebhookUrl || process.env.TOPIARY_DISCORD_WEBHOOK_URL);
+new Discord(board, () => board.getSettings().discordWebhookUrl || envDiscordWebhook);
 /**
  * Runs a push. When the repository's pre-push hook refuses it, the hook's output goes back to the card's coding agent
  * as a new run, like failed CI, and the card (now running) is returned. At the run limit the output waits for a free

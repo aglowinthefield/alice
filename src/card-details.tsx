@@ -9,7 +9,12 @@ import {
   Square,
 } from "lucide-react";
 import { api } from "./api.js";
-import { AgentBadge, AttemptList, CostBadge } from "./attempts.js";
+import {
+  AgentBadge,
+  AttemptList,
+  CostBadge,
+  SendBackBadge,
+} from "./attempts.js";
 import { CardHistory, type CardHistoryEntry } from "./card-history.js";
 import { CardAttachments, RunAttachments } from "./attachments.js";
 import { DiscussionPanel } from "./discussion.js";
@@ -58,7 +63,7 @@ import {
   PushProgressPanel,
   type PushProgress,
 } from "./push-progress.js";
-import { confirmAction } from "./confirm.js";
+import { confirmAction, confirmRun } from "./confirm.js";
 
 type Props = {
   boardId: string;
@@ -502,6 +507,16 @@ export function CardDetails({
             )
               event.preventDefault();
           }}
+          // Likewise, Escape pressed in a dialog it opened belongs to that dialog. Radix can count the side panel as the
+          // top layer then, and would close it under the open dialog.
+          data-card-details=""
+          onEscapeKeyDown={(event) => {
+            const owner =
+              event.target instanceof Element &&
+              event.target.closest('[role="dialog"], [role="alertdialog"]');
+            if (owner && !owner.hasAttribute("data-card-details"))
+              event.preventDefault();
+          }}
           style={
             side && !expandedDetails
               ? ({ "--card-width": `${sideWidth}px` } as CSSProperties)
@@ -589,6 +604,7 @@ export function CardDetails({
                   {reviewActionLabels[card.reviewAction]}
                 </Badge>
               )}
+            {card && <SendBackBadge card={card} jobs={autoJobs} />}
             <span title={card?.repo} className="small-print text-ink-muted">
               {card?.repo.split("/").filter(Boolean).pop()}
             </span>
@@ -1344,8 +1360,8 @@ export function CardDetails({
                   onClick={async () => {
                     if (
                       settings?.confirmRunStart &&
-                      !(await confirmAction(
-                        "Start Pi on this card? This run may use paid model tokens and can edit its Git worktree.",
+                      !(await confirmRun(
+                        "Start Pi on this card? This run may use paid model tokens.",
                       ))
                     )
                       return;

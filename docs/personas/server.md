@@ -15,9 +15,9 @@ What this domain refuses. Each id is written in full as `server/I1` elsewhere. I
 | Id | Rule | Sources |
 |---|---|---|
 | I1 | The server listens on loopback unless `TOPIARY_HOST` says otherwise. Exposure beyond this machine is opted into, never the default. | [index.ts:64](https://github.com/aglowinthefield/topiary/blob/main/server/index.ts#L64) |
-| I2 | A request whose Host is not loopback or an allowed host gets 403, so a web page can't reach the API through DNS rebinding, and a state-changing request (anything but GET) from an origin that isn't allowed gets 403 too. Extra hosts are opted into with \`TOPIARY_ALLOWED_HOSTS\`. | [index.ts:201](https://github.com/aglowinthefield/topiary/blob/main/server/index.ts#L201), [index.ts:300](https://github.com/aglowinthefield/topiary/blob/main/server/index.ts#L300), [index.ts:302](https://github.com/aglowinthefield/topiary/blob/main/server/index.ts#L302) |
-| I3 | The CLI refuses a configured server URL that isn't on loopback unless \`TOPIARY_ALLOW_REMOTE=1\`, so a mistyped URL never sends commands to another machine. | [topiary.mjs:46](https://github.com/aglowinthefield/topiary/blob/main/scripts/topiary.mjs#L46) |
-| I4 | One server owns a data directory at a time. It takes an exclusive lock before opening the database or recovering runs, and takes over only a lock left by a dead server. | [index.ts:49](https://github.com/aglowinthefield/topiary/blob/main/server/index.ts#L49) |
+| I2 | A request whose Host is not loopback or an allowed host gets 403, so a web page can't reach the API through DNS rebinding; a state-changing request (anything but GET) that sends an Origin that isn't allowed gets 403 too. Extra hosts are opted into with \`TOPIARY_ALLOWED_HOSTS\`. | [index.ts:201](https://github.com/aglowinthefield/topiary/blob/main/server/index.ts#L201), [index.ts:300](https://github.com/aglowinthefield/topiary/blob/main/server/index.ts#L300), [index.ts:302](https://github.com/aglowinthefield/topiary/blob/main/server/index.ts#L302) |
+| I3 | The CLI refuses a configured server URL that isn't on loopback unless \`TOPIARY_ALLOW_REMOTE=1\`. | [topiary.mjs:46](https://github.com/aglowinthefield/topiary/blob/main/scripts/topiary.mjs#L46) |
+| I4 | One server owns a data directory at a time: it takes an exclusive lock before opening the database or recovering runs, and takes over a lock only when the server that held it is dead. | [index.ts:49](https://github.com/aglowinthefield/topiary/blob/main/server/index.ts#L49) |
 
 ## Proposed invariants
 

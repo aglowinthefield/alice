@@ -4,7 +4,14 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { unionMergeLine } from "../src/gitattributes.js";
+import { unionMergeLine, unionMergeSafe } from "../src/gitattributes.js";
+
+test("merge=union is suggested only for prose and one-line-per-entry lists", () => {
+  for (const file of ["README.md", "docs/CHANGES.MD", "config/allowlist.txt", ".gitignore", "web/.dockerignore", ".prettierignore"])
+    assert.equal(unionMergeSafe(file), true, file);
+  for (const file of ["server/board.ts", "src/main.tsx", "package.json", "md", "docs/md.ts", "ignore", "Cargo.lock", ".gitattributes"])
+    assert.equal(unionMergeSafe(file), false, file);
+});
 
 // Git is the judge: each suggested line must give merge=union to its own file and to no other path.
 test("the suggested merge=union line matches exactly its file, whatever the name holds", () => {

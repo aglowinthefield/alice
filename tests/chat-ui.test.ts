@@ -3,13 +3,13 @@ import assert from "node:assert/strict";
 import { chromium, type Locator, type Page, type Route } from "playwright";
 import { createServer } from "vite";
 
-const boards = [{ id: "b1", repo: "/tmp/b1", remoteUrl: "", autoCollapseEmptySwimlanes: false }];
+const boards = [{ id: "b1", repo: "/tmp/b1", remoteUrl: "" }];
 const chat = { id: "c1", boardId: "b1", title: "What is blocked?", model: "openai/gpt-6.1-sol", thinking: "low", createdAt: "2025-01-01T00:00:00Z", updatedAt: "2025-01-01T00:00:00Z" };
 const messages = [
   { id: "m1", chatId: "c1", role: "user", body: "What is blocked?", parts: [], createdAt: "2025-01-01T00:00:00Z" },
   { id: "m2", chatId: "c1", role: "agent", body: "Card B waits on A.", createdAt: "2025-01-01T00:00:01Z",
     parts: [
-      { type: "tool", id: "t1", name: "bash", input: "alice cards", output: "A\nB", status: "done" },
+      { type: "tool", id: "t1", name: "bash", input: "topiary cards", output: "A\nB", status: "done" },
       { type: "text", text: "Card B waits on A." },
     ] },
 ];
@@ -39,7 +39,7 @@ test("the Chat tab lists chats, shows tool calls, streams the live reply", async
     const row = page.getByRole("button", { name: "b1", exact: true });
     await row.waitFor();
     if ((await row.getAttribute("aria-expanded")) !== "true") await row.click();
-    await page.getByRole("button", { name: "Chat", exact: true }).click();
+    await page.getByRole("link", { name: "Chat", exact: true }).click();
     assert.match(page.url(), /\/board\/b1\/chat$/);
     await page.getByRole("navigation", { name: "Chats" }).getByRole("button", { name: "What is blocked?", exact: true }).waitFor();
     await page.locator("[data-role='agent']").getByText("Card B waits on A.").waitFor();
@@ -189,7 +189,7 @@ test("unread replies show per chat and as board totals, and looking at a chat cl
     const list = [{ id: "c1", topic: "First", unread: 1 }, { id: "c2", topic: "Second", unread: 2 }];
     const { views, nav, unreadOf } = await unreadHarness(page, list);
     await page.goto(`${server.resolvedUrls!.local[0]}board/b1/chat`);
-    const sidebarChat = page.getByRole("button", { name: /^Chat\b/ });
+    const sidebarChat = page.getByRole("link", { name: /^Chat\b/ });
     await sidebarChat.locator("[data-chat-unread='3']").waitFor();
     await unreadOf("First").filter({ hasText: "1" }).waitFor();
     await unreadOf("Second").filter({ hasText: "2" }).waitFor();
@@ -214,7 +214,8 @@ test("unread replies show per chat and as board totals, and looking at a chat cl
     assert.equal(await row.locator("[data-chat-unread]").count(), 0, "an open repository shows the total on its Chat entry only");
     await row.click();
     await row.locator("[data-chat-unread='1']").waitFor();
-    assert.equal(await sidebarChat.count(), 0, "a collapsed repository hides its Chat entry and shows the total on its row");
+    // The entry slides shut before it hides.
+    await sidebarChat.waitFor({ state: "hidden" });
   } finally {
     await browser.close();
     await server.close();
@@ -309,7 +310,7 @@ test("unread counts that move between chats show up even when the board's total 
     list[2].unread = 1;
     await unreadOf("Third").filter({ hasText: "1" }).waitFor({ timeout: 10_000 });
     assert.equal(await unreadOf("Second").count(), 0);
-    await page.getByRole("button", { name: /^Chat\b/ }).locator("[data-chat-unread='1']").waitFor();
+    await page.getByRole("link", { name: /^Chat\b/ }).locator("[data-chat-unread='1']").waitFor();
   } finally {
     await browser.close();
     await server.close();
@@ -560,7 +561,7 @@ async function openChat(opts: { onC2?: (route: Route) => Promise<void>; onSend?:
   const row = page.getByRole("button", { name: "b1", exact: true });
   await row.waitFor();
   if ((await row.getAttribute("aria-expanded")) !== "true") await row.click();
-  await page.getByRole("button", { name: "Chat", exact: true }).click();
+  await page.getByRole("link", { name: "Chat", exact: true }).click();
   const nav = page.getByRole("navigation", { name: "Chats" });
   await nav.getByRole("button", { name: "What is blocked?", exact: true }).waitFor();
   await page.locator("[data-role='agent']").getByText("Card B waits on A.").waitFor();
@@ -792,7 +793,7 @@ test("shortening or deleting the longest label lowers the maximum and clamps a w
       { id: "c1", topic: "Hi", unread: 0 },
       { id: "c2", topic: "Why is card B still waiting on A", unread: 0 },
     ];
-    await page.addInitScript(() => localStorage.setItem("alice-chat-sidebar-width", "900"));
+    await page.addInitScript(() => localStorage.setItem("topiary-chat-sidebar-width", "900"));
     await unreadHarness(page, list);
     await page.goto(`${server.resolvedUrls!.local[0]}board/b1/chat`);
     const nav = page.getByRole("navigation", { name: "Chats" });

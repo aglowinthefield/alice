@@ -11,7 +11,7 @@ test("a repository's Card retries model is saved with its other models and is no
     await server.listen();
     browser = await chromium.launch();
     const page = await browser.newPage();
-    let board: Record<string, unknown> = { id: "board", repo: "/tmp/example", icon: "sprinkle_donut", color: "violet", remoteUrl: "", autoCollapseEmptySwimlanes: false, agentModels: { ...emptyAgentModels(), work: { model: "anthropic/claude-sonnet-4-5", thinking: "" } } };
+    let board: Record<string, unknown> = { id: "board", repo: "/tmp/example", icon: "sprinkle_donut", color: "violet", remoteUrl: "", agentModels: { ...emptyAgentModels(), work: { model: "anthropic/claude-sonnet-4-5", thinking: "" } } };
     const patches: unknown[] = [];
     await page.route("**/api/**", async route => {
       const path = new URL(route.request().url()).pathname;
@@ -45,7 +45,7 @@ test("a repository's Card retries model is saved with its other models and is no
     await retry.fill(" anthropic/claude-opus-4-1 ");
     await page.getByRole("combobox", { name: "Card retries thinking" }).selectOption("high");
     await retry.scrollIntoViewIfNeeded();
-    if (process.env.ALICE_SCREENSHOT) await retry.locator("xpath=ancestor::form").screenshot({ path: process.env.ALICE_SCREENSHOT });
+    if (process.env.TOPIARY_SCREENSHOT) await retry.locator("xpath=ancestor::form").screenshot({ path: process.env.TOPIARY_SCREENSHOT });
     await save.click();
     await page.waitForFunction(() => (document.querySelector("button[type=submit]:disabled")));
     assert.deepEqual(patches, [{ agentModels: { ...emptyAgentModels(), work: { model: "anthropic/claude-sonnet-4-5", thinking: "" }, retry: { model: "anthropic/claude-opus-4-1", thinking: "high" } } }]);

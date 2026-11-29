@@ -8,11 +8,15 @@ import type {
 } from "../shared/agent-models.js";
 import type { Card, CardPriority, CardStatus } from "../shared/wire.js";
 import type { RepoColor, RepoIcon } from "./repo-appearance.js";
+import type { Tone } from "./components/ui/badge";
 
-export type { Card, ReviewAction, ReviewWait, Run } from "../shared/wire.js";
+export type { Card, ReviewWait, Run } from "../shared/wire.js";
 export {
   agentApproved,
+  atSendBackLimit,
   cardActivity,
+  maxReviewerSendBacks,
+  sendBackText,
   needsYouLabels,
   needsYouStatuses,
   needsYourReview,
@@ -27,6 +31,17 @@ export {
   waitingOn,
 } from "../shared/card-state.js";
 export type Status = CardStatus;
+/** Each card status's house tone. src/style.css maps the --status-* colours the same way. */
+export const statusTone: Record<Status, Tone> = {
+  triage: "neutral",
+  ready: "attention",
+  running: "info",
+  review: "success",
+  failed: "danger",
+  interrupted: "warning",
+  done: "neutral",
+  archived: "other",
+};
 export type Board = {
   id: string;
   repo: string;
@@ -35,21 +50,18 @@ export type Board = {
   remoteUrl?: string;
   /** local: Approve merges into local main. github-pr: Approve opens a PR; Done once it merges on GitHub. */
   integration?: "local" | "github-pr";
-  /** What is stored: "github-pr" while pull requests are off in this build, where `integration` reads "local". */
-  integrationConfigured?: "local" | "github-pr";
   /** Why GitHub sync last failed; auto pickup waits while it is set. */
   integrationError?: string;
-  /** A sync problem Alice is retrying (a failed fetch); pickup is not paused. */
+  /** A sync problem Topiary is retrying (a failed fetch); pickup is not paused. */
   integrationWarning?: string;
   /** When GitHub sync last completed. */
   integrationSyncedAt?: string | null;
   /** The operator picked the integration mode; detection leaves it alone. */
   integrationChosen?: boolean;
-  /** Whether GitHub main only accepts pull requests; null until Alice could check. */
+  /** Whether GitHub main only accepts pull requests; null until Topiary could check. */
   githubMainProtected?: boolean | null;
   /** What the GitHub main check found, or why it could not run. */
   integrationNote?: string;
-  autoCollapseEmptySwimlanes: boolean;
   pushMainAfterMerge?: boolean;
   /** Build caches card worktrees share with the main checkout (shared/shared-caches.ts). */
   sharedCaches?: string[];
@@ -71,6 +83,10 @@ export type Board = {
   autoPickupEnabledAt: string | null;
   autoPickupError: string;
   pickupCostBudget?: number | null;
+  /** Minutes before Topiary stops a run (shared/run-limits.ts); always applies. */
+  runTimeoutMinutes?: number;
+  /** USD one run may spend before Topiary stops it; null is off. A spend limit, so only applied while limits are on. */
+  runCostLimit?: number | null;
   cost24h?: number;
   autoPickupBudgetReached?: boolean;
   agentModels?: BoardAgentModels;
@@ -80,8 +96,6 @@ export type Board = {
   newCards?: number;
   /** Finished chat turns the operator has not seen, summed over the board's chats. */
   chatUnread?: number;
-  /** Sentinel jobs that are running or queued to start. Done jobs never count. */
-  sentinelsInProgress?: number;
   /** Files that keep conflicting on this board and have not been dismissed since their last conflict. */
   conflictHotspots?: ConflictHotspot[];
 };
@@ -110,8 +124,16 @@ export type AutoReviewJob = {
   requeued: number;
   /** JSON list of `{ path, line?, comment }` the agent reviewer sent the card back with; empty when none. */
   changes: string;
+  /** JSON list of checks only a person can do, left by an approving or handing-off reviewer; empty when none. */
+  humanChecks?: string;
+  /** JSON list of the indexes into `humanChecks` a person has ticked for this run; empty when none. */
+  humanChecksTicked?: string;
+  /** Goes up on every saved tick and every re-review; a save names the revision it was made on. */
+  humanChecksRevision?: number;
+  /** Goes up only when a re-review replaces the list, so ticks still saving never show on the new one. */
+  humanChecksGeneration?: number;
 } & UsageFields;
-export type AliceSettings = {
+export type TopiarySettings = {
   confirmRunStart: boolean;
   notifyOnReview: boolean;
   cardDetailsLayout: "dialog" | "side";
@@ -126,7 +148,7 @@ export type AliceSettings = {
   /** The limit in force (automatic resolved) and the agents running now. */
   activeAgentsLimit?: number;
   activeAgents?: number;
-  /** False when the server has no ALICE_TELEMETRY_ENDPOINT; the toggle is then hidden. */
+  /** False when the server has no TOPIARY_TELEMETRY_ENDPOINT; the toggle is then hidden. */
   telemetryAvailable?: boolean;
 };
 export type ReviewComment = {
@@ -199,7 +221,7 @@ export const priorityTone = (value: number) =>
         ? "text-amber-400"
         : "text-muted-foreground";
 // Stable sort: equal priorities keep the server's existing order.
-export const byPriority = <T extends { priority?: number }>(items: T[]) =>
+const byPriority = <T extends { priority?: number }>(items: T[]) =>
   [...items].sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0));
 export const cardSorts = {
   priority: "Priority",
@@ -303,6 +325,8 @@ export type Attachment = {
   type: string;
   size: number;
   createdAt: string;
+  /** The run whose agent saved the file with `topiary attach`; null for a person's uploads. */
+  runId: string | null;
 };
 
 /** One message in a card's Discuss chat; "error" is a failed agent reply. */
@@ -379,39 +403,3 @@ export function moveId(
   ids.splice(at === -1 ? ids.length : at, 0, from);
   return ids;
 }
-
-export type SentinelKind = "pr-health" | "pr-requests";
-/** A persistent monitor. Not a card: it has no lane and no Review or Done. `enabled` false is paused. */
-export type Sentinel = {
-  id: string;
-  boardId: string;
-  kind: SentinelKind;
-  instructions: string;
-  scope: string;
-  intervalMs: number;
-  enabled: boolean;
-  nextRunAt: string;
-  lastRunAt: string | null;
-};
-export type SentinelFinding = {
-  key: string;
-  cardId: string;
-  outcome: "created" | "open" | "withdrawn";
-};
-export type SentinelRun = {
-  id: string;
-  sentinelId: string;
-  status: "running" | "succeeded" | "failed" | "interrupted";
-  startedAt: string;
-  finishedAt: string | null;
-  findings: SentinelFinding[];
-  summary: string;
-  error: string | null;
-};
-export type SentinelOverview = {
-  sentinel: Sentinel;
-  name: string;
-  running: boolean;
-  runs: SentinelRun[];
-  jobs: Card[];
-};

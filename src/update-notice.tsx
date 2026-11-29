@@ -33,8 +33,8 @@ const installHint = (updates: Updates, activeRuns: number) =>
       ? `Restarts after ${runs(activeRuns)} finish.`
       : "Nothing is running, so it restarts right away.";
 
-// Every card commit starts "Alice card: ", which says nothing in a list of mostly card commits.
-const subjectText = (subject: string) => subject.replace(/^Alice card: /, "");
+// Every card commit starts "Topiary card: ", which says nothing in a list of mostly card commits.
+const subjectText = (subject: string) => subject.replace(/^Topiary card: /, "");
 
 /** The pending commits, newest first: short hash in a fixed column so wrapped subjects line up. */
 function Changelog({
@@ -117,10 +117,10 @@ export function UpdateNotice({
         className="fixed bottom-3 left-3 z-50 lg:bottom-20 flex items-center gap-3 rounded-lg border border-border bg-popover py-1.5 pr-1.5 pl-3 text-sm text-foreground shadow-lg"
       >
         <span className="size-2 shrink-0 rounded-full bg-status-review" />
-        Alice's interface was updated.
+        Topiary's interface was updated.
         <Button
           size="sm"
-          variant="outline"
+          variant="secondary"
           data-testid="update-notice-reload"
           onClick={() => window.location.reload()}
         >
@@ -197,11 +197,11 @@ export function UpdateNotice({
               {installHint(updates!, status!.activeRuns)}
             </p>
             <div className="flex items-center gap-2">
-              <Button size="sm" onClick={install}>
+              <Button variant="main" size="sm" onClick={install}>
                 {installLabel(updates!)}
               </Button>
               {onOpenSettings && (
-                <Button size="sm" variant="ghost" onClick={onOpenSettings}>
+                <Button size="sm" variant="text" onClick={onOpenSettings}>
                   Open in settings
                 </Button>
               )}
@@ -252,7 +252,7 @@ export function UpdatesPanel() {
     return (
       <p className="text-sm text-muted-foreground">
         {failed
-          ? "Alice is not responding. It may be restarting."
+          ? "Topiary is not responding. It may be restarting."
           : "Loading…"}
       </p>
     );
@@ -312,7 +312,7 @@ export function UpdatesPanel() {
               testId="settings-changelog"
               className="mt-3 max-h-72"
             />
-            <Button className="mt-4" size="sm" onClick={install}>
+            <Button variant="main" className="mt-4" size="sm" onClick={install}>
               {installLabel(updates)}
             </Button>
             <p className="mt-2 text-xs text-muted-foreground">

@@ -11,12 +11,13 @@ import { AutoPullRequest } from "../server/auto-pull-request.js";
 
 function git(repo: string, ...args: string[]) { return execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" }).trim(); }
 function fixture(mode: "github-pr" | "local" = "github-pr") {
-  const dir = mkdtempSync(join(tmpdir(), "alice-auto-pr-")), repo = join(dir, "repo"), data = join(dir, "data");
+  const dir = mkdtempSync(join(tmpdir(), "topiary-auto-pr-")), repo = join(dir, "repo"), data = join(dir, "data");
   mkdirSync(repo); mkdirSync(join(data, "worktrees"), { recursive: true });
   git(repo, "init", "-q", "-b", "main");
   writeFileSync(join(repo, "README.md"), "original\n"); git(repo, "add", "README.md");
   git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "initial");
   const board = new Board(join(dir, "board.sqlite")), repoBoard = board.addRepo(repo);
+  board.setAutoReview(repoBoard.id, false);
   if (mode === "github-pr") { board.setRemoteUrl(repoBoard.id, "https://github.com/example/repo"); board.setIntegration(repoBoard.id, "github-pr"); }
   const opened: string[] = [];
   const open = async (card: Card) => {
@@ -166,7 +167,7 @@ test("shutdown waits for a pending push, and a hook refusal after stopStarts can
     item.board.setAutoPullRequest(item.repoBoard.id, true);
     await later();
     const card = item.reviewedCard();
-    const worker = new Worker(item.board, join(tmpdir(), "alice-unused-data"), "pi", "");
+    const worker = new Worker(item.board, join(tmpdir(), "topiary-unused-data"), "pi", "");
     let release!: () => void, reached!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; }), inPush = new Promise<void>(resolve => { reached = resolve; });
     let startedFixRun: boolean | undefined;

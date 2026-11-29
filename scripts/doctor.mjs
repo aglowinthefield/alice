@@ -1,4 +1,4 @@
-// `alice doctor`: checks the tools, data directory, server and boards Alice depends on.
+// `topiary doctor`: checks the tools, data directory, server and boards Topiary depends on.
 // Local checks describe the machine running the CLI; board repository checks only run when the
 // server is on this machine, because a remote server's paths are on its own disk.
 import { spawnSync } from "node:child_process";
@@ -8,6 +8,8 @@ import { serviceCheck } from "./service.mjs";
 import { formatVersion } from "./version.mjs";
 import { dataDir } from "../server/data-dir.ts";
 import { worktrunkVersion } from "../server/platform.ts";
+import { PI_INSTALL_URL, PI_MIN_VERSION, PI_PROVIDERS_URL } from "../shared/pi.ts";
+import { parseModelList } from "../shared/agent-models.ts";
 
 // Bare names like `pi` are npm `.cmd` shims on Windows, which only a shell can run.
 function run(bin, args, timeout = 20_000) {
@@ -17,7 +19,7 @@ function run(bin, args, timeout = 20_000) {
   if (result.error?.code === "EACCES") return { missing: true, ok: false, output, hint: "not found or not executable" };
   if (result.error?.code === "ENOENT" || (process.platform === "win32" && result.status !== 0 && /not recognized/.test(output))) return { missing: true, ok: false, output };
   if (result.error) return { ok: false, output: result.error.message };
-  return { ok: result.status === 0, output };
+  return { ok: result.status === 0, output, stdout: result.stdout ?? "" };
 }
 
 const firstLine = text => text.split("\n").find(line => line.trim())?.trim() ?? "";
@@ -29,7 +31,7 @@ function alive(pid) {
 function nodeCheck() {
   const major = Number(process.versions.node.split(".")[0]);
   return major >= 24 ? { status: "pass", name: "node", detail: `v${process.versions.node}` }
-    : { status: "fail", name: "node", detail: `v${process.versions.node}; Alice needs Node 24 or newer` };
+    : { status: "fail", name: "node", detail: `v${process.versions.node}; Topiary needs Node 24 or newer` };
 }
 
 function gitChecks() {
@@ -44,23 +46,36 @@ function gitChecks() {
   ];
 }
 
+const parseVersion = text => /(\d+)\.(\d+)\.(\d+)/.exec(text)?.slice(1).map(Number) ?? null;
+const olderThan = (a, b) => { const i = a.findIndex((part, n) => part !== b[n]); return i >= 0 && a[i] < b[i]; };
+
+/** The `pi` row for a working `pi --version`: fails below PI_MIN_VERSION, warns when the output has no version in it. */
+function piVersionCheck(bin, output) {
+  const found = parseVersion(output);
+  if (!found) return { status: "warn", name: "pi", detail: `${bin} --version printed no version (${firstLine(output) || "nothing"}); Topiary needs Pi ${PI_MIN_VERSION} or newer` };
+  const version = found.join(".");
+  return olderThan(found, parseVersion(PI_MIN_VERSION))
+    ? { status: "fail", name: "pi", detail: `${bin} ${version} is too old; Topiary needs Pi ${PI_MIN_VERSION} or newer. Run pi update, or see ${PI_INSTALL_URL}` }
+    : { status: "pass", name: "pi", detail: `${bin} ${version}` };
+}
+
 function piChecks(env) {
-  const bin = env.ALICE_PI_BIN ?? "pi";
+  const bin = env.TOPIARY_PI_BIN ?? "pi";
   const version = run(bin, ["--version"]);
-  if (!version.ok) return [{ status: "fail", name: "pi", detail: version.missing ? `${bin} ${version.hint ?? "not found"}; install Pi or set ALICE_PI_BIN` : `${bin} --version failed: ${firstLine(version.output)}` }];
+  if (!version.ok) return [{ status: "fail", name: "pi", detail: version.missing ? `${bin} ${version.hint ?? "not found"}; install Pi (${PI_INSTALL_URL}) or set TOPIARY_PI_BIN` : `${bin} --version failed: ${firstLine(version.output)}` }];
   const list = run(bin, ["--list-models"], 60_000);
-  // Same table shape the server parses: a "provider model ..." header, then one model per line.
-  const models = list.ok ? list.output.split("\n").map(line => line.trim().split(/\s+/)).filter(([provider, model]) => provider && model && provider !== "provider") : [];
+  // The server's parser, on stdout only: Pi prints warnings to stderr.
+  const models = list.ok ? parseModelList(list.stdout) : [];
   return [
-    { status: "pass", name: "pi", detail: `${bin} ${firstLine(version.output)}` },
+    piVersionCheck(bin, version.output),
     models.length ? { status: "pass", name: "pi models", detail: `${models.length} available` }
-      : { status: "fail", name: "pi models", detail: list.ok ? "pi lists no models; configure a provider in Pi" : `${bin} --list-models failed: ${firstLine(list.output)}` },
+      : { status: "fail", name: "pi models", detail: `${list.ok ? "pi lists no models" : `${bin} --list-models failed: ${firstLine(list.output)}`}; set up a provider in Pi: ${PI_PROVIDERS_URL} (install help: ${PI_INSTALL_URL})` },
   ];
 }
 
 function wtCheck(env) {
-  const bin = env.ALICE_WT_BIN ?? "wt";
-  if (!bin) return { status: "pass", name: "worktrunk", detail: "turned off (ALICE_WT_BIN is empty)" };
+  const bin = env.TOPIARY_WT_BIN ?? "wt";
+  if (!bin) return { status: "pass", name: "worktrunk", detail: "turned off (TOPIARY_WT_BIN is empty)" };
   const version = worktrunkVersion(bin);
   return version ? { status: "pass", name: "worktrunk", detail: `${bin} ${version}` }
     : { status: "warn", name: "worktrunk", detail: `${bin} not usable; worktree hooks won't run (optional)` };
@@ -68,7 +83,7 @@ function wtCheck(env) {
 
 // gh only matters on GitHub pull request boards, so it fails only when one exists.
 function ghCheck(env, boards) {
-  const bin = env.ALICE_GH_BIN || "gh";
+  const bin = env.TOPIARY_GH_BIN || "gh";
   const needed = boards?.filter(board => board.integration === "github-pr").map(board => board.repo) ?? [];
   const problem = status => ({ status: needed.length ? "fail" : "warn", name: "gh", detail: `${status}; ${needed.length ? `needed by ${needed.join(", ")}` : "needed only for GitHub pull request boards"}` });
   const auth = run(bin, ["auth", "status"]);
@@ -113,19 +128,18 @@ function boardChecks(board, local, host) {
 // Values that can carry credentials print as "set (hidden)": doctor output gets pasted into bug reports.
 const SECRET = /TOKEN|SECRET|KEY|PASSWORD|WEBHOOK|ENDPOINT/;
 
-/** The ALICE_* variables this CLI sees. A remote server's own environment stays on its machine. */
+/** The TOPIARY_* variables this CLI sees. A remote server's own environment stays on its machine. */
 function envInfo(env) {
-  const names = Object.keys(env).filter(name => name.startsWith("ALICE_")).sort();
-  if (!names.length) return [{ status: "info", name: "env", detail: "no ALICE_* variables set" }];
+  const names = Object.keys(env).filter(name => name.startsWith("TOPIARY_")).sort();
+  if (!names.length) return [{ status: "info", name: "env", detail: "no TOPIARY_* variables set" }];
   return names.map(name => ({ status: "info", name: `env ${name}`, detail: SECRET.test(name) ? "set (hidden)" : env[name] }));
 }
 
-/** What the server reports about itself: host, build features, run state and the settings that change runs. */
+/** What the server reports about itself: host, run state and the settings that change runs. */
 function serverInfo(status, settings) {
   const rows = [];
   if (status) {
     if (status.hostname) rows.push({ name: "server host", detail: status.hostname });
-    if (status.features) rows.push({ name: "server features", detail: Object.entries(status.features).map(([name, on]) => `${name} ${on ? "on" : "off"}`).join(", ") });
     rows.push({ name: "server runs", detail: `${status.activeRuns ?? 0} active${status.draining ? ", draining for an update" : ""}` });
   }
   if (settings) {
@@ -144,15 +158,15 @@ export async function doctor({ env = process.env, origin, local, fetchBoards, fe
     boards = await fetchBoards();
     serverCheck = { status: "pass", name: "server", detail: `${origin.origin} (${local ? "local" : "remote"}, ${boards.length} board${boards.length === 1 ? "" : "s"})` };
   } catch (error) {
-    serverCheck = { status: "fail", name: "server", detail: `${error instanceof Error ? error.message : error}; ${local ? "start it with alice service install, npm start or npm run dev" : "check that the server is up and ALICE_URL is right"}` };
+    serverCheck = { status: "fail", name: "server", detail: `${error instanceof Error ? error.message : error}; ${local ? "start it with topiary service install, npm start or npm run dev" : "check that the server is up and TOPIARY_URL is right"}` };
   }
   // Tools, the data directory and repository paths belong to the machine the server runs on.
   const machine = local ? [nodeCheck(), ...gitChecks(), ...piChecks(env), wtCheck(env), ghCheck(env, boards), ...dataDirChecks(env), serviceCheck(env)].filter(Boolean) : [];
   // The versions come first. A remote server can run a different version than this CLI, so print both.
   const versions = [];
-  if (cliVersion) versions.push({ status: "pass", name: "alice", detail: formatVersion(cliVersion) });
+  if (cliVersion) versions.push({ status: "pass", name: "topiary", detail: formatVersion(cliVersion) });
   const status = boards && fetchStatus ? await fetchStatus().catch(() => null) : null;
-  if (!local && fetchStatus) versions.push(status ? { status: "pass", name: "alice server", detail: formatVersion(status) } : { status: "warn", name: "alice server", detail: "version unavailable" });
+  if (!local && fetchStatus) versions.push(status ? { status: "pass", name: "topiary server", detail: formatVersion(status) } : { status: "warn", name: "topiary server", detail: "version unavailable" });
   const settings = boards && fetchSettings ? await fetchSettings().catch(() => null) : null;
   // Diagnostics come last as INFO rows: they never pass or fail, and the summary line ignores them.
   const info = [...(cliPath ? [{ status: "info", name: "cli path", detail: cliPath }] : []), ...envInfo(env), ...serverInfo(status, settings)];

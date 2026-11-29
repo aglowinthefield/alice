@@ -24,7 +24,7 @@ async function open(integration: "local" | "github-pr") {
   await page.route("**/api/**", async route => {
     const path = new URL(route.request().url()).pathname;
     const data: Record<string, unknown> = {
-      "/api/boards": [{ id: "board", repo: "/tmp/repo", icon: "sprinkle_donut", color: "violet", remoteUrl: "https://github.com/acme/widgets", integration, autoCollapseEmptySwimlanes: false }],
+      "/api/boards": [{ id: "board", repo: "/tmp/repo", icon: "sprinkle_donut", color: "violet", remoteUrl: "https://github.com/acme/widgets", integration }],
       "/api/settings": { confirmRunStart: false, cardDetailsLayout: "dialog", theme: "default" },
       "/api/boards/board/cards": [
         card("review", "Review card", "review"),
@@ -50,11 +50,12 @@ async function open(integration: "local" | "github-pr") {
 test("local board: header names local main, Done cards say whether they reached origin/main, and the button says local main", async () => {
   const page = await open("local");
   try {
-    assert.match(await page.getByTestId("integration-mode").innerText(), /Local main/);
+    assert.match(await page.getByTestId("integration-mode").innerText(), /Local main/i);
     assert.match((await page.getByRole("tooltip").textContent())!, /does not push/);
+    await page.getByRole("button", { name: "Expand Done lane" }).click();
     const badge = (title: string) => page.getByRole("button", { name: new RegExp(title) }).getByTestId("origin-main-badge");
-    assert.equal(await badge("Pushed card").innerText(), "On origin/main");
-    assert.equal(await badge("Local card").innerText(), "Merged locally, not pushed");
+    assert.equal(await badge("Pushed card").textContent(), "On origin/main");
+    assert.equal(await badge("Local card").textContent(), "Merged locally, not pushed");
     assert.match((await badge("Local card").getAttribute("title"))!, /last fetch/);
     await page.getByRole("button", { name: /Review card/ }).click();
     await page.getByRole("button", { name: "Approve and merge into local main" }).waitFor();
@@ -64,7 +65,7 @@ test("local board: header names local main, Done cards say whether they reached 
 test("github-pr board: header names pull requests, no push badge, and the button opens a PR", async () => {
   const page = await open("github-pr");
   try {
-    assert.match(await page.getByTestId("integration-mode").innerText(), /GitHub pull requests/);
+    assert.match(await page.getByTestId("integration-mode").innerText(), /GitHub pull requests/i);
     assert.equal(await page.getByTestId("origin-main-badge").count(), 0);
     await page.getByRole("button", { name: /Review card/ }).click();
     await page.getByRole("button", { name: "Approve and open PR" }).waitFor();

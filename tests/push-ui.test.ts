@@ -4,7 +4,7 @@ import { chromium } from "playwright";
 import { createServer } from "vite";
 
 // The browser half of Web Push. The push service itself is out of reach in a test, so the service worker container
-// and push manager are stand-ins; the subscription Alice saves and the card a clicked notification opens are real.
+// and push manager are stand-ins; the subscription Topiary saves and the card a clicked notification opens are real.
 test("Settings subscribes this browser to push notifications, and a clicked notification opens its card", async () => {
   const server = await createServer({ server: { host: "127.0.0.1", port: 0, strictPort: false } });
   await server.listen();
@@ -28,7 +28,7 @@ test("Settings subscribes this browser to push notifications, and a clicked noti
       if (path === "/api/push/subscriptions") { requests.push({ method, body: route.request().postDataJSON() }); return route.fulfill({ json: { ok: true } }); }
       const data: Record<string, unknown> = {
         "/api/settings": { confirmRunStart: false, cardDetailsLayout: "dialog", theme: "default" },
-        "/api/boards": [{ id: "board", repo: "/tmp/repo", autoCollapseEmptySwimlanes: false }],
+        "/api/boards": [{ id: "board", repo: "/tmp/repo" }],
         "/api/boards/board/cards": [{ id: "c1", title: "Waiting card", body: "", repo: "/tmp/repo", source: "manual", status: "review", createdAt: "2026-01-01", updatedAt: "2026-01-01", turns: 0, turnsIncomplete: 0 }],
         "/api/boards/board/conflicts": [],
         "/api/status": { draining: false, activeRuns: 0 },
@@ -41,10 +41,10 @@ test("Settings subscribes this browser to push notifications, and a clicked noti
     });
     await page.goto(new URL("/settings/general", server.resolvedUrls!.local[0]).href);
     const toggle = page.getByTestId("push-notifications");
-    await page.waitForFunction(() => !(document.querySelector('[data-testid="push-notifications"]') as HTMLInputElement | null)?.disabled);
+    await page.waitForFunction(() => !(document.querySelector('[data-testid="push-notifications"]') as HTMLButtonElement | null)?.disabled);
     assert.equal(await toggle.isChecked(), false);
     await toggle.click();
-    await page.waitForFunction(() => (document.querySelector('[data-testid="push-notifications"]') as HTMLInputElement).checked);
+    await page.waitForFunction(() => document.querySelector('[data-testid="push-notifications"]')?.getAttribute("aria-checked") === "true");
     assert.deepEqual(requests, [{ method: "POST", body: { endpoint: "https://push.example/browser", keys: { p256dh: "BPub", auth: "auth" } } }]);
 
     // The service worker posts this to an open tab when its notification is clicked.
@@ -53,9 +53,9 @@ test("Settings subscribes this browser to push notifications, and a clicked noti
     assert.equal(new URL(page.url()).pathname, "/board/board/card/c1");
 
     await page.evaluate(() => { history.pushState(null, "", "/settings/general"); window.dispatchEvent(new PopStateEvent("popstate")); });
-    await page.waitForFunction(() => (document.querySelector('[data-testid="push-notifications"]') as HTMLInputElement | null)?.checked === true);
+    await page.waitForFunction(() => document.querySelector('[data-testid="push-notifications"]')?.getAttribute("aria-checked") === "true");
     await page.getByTestId("push-notifications").click();
-    await page.waitForFunction(() => (document.querySelector('[data-testid="push-notifications"]') as HTMLInputElement).checked === false);
+    await page.waitForFunction(() => document.querySelector('[data-testid="push-notifications"]')?.getAttribute("aria-checked") === "false");
     assert.deepEqual(requests.at(-1), { method: "DELETE", body: { endpoint: "https://push.example/browser" } });
   } finally {
     await browser.close();

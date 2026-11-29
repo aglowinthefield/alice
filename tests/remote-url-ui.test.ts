@@ -3,14 +3,14 @@ import { test } from "node:test";
 import { chromium } from "playwright";
 import { createServer } from "vite";
 
-test("remote repository link is saved in repository settings and listed below the board heading", async () => {
+test("remote repository link is saved in repository settings and listed with the board heading", async () => {
   const server = await createServer({ server: { host: "127.0.0.1", port: 0, strictPort: false } });
   let browser;
   try {
     await server.listen();
     browser = await chromium.launch();
     const page = await browser.newPage();
-    let board = { id: "board", repo: "/tmp/example", icon: "sprinkle_donut", color: "violet", remoteUrl: "", autoCollapseEmptySwimlanes: false };
+    let board = { id: "board", repo: "/tmp/example", icon: "sprinkle_donut", color: "violet", remoteUrl: "" };
     const patches: unknown[] = [];
     await page.route("**/api/**", async route => {
       const path = new URL(route.request().url()).pathname;
@@ -32,7 +32,7 @@ test("remote repository link is saved in repository settings and listed below th
     await page.locator("header h1").filter({ hasText: "example" }).waitFor();
     const link = page.locator("header").getByRole("link", { name: "Remote repository" });
     assert.equal(await link.count(), 0);
-    await page.getByRole("button", { name: "Settings" }).click();
+    await page.getByRole("link", { name: "Settings" }).click();
     await page.getByRole("heading", { name: "Settings" }).waitFor();
     assert.equal(await page.getByRole("textbox", { name: "Remote repository link" }).count(), 0, "not in global settings");
     await page.goBack();
@@ -54,7 +54,7 @@ test("remote repository link is saved in repository settings and listed below th
     assert.equal(await link.locator("svg.lucide-github").count(), 1);
     const headingBox = await page.locator("header h1").boundingBox();
     const linkBox = await link.boundingBox();
-    assert.ok(headingBox && linkBox && (linkBox.x >= headingBox.x + headingBox.width - 1 || linkBox.y >= headingBox.y + headingBox.height - 1), "link sits beside or below the heading, not over it");
+    assert.ok(headingBox && linkBox && (linkBox.x >= headingBox.x + headingBox.width - 1 || linkBox.y >= headingBox.y + headingBox.height - 1 || linkBox.y + linkBox.height <= headingBox.y + 1), "link sits beside, above or below the heading, not over it");
     assert.equal(await page.locator("header").getByText("/tmp/example", { exact: true }).count(), 0, "the repo path is not shown under the name");
 
     await page.reload();

@@ -1,9 +1,50 @@
 // Keep the persisted choices in one place for the API and the picker.
+// Pixel trees and wild plants. The first is Topiary's default mark and a new board's icon.
 export const repoIcons = [
-  "sprinkle_donut", "baguette", "bread_loaf", "cake_slice",
-  "cherry_pie", "choc_cookie", "cinnamon_roll", "croissant",
-  "cupcake", "fried_egg", "green_teapot", "hot_coffee",
-  "iced_latte", "jam_jar", "milk_bottle", "wheat_bundle",
+  "juniper",
+  "cypress",
+  "cedar",
+  "black_pine",
+  "douglas_fir",
+  "fir",
+  "larch",
+  "scots_pine",
+  "spruce",
+  "yew",
+  "arnica",
+  "buckhorn_plantain",
+  "chamomile",
+  "dandelion",
+  "stinging_nettle",
+  "valerian",
+] as const;
+/** Icons boards used before, oldest first: the pastries, then Topiary's expressions. Their images stay in public/icons for links in old PR comments. */
+export const retiredRepoIcons = [
+  "sprinkle_donut",
+  "baguette",
+  "bread_loaf",
+  "cake_slice",
+  "cherry_pie",
+  "choc_cookie",
+  "cinnamon_roll",
+  "croissant",
+  "cupcake",
+  "fried_egg",
+  "green_teapot",
+  "hot_coffee",
+  "iced_latte",
+  "jam_jar",
+  "milk_bottle",
+  "wheat_bundle",
+  "topiary_smile",
+  "topiary_calm",
+  "topiary_surprised",
+  "topiary_stern",
+  "topiary_smirk",
+  "topiary_huh",
+  "topiary_worried",
+  "topiary_wry",
+  "topiary_gasp",
 ] as const;
 export type RepoIcon = (typeof repoIcons)[number];
 
@@ -30,4 +71,5 @@ export const repoTint = (color: string) =>
   `color-mix(in srgb, ${color} 16%, transparent)`;
 
 /** Last folder of a repository path, whether the server is on POSIX or Windows. */
-export const repoName = (repo: string) => repo.split(/[\\/]/).filter(Boolean).at(-1) ?? repo;
+export const repoName = (repo: string) =>
+  repo.split(/[\\/]/).filter(Boolean).at(-1) ?? repo;

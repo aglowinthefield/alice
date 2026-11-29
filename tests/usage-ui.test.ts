@@ -41,7 +41,7 @@ async function open(board: Record<string, unknown>, onPatch: (input: Record<stri
 }
 
 const baseBoard = { id: "board", repo, limitsEnabled: true, autoPickupEnabled: true, pickupConcurrency: 2, pickupDailyLimit: 6, autoPickupStarts: 1, autoPickupNextAt: null,
-  autoPickupError: "", autoCollapseEmptySwimlanes: false, autoReviewEnabled: false };
+  autoPickupError: "", autoReviewEnabled: false };
 
 test("attempts show their cost, older attempts show a dash, and the card shows its total", async () => {
   const { page, close } = await open({ ...baseBoard, cost24h: 0.5, pickupCostBudget: null, autoPickupBudgetReached: false });
@@ -60,12 +60,13 @@ test("attempts show their cost, older attempts show a dash, and the card shows i
 
 test("the board shows rolling spend, a reached budget explains the wait, and the repository settings save or clear the budget", async () => {
   let dialogs = 0;
-  const { page, close } = await open({ ...baseBoard, cost24h: 1.2, pickupCostBudget: 1, autoPickupBudgetReached: true }, input => ({
+  const patches: Record<string, unknown>[] = [];
+  const { page, close } = await open({ ...baseBoard, cost24h: 1.2, pickupCostBudget: 1, autoPickupBudgetReached: true }, input => (patches.push(input), {
     ...input, autoPickupBudgetReached: typeof input.pickupCostBudget === "number" && input.pickupCostBudget <= 1.2,
   }));
   page.on("dialog", dialog => { dialogs++; void dialog.accept(); });
   try {
-    await page.getByText("Last 24h: $1.20 of $1.00 budget").waitFor();
+    await page.getByText("Last 24 hours: $1.20 of $1.00 budget").waitFor();
     await page.getByText(/Auto pickup waiting: daily cost budget reached/).waitFor();
     await page.getByText(/Manual starts still work/).waitFor();
     await page.getByRole("button", { name: `Edit ${repo}` }).click();
@@ -82,7 +83,8 @@ test("the board shows rolling spend, a reached budget explains the wait, and the
     await page.getByRole("button", { name: "Save budget" }).click();
     await page.getByText(/\$1\.20 spent in the last 24 hours\. Leave blank/).waitFor();
     await page.keyboard.press("Escape");
-    await page.getByText("Last 24h: $1.20", { exact: true }).waitFor();
+    await page.getByText("Last 24 hours: $1.20", { exact: true }).waitFor();
     assert.equal(await page.getByText(/daily cost budget reached/).count(), 0);
+    assert.deepEqual(patches, [{ pickupCostBudget: 5 }, { pickupCostBudget: null }], "saving and clearing the budget leave the pickup toggle and concurrency alone");
   } finally { await close(); }
 });

@@ -16,13 +16,10 @@ import { formatCost } from "./usage.js";
 import type { Board } from "./model.js";
 import type { GroupRow, Stats } from "../shared/wire.js";
 import { closeReasonLabels } from "./close-card.js";
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "./components/ui/card";
+import { Card } from "./components/ui/card";
+import { Select } from "./components/ui/input";
+import { PageHeader } from "./page-header.js";
+import { cn } from "./lib/utils";
 import {
   ChartContainer,
   ChartLegend,
@@ -96,16 +93,12 @@ function Tile({
   hint?: string;
 }) {
   return (
-    <Card>
-      <CardHeader className="pb-0">
-        <CardDescription>{label}</CardDescription>
-      </CardHeader>
-      <CardContent className="pt-1">
-        <div className="text-2xl font-semibold tracking-tight">{value}</div>
-        {hint && (
-          <div className="mt-1 text-xs text-muted-foreground">{hint}</div>
-        )}
-      </CardContent>
+    <Card className="px-5 py-4">
+      <div className="small-print text-ink-muted">{label}</div>
+      <div className="mt-1.5 text-2xl font-semibold tracking-tight tabular-nums">
+        {value}
+      </div>
+      {hint && <div className="mt-1 text-xs text-ink-muted">{hint}</div>}
     </Card>
   );
 }
@@ -122,12 +115,12 @@ function Panel({
   className?: string;
 }) {
   return (
-    <Card className={className}>
-      <CardHeader>
-        <CardTitle>{title}</CardTitle>
-        {description && <CardDescription>{description}</CardDescription>}
-      </CardHeader>
-      <CardContent>{children}</CardContent>
+    <Card className={cn("p-5", className)}>
+      <h3 className="text-sm font-medium">{title}</h3>
+      {description && (
+        <p className="mt-1 text-xs text-ink-muted">{description}</p>
+      )}
+      <div className="mt-4">{children}</div>
     </Card>
   );
 }
@@ -147,7 +140,7 @@ function Breakdown({
       description="Runs in the selected range, most expensive first."
     >
       {rows.length === 0 ? (
-        <div className="py-6 text-center text-sm text-muted-foreground">
+        <div className="py-6 text-center text-sm text-ink-muted">
           No runs in this range.
         </div>
       ) : (
@@ -193,19 +186,19 @@ function Breakdown({
             </BarChart>
           </ChartContainer>
           <table className="mt-4 w-full text-xs">
-            <thead className="text-left text-muted-foreground">
+            <thead className="small-print text-left text-ink-muted">
               <tr>
                 <th className="py-1 font-normal">Name</th>
                 <th className="py-1 text-right font-normal">Runs</th>
                 <th className="py-1 text-right font-normal">Failed</th>
-                <th className="py-1 text-right font-normal">Avg run</th>
+                <th className="py-1 text-right font-normal">Average run</th>
                 <th className="py-1 text-right font-normal">Tokens</th>
                 <th className="py-1 text-right font-normal">Spend</th>
               </tr>
             </thead>
             <tbody className="font-mono tabular-nums">
               {rows.map((row) => (
-                <tr key={row.name} className="border-t border-border">
+                <tr key={row.name} className="border-t border-hairline">
                   <td
                     className="max-w-40 truncate py-1.5 pr-2 font-sans"
                     title={row.name}
@@ -240,12 +233,12 @@ function CloseReasons({ rows }: { rows: Stats["closeReasons"] }) {
       description="Closes in the selected range, by the reason picked."
     >
       {total === 0 ? (
-        <div className="py-6 text-center text-sm text-muted-foreground">
+        <div className="py-6 text-center text-sm text-ink-muted">
           No cards closed without merging in this range.
         </div>
       ) : (
         <table className="w-full text-xs" data-testid="close-reasons">
-          <thead className="text-left text-muted-foreground">
+          <thead className="small-print text-left text-ink-muted">
             <tr>
               <th className="py-1 font-normal">Reason</th>
               <th className="py-1 text-right font-normal">Cards</th>
@@ -254,7 +247,7 @@ function CloseReasons({ rows }: { rows: Stats["closeReasons"] }) {
           </thead>
           <tbody className="font-mono tabular-nums">
             {rows.map((row) => (
-              <tr key={row.reason} className="border-t border-border">
+              <tr key={row.reason} className="border-t border-hairline">
                 <td className="py-1.5 pr-2 font-sans">
                   {closeReasonLabels[
                     row.reason as keyof typeof closeReasonLabels
@@ -301,8 +294,6 @@ export function Statistics({ boards }: { boards: Board[] }) {
     };
   }, [range, repo]);
 
-  const select =
-    "h-8 rounded-md border border-border bg-transparent px-2 text-xs text-foreground";
   const summary = stats?.summary;
   const tokenRows = stats
     ? [
@@ -315,54 +306,46 @@ export function Statistics({ boards }: { boards: Board[] }) {
   const tick = (value: string) => day(value);
   return (
     <>
-      <header className="flex flex-wrap items-center justify-between gap-4 border-b border-border px-6 py-6 lg:px-10">
-        <div>
-          <h1 className="text-[27px] font-semibold tracking-[-.05em]">
-            Statistics
-          </h1>
-          <p className="mt-1 text-sm text-muted-foreground">
-            Agents, runs, spend and throughput across your repositories.
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          <select
-            aria-label="Repository"
-            className={select}
-            value={repo}
-            onChange={(event) => setRepo(event.target.value)}
-          >
-            <option value="">All repositories</option>
-            {boards.map((item) => (
-              <option key={item.id} value={item.repo}>
-                {repoName(item.repo)}
-              </option>
-            ))}
-          </select>
-          <select
-            aria-label="Time range"
-            className={select}
-            value={range}
-            onChange={(event) => setRange(event.target.value)}
-          >
-            {ranges.map((item) => (
-              <option key={item.value} value={item.value}>
-                {item.label}
-              </option>
-            ))}
-          </select>
-        </div>
-      </header>
-      <div className="space-y-4 px-6 py-6 lg:px-10">
+      <PageHeader
+        title="Statistics"
+        actions={
+          <>
+            <Select
+              aria-label="Repository"
+              className="w-44"
+              value={repo}
+              onChange={(event) => setRepo(event.target.value)}
+            >
+              <option value="">All repositories</option>
+              {boards.map((item) => (
+                <option key={item.id} value={item.repo}>
+                  {repoName(item.repo)}
+                </option>
+              ))}
+            </Select>
+            <Select
+              aria-label="Time range"
+              className="w-32"
+              value={range}
+              onChange={(event) => setRange(event.target.value)}
+            >
+              {ranges.map((item) => (
+                <option key={item.value} value={item.value}>
+                  {item.label}
+                </option>
+              ))}
+            </Select>
+          </>
+        }
+      />
+      <div className="space-y-4 px-6 pb-10 lg:px-10">
         {error && (
-          <div
-            role="alert"
-            className="rounded-lg border border-border bg-card px-4 py-3 text-sm text-destructive"
-          >
+          <Card tone="danger" role="alert" className="text-sm">
             {error}
-          </div>
+          </Card>
         )}
         {!stats && !error && (
-          <div className="text-sm text-muted-foreground">Loading…</div>
+          <div className="text-sm text-ink-muted">Loading…</div>
         )}
         {stats && summary && (
           <>
@@ -383,7 +366,7 @@ export function Statistics({ boards }: { boards: Board[] }) {
                 hint="Runs that did not fail"
               />
               <Tile
-                label="Avg run time"
+                label="Average run time"
                 value={minutes(summary.avgRunMinutes)}
               />
               <Tile

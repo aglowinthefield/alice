@@ -1,4 +1,6 @@
 import { availableParallelism } from "node:os";
+import { maxReviewerSendBacks } from "../shared/card-state.js";
+import { runTimeoutMinutes } from "../shared/run-limits.js";
 
 /**
  * Every limit on what a board may start, decided here. Call sites ask; they do not compare numbers themselves.
@@ -6,30 +8,26 @@ import { availableParallelism } from "node:os";
  * - Loop guards stop automatic repair loops (send-backs, CI fixes, retries). They always apply: without them a
  *   failure can repeat forever.
  * - Capacity is how many runs and agent reviews a board runs at once. It always applies.
- * - Spend limits (daily automatic starts, daily cost budget, the largest diff the agent reviewer takes) apply only
+ * - The run time limit stops one run after the board's set minutes. It always applies.
+ * - Spend limits (daily automatic starts, daily cost budget, per-run cost limit, the largest diff the agent reviewer takes) apply only
  *   when the board's Limits switch is on. It is off by default, so a development board runs unthrottled; the stored
  *   values are kept for when it is turned on.
  */
 
 /** Loop guards. Each stops one kind of automatic repeat; a person takes over after it. */
 export const loopGuards = {
-  /** Times the agent reviewer sends a card back to its implementer. */
-  reviewerSendBacks: 2,
+  /** Times the agent reviewer sends a card back to its implementer. The UI shows it, so it lives in shared/. */
+  reviewerSendBacks: maxReviewerSendBacks,
   /** Refused commit or pre-push hooks sent back to the agent in a row. */
   hookSendBacks: 2,
-  /** Runs Alice starts to fix a card's failing CI. */
+  /** Runs Topiary starts to fix a card's failing CI. */
   ciFixRuns: 3,
-  /** Runs Alice starts to repair a card's pull request conflicting with main. */
+  /** Runs Topiary starts to repair a card's pull request conflicting with main. */
   conflictRepairs: 3,
-  /** Runs of one card Alice pushes to open its pull request without Approve. */
+  /** Runs of one card Topiary pushes to open its pull request without Approve. */
   autoPullRequestPushes: 3,
   /** Minutes before each automatic retry of a temporary provider failure; one entry per retry. */
   autoRetryDelaysMinutes: [1, 5, 15],
-  /** Sentinel attempts per pull request, and open sentinel cards per board. */
-  sentinelAttempts: 3,
-  openSentinelCards: 5,
-  /** A run is stopped after this long. */
-  runTimeoutMinutes: 60,
 } as const;
 
 /** A board's stored limit settings. Spend limits use 0 or null for "none". */
@@ -39,14 +37,30 @@ export type LimitSettings = {
   autoReviewConcurrency: number;
   pickupDailyLimit: number;
   pickupCostBudget: number | null;
+  runCostLimit: number | null;
+  runTimeoutMinutes: number;
   autoReviewMaxFiles: number;
   autoReviewMaxPatchChars: number;
 };
 
 /** The spend limits in force: the stored ones when Limits is on, none when it is off. */
-export function spendLimits(board: LimitSettings): { dailyStarts: number; costBudget: number | null; reviewMaxFiles: number; reviewMaxPatchChars: number } {
-  if (!board.limitsEnabled) return { dailyStarts: 0, costBudget: null, reviewMaxFiles: 0, reviewMaxPatchChars: 0 };
-  return { dailyStarts: board.pickupDailyLimit, costBudget: board.pickupCostBudget, reviewMaxFiles: board.autoReviewMaxFiles, reviewMaxPatchChars: board.autoReviewMaxPatchChars };
+export function spendLimits(board: LimitSettings): { dailyStarts: number; costBudget: number | null; runCost: number | null; reviewMaxFiles: number; reviewMaxPatchChars: number } {
+  if (!board.limitsEnabled) return { dailyStarts: 0, costBudget: null, runCost: null, reviewMaxFiles: 0, reviewMaxPatchChars: 0 };
+  return { dailyStarts: board.pickupDailyLimit, costBudget: board.pickupCostBudget, runCost: board.runCostLimit, reviewMaxFiles: board.autoReviewMaxFiles, reviewMaxPatchChars: board.autoReviewMaxPatchChars };
+}
+
+/** The limits one run starts with: its time limit always, its cost limit only when Limits is on. A board-less repo gets the defaults. */
+export function runLimits(board: LimitSettings | undefined): { timeoutMinutes: number; costLimit: number | null } {
+  return { timeoutMinutes: board?.runTimeoutMinutes ?? runTimeoutMinutes.default, costLimit: board ? spendLimits(board).runCost : null };
+}
+
+/**
+ * Whether a run's spend so far is over its cost limit. `spent` is a running float sum of Pi's per-message costs, so
+ * $0.10 + $0.20 comes to 0.30000000000000004; a millionth of a cent of slack absorbs that and still catches any real
+ * overage, which Pi reports in at least that much.
+ */
+export function runCostExceeded(costLimit: number | null, spent: number): boolean {
+  return costLimit !== null && spent - costLimit > 1e-8;
 }
 
 /** Whether the daily start limit is used up, given the automatic starts in the last 24 hours. */
@@ -99,7 +113,7 @@ export function atReviewCapacity(board: LimitSettings, reviewing: number): boole
  */
 export function autoStartRefusal(board: LimitSettings, usage: { running: number; starts: number; cost24h: number; machine?: { setting: number; active: number } }): { kind: "machine" | "capacity" | "daily" | "budget"; reason: string } | null {
   if (usage.machine && atMachineCapacity(usage.machine.setting, usage.machine.active))
-    return { kind: "machine", reason: `Alice is running ${usage.machine.active} agents, its limit across all boards` };
+    return { kind: "machine", reason: `Topiary is running ${usage.machine.active} agents, its limit across all boards` };
   if (atRunCapacity(board, usage.running)) return { kind: "capacity", reason: `at its ${board.pickupConcurrency}-run concurrency limit` };
   if (dailyStartsReached(board, usage.starts)) return { kind: "daily", reason: `used its ${board.pickupDailyLimit} automatic starts for the last 24 hours` };
   if (budgetReached(board, usage.cost24h)) return { kind: "budget", reason: "reached its daily cost budget" };

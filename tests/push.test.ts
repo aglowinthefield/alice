@@ -8,11 +8,12 @@ import { Board } from "../server/board.js";
 import { PushNotifications, type Notice, type Send } from "../server/push.js";
 
 function fixture() {
-  const dir = mkdtempSync(join(tmpdir(), "alice-push-")), repo = join(dir, "repo");
+  const dir = mkdtempSync(join(tmpdir(), "topiary-push-")), repo = join(dir, "repo");
   mkdirSync(repo);
   execFileSync("git", ["-C", repo, "init", "-q", "-b", "main"]);
   writeFileSync(join(repo, "README.md"), "hi\n");
   const board = new Board(join(dir, "board.sqlite")), repoBoard = board.addRepo(repo);
+  board.setAutoReview(repoBoard.id, false);
   const sent: { endpoint: string; notice: Notice }[] = [];
   let failWith: number | null = null;
   const send: Send = async (subscription, notice) => {

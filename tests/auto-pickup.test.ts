@@ -12,7 +12,7 @@ import { AutoPickup } from "../server/auto-pickup.js";
 import { AutoReview, sendBackReason } from "../server/auto-review.js";
 
 function fixture() {
-  const dir = mkdtempSync(join(tmpdir(), "alice-pickup-")), repo = join(dir, "repo"), data = join(dir, "data"), fakePi = join(dir, "fake-pi");
+  const dir = mkdtempSync(join(tmpdir(), "topiary-pickup-")), repo = join(dir, "repo"), data = join(dir, "data"), fakePi = join(dir, "fake-pi");
   mkdirSync(repo); execFileSync("git", ["init", "-q", "-b", "main", repo]);
   writeFileSync(join(repo, "README.md"), "fixture\n");
   execFileSync("git", ["-C", repo, "add", "."]);
@@ -297,6 +297,8 @@ test("a second Board connection does not interrupt live runs; explicit server re
     item.worker.start(another);
     afterRestart.recoverInterruptedRuns(); // Only the exclusive-lock server calls this after startup.
     assert.equal(afterRestart.getCard(another.id)?.status, "interrupted");
+    afterRestart.setAutoPickup(item.repoBoard.id, true, 1);
+    assert.equal(afterRestart.autoPickupBlocker(afterRestart.getBoard(item.repoBoard.id)!), undefined, "an interrupted card waits without pausing pickup");
     item.release();
     afterRestart.close();
   } finally { await item.close(); }
@@ -393,7 +395,7 @@ test("a reviewer send-back at the run limit is queued and starts with the reques
     assert.ok(item.board.listCardEvents(sent.id).some(event => event.reason === `Attempt 2 started ${sendBackReason}`));
     await waitFor(() => item.board.getRun(second.id)?.status === "review");
     const prompts = readFileSync(join(item.dir, "prompts"), "utf8");
-    assert.match(prompts.slice(prompts.lastIndexOf(`Task from Alice card ${sent.id}`)), /agent reviewer.*Cover the empty case/);
+    assert.match(prompts.slice(prompts.lastIndexOf(`Task from Topiary card ${sent.id}`)), /agent reviewer.*Cover the empty case/);
   } finally { await item.close(); }
 });
 
@@ -427,26 +429,6 @@ test("any run that claims the card uses up its queued send-back, so pickup never
     item.pickup.tick();
     assert.equal(item.board.listRuns(card.id).length, 2, "a failed attempt used it up too");
     assert.equal(item.board.isStartQueued(card.id), false);
-  } finally { await item.close(); }
-});
-
-test("sentinel jobs live outside auto-pickup: never picked, never limited, never taking a slot", async () => {
-  const item = fixture();
-  try {
-    const job = (key: string) => item.board.setStatus(item.board.createCard({ title: key, body: "Fix it", repo: item.repo, idempotencyKey: key }).id, "ready");
-    const fix = job("sentinel:1:head:main"), request = job("request:c1");
-    // About the board's slots: room on the machine for all three, whatever the runner's core count.
-    item.board.updateSettings({ maxActiveAgents: 8 });
-    item.board.setAutoPickup(item.repoBoard.id, true, 1);
-    item.pickup.tick();
-    assert.equal(item.board.listRuns(fix.id).length + item.board.listRuns(request.id).length, 0, "the sentinel starts its own jobs");
-    item.worker.start(fix, "manual", "by Alice's sentinel");
-    item.worker.start(request, "manual", "by Alice's sentinel");
-    const plain = item.card("Plain");
-    item.pickup.tick();
-    assert.equal(item.board.listRuns(plain.id)[0]?.status, "running", "two running jobs take no slot at the 1-run limit");
-    item.release();
-    await waitFor(() => [fix.id, request.id, plain.id].every(id => item.board.getCard(id)?.status === "review"));
   } finally { await item.close(); }
 });
 

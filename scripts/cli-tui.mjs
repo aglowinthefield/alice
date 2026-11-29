@@ -1,4 +1,4 @@
-// `alice tui`: the web app in the terminal, driven by keys. A sidebar lists the boards, a board's lanes sit side
+// `topiary tui`: the web app in the terminal, driven by keys. A sidebar lists the boards, a board's lanes sit side
 // by side with a tile per card, Today gathers what needs you on every board, and Enter opens a card as a dialog.
 // `createTui` holds the state and answers keys without touching the terminal, so tests drive it with a fake API;
 // `runTui` wires it to a raw-mode TTY.
@@ -9,7 +9,7 @@ import { Screen, clip, width, wrap } from "./cli-screen.mjs";
 import { useColor } from "./cli-style.mjs";
 
 const KEYS = { "\x1b[A": "up", "\x1bOA": "up", "\x1b[B": "down", "\x1bOB": "down", "\x1b[C": "right", "\x1bOC": "right", "\x1b[D": "left", "\x1bOD": "left", "\r": "enter", "\n": "enter", "\t": "tab", "\x1b": "escape", "\x03": "interrupt", "\x1b[5~": "pageup", "\x1b[6~": "pagedown", "\x7f": "backspace", "\b": "backspace" };
-export const keyName = data => KEYS[data] ?? data;
+const keyName = data => KEYS[data] ?? data;
 /** One chunk of terminal input as key names: fast typing and pastes arrive several keys at a time. */
 export function keyNames(data) {
   const out = [];
@@ -43,7 +43,7 @@ export function cardActions(card, board) {
   return out;
 }
 
-// SGR styles: the terminal's 16 colours, so the person's theme picks the shades. Yellow is Alice's accent.
+// SGR styles: the terminal's 16 colours, so the person's theme picks the shades. Yellow is Topiary's accent.
 const DIM = "2", ACCENT = "1;33";
 // Pills with a background, as on the web: a failure reason, and Needs you.
 const PILL_BAD = "41;97", PILL_YOU = "42;30";
@@ -180,7 +180,7 @@ export function createTui({ api, board, today = false, size = () => ({ columns: 
   // The card text check behind the web board's Ready dialog. A server without it answers 404, so nothing is flagged.
   async function readyFlags(base) {
     try { return (await api("GET", `${base}/ready-check`)).flags ?? []; }
-    catch (error) { if (/^Alice 404: Not found$/.test(error.message)) return []; throw error; }
+    catch (error) { if (/^Topiary 404: Not found$/.test(error.message)) return []; throw error; }
   }
   async function act(action, card) {
     const home = boardOf(card), base = `${pathOf(home)}/cards/${card.id}`;
@@ -213,7 +213,7 @@ export function createTui({ api, board, today = false, size = () => ({ columns: 
       else if (isPullRequestBoard(home))
         ask(`Approve ${review.files.length} changed file(s) and push them to PR #${card.prNumber}? The card is Done once the PR merges.`, async () => { await api("POST", `${base}/approve`, { fingerprint }); await done(`Pushed ${quoted} to PR #${card.prNumber}`)(); });
       else
-        ask(`Approve ${review.files.length} changed file(s) and merge ${quoted} into local main? Alice does not run tests or push.`, async () => { await api("POST", `${base}/approve`, { fingerprint }); await done(`Merged ${quoted} into local main`)(); });
+        ask(`Approve ${review.files.length} changed file(s) and merge ${quoted} into local main? Topiary does not run tests or push.`, async () => { await api("POST", `${base}/approve`, { fingerprint }); await done(`Merged ${quoted} into local main`)(); });
     }
   }
 
@@ -350,7 +350,7 @@ export function createTui({ api, board, today = false, size = () => ({ columns: 
   /** The boards, numbered for their keys, with Today above them. Counts come from `/api/boards`, as on the web. */
   function drawSidebar(screen, w, rows) {
     for (let y = 0; y < rows - 2; y++) screen.put(w, y, "│", DIM);
-    screen.put(1, 0, "alice.", ACCENT);
+    screen.put(1, 0, "topiary.", ACCENT);
     const needsYou = state.boards.reduce((sum, item) => sum + needsYouStatuses.reduce((n, status) => n + (item.cardCounts?.[status] ?? 0), 0), 0);
     const today = state.view === "today";
     screen.parts(1, 2, [["0 ", DIM], ["Today", today ? ACCENT : ""]]);
@@ -385,7 +385,7 @@ export function createTui({ api, board, today = false, size = () => ({ columns: 
    */
   function laneLayout(columns) {
     const strip = 4, edge = 6, list = lanes().map(lane => ({ ...lane, count: cardsIn(lane.id).length }));
-    for (const lane of list) lane.collapsed = !lane.count && (state.board.autoCollapseEmptySwimlanes ?? true);
+    for (const lane of list) lane.collapsed = !lane.count;
     const open = list.filter(lane => !lane.collapsed);
     const min = Math.max(12, Math.min(30, columns - 2 * edge - 1)), max = 44;
     const room = from => columns - 1 - (from > 0 ? edge : 0) - edge;

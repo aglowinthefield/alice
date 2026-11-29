@@ -15,7 +15,7 @@ test("a follow-up decision sent from Triage changes nothing once the card has le
     // A stale Start (and its plan rewrite) cannot reopen a follow-up someone already dropped.
     const dropped = board.createCard({ title: "Drop me", body: "", repo: dir, idempotencyKey: "follow-up:run-1:0" });
     assert.equal(board.closeReview(dropped.id, { reason: "not-needed", from: "triage" }).status, "done");
-    assert.throws(() => board.setStatus(dropped.id, "ready", undefined, "triage"), CardChangedError);
+    assert.throws(() => board.setStatus(dropped.id, "ready", undefined, { from: "triage" }), CardChangedError);
     assert.throws(() => board.updateCard(dropped.id, { title: "Plan it", body: "", repo: dir, from: "triage" }), CardChangedError);
     assert.equal(board.getCard(dropped.id)!.status, "done");
     assert.equal(board.getCard(dropped.id)!.title, "Drop me");
@@ -27,7 +27,7 @@ test("a follow-up decision sent from Triage changes nothing once the card has le
     assert.equal(board.updateCard(edited.id, { title: "Plan: Edit me", body: "plan newer", repo: dir, from: "triage", checked: { title: "Edit me", body: "newer" } }).body, "plan newer");
     // A stale Drop cannot close a follow-up that has already run.
     const ran = board.createCard({ title: "Run me", body: "", repo: dir, idempotencyKey: "follow-up:run-1:1" });
-    assert.equal(board.setStatus(ran.id, "ready", undefined, "triage").status, "ready");
+    assert.equal(board.setStatus(ran.id, "ready", undefined, { from: "triage" }).status, "ready");
     board.finish(board.claim(ran.id).id, "review");
     assert.throws(() => board.closeReview(ran.id, { reason: "not-needed", from: "triage" }), CardChangedError);
     assert.equal(board.getCard(ran.id)!.status, "review");
@@ -37,6 +37,23 @@ test("a follow-up decision sent from Triage changes nothing once the card has le
     board.createCard({ title: "Look-alike", body: "", repo: dir, idempotencyKey: "follow-up:run-1:other:0" });
     board.createCard({ title: "No index", body: "", repo: dir, idempotencyKey: "follow-up:run-1:" });
     assert.deepEqual(board.listFollowUps(dir, "run-1").map(card => [card.id, card.status]).sort(), [[dropped.id, "archived"], [ran.id, "review"], [edited.id, "triage"]].sort());
+  } finally { board.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a follow-up row's Start or Drop changes nothing once its card was renamed, or when it names another follow-up", () => {
+  const dir = mkdtempSync(join(tmpdir(), "topiary-test-"));
+  const board = new Board(join(dir, "board.sqlite"));
+  try {
+    const card = board.createCard({ title: "Run the backfill", body: "", repo: dir, idempotencyKey: "follow-up:run-1:0" });
+    board.updateCard(card.id, { title: "Run the backfill on staging first", body: "", repo: dir });
+    const shown = { key: "follow-up:run-1:0", title: "Run the backfill" };
+    assert.throws(() => board.setStatus(card.id, "ready", undefined, { from: "triage", followUp: shown }), CardChangedError);
+    assert.throws(() => board.closeReview(card.id, { reason: "not-needed", from: "triage", followUp: shown }), CardChangedError);
+    const otherRow = { key: "follow-up:run-1:1", title: "Run the backfill on staging first" };
+    assert.throws(() => board.closeReview(card.id, { reason: "not-needed", from: "triage", followUp: otherRow }), CardChangedError);
+    assert.equal(board.getCard(card.id)!.status, "triage");
+    // Under the title it has now, the decision goes through.
+    assert.equal(board.setStatus(card.id, "ready", undefined, { from: "triage", followUp: { ...shown, title: "Run the backfill on staging first" } }).status, "ready");
   } finally { board.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 

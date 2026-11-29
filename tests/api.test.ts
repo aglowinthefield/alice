@@ -369,6 +369,16 @@ test("repository boards expand home paths, inherit roots, and isolate cards", as
     assert.deepEqual([staleStart.status, staleStart.data.code], [409, "card_changed"]);
     assert.equal((await request(`/boards/${first.id}/cards/${followUp.id}`, "PATCH", { title: "Plan", body: "", from: "triage" })).status, 409);
     assert.match((await request(`/boards/${first.id}/cards/${followUp.id}/status`, "POST", { status: "ready", from: "ready" })).data.error, /from must be triage/);
+    assert.match((await request(`/boards/${first.id}/cards/${followUp.id}/close`, "POST", { from: "triage", followUp: "Follow-up" })).data.error, /followUp must hold the follow-up's key and the title/);
+    // A follow-up renamed after its row was drawn: Start and Drop sent under the old title get 409 and leave it in Triage.
+    const renamed = (await request(`/boards/${first.id}/cards`, "POST", { title: "Run the backfill", body: "", source: "follow-up", idempotencyKey: "follow-up:run:1" })).data;
+    assert.equal((await request(`/boards/${first.id}/cards/${renamed.id}`, "PATCH", { title: "Run the backfill on staging first", body: "" })).status, 200);
+    const shownRow = { from: "triage", followUp: { key: "follow-up:run:1", title: "Run the backfill" } };
+    const renamedStart = await request(`/boards/${first.id}/cards/${renamed.id}/status`, "POST", { status: "ready", ...shownRow });
+    const renamedDrop = await request(`/boards/${first.id}/cards/${renamed.id}/close`, "POST", { reason: "not-needed", ...shownRow });
+    assert.deepEqual([renamedStart.status, renamedStart.data.code, renamedDrop.status, renamedDrop.data.code], [409, "card_changed", 409, "card_changed"]);
+    const afterRename = (await request(`/boards/${first.id}/cards`)).data.find((card: { id: string }) => card.id === renamed.id);
+    assert.deepEqual([afterRename.status, afterRename.title], ["triage", "Run the backfill on staging first"]);
     // A plan rewrite names the text it was based on; an edit made since then wins.
     const staleText = await request(`/boards/${first.id}/cards/${followUp.id}`, "PATCH", { title: "Plan", body: "", checked: { title: "Older", body: "" } });
     assert.deepEqual([staleText.status, staleText.data.code], [409, "card_changed"]);

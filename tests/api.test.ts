@@ -199,21 +199,26 @@ test("repository boards expand home paths, inherit roots, and isolate cards", as
     assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { autoReviewEnabled: false })).data.autoReviewEnabled, false);
     const otherAfter = (await request("/boards")).data.find((item: { id: string }) => item.id === second.id);
     assert.equal(otherAfter.autoReviewEnabled, true);
-    assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { autoPickupEnabled: true, pickupConcurrency: 0 })).status, 400);
-    assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { autoPickupEnabled: true, pickupConcurrency: 5 })).status, 400);
-    assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { autoPickupEnabled: true })).status, 400);
-    assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { autoPickupEnabled: true, pickupConcurrency: 2, pickupDailyLimit: -1 })).status, 400);
-    assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { autoPickupEnabled: true, pickupConcurrency: 2, pickupDailyLimit: 100 })).status, 400);
-    const unlimited = await request(`/boards/${first.id}/settings`, "PATCH", { autoPickupEnabled: false, pickupConcurrency: 2, pickupDailyLimit: 0 });
+    assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { autoPickupEnabled: true, autoPickupToggle: true, pickupConcurrency: 0 })).status, 400);
+    assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { autoPickupEnabled: true, autoPickupToggle: true, pickupConcurrency: 5 })).status, 400);
+    assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { autoPickupEnabled: "yes" })).status, 400);
+    assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { autoPickupEnabled: true, autoPickupToggle: true, pickupConcurrency: 2, pickupDailyLimit: -1 })).status, 400);
+    assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { autoPickupEnabled: true, autoPickupToggle: true, pickupConcurrency: 2, pickupDailyLimit: 100 })).status, 400);
+    const unlimited = await request(`/boards/${first.id}/settings`, "PATCH", { autoPickupEnabled: false, autoPickupToggle: true, pickupConcurrency: 2, pickupDailyLimit: 0 });
     assert.equal(unlimited.status, 200);
     assert.equal(unlimited.data.pickupDailyLimit, 0);
     assert.equal(unlimited.data.autoPickupNextAt, null);
-    const pickup = await request(`/boards/${first.id}/settings`, "PATCH", { autoPickupEnabled: true, pickupConcurrency: 2, pickupDailyLimit: 99 });
+    const pickup = await request(`/boards/${first.id}/settings`, "PATCH", { autoPickupEnabled: true, autoPickupToggle: true, pickupConcurrency: 2, pickupDailyLimit: 99 });
     assert.equal(pickup.data.autoPickupEnabled, true);
     assert.equal(pickup.data.pickupDailyLimit, 99);
+    assert.equal(typeof pickup.data.autoPickupEnabledAt, "string");
+    // A limit-only edit on an enabled board keeps the time pickup was turned on, which bounds the account check.
+    const capped = (await request(`/boards/${first.id}/settings`, "PATCH", { pickupDailyLimit: 50 })).data;
+    assert.deepEqual([capped.pickupDailyLimit, capped.autoPickupEnabled, capped.autoPickupEnabledAt, capped.autoPickupError], [50, true, pickup.data.autoPickupEnabledAt, ""]);
+    assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { pickupDailyLimit: 99 })).data.pickupDailyLimit, 99);
     assert.equal((await request(`/boards/${first.id}/auto-pickup/reset-limit`, "POST")).status, 400);
     assert.equal((await request(`/boards/missing/auto-pickup/reset-limit`, "POST")).status, 404);
-    assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { autoPickupEnabled: false, pickupConcurrency: 2 })).data.pickupDailyLimit, 99);
+    assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { autoPickupEnabled: false, autoPickupToggle: true, pickupConcurrency: 2 })).data.pickupDailyLimit, 99);
     execFileSync("git", ["-C", alpha, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "initial"]);
     const card = (await request(`/boards/${first.id}/cards`, "POST", { title: "Alpha", body: "No Pi" })).data;
     assert.equal(card.repo, realpathSync.native(alpha));
@@ -656,6 +661,74 @@ test("requesting changes while the pushed PR waits on GitHub keeps the comments 
     await requestWhileWaiting(second);
   } finally {
     db?.close(); // An open handle keeps board.sqlite locked on Windows.
+    if (child.exitCode === null) {
+      child.kill("SIGTERM");
+      await new Promise(resolve => child.once("close", resolve));
+    }
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("changing the daily limit, budget or concurrency of pickup paused on an account failure keeps it off with its reason", async () => {
+  const home = mkdtempSync(join(tmpdir(), "topiary-pickup-paused-"));
+  const repo = join(home, "code", "alpha");
+  mkdirSync(repo, { recursive: true });
+  execFileSync("git", ["init", "-q", repo]);
+  execFileSync("git", ["-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "initial"]);
+  // Every run is refused for a bad API key, which pauses pickup for the whole board.
+  const fakePi = join(home, "fake-pi"), errorMessage = '401 {"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}';
+  writeFileSync(fakePi, `#!/bin/sh\nprintf '%s\\n' '${JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage } })}'\nprintf '%s\\n' '{"type":"agent_settled","aborted":false}'\n`);
+  chmodSync(fakePi, 0o755);
+  const port = await freePort();
+  const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
+    cwd: process.cwd(),
+    env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, USERPROFILE: home, TOPIARY_DATA_DIR: join(home, "data"), TOPIARY_PORT: String(port), TOPIARY_PI_BIN: fakePi, TOPIARY_WT_BIN: join(home, "no-wt") },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let output = "";
+  child.stderr?.on("data", chunk => { output += chunk.toString(); });
+  try {
+    const url = `http://127.0.0.1:${port}`;
+    async function request(path: string, method = "GET", input?: unknown) {
+      const response = await fetch(`${url}/api${path}`, { method, headers: input ? { "Content-Type": "application/json" } : undefined, body: input ? JSON.stringify(input) : undefined });
+      return { status: response.status, data: await response.json() };
+    }
+    await serverStarted(url, child, () => output);
+    const board = (await request("/boards", "POST", { repo })).data;
+    for (const title of ["Bad key", "Waiting"]) {
+      const card = (await request(`/boards/${board.id}/cards`, "POST", { title, body: "" })).data;
+      await request(`/boards/${board.id}/cards/${card.id}/status`, "POST", { status: "ready" });
+    }
+    assert.equal((await request(`/boards/${board.id}/settings`, "PATCH", { autoPickupEnabled: true, autoPickupToggle: true, pickupConcurrency: 1 })).data.autoPickupEnabled, true);
+    const current = async () => (await request("/boards")).data.find((item: { id: string }) => item.id === board.id);
+    const until = Date.now() + 60_000;
+    let paused = await current();
+    while (paused.autoPickupEnabled) {
+      if (Date.now() > until) throw new Error(`Pickup did not pause: ${output}`);
+      await new Promise(resolve => setTimeout(resolve, 50));
+      paused = await current();
+    }
+    assert.match(paused.autoPickupError, /authentication or billing/);
+    const pauseFields = (item: Record<string, unknown>) => ({ autoPickupEnabled: item.autoPickupEnabled, autoPickupEnabledAt: item.autoPickupEnabledAt, autoPickupError: item.autoPickupError,
+      pickupDailyLimit: item.pickupDailyLimit, limitsEnabled: item.limitsEnabled });
+    // An older client resends the toggle it last polled, from before the pause, with the limit it changes.
+    for (const rejected of [{ autoPickupEnabled: true, pickupConcurrency: 1, pickupDailyLimit: 4 }, { autoPickupToggle: true, pickupDailyLimit: 4 },
+      { autoPickupEnabled: true, autoPickupToggle: false, pickupDailyLimit: 4 }, { autoPickupEnabled: true, autoPickupToggle: true, pickupDailyLimit: 100 },
+      // The marker never rides along with another setting, and the toggle never drops one.
+      { autoPickupToggle: true, limitsEnabled: !paused.limitsEnabled },
+      { autoPickupEnabled: true, autoPickupToggle: true, limitsEnabled: !paused.limitsEnabled }]) {
+      assert.equal((await request(`/boards/${board.id}/settings`, "PATCH", rejected)).status, 400, JSON.stringify(rejected));
+      assert.deepEqual(pauseFields(await current()), pauseFields(paused), `${JSON.stringify(rejected)} changes nothing`);
+    }
+    for (const [patch, key, value] of [[{ pickupDailyLimit: 4 }, "pickupDailyLimit", 4], [{ pickupCostBudget: 5 }, "pickupCostBudget", 5], [{ pickupConcurrency: 2 }, "pickupConcurrency", 2]] as const) {
+      const updated = await request(`/boards/${board.id}/settings`, "PATCH", patch);
+      assert.equal(updated.status, 200, JSON.stringify(updated.data));
+      assert.equal(updated.data[key], value);
+      assert.equal(updated.data.autoPickupEnabled, false, `${key} does not turn pickup back on`);
+      assert.equal(updated.data.autoPickupEnabledAt, null);
+      assert.equal(updated.data.autoPickupError, paused.autoPickupError, `${key} keeps the reason pickup paused`);
+    }
+  } finally {
     if (child.exitCode === null) {
       child.kill("SIGTERM");
       await new Promise(resolve => child.once("close", resolve));

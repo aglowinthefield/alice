@@ -22,12 +22,19 @@ type Options = {
   viewport?: { width: number; height: number };
   /** Awaited before each follow-up lookup is answered; "fail" answers 500. */
   lookup?: () => Promise<"ok" | "fail">;
+  /** Installs Playwright's clock, so a test can pause timers and fire the report's poll when it chooses. */
+  clock?: boolean;
 };
 
 /**
  * A Review card whose report lists four follow-ups; the second and fourth are already Triage cards, and an unrelated
- * card's key merely starts like the first one's. The mock server applies `from` and `checked` as Topiary does: a change
- * is refused with 409 when the card left that status or its text changed. Every write is recorded.
+ * card's key merely starts like the first one's. The mock server applies `from`, `checked` and `followUp` as Topiary
+ * does: a change is refused with 409 when the card left that status, its text changed, or it is not the follow-up under
+ * the title the row showed. A create returns the card already made under its key, as Topiary does. Every write is
+ * recorded. Hooks: while `pending` is set, each lookup waits there until the test answers it "ok" (with the cards as they
+ * are by then) or "fail", so a test can change a card while Start or Drop re-reads it (the report also polls the lookup);
+ * `beforeCreate` runs once before the next create; `boardList`, when set, is what the board poll answers instead of
+ * the live cards.
  */
 async function open(layout: "dialog" | "side", options: Options = {}) {
   const page = await browser.newPage({ viewport: options.viewport ?? { width: 1280, height: 800 } });
@@ -50,6 +57,8 @@ async function open(layout: "dialog" | "side", options: Options = {}) {
     "/api/status": { draining: false, activeRuns: 0 },
   };
   const writes: { method: string; path: string; body: Record<string, unknown> }[] = [];
+  const hooks: Hooks = {};
+  if (options.clock) await page.clock.install();
   const refuse = (error: string) => ({ status: 409, json: { code: "card_changed", error } });
   await page.route("**/api/**", async route => {
     const request = route.request(), url = new URL(request.url()), path = url.pathname, method = request.method();
@@ -58,6 +67,10 @@ async function open(layout: "dialog" | "side", options: Options = {}) {
       const body = request.postDataJSON() ?? {};
       writes.push({ method, path, body });
       if (path === "/api/boards/board/cards") {
+        hooks.beforeCreate?.();
+        hooks.beforeCreate = undefined;
+        const existing = Object.values(cards).find(card => card.idempotencyKey === body.idempotencyKey);
+        if (existing) return route.fulfill({ json: existing });
         const id = `made-${writes.length}`;
         cards[id] = { ...base, ...body, id, status: "triage" };
         return route.fulfill({ status: 201, json: cards[id] });
@@ -66,6 +79,7 @@ async function open(layout: "dialog" | "side", options: Options = {}) {
       if (!card) return route.fulfill({ json: {} });
       if (body.from && card.status !== body.from) return route.fulfill(refuse(`This card is ${card.status} now, not ${body.from}, so nothing changed`));
       if (body.checked && (body.checked.title !== card.title || body.checked.body !== card.body)) return route.fulfill(refuse("This card's text changed since you checked it, so nothing changed"));
+      if (body.followUp && (body.followUp.key !== card.idempotencyKey || body.followUp.title !== card.title)) return route.fulfill(refuse(`This follow-up is "${card.title}" now, not "${body.followUp.title}", so nothing changed`));
       if (method === "PATCH") Object.assign(card, { title: body.title, body: body.body });
       else Object.assign(card, { status: target[2] === "close" ? "done" : body.status });
       return route.fulfill({ json: card });
@@ -73,10 +87,14 @@ async function open(layout: "dialog" | "side", options: Options = {}) {
     if (path === "/api/boards/board/cards/card/follow-ups") {
       assert.equal(url.searchParams.get("runId"), "run");
       if ((await options.lookup?.()) === "fail") return route.fulfill({ status: 500, json: { error: "database is locked" } });
+      if (hooks.pending) {
+        const queue = hooks.pending;
+        if ((await new Promise(resolve => queue.push(resolve))) === "fail") return route.fulfill({ status: 500, json: { error: "database is locked" } });
+      }
       // Answers every key that starts like this run's, as a careless server might; the page must match keys exactly.
       return route.fulfill({ json: Object.values(cards).filter(card => String(card.idempotencyKey).startsWith("follow-up:run:")) });
     }
-    if (path === "/api/boards/board/cards") return route.fulfill({ json: Object.values(cards) });
+    if (path === "/api/boards/board/cards") return route.fulfill({ json: hooks.boardList ?? Object.values(cards) });
     return route.fulfill({ json: path in data ? data[path] : [] });
   });
   await page.goto(new URL("/board/board", server.resolvedUrls!.local[0]).href);
@@ -84,14 +102,25 @@ async function open(layout: "dialog" | "side", options: Options = {}) {
   const rows = page.getByTestId("follow-up");
   await rows.nth(3).waitFor();
   if (!options.lookup) await rows.nth(1).getByText("In Triage").waitFor();
-  return { page, rows, cards, writes };
+  return { page, rows, cards, writes, hooks };
 }
 
 const decisions = /^(Start|Drop|Add to Triage|Add to scope)$/;
+type Hooks = { pending?: ((answer: "ok" | "fail") => void)[]; beforeCreate?: () => void; boardList?: unknown[] };
+/** Holds every lookup from now on; the returned function answers them all, with whatever the cards are by then. */
+const holdLookups = (hooks: Hooks) => {
+  const queue: NonNullable<Hooks["pending"]> = (hooks.pending = []);
+  return () => { hooks.pending = undefined; for (const answer of queue) answer("ok"); };
+};
+/** Resolves once `check` holds, polling every 50 ms for up to 10 s. */
+const until = async (check: () => boolean | Promise<boolean>) => {
+  for (const end = Date.now() + 10_000; !(await check()); await new Promise(resolve => setTimeout(resolve, 50)))
+    if (Date.now() > end) throw new Error("timed out");
+};
 
 for (const layout of ["dialog", "side"] as const) {
   test(`a Review card's follow-ups can be started or dropped from its report (${layout} layout)`, async () => {
-    const { page, rows, cards, writes } = await open(layout);
+    const { page, rows, cards, writes, hooks } = await open(layout);
     try {
       // A follow-up that is already a Triage card says so and offers only the decision.
       assert.equal(await rows.nth(1).getByRole("button", { name: "Add to Triage" }).count(), 0);
@@ -101,13 +130,13 @@ for (const layout of ["dialog", "side"] as const) {
       await rows.nth(0).getByText("Started").waitFor();
       assert.deepEqual(writes.slice(0, 2), [
         { method: "POST", path: "/api/boards/board/cards", body: { title: "Add an index on cards.repo; lookups must stay fast", body: "Add an index on `cards.repo`; lookups must stay fast\n\nFollow-up from card card: Ship the importer", idempotencyKey: "follow-up:run:0", source: "follow-up" } },
-        { method: "POST", path: "/api/boards/board/cards/made-1/status", body: { status: "ready", from: "triage" } },
+        { method: "POST", path: "/api/boards/board/cards/made-1/status", body: { status: "ready", from: "triage", followUp: { key: "follow-up:run:0", title: "Add an index on cards.repo; lookups must stay fast" } } },
       ]);
 
       // Drop on the existing Triage card closes that card without a run; nothing new is made.
       await rows.nth(1).getByRole("button", { name: "Drop" }).click();
       await rows.nth(1).getByText("Dropped").waitFor();
-      assert.deepEqual(writes[2], { method: "POST", path: "/api/boards/board/cards/queued/close", body: { reason: "not-needed", from: "triage" } });
+      assert.deepEqual(writes[2], { method: "POST", path: "/api/boards/board/cards/queued/close", body: { reason: "not-needed", from: "triage", followUp: { key: "follow-up:run:1", title: "Run the backfill" } } });
 
       // Start goes through the same text check as Move to Ready; Ready anyway finishes the move.
       await rows.nth(2).getByRole("button", { name: "Start" }).click();
@@ -117,8 +146,10 @@ for (const layout of ["dialog", "side"] as const) {
 
       // Someone drops the fourth elsewhere, after this view loaded it in Triage: Start re-reads it first, sends
       // nothing, and the row shows where it went.
-      cards.stale.status = "done";
+      const release = holdLookups(hooks);
       await rows.nth(3).getByRole("button", { name: "Start" }).click();
+      cards.stale.status = "done";
+      release();
       await rows.nth(3).getByText("Dropped").waitFor();
       assert.equal(writes.length, 5);
       assert.equal(await rows.getByRole("button", { name: /^(Start|Drop)$/ }).count(), 0);
@@ -155,6 +186,82 @@ test("a card whose key only starts like a follow-up's is not that follow-up, so 
     assert.deepEqual(writes.map(item => item.path), ["/api/boards/board/cards", "/api/boards/board/cards/made-1/close"]);
     assert.equal(writes[0].body.idempotencyKey, "follow-up:run:0");
     assert.equal(cards.unrelated.status, "triage");
+  } finally { await page.close(); }
+});
+
+test("a follow-up renamed since its row was drawn is not started under the old title; the row shows the new one", async () => {
+  const { page, rows, cards, writes, hooks } = await open("dialog");
+  try {
+    await rows.nth(1).getByText("Run the backfill").waitFor();
+    // Renamed elsewhere just as Start re-reads it: nothing is sent, and the row now names the card as it is.
+    const release = holdLookups(hooks);
+    await rows.nth(1).getByRole("button", { name: "Start" }).click();
+    cards.queued.title = "Run the backfill on staging first";
+    release();
+    await rows.nth(1).getByText("Run the backfill on staging first").waitFor();
+    assert.equal(writes.length, 0);
+    // A second click decides on the title the row shows now.
+    await rows.nth(1).getByRole("button", { name: "Drop" }).click();
+    await rows.nth(1).getByText("Dropped").waitFor();
+    assert.deepEqual(writes.map(item => item.body.followUp), [{ key: "follow-up:run:1", title: "Run the backfill on staging first" }]);
+  } finally { await page.close(); }
+});
+
+test("a follow-up renamed while its Ready check is open is refused with 409 and its row shows the new title", async () => {
+  const { page, rows, cards, writes, hooks } = await open("dialog");
+  try {
+    // A new follow-up whose text the Ready check flags: Start makes its card, then waits on the check.
+    await rows.nth(2).getByRole("button", { name: "Start" }).click();
+    await page.getByRole("button", { name: "Ready anyway" }).waitFor();
+    // The board poll keeps answering the old title; the row must follow the follow-up lookup, not that.
+    hooks.boardList = structuredClone(Object.values(cards));
+    cards["made-1"].title = "Rename the flag and its env var";
+    await page.getByRole("button", { name: "Ready anyway" }).click();
+    await page.getByText('This follow-up is "Rename the flag and its env var" now, not "Rename the flag", so nothing changed').first().waitFor();
+    await rows.nth(2).getByText("Rename the flag and its env var").waitFor();
+    await rows.nth(2).getByText("In Triage").waitFor();
+    assert.equal(cards["made-1"].status, "triage");
+    assert.deepEqual(writes[1].body, { status: "ready", from: "triage", followUp: { key: "follow-up:run:2", title: "Rename the flag" } });
+  } finally { await page.close(); }
+});
+
+test("Start on a new follow-up that someone else just made and renamed changes nothing and opens no Ready check", async () => {
+  const { page, rows, cards, writes, hooks } = await open("dialog");
+  try {
+    // Another reviewer makes the follow-up's card and renames it after this Start read the lookup but before its
+    // create, so the create returns their card. A plan rewrite would otherwise turn it into a plan and start it.
+    const other = { ...base, id: "other", title: "Rename the flag and its env var", body: wideBody, source: "follow-up", status: "triage", idempotencyKey: "follow-up:run:2" };
+    hooks.beforeCreate = () => { cards.other = { ...other }; };
+    await rows.nth(2).getByRole("button", { name: "Start" }).click();
+    await page.getByText('This follow-up is "Rename the flag and its env var" now, not "Rename the flag", so nothing changed').first().waitFor();
+    await rows.nth(2).getByText("Rename the flag and its env var").waitFor();
+    await rows.nth(2).getByText("In Triage").waitFor();
+    assert.equal(await page.getByRole("button", { name: "Turn into a plan" }).count(), 0);
+    assert.deepEqual(writes.map(item => item.method + " " + item.path), ["POST /api/boards/board/cards"]);
+    assert.deepEqual(cards.other, other);
+  } finally { await page.close(); }
+});
+
+test("a Start lookup that fails after a newer poll answered leaves the newer follow-ups on screen", async () => {
+  const { page, rows, cards, hooks } = await open("dialog", { clock: true });
+  try {
+    // Stop the page's timers, so the report polls only when the test fires it.
+    await page.clock.pauseAt(new Date(Date.now() + 1000));
+    const queue: NonNullable<Hooks["pending"]> = (hooks.pending = []);
+    await rows.nth(1).getByRole("button", { name: "Start" }).click();
+    await until(() => queue.length === 1);
+    cards.queued.title = "Run the backfill on staging first";
+    await page.clock.runFor(4000);
+    await until(() => queue.length === 2);
+    // The poll started after Start's read, so its answer is the newer one and stays even when Start's read then fails.
+    queue[1]("ok");
+    await rows.nth(1).getByText("Run the backfill on staging first").waitFor();
+    queue[0]("fail");
+    const start = rows.nth(1).getByRole("button", { name: "Start" });
+    await until(async () => !(await start.isDisabled()));
+    assert.equal(await page.getByText("Could not check which follow-ups already have cards.").count(), 0);
+    assert.equal(await rows.nth(1).getByText("Run the backfill on staging first").count(), 1);
+    assert.equal(await rows.nth(1).getByText("In Triage").count(), 1);
   } finally { await page.close(); }
 });
 

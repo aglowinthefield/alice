@@ -21,18 +21,20 @@ async function freePort(): Promise<number> {
   return address.port;
 }
 
-function cli(port: number, cwd: string, ...args: string[]): Promise<{ code: number | null; out: string; err: string }> {
+/** Runs topiary as a person would: without the TOPIARY_RUN_ID a work run sets, unless `env` passes one. */
+function cliWith(env: NodeJS.ProcessEnv, port: number, cwd: string, ...args: string[]): Promise<{ code: number | null; out: string; err: string }> {
   return new Promise(resolve => {
-    const child = spawn(process.execPath, [join(process.cwd(), "scripts", "alice.mjs"), ...args], { cwd, env: { ...process.env, ALICE_URL: `http://127.0.0.1:${port}` } });
+    const child = spawn(process.execPath, [join(process.cwd(), "scripts", "topiary.mjs"), ...args], { cwd, env: { ...process.env, TOPIARY_RUN_ID: undefined, ...env, TOPIARY_URL: `http://127.0.0.1:${port}` } });
     let out = "", err = "";
     child.stdout.on("data", chunk => { out += chunk; });
     child.stderr.on("data", chunk => { err += chunk; });
     child.on("close", code => resolve({ code, out, err }));
   });
 }
+const cli = (port: number, cwd: string, ...args: string[]) => cliWith({}, port, cwd, ...args);
 
-test("alice attach saves local files on the card; they survive deleting the originals and a server restart", async () => {
-  const home = mkdtempSync(join(tmpdir(), "alice-evidence-"));
+test("topiary attach saves local files on the card; they survive deleting the originals and a server restart", async () => {
+  const home = mkdtempSync(join(tmpdir(), "topiary-evidence-"));
   const repo = join(home, "repo"), data = join(home, "data"), capture = join(home, "capture");
   mkdirSync(repo); mkdirSync(capture);
   execFileSync("git", ["init", "-q", repo]);
@@ -41,7 +43,7 @@ test("alice attach saves local files on the card; they survive deleting the orig
   const start = async () => {
     server = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
       cwd: process.cwd(),
-      env: { ...process.env, ALICE_HOST: "", ALICE_ALLOWED_HOSTS: "", HOME: home, ALICE_DATA_DIR: data, ALICE_PORT: String(port) },
+      env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, TOPIARY_DATA_DIR: data, TOPIARY_PORT: String(port) },
       stdio: ["ignore", "pipe", "pipe"],
     });
     const deadline = Date.now() + 10_000;
@@ -110,7 +112,7 @@ test("alice attach saves local files on the card; they survive deleting the orig
 });
 
 test("a work run's prompt tells the agent to attach evidence with the CLI, and omits it when the server address is unknown", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "alice-evidence-"));
+  const dir = mkdtempSync(join(tmpdir(), "topiary-evidence-"));
   const repo = join(dir, "repo"), data = join(dir, "data"), fakePi = join(dir, "pi-fake");
   try {
     execFileSync("git", ["init", "-q", repo]);
@@ -120,9 +122,9 @@ test("a work run's prompt tells the agent to attach evidence with the CLI, and o
     const board = new Board(join(dir, "board.sqlite"));
     const repoBoard = board.addRepo(repo);
     const prompts: string[] = [];
-    for (const attach of [{ cli: "/opt/alice/alice.mjs", env: { ALICE_URL: "http://127.0.0.1:4317", ALICE_ALLOW_REMOTE: "1" } }, undefined]) {
+    for (const attach of [{ cli: "/opt/topiary/topiary.mjs", env: { TOPIARY_URL: "http://127.0.0.1:4317", TOPIARY_ALLOW_REMOTE: "1" } }, undefined]) {
       const promptFile = join(dir, `prompt-${prompts.length}.txt`);
-      writeFileSync(fakePi, `#!/bin/sh\nprintf '%s' "$8" > '${promptFile}'\nprintf '%s %s' "$ALICE_URL" "$ALICE_ALLOW_REMOTE" > '${promptFile}.env'\nprintf '%s\\n' '{"type":"agent_settled","aborted":false}'\n`);
+      writeFileSync(fakePi, `#!/bin/sh\nprintf '%s' "$8" > '${promptFile}'\nprintf '%s %s %s' "$TOPIARY_URL" "$TOPIARY_ALLOW_REMOTE" "$TOPIARY_RUN_ID" > '${promptFile}.env'\nprintf '%s\\n' '{"type":"agent_settled","aborted":false}'\n`);
       chmodSync(fakePi, 0o755);
       const card = board.createCard({ title: "Test", body: "", repo });
       board.setStatus(card.id, "ready");
@@ -135,8 +137,8 @@ test("a work run's prompt tells the agent to attach evidence with the CLI, and o
       assert.ok(existsSync(promptFile));
       prompts.push(readFileSync(promptFile, "utf8"));
       // The address reaches the agent through its environment, not a shell prefix in the command.
-      if (attach) assert.equal(readFileSync(`${promptFile}.env`, "utf8"), "http://127.0.0.1:4317 1");
-      if (attach) assert.ok(prompts[0].includes(`node ${quoteArg("/opt/alice/alice.mjs")} attach ${card.id} --board ${repoBoard.id} FILE...`));
+      if (attach) assert.equal(readFileSync(`${promptFile}.env`, "utf8"), `http://127.0.0.1:4317 1 ${run.id}`);
+      if (attach) assert.ok(prompts[0].includes(`node ${quoteArg("/opt/topiary/topiary.mjs")} attach ${card.id} --board ${repoBoard.id} FILE...`));
     }
     assert.match(prompts[0], /saved as attachments of this card before you finish/);
     assert.match(prompts[0], /Do not upload files anywhere else/);
@@ -146,23 +148,23 @@ test("a work run's prompt tells the agent to attach evidence with the CLI, and o
 });
 
 test("the attach command quotes an installation path with spaces for POSIX shells and for cmd and PowerShell", () => {
-  assert.equal(quoteArg("/opt/my tools/alice.mjs", "linux"), "'/opt/my tools/alice.mjs'");
+  assert.equal(quoteArg("/opt/my tools/topiary.mjs", "linux"), "'/opt/my tools/topiary.mjs'");
   assert.equal(quoteArg("/opt/it's here/cli.mjs", "darwin"), `'/opt/it'\\''s here/cli.mjs'`);
-  assert.equal(quoteArg("C:\\Program Files\\Alice\\scripts\\alice.mjs", "win32"), '"C:\\Program Files\\Alice\\scripts\\alice.mjs"');
-  const posix = evidencePrompt({ cli: "/opt/my tools/alice.mjs" }, "b1", "c1", "linux");
-  assert.ok(posix.includes("`node '/opt/my tools/alice.mjs' attach c1 --board b1 FILE...`"));
-  const windows = evidencePrompt({ cli: "C:\\Program Files\\Alice\\alice.mjs" }, "b1", "c1", "win32");
-  assert.ok(windows.includes('`node "C:\\Program Files\\Alice\\alice.mjs" attach c1 --board b1 FILE...`'));
-  assert.doesNotMatch(windows, /ALICE_URL|ALICE_ALLOW_REMOTE/, "no POSIX environment prefix, which cmd.exe and PowerShell cannot run");
+  assert.equal(quoteArg("C:\\Program Files\\Topiary\\scripts\\topiary.mjs", "win32"), '"C:\\Program Files\\Topiary\\scripts\\topiary.mjs"');
+  const posix = evidencePrompt({ cli: "/opt/my tools/topiary.mjs" }, "b1", "c1", "linux");
+  assert.ok(posix.includes("`node '/opt/my tools/topiary.mjs' attach c1 --board b1 FILE...`"));
+  const windows = evidencePrompt({ cli: "C:\\Program Files\\Topiary\\topiary.mjs" }, "b1", "c1", "win32");
+  assert.ok(windows.includes('`node "C:\\Program Files\\Topiary\\topiary.mjs" attach c1 --board b1 FILE...`'));
+  assert.doesNotMatch(windows, /TOPIARY_URL|TOPIARY_ALLOW_REMOTE/, "no POSIX environment prefix, which cmd.exe and PowerShell cannot run");
 });
 
-test("alice attach prints each saved file at once and keeps it when a later file fails", async () => {
-  const home = mkdtempSync(join(tmpdir(), "alice-evidence-"));
+test("topiary attach prints each saved file at once and keeps it when a later file fails", async () => {
+  const home = mkdtempSync(join(tmpdir(), "topiary-evidence-"));
   const repo = join(home, "repo"), data = join(home, "data");
   mkdirSync(repo);
   execFileSync("git", ["init", "-q", repo]);
   const port = await freePort();
-  const server = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], { cwd: process.cwd(), env: { ...process.env, ALICE_HOST: "", ALICE_ALLOWED_HOSTS: "", HOME: home, ALICE_DATA_DIR: data, ALICE_PORT: String(port) }, stdio: "ignore" });
+  const server = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], { cwd: process.cwd(), env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, TOPIARY_DATA_DIR: data, TOPIARY_PORT: String(port) }, stdio: "ignore" });
   try {
     const api = `http://127.0.0.1:${port}/api`;
     for (let i = 0; i < 400; i++) { try { if ((await fetch(`${api}/boards`)).ok) break; } catch { /* Not up yet. */ } await new Promise(resolve => setTimeout(resolve, 25)); }
@@ -184,4 +186,39 @@ test("alice attach prints each saved file at once and keeps it when a later file
     if (server.exitCode === null) { const exited = new Promise(resolve => server.once("exit", resolve)); server.kill(); await exited; }
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+test("a file the work agent attaches is recorded as its run's; a person's upload and another card's run ID are not", async () => {
+  const home = mkdtempSync(join(tmpdir(), "topiary-evidence-"));
+  const repo = join(home, "repo"), data = join(home, "data"), fakePi = join(home, "pi-fake"), shot = join(home, "shot.png");
+  execFileSync("git", ["init", "-q", "-b", "main", repo]);
+  writeFileSync(join(repo, "README.md"), "fixture\n");
+  execFileSync("git", ["-C", repo, "add", "README.md"]);
+  execFileSync("git", ["-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "initial"]);
+  writeFileSync(shot, png);
+  const port = await freePort();
+  const server = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], { cwd: process.cwd(), env: { ...process.env, TOPIARY_RUN_ID: undefined, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, TOPIARY_DATA_DIR: data, TOPIARY_PORT: String(port), TOPIARY_PI_BIN: fakePi, TOPIARY_WT_BIN: join(home, "no-wt") }, stdio: "ignore" });
+  try {
+    const api = `http://127.0.0.1:${port}/api`;
+    const json = async (path: string, method = "GET", input?: unknown) =>
+      (await fetch(`${api}${path}`, { method, headers: input ? { "Content-Type": "application/json" } : undefined, body: input ? JSON.stringify(input) : undefined })).json();
+    for (let i = 0; i < 400; i++) { try { if ((await fetch(`${api}/boards`)).ok) break; } catch { /* Not up yet. */ } await new Promise(resolve => setTimeout(resolve, 25)); }
+    const boardId = (await json("/boards", "POST", { repo })).id as string;
+    const card = await json(`/boards/${boardId}/cards`, "POST", { title: "Shots", body: "" }) as { id: string };
+    const other = await json(`/boards/${boardId}/cards`, "POST", { title: "Other", body: "" }) as { id: string };
+    // The fake agent attaches its screenshot the way a work prompt tells it to, with the environment Topiary gave it.
+    writeFileSync(fakePi, `#!/bin/sh\n'${process.execPath}' '${join(process.cwd(), "scripts", "topiary.mjs")}' attach ${card.id} '${shot}' --board ${boardId} >&2\nprintf '%s\\n' '{"type":"agent_settled","aborted":false}'\n`);
+    chmodSync(fakePi, 0o755);
+    await json(`/boards/${boardId}/cards/${card.id}/status`, "POST", { status: "ready" });
+    await json(`/boards/${boardId}/cards/${card.id}/start`, "POST");
+    let runs: { id: string; status: string }[] = [];
+    for (let i = 0; i < 400 && runs[0]?.status !== "review"; i++) { await new Promise(resolve => setTimeout(resolve, 25)); runs = await json(`/boards/${boardId}/cards/${card.id}/runs`); }
+    assert.equal(runs[0]?.status, "review");
+
+    assert.equal((await cli(port, repo, "attach", card.id, shot, "--board", boardId)).code, 0);
+    assert.equal((await cliWith({ TOPIARY_RUN_ID: runs[0].id }, port, repo, "attach", other.id, shot, "--board", boardId)).code, 0);
+    const runIds = async (cardId: string) => ((await json(`/boards/${boardId}/cards/${cardId}/attachments`)) as { runId: string | null }[]).map(item => item.runId);
+    assert.deepEqual(await runIds(card.id), [runs[0].id, null]);
+    assert.deepEqual(await runIds(other.id), [null]);
+  } finally { server.kill(); rmSync(home, { recursive: true, force: true }); }
 });

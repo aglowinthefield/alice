@@ -33,7 +33,7 @@ test("command palette: open anywhere, search cards, run board actions", async ()
   try {
     const page = await browser.newPage();
     await page.addInitScript(() =>
-      localStorage.setItem("alice-view", "board"),
+      localStorage.setItem("topiary-view", "board"),
     );
     await page.route("**/api/**", async (route) => {
       const request = route.request();

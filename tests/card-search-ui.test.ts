@@ -53,7 +53,7 @@ test("search filters cards by title, body, and ID prefix and clears", async () =
     const search = page.getByRole("searchbox", { name: "Search cards" });
     const hint = page.getByRole("status", { name: "Search results" });
     const laneCount = (status: string) =>
-      page.locator(`section[data-status="${status}"] span.font-mono`).first().textContent();
+      page.locator(`section[data-status="${status}"] h2 ~ span.small-print`).first().textContent();
 
     // Title match, case-insensitive.
     await search.fill("EXPORT");

@@ -172,6 +172,7 @@ export function Today({
             {reviews === 1 ? "card" : "cards"}
           </Button>
         )}
+        {/* With no boards, setup stands in for Today, so an empty list here means a quiet day. */}
         {attention.length === 0 && (
           <EmptyState mark="tick">Nothing needs you.</EmptyState>
         )}

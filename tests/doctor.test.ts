@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { machineChecks } from "../server/doctor.js";
+import { PI_INSTALL_URL } from "../shared/pi.js";
 
 /** This machine's environment with no global or system Git identity, and no Pi, gh or Worktrunk. */
 function bareEnv(dir: string): NodeJS.ProcessEnv {
@@ -32,7 +33,7 @@ test("a missing Git identity fails with the commands that set one, and every pro
   ]);
   const fix = (name: string) => checks.find(check => check.name === name)?.fix ?? "";
   assert.match(fix("git identity"), /`git config --global user\.name "Your Name"` and `git config --global user\.email you@example\.com`/);
-  assert.match(fix("pi"), /https:\/\/pi\.dev/);
+  assert.ok(fix("pi").includes(PI_INSTALL_URL), "a missing Pi links its install docs");
   assert.match(fix("worktrunk"), /https:\/\/worktrunk\.dev/);
   assert.match(fix("gh"), /`gh auth login`/);
   assert.equal(fix("data dir"), "", "a passing check has nothing to fix");

@@ -5,6 +5,7 @@ import { accessSync, constants, existsSync, mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { parseModelList } from "../shared/agent-models.ts";
+import { PI_INSTALL_URL, PI_MIN_VERSION, PI_PROVIDERS_URL } from "../shared/pi.ts";
 import type { DoctorCheck } from "../shared/wire.ts";
 import { dataDir } from "./data-dir.ts";
 import { windowsTerminalAlias } from "./platform.ts";
@@ -60,19 +61,33 @@ async function gitChecks(env: NodeJS.ProcessEnv): Promise<DoctorCheck[]> {
   ];
 }
 
+const parseVersion = (text: string) => /(\d+)\.(\d+)\.(\d+)/.exec(text)?.slice(1).map(Number) ?? null;
+const olderThan = (a: number[], b: number[]) => { const i = a.findIndex((part, n) => part !== b[n]); return i >= 0 && a[i] < b[i]; };
+
+/** The `pi` row for a working `pi --version`: fails below PI_MIN_VERSION, warns when the output has no version in it. */
+function piVersionCheck(bin: string, output: string): DoctorCheck {
+  const found = parseVersion(output);
+  if (!found) return { status: "warn", name: "pi", detail: `${bin} --version printed no version (${firstLine(output) || "nothing"}); Topiary needs Pi ${PI_MIN_VERSION} or newer`, fix: `Check that ${bin} is Pi; see ${PI_INSTALL_URL}` };
+  const version = found.join(".");
+  return olderThan(found, parseVersion(PI_MIN_VERSION)!)
+    ? { status: "fail", name: "pi", detail: `${bin} ${version} is too old; Topiary needs Pi ${PI_MIN_VERSION} or newer`, fix: `Run \`pi update\`, or see ${PI_INSTALL_URL}` }
+    : { status: "pass", name: "pi", detail: `${bin} ${version}` };
+}
+
 async function piChecks(env: NodeJS.ProcessEnv): Promise<DoctorCheck[]> {
   const bin = env.TOPIARY_PI_BIN ?? "pi";
   const version = await run(bin, ["--version"], { env });
-  if (!version.ok) return [version.missing ? { status: "fail", name: "pi", detail: `${bin} ${version.hint ?? "not found"}`, fix: "Install Pi from https://pi.dev, or set TOPIARY_PI_BIN to its path" }
-    : { status: "fail", name: "pi", detail: `${bin} --version failed: ${firstLine(version.output)}`, fix: `Run \`${bin} --version\` in a terminal to see the error, then reinstall Pi from https://pi.dev if it persists` }];
+  if (!version.ok) return [version.missing ? { status: "fail", name: "pi", detail: `${bin} ${version.hint ?? "not found"}`, fix: `Install Pi (${PI_INSTALL_URL}), or set TOPIARY_PI_BIN to its path` }
+    : { status: "fail", name: "pi", detail: `${bin} --version failed: ${firstLine(version.output)}`, fix: `Run \`${bin} --version\` in a terminal to see the error; if it persists, reinstall Pi (${PI_INSTALL_URL})` }];
   const list = await run(bin, ["--list-models"], { timeout: 60_000, env });
+  // The server's parser, on stdout only: Pi prints warnings to stderr.
   const models = list.ok ? parseModelList(list.stdout) : [];
-  const signIn = `sign in with \`/login\` in \`${bin}\`, or set a provider API key such as ANTHROPIC_API_KEY`;
+  const provider = `a provider in Pi (${PI_PROVIDERS_URL}): sign in with \`/login\` in \`${bin}\`, or set a provider API key such as ANTHROPIC_API_KEY`;
   return [
-    { status: "pass", name: "pi", detail: `${bin} ${firstLine(version.output)}` },
+    piVersionCheck(bin, version.output),
     models.length ? { status: "pass", name: "pi models", detail: `${models.length} available` }
-      : list.ok ? { status: "fail", name: "pi models", detail: "pi lists no models", fix: `Run \`${bin}\` and ${signIn}` }
-      : { status: "fail", name: "pi models", detail: `${bin} --list-models failed: ${firstLine(list.output)}`, fix: `Run \`${bin} --list-models\` in a terminal to see the error. If it is about a provider, ${signIn}` },
+      : list.ok ? { status: "fail", name: "pi models", detail: "pi lists no models", fix: `Set up ${provider}` }
+      : { status: "fail", name: "pi models", detail: `${bin} --list-models failed: ${firstLine(list.output)}`, fix: `Run \`${bin} --list-models\` in a terminal to see the error. If it is about a provider, set up ${provider}` },
   ];
 }
 

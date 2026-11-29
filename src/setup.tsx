@@ -5,6 +5,7 @@ import { Button } from "./components/ui/button";
 import { Bubble, Display, Figure, SmallPrint } from "./components/ui/drawn";
 import { cn } from "./lib/utils";
 import { api } from "./api.js";
+import { trustModel } from "./confirm.js";
 import { repoName } from "./repo-appearance.js";
 import { Section, wide } from "./today.js";
 import type { Board } from "./model.js";
@@ -41,6 +42,27 @@ export const sampleCard = {
 // a long-running board, so a README fix sits at the low end. The card shows its real cost once the run ends.
 const sampleCost = "About $0.10 to $0.50 in model tokens";
 
+const link = "underline underline-offset-2 hover:text-ink";
+
+/** Text with its web addresses as links that open in a new tab. */
+function Linked({ text }: { text: string }) {
+  return text.split(/(https?:\/\/[^\s),]+)/).map((part, index) =>
+    index % 2 ? (
+      <a
+        key={index}
+        href={part}
+        target="_blank"
+        rel="noopener noreferrer"
+        className={link}
+      >
+        {part}
+      </a>
+    ) : (
+      part
+    ),
+  );
+}
+
 /** A fix with its `commands` set as code; one click selects a whole command to copy. */
 function Fix({ text }: { text: string }) {
   return (
@@ -51,7 +73,7 @@ function Fix({ text }: { text: string }) {
             {part}
           </code>
         ) : (
-          part
+          <Linked key={index} text={part} />
         ),
       )}
     </p>
@@ -189,7 +211,15 @@ export function Setup({
           <>
             <p className="mt-2 text-sm text-ink-muted">
               Enter the root of a Git repository with at least one commit. Paths
-              starting with ~/ work.
+              starting with ~/ work.{" "}
+              <a
+                href={trustModel.href}
+                target="_blank"
+                rel="noopener noreferrer"
+                className={link}
+              >
+                {trustModel.label}
+              </a>
             </p>
             {shown ? (
               repository

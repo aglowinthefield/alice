@@ -176,6 +176,18 @@ test("repository boards expand home paths, inherit roots, and isolate cards", as
     assert.deepEqual((await request("/boards")).data.map((item: { id: string; remoteUrl: string }) => [item.id, item.remoteUrl]).sort(),
       [[first.id, "https://github.com/o/r"], [second.id, ""]].sort());
     assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { remoteUrl: "" })).data.remoteUrl, "");
+    assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { runTimeoutMinutes: 45, runCostLimit: 3 })).data.runTimeoutMinutes, 45);
+    const refusedLimits = await request(`/boards/${first.id}/settings`, "PATCH", { runTimeoutMinutes: 90, runCostLimit: -1 });
+    assert.equal(refusedLimits.status, 400);
+    assert.match(refusedLimits.data.error, /Per-run cost limit must be off or between/);
+    const keptLimits = (await request("/boards")).data.find((item: { id: string }) => item.id === first.id);
+    assert.deepEqual([keptLimits.runTimeoutMinutes, keptLimits.runCostLimit], [45, 3], "a refused cost limit leaves the timeout unchanged too");
+    assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { runTimeoutMinutes: 60, limitsEnabled: true })).status, 400, "run limits are set apart from other settings");
+    const pickupBefore = (await request("/boards")).data.find((item: { id: string }) => item.id === first.id).pickupConcurrency;
+    const mixed = await request(`/boards/${first.id}/settings`, "PATCH", { autoPickupEnabled: false, pickupConcurrency: pickupBefore === 3 ? 2 : 3, runCostLimit: -1 });
+    assert.equal(mixed.status, 400, "auto pickup ignores extra fields, so run limits are checked first");
+    const afterMixed = (await request("/boards")).data.find((item: { id: string }) => item.id === first.id);
+    assert.deepEqual([afterMixed.pickupConcurrency, afterMixed.runCostLimit, afterMixed.runTimeoutMinutes], [pickupBefore, 3, 45], "a refused mixed request changes neither setting");
     assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { autoCollapseEmptySwimlanes: true })).status, 400, "the removed setting is refused");
     assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", {})).status, 400);
     assert.equal((await request(`/boards/missing/settings`, "PATCH", { limitsEnabled: true })).status, 404);
@@ -357,6 +369,16 @@ test("repository boards expand home paths, inherit roots, and isolate cards", as
     assert.deepEqual([staleStart.status, staleStart.data.code], [409, "card_changed"]);
     assert.equal((await request(`/boards/${first.id}/cards/${followUp.id}`, "PATCH", { title: "Plan", body: "", from: "triage" })).status, 409);
     assert.match((await request(`/boards/${first.id}/cards/${followUp.id}/status`, "POST", { status: "ready", from: "ready" })).data.error, /from must be triage/);
+    assert.match((await request(`/boards/${first.id}/cards/${followUp.id}/close`, "POST", { from: "triage", followUp: "Follow-up" })).data.error, /followUp must hold the follow-up's key and the title/);
+    // A follow-up renamed after its row was drawn: Start and Drop sent under the old title get 409 and leave it in Triage.
+    const renamed = (await request(`/boards/${first.id}/cards`, "POST", { title: "Run the backfill", body: "", source: "follow-up", idempotencyKey: "follow-up:run:1" })).data;
+    assert.equal((await request(`/boards/${first.id}/cards/${renamed.id}`, "PATCH", { title: "Run the backfill on staging first", body: "" })).status, 200);
+    const shownRow = { from: "triage", followUp: { key: "follow-up:run:1", title: "Run the backfill" } };
+    const renamedStart = await request(`/boards/${first.id}/cards/${renamed.id}/status`, "POST", { status: "ready", ...shownRow });
+    const renamedDrop = await request(`/boards/${first.id}/cards/${renamed.id}/close`, "POST", { reason: "not-needed", ...shownRow });
+    assert.deepEqual([renamedStart.status, renamedStart.data.code, renamedDrop.status, renamedDrop.data.code], [409, "card_changed", 409, "card_changed"]);
+    const afterRename = (await request(`/boards/${first.id}/cards`)).data.find((card: { id: string }) => card.id === renamed.id);
+    assert.deepEqual([afterRename.status, afterRename.title], ["triage", "Run the backfill on staging first"]);
     // A plan rewrite names the text it was based on; an edit made since then wins.
     const staleText = await request(`/boards/${first.id}/cards/${followUp.id}`, "PATCH", { title: "Plan", body: "", checked: { title: "Older", body: "" } });
     assert.deepEqual([staleText.status, staleText.data.code], [409, "card_changed"]);

@@ -51,6 +51,7 @@ final class CardDetailModel: ObservableObject {
 struct CardDetailSheet: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
     let route: CardRoute
     @StateObject private var model = CardDetailModel()
     @State private var tab = "Overview"
@@ -61,7 +62,9 @@ struct CardDetailSheet: View {
     @State private var closingOther = false
     @State private var otherNote = ""
 
-    struct Confirmation: Identifiable { let id = UUID(); let title: String; let message: String; let action: () async -> Void }
+    struct Confirmation: Identifiable { let id = UUID(); let title: String; let message: String; var linksTrustModel = false; let action: () async -> Void }
+    /// docs/security.md: what a run can read and write, what leaves the machine, and when Topiary pushes.
+    static let trustModelURL = URL(string: "https://github.com/aglowinthefield/topiary/blob/main/docs/security.md")!
 
     private var card: Card? { store.card(route.boardId, route.cardId) ?? store.allCards.first { $0.id == route.cardId } }
     private var board: Board? { store.board(route.boardId) }
@@ -89,8 +92,12 @@ struct CardDetailSheet: View {
         }
         .onDisappear { model.stop() }
         .sheet(isPresented: $editing) { if let card { NewCardSheet(board: board, editing: card) } }
-        .alert(item: $confirm) { c in
-            Alert(title: Text(c.title), message: Text(c.message), primaryButton: .default(Text("Continue")) { Task { await c.action() } }, secondaryButton: .cancel())
+        .alert(confirm?.title ?? "", isPresented: Binding(get: { confirm != nil }, set: { if !$0 { confirm = nil } }), presenting: confirm) { c in
+            Button("Continue") { Task { await c.action() } }
+            if c.linksTrustModel { Button("What a run can do") { openURL(Self.trustModelURL) } }
+            Button("Cancel", role: .cancel) {}
+        } message: { c in
+            Text(c.message)
         }
     }
 
@@ -424,16 +431,16 @@ struct CardDetailSheet: View {
         let blocked = card.blocked == true && card.attemptCount == 0
         let ask = store.settings.confirmRunStart == true
         return button(card.attemptCount > 0 ? "Run again" : "Start Pi run", outline ? .outline : .primary, icon: "sparkle",
-                      confirm: ask ? "Start Pi on this card? This run may use paid model tokens and can edit its Git worktree." : nil) {
+                      confirm: ask ? "Start Pi on this card? This run may use paid model tokens. Pi runs with the Topiary server account's files and credentials." : nil, linksTrustModel: true) {
             try await postEmpty(base + "/start")
         }
         .disabled(blocked)
     }
 
-    private func button(_ title: String, _ kind: PillButtonStyle.Kind, icon: String? = nil, confirm message: String? = nil, _ work: @escaping () async throws -> Void) -> some View {
+    private func button(_ title: String, _ kind: PillButtonStyle.Kind, icon: String? = nil, confirm message: String? = nil, linksTrustModel: Bool = false, _ work: @escaping () async throws -> Void) -> some View {
         Button {
             let run = { Task { await store.act(work) } }
-            if let message { confirm = Confirmation(title: title, message: message) { _ = run() } } else { _ = run() }
+            if let message { confirm = Confirmation(title: title, message: message, linksTrustModel: linksTrustModel) { _ = run() } } else { _ = run() }
         } label: {
             HStack(spacing: 6) { if let icon { Image(systemName: icon).font(.system(size: 12)) }; Text(title) }.fixedSize()
         }

@@ -457,8 +457,9 @@ async function main() {
     const updated = args.length ? await request(origin, `${path}/settings`, "PATCH", { limitsEnabled: args[0] === "on" }) : board;
     const daily = updated.pickupDailyLimit === 0 ? "no daily start limit" : `${updated.pickupDailyLimit} starts per 24h`;
     const budget = typeof updated.pickupCostBudget === "number" ? `${money(updated.pickupCostBudget)} daily budget` : "no budget";
+    const runCost = typeof updated.runCostLimit === "number" ? `${money(updated.runCostLimit)} per run` : "no per-run cost limit";
     const diff = updated.autoReviewMaxFiles || updated.autoReviewMaxPatchChars ? `review diffs up to ${updated.autoReviewMaxFiles || "any"} files / ${updated.autoReviewMaxPatchChars || "any"} characters` : "no review diff caps";
-    print(updated, opts.json, [`Limits ${updated.limitsEnabled ? "on" : "off"}${updated.limitsEnabled ? "" : " (stored, not applied)"}: ${daily}; ${budget}; ${diff}. Concurrency ${updated.pickupConcurrency} runs, ${updated.autoReviewConcurrency ?? 1} reviews; loop guards always apply.`,
+    print(updated, opts.json, [`Limits ${updated.limitsEnabled ? "on" : "off"}${updated.limitsEnabled ? "" : " (stored, not applied)"}: ${daily}; ${budget}; ${runCost}; ${diff}. Concurrency ${updated.pickupConcurrency} runs, ${updated.autoReviewConcurrency ?? 1} reviews; ${updated.runTimeoutMinutes ?? 60}-minute run time limit; loop guards always apply.`,
       ...await request(origin, "/api/settings").then(settings => typeof settings.activeAgentsLimit === "number" ? [`All boards: ${settings.activeAgents} of ${settings.activeAgentsLimit} agents running (topiary agents).`] : [], () => [])]);
   } else if (command === "pickup") {
     const summary = pickupSummary;

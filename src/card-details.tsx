@@ -9,7 +9,12 @@ import {
   Square,
 } from "lucide-react";
 import { api } from "./api.js";
-import { AgentBadge, AttemptList, CostBadge } from "./attempts.js";
+import {
+  AgentBadge,
+  AttemptList,
+  CostBadge,
+  SendBackBadge,
+} from "./attempts.js";
 import { CardHistory, type CardHistoryEntry } from "./card-history.js";
 import { CardAttachments, RunAttachments } from "./attachments.js";
 import { DiscussionPanel } from "./discussion.js";
@@ -58,7 +63,7 @@ import {
   PushProgressPanel,
   type PushProgress,
 } from "./push-progress.js";
-import { confirmAction } from "./confirm.js";
+import { confirmAction, confirmRun } from "./confirm.js";
 
 type Props = {
   boardId: string;
@@ -502,6 +507,16 @@ export function CardDetails({
             )
               event.preventDefault();
           }}
+          // Likewise, Escape pressed in a dialog it opened belongs to that dialog. Radix can count the side panel as the
+          // top layer then, and would close it under the open dialog.
+          data-card-details=""
+          onEscapeKeyDown={(event) => {
+            const owner =
+              event.target instanceof Element &&
+              event.target.closest('[role="dialog"], [role="alertdialog"]');
+            if (owner && !owner.hasAttribute("data-card-details"))
+              event.preventDefault();
+          }}
           style={
             side && !expandedDetails
               ? ({ "--card-width": `${sideWidth}px` } as CSSProperties)
@@ -589,6 +604,7 @@ export function CardDetails({
                   {reviewActionLabels[card.reviewAction]}
                 </Badge>
               )}
+            {card && <SendBackBadge card={card} jobs={autoJobs} />}
             <span title={card?.repo} className="small-print text-ink-muted">
               {card?.repo.split("/").filter(Boolean).pop()}
             </span>
@@ -875,11 +891,17 @@ export function CardDetails({
                           () => false,
                         )
                       }
-                      onFollowUp={(index, item, made, decision) =>
+                      onFollowUp={(index, item, made, decision, shown) =>
                         action(async () => {
-                          // Each change applies only while the follow-up is still in Triage, so a stale Start or
-                          // Drop cannot reopen a dropped card or close one that has run; the server answers 409.
+                          // Each change applies only while the follow-up is still in Triage under the title its row
+                          // showed, so a stale Start or Drop cannot reopen a dropped card, close one that has run, or
+                          // act on one renamed meanwhile; the server answers 409.
                           const from = "triage";
+                          const key = `follow-up:${runs[0].id}:${index}`;
+                          const expected = (title: string) => ({
+                            from,
+                            followUp: { key, title },
+                          });
                           const latest =
                             made ??
                             (await api<Card>(`/boards/${boardId}/cards`, {
@@ -887,32 +909,44 @@ export function CardDetails({
                               body: JSON.stringify({
                                 title: item.title,
                                 body: `${item.body}\n\nFollow-up from card ${card.id}: ${card.title}`,
-                                idempotencyKey: `follow-up:${runs[0].id}:${index}`,
+                                idempotencyKey: key,
                                 source: "follow-up",
                               }),
                             }));
+                          // The create returns any card already made under this key, which someone may have
+                          // renamed; decide only on the title the row showed, before any Ready check or plan rewrite.
+                          if (latest.title !== shown)
+                            throw new Error(
+                              `This follow-up is "${latest.title}" now, not "${shown}", so nothing changed`,
+                            );
                           const path = `/boards/${boardId}/cards/${latest.id}`;
                           if (decision === "drop")
                             await api(`${path}/close`, {
                               method: "POST",
                               body: JSON.stringify({
                                 reason: "not-needed",
-                                from,
+                                ...expected(shown),
                               }),
                             });
                           if (decision !== "start") return;
                           // The same text check as Move to Ready; Cancel or Edit leaves the follow-up in Triage.
                           const check = await checkBeforeReady([latest]);
                           if (check.choice === "edit") onEdit(latest);
-                          if (check.choice === "plan")
-                            await turnIntoPlans(boardId, check.cards, from);
+                          // A plan rewrite retitles the card, so the move to Ready then expects the new title.
+                          const [planned] =
+                            check.choice === "plan"
+                              ? await turnIntoPlans(boardId, check.cards, from)
+                              : [];
                           if (
                             check.choice === "ready" ||
                             check.choice === "plan"
                           )
                             await api(`${path}/status`, {
                               method: "POST",
-                              body: JSON.stringify({ status: "ready", from }),
+                              body: JSON.stringify({
+                                status: "ready",
+                                ...expected(planned?.title ?? shown),
+                              }),
                             });
                         })
                       }
@@ -1326,8 +1360,8 @@ export function CardDetails({
                   onClick={async () => {
                     if (
                       settings?.confirmRunStart &&
-                      !(await confirmAction(
-                        "Start Pi on this card? This run may use paid model tokens and can edit its Git worktree.",
+                      !(await confirmRun(
+                        "Start Pi on this card? This run may use paid model tokens.",
                       ))
                     )
                       return;
@@ -2050,13 +2084,15 @@ function RunReport({
   onCreatePlan: () => Promise<boolean>;
   /**
    * Makes follow-up `index` a Triage card (reusing `made` when it has one), then for Start moves it to Ready and for
-   * Drop closes it without a run. Resolves false when it could not, for example because the card left Triage.
+   * Drop closes it without a run. `shown` is the title the row showed. Resolves false when it could not, for example
+   * because the card left Triage or was renamed.
    */
   onFollowUp: (
     index: number,
     item: FollowUp,
     made: Card | undefined,
     decision: FollowUpDecision,
+    shown: string,
   ) => Promise<boolean>;
   /** This attempt's note comments, so a reload still shows follow-ups already added to scope. */
   scopeComments: ReviewComment[];
@@ -2079,24 +2115,36 @@ function RunReport({
     setPlanFailed(false);
   }, [runId]);
   const followUpKey = (index: number) => `follow-up:${runId}:${index}`;
-  const loadFollowUps = () =>
-    api<Card[]>(followUpsPath).then((cards): Record<string, Card> =>
-      Object.fromEntries(cards.map((card) => [card.idempotencyKey, card])),
-    );
+  // Each read is numbered, so an older answer or failure that arrives late never replaces a newer one.
+  const reads = useRef(0);
+  const polling = useRef(false);
+  /**
+   * Reads the cards made from this run's follow-ups and shows them, or shows the failure unless `quiet`, unless a newer
+   * read started meanwhile. Rejects when the read fails.
+   */
+  const loadFollowUps = async (quiet = false) => {
+    const read = ++reads.current;
+    try {
+      const cards: Record<string, Card> = Object.fromEntries(
+        (await api<Card[]>(followUpsPath)).map((card) => [
+          card.idempotencyKey,
+          card,
+        ]),
+      );
+      if (read === reads.current) setLookup(cards);
+      return cards;
+    } catch (error) {
+      if (read === reads.current && !quiet) setLookup("failed");
+      throw error;
+    }
+  };
   const retryLookup = () => {
     setLookup("loading");
-    void loadFollowUps().then(setLookup, () => setLookup("failed"));
+    void loadFollowUps().catch(() => {});
   };
   useEffect(() => {
-    let current = true;
     setLookup("loading");
-    void loadFollowUps().then(
-      (cards) => current && setLookup(cards),
-      () => current && setLookup("failed"),
-    );
-    return () => {
-      current = false;
-    };
+    void loadFollowUps().catch(() => {});
     // loadFollowUps reads only followUpsPath.
     // oxlint-disable-next-line react-hooks/exhaustive-deps
   }, [followUpsPath]);
@@ -2111,26 +2159,43 @@ function RunReport({
     index: number,
     item: FollowUp,
     decision: FollowUpDecision,
+    shown: string,
   ) => {
     setDeciding(index);
     try {
       // Read the follow-up as it is now, so the Ready check and any plan rewrite start from its current text.
-      const cards = await loadFollowUps();
-      setLookup(cards);
-      const made = cards[followUpKey(index)];
-      // Decided elsewhere since this view loaded; the row now shows where it went.
-      if (made && made.status !== "triage") return;
-      await onFollowUp(index, item, made, decision);
+      const made = (await loadFollowUps())[followUpKey(index)];
+      // Decided or renamed elsewhere since the row was drawn; it now shows where it went or its new title, and a new
+      // click decides on that.
+      if (made && (made.status !== "triage" || made.title !== shown)) return;
+      await onFollowUp(index, item, made, decision, shown);
       // Reload either way: a refused change means the follow-up moved elsewhere, and the row should show where.
-      setLookup(await loadFollowUps());
+      await loadFollowUps();
     } catch {
-      setLookup("failed");
+      // loadFollowUps showed the failure, unless a newer read had already answered.
     } finally {
       setDeciding(null);
     }
   };
   const plan = parsePlan(report);
   const items = followUps(report);
+  // Someone else can decide a follow-up while this report is open, or archive a dropped one, and Today's card list never
+  // shows archived cards, so keep reading the lookup while the report is open. The rows show only the lookup, never an
+  // older board poll. One poll at a time, and a failed poll keeps what the rows show.
+  const polls = items.length > 0 && typeof lookup === "object";
+  useEffect(() => {
+    if (!polls) return;
+    const timer = window.setInterval(() => {
+      if (polling.current) return;
+      polling.current = true;
+      void loadFollowUps(true)
+        .catch(() => {})
+        .finally(() => (polling.current = false));
+    }, 4000);
+    return () => window.clearInterval(timer);
+    // loadFollowUps reads only followUpsPath.
+    // oxlint-disable-next-line react-hooks/exhaustive-deps
+  }, [polls, followUpsPath]);
   useEffect(() => {
     if (!copied) return;
     const timer = window.setTimeout(() => setCopied(false), 2000);
@@ -2238,6 +2303,7 @@ function RunReport({
             {items.map((item, index) => {
               const loaded = typeof lookup === "object";
               const card = loaded ? lookup[followUpKey(index)] : undefined;
+              const title = card?.title ?? item.title;
               const state = followUpState(card, isInScope(item));
               const fresh = loaded && state === "new";
               const undecided = fresh || state === "triage";
@@ -2249,7 +2315,7 @@ function RunReport({
                   data-testid="follow-up"
                 >
                   <span className="min-w-0 flex-[1_1_14rem] break-words">
-                    {item.title}
+                    {title}
                   </span>
                   <span className="ml-auto flex flex-wrap items-center justify-end gap-2">
                     {state !== "new" && (
@@ -2272,7 +2338,9 @@ function RunReport({
                         size="sm"
                         variant="secondary"
                         disabled={deciding !== null}
-                        onClick={() => void decide(index, item, "triage")}
+                        onClick={() =>
+                          void decide(index, item, "triage", title)
+                        }
                       >
                         Add to Triage
                       </Button>
@@ -2283,7 +2351,9 @@ function RunReport({
                           size="sm"
                           variant="secondary"
                           disabled={deciding !== null}
-                          onClick={() => void decide(index, item, "start")}
+                          onClick={() =>
+                            void decide(index, item, "start", title)
+                          }
                         >
                           Start
                         </Button>
@@ -2291,7 +2361,9 @@ function RunReport({
                           size="sm"
                           variant="text"
                           disabled={deciding !== null}
-                          onClick={() => void decide(index, item, "drop")}
+                          onClick={() =>
+                            void decide(index, item, "drop", title)
+                          }
                         >
                           Drop
                         </Button>
@@ -2410,7 +2482,7 @@ const followUpLabels: Record<Exclude<FollowUpState, "new">, string> = {
 
 /**
  * Where a report's follow-up stands: not yet a card, added to this card's scope, waiting in Triage, moved on to Ready
- * or beyond, or closed without a run.
+ * or beyond (or archived), or closed without a run.
  */
 function followUpState(
   card: Card | undefined,
@@ -2418,9 +2490,9 @@ function followUpState(
 ): FollowUpState {
   if (!card) return inScope ? "scope" : "new";
   if (card.status === "triage") return "triage";
-  return ["done", "archived"].includes(card.status) && card.attempts === 0
-    ? "dropped"
-    : "started";
+  // An archived follow-up counts as started even with no run: Today's card list never holds archived cards, so the
+  // board and Today agree only if archiving alone decides it.
+  return card.status === "done" && card.attempts === 0 ? "dropped" : "started";
 }
 
 /** Each attempt's agent review and the changes a person requested, newest attempt first. */

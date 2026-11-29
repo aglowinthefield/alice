@@ -411,6 +411,17 @@ test("an agent-approved card reads as approved, apart from a hand-off that needs
 });
 const expectText = (read: () => Promise<string>, expected: string) => eventually(() => read().then(text => text.trim()), expected);
 
+test("With no repositories, Today says to add one and links the trust model", async () => {
+  const { page } = await open({ cards: [], boards: [] });
+  try {
+    const needs = section(page, "Needs you");
+    await needs.getByText("Add a repository from the sidebar to start.").waitFor();
+    const link = needs.getByRole("link", { name: "What a run can do on this machine" });
+    assert.equal(await link.getAttribute("href"), "https://github.com/aglowinthefield/topiary/blob/main/docs/security.md");
+    assert.equal(await needs.getByText("Nothing needs you.").count(), 0);
+  } finally { await page.close(); }
+});
+
 test("Run again on current main asks first when run starts need confirming; cancelling sends nothing", async () => {
   const reviewSince = new Date(Date.now() - 5 * 24 * 60 * 60_000).toISOString();
   const { page, requests } = await open({
@@ -421,18 +432,18 @@ test("Run again on current main asks first when run starts need confirming; canc
   try {
     await page.locator("html[data-density=cozy]").waitFor({ state: "attached" });
     const rerun = section(page, "Stale in review").getByRole("button", { name: "Run again on current main" });
-    const answer = (accept: boolean) => new Promise<string>(resolve => page.once("dialog", dialog => {
-      resolve(dialog.message());
-      void (accept ? dialog.accept() : dialog.dismiss());
-    }));
-    const dismissed = answer(false);
+    // The question opens in the page, since it links the trust model and the browser's own box can't.
+    const dialog = page.getByRole("dialog");
+    const asked = dialog.waitFor().then(() => dialog.innerText());
     // A start that skips the question fails here at once, instead of waiting for a dialog that never opens.
     const skipped = page.waitForRequest(request => request.method() === "POST" && request.url().endsWith("/start")).then(() => "started without asking", () => "");
     await rerun.click();
-    assert.match(await Promise.race([dismissed, skipped]), /Start Pi on "Card old" on current main\? This run may use paid model tokens/);
-    const accepted = answer(true);
+    assert.match(await Promise.race([asked, skipped]), /Start Pi on "Card old" on current main\? This run may use paid model tokens\. Pi runs with the Topiary server account's files and credentials\./);
+    assert.match(await dialog.getByRole("link", { name: "What a run can do on this machine" }).getAttribute("href") ?? "", /docs\/security\.md$/);
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await dialog.waitFor({ state: "hidden" });
     await rerun.click();
-    await accepted;
+    await dialog.getByRole("button", { name: "Start run" }).click();
     const starts = () => Promise.resolve(requests.filter(item => item.method === "POST").map(item => [item.path, item.input]));
     // Only the confirmed click reached the server; the cancelled one would have come first.
     await eventually(starts, [["/api/boards/board-a/cards/old/start", { currentMain: true }]]);

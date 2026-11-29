@@ -382,3 +382,20 @@ test("a PR draft is redacted before its length caps, which would otherwise keep 
   assert.ok(draft.body.endsWith("[redacted] and more"), draft.body.slice(-80));
   assert.ok(!draft.body.includes(token.slice(0, -1)));
 });
+
+test("a finished agent review stores its details, requested changes, handoff and human checks without a secret", () => {
+  const dir = mkdtempSync(join(tmpdir(), "topiary-secrets-review-")), token = "review_job_secret_token_for_the_test";
+  const board = new Board(join(dir, "board.sqlite"));
+  try {
+    execFileSync("git", ["-C", dir, "init", "-q", "-b", "main"]);
+    addWebhookSecret(`https://discord.com/api/webhooks/6/${token}`);
+    const card = board.createCard({ repo: dir, title: "Review", body: "" });
+    board.setStatus(card.id, "ready");
+    const run = board.claim(card.id); board.finish(run.id, "review");
+    board.beginAutoReview(card.id, run.id);
+    board.finishAutoReview(run.id, "needs_human", `Saw ${token}`, "", [{ path: "a.ts", comment: `Drop ${token}` }], `Handoff ${token}`, { humanChecks: [`Rotate ${token}`] });
+    const job = board.getAutoReviewJob(run.id)!;
+    assert.deepEqual(JSON.parse(job.humanChecks), ["Rotate [redacted]"]);
+    assert.ok(!JSON.stringify(job).includes(token), JSON.stringify(job));
+  } finally { board.close(); rmSync(dir, { recursive: true, force: true }); }
+});

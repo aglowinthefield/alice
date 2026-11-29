@@ -689,7 +689,7 @@ export function App() {
     }, 150);
   };
   const [repoPath, setRepoPath] = useState("");
-  const [iconDraft, setIconDraft] = useState<RepoIcon>("topiary_smile");
+  const [iconDraft, setIconDraft] = useState<RepoIcon>(repoIcons[0]);
   const [colorDraft, setColorDraft] = useState<RepoColor>("violet");
   const [repoCheck, setRepoCheck] = useState<{
     path: string;
@@ -3421,7 +3421,7 @@ export function App() {
                 Choose an icon and color for this repository.
               </p>
               <div
-                className="mt-4 grid grid-cols-9 gap-2"
+                className="mt-4 grid grid-cols-8 gap-2"
                 role="group"
                 aria-label="Repository icon"
               >
@@ -4697,6 +4697,40 @@ const shortcutList: [string, string][] = [
   [`${modKey} Enter`, "Create or save card in the form"],
   ["?", "Show or hide keyboard shortcuts"],
 ];
+/**
+ * The images on a paste. Office apps put a rendered image next to copied text; when the paste has text, the text
+ * wins and nothing is attached.
+ */
+function pastedImages(data: DataTransfer): File[] {
+  if (data.getData("text/plain")) return [];
+  return [...data.files].filter((file) => file.type.startsWith("image/"));
+}
+/**
+ * `pasted` with each generic clipboard name ("image.png") replaced by `pasted-image-N`, taking the lowest N that no
+ * file in `pending` or earlier in this paste uses, so removing one and pasting again never repeats a name.
+ */
+function namePastedImages(pasted: File[], pending: File[]): File[] {
+  const taken = new Set(pending.map((file) => file.name));
+  return pasted.map((file) => {
+    if (file.name && !/^image\.\w+$/i.test(file.name)) return file;
+    const extension = file.type.split("/")[1]?.split("+")[0] || "png";
+    let number = 1;
+    while (taken.has(`pasted-image-${number}.${extension}`)) number++;
+    const name = `pasted-image-${number}.${extension}`;
+    taken.add(name);
+    return new File([file], name, {
+      type: file.type,
+      lastModified: file.lastModified,
+    });
+  });
+}
+// A pending file's list key. An index key would hand a removed file's focused Remove button to the next file.
+const fileKeys = new WeakMap<File, number>();
+let nextFileKey = 0;
+const fileKey = (file: File) => {
+  if (!fileKeys.has(file)) fileKeys.set(file, ++nextFileKey);
+  return fileKeys.get(file)!;
+};
 /** What one opening of the new-card dialog keeps across retries of Create. */
 type Draft = {
   key: string;
@@ -4745,6 +4779,25 @@ function CardForm({
   const pending = useRef(false);
   const [submitting, setSubmitting] = useState(false);
   const [failure, setFailure] = useState("");
+  // A new card takes a pasted image wherever focus is while its modal dialog is open, not only inside the form:
+  // after Remove, focus is on the dialog, or on the page body in Safari, which doesn't focus a clicked button.
+  useEffect(() => {
+    if (initial) return;
+    const paste = (event: ClipboardEvent) => {
+      const pasted = event.clipboardData
+        ? pastedImages(event.clipboardData)
+        : [];
+      // The form is locked while it submits, and the request already holds the files.
+      if (!pasted.length || pending.current) return;
+      event.preventDefault();
+      setFiles((previous) => [
+        ...previous,
+        ...namePastedImages(pasted, previous),
+      ]);
+    };
+    document.addEventListener("paste", paste);
+    return () => document.removeEventListener("paste", paste);
+  }, [initial]);
   function submit(event: FormEvent) {
     event.preventDefault();
     if (pending.current) return;
@@ -4828,7 +4881,7 @@ function CardForm({
               />
               {files.map((file, index) => (
                 <span
-                  key={index}
+                  key={fileKey(file)}
                   className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-1 font-normal"
                 >
                   {file.name} ({formatSize(file.size)})
@@ -4846,6 +4899,9 @@ function CardForm({
                 </span>
               ))}
             </div>
+            <p className="mt-1.5 font-normal text-muted-foreground">
+              Or paste an image into the form.
+            </p>
           </div>
         )}
         {!initial && (

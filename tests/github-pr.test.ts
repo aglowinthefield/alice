@@ -4,7 +4,6 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { execFileSync, spawn } from "node:child_process";
-import { createServer } from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import { Board } from "../server/board.js";
 import { Worker } from "../server/worker.js";
@@ -1616,27 +1615,26 @@ test("github-pr: a manual start is refused while the card waits on GitHub CI", a
     mkdirSync(f.data, { recursive: true });
     const db = new DatabaseSync(join(f.dir, "board.sqlite"));
     try { db.exec(`VACUUM INTO '${join(f.data, "topiary.sqlite").replace(/'/g, "''")}'`); } finally { db.close(); }
-    const listener = createServer();
-    await new Promise<void>(resolve => listener.listen(0, "127.0.0.1", resolve));
-    const port = (listener.address() as { port: number }).port;
-    await new Promise<void>(resolve => listener.close(() => resolve()));
+    // The server binds a free port itself and names it in its log, so no other process can take the port between a
+    // probe and the server's listen. Its output goes into any failure, since it is the only record of a CI flake.
     child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
       cwd: process.cwd(),
-      env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: f.dir, TOPIARY_DATA_DIR: f.data, TOPIARY_PORT: String(port), TOPIARY_PI_BIN: f.fakePi },
-      stdio: "ignore",
+      env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: f.dir, TOPIARY_DATA_DIR: f.data, TOPIARY_PORT: "0", TOPIARY_PI_BIN: f.fakePi },
+      stdio: ["ignore", "pipe", "pipe"],
     });
-    const url = `http://127.0.0.1:${port}/api`;
+    let output = "";
+    child.stdout!.on("data", chunk => output += chunk);
+    child.stderr!.on("data", chunk => output += chunk);
     const end = Date.now() + 10_000;
-    while (true) {
-      try { await fetch(`${url}/boards`); break; }
-      catch {
-        if (Date.now() > end || child.exitCode !== null) throw new Error("Server did not start");
-        await new Promise(resolve => setTimeout(resolve, 25));
-      }
+    let port: string | undefined;
+    while (!(port = /Topiary listening on http:\/\/127\.0\.0\.1:(\d+)/.exec(output)?.[1])) {
+      if (Date.now() > end || child.exitCode !== null) throw new Error(`Server did not start:\n${output}`);
+      await new Promise(resolve => setTimeout(resolve, 25));
     }
-    const response = await fetch(`${url}/boards/${f.repoBoard.id}/cards/${card.id}/start`, { method: "POST" });
-    assert.equal(response.status, 400);
-    assert.match(((await response.json()) as { error: string }).error, /Waiting on GitHub CI/);
+    const response = await fetch(`http://127.0.0.1:${port}/api/boards/${f.repoBoard.id}/cards/${card.id}/start`, { method: "POST" });
+    const reply = await response.text();
+    assert.equal(response.status, 400, `${reply}\n${output}`);
+    assert.match((JSON.parse(reply) as { error: string }).error, /Waiting on GitHub CI/);
     const after = new DatabaseSync(join(f.data, "topiary.sqlite"));
     try { assert.equal((after.prepare("SELECT COUNT(*) AS n FROM runs WHERE cardId=?").get(card.id) as { n: number }).n, runs, "no new run started"); }
     finally { after.close(); }

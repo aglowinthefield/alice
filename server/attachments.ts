@@ -6,7 +6,7 @@ import type { IncomingMessage } from "node:http";
 import type { Attachment } from "./board.js";
 
 /** The most one file may hold. Large on purpose: screenshots, logs and recordings are the use. */
-export const MAX_ATTACHMENT_BYTES = 1024 ** 3;
+const MAX_ATTACHMENT_BYTES = 1024 ** 3;
 
 /** A file name safe to use on disk and in a prompt: no directories, no control characters, never empty or hidden. */
 export function safeFileName(name: string): string {

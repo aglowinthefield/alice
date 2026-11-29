@@ -11,13 +11,13 @@ import { atReviewCapacity, loopGuards, needsPatchSize, reviewDiffRefusal } from 
 // The reviewer is a full Pi agent in the card worktree: it can read code, run builds and tests, and use skills and
 // context files. It is told not to change anything, and the fingerprint checks after review fail closed if it does.
 
-export type RequestedChange = { path: string; line?: number; comment: string };
+type RequestedChange = { path: string; line?: number; comment: string };
 export type ReviewerVerdict = { verdict: "approve" | "needs_human" | "request_changes"; reason: string; changes?: RequestedChange[]; humanChecks?: string[] };
 /** A hand-off lists at most this many checks only a person can do, each shorter than `maxHumanCheckLength`. */
-export const maxHumanChecks = 8;
-export const maxHumanCheckLength = 200;
+const maxHumanChecks = 8;
+const maxHumanCheckLength = 200;
 /** A card goes back to its implementer at most this many times; after that a person decides. */
-export const maxReviewerSendBacks = loopGuards.reviewerSendBacks;
+const maxReviewerSendBacks = loopGuards.reviewerSendBacks;
 /** Finishes the history line "Attempt N started …" of the run a reviewer send-back starts. */
 export const sendBackReason = "to apply the agent reviewer's requested changes";
 
@@ -95,7 +95,7 @@ class PublicReviewError extends Error {}
 class ReviewerError extends Error {}
 
 /** The reviewer's findings as text for a person: the reason, then each requested change. */
-export function findingsText(verdict: ReviewerVerdict): string {
+function findingsText(verdict: ReviewerVerdict): string {
   const changes = verdict.changes?.map(change => `- \`${change.path}${change.line ? `:${change.line}` : ""}\`: ${change.comment}`).join("\n");
   return changes ? `${verdict.reason}\n\n${changes}` : verdict.reason;
 }

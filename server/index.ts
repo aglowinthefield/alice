@@ -256,7 +256,15 @@ function fields(value: Record<string, unknown>) {
 function fromStatus(value: unknown) {
   if (value === undefined) return undefined;
   if (value !== "triage") throw new Error("from must be triage");
-  return value;
+  return "triage" as const;
+}
+/** A Start or Drop from a follow-up row: `from` plus the row's key and the title it showed, sent as `followUp`; see Board's Expected. */
+function expected(input: Record<string, unknown>) {
+  const from = fromStatus(input.from);
+  if (input.followUp === undefined) return { from };
+  const { key, title } = (input.followUp ?? {}) as Record<string, unknown>;
+  if (typeof key !== "string" || typeof title !== "string") throw new Error("followUp must hold the follow-up's key and the title you saw");
+  return { from, followUp: { key, title } };
 }
 /** The title and body an edit was based on, sent as `checked`; see Board.updateCard. */
 function checkedText(value: unknown) {
@@ -492,6 +500,11 @@ const server = createServer(async (req, res) => {
       // Checked before any handler, so the marker never rides along with another setting and is silently dropped.
       if ("autoPickupToggle" in input && (input.autoPickupToggle !== true || !("autoPickupEnabled" in input)))
         throw new Error("autoPickupToggle must be true and sent with autoPickupEnabled");
+      // First, so a request mixing run limits with handlers that ignore extra fields (auto pickup) writes nothing.
+      if ("runTimeoutMinutes" in input || "runCostLimit" in input) {
+        if (Object.keys(input).some(key => key !== "runTimeoutMinutes" && key !== "runCostLimit")) throw new Error("Update runTimeoutMinutes (minutes) and runCostLimit (USD or null for off) separately from other board settings");
+        send(res, 200, board.setRunLimits(repoBoard.id, { timeoutMinutes: input.runTimeoutMinutes, costLimit: input.runCostLimit })); return;
+      }
       if ("icon" in input || "color" in input) {
         if (Object.keys(input).some(key => key !== "icon" && key !== "color")) throw new Error("Update appearance separately from other board settings");
         if (typeof input.icon !== "string" || typeof input.color !== "string") throw new Error("Specify icon and color together");
@@ -915,18 +928,18 @@ const server = createServer(async (req, res) => {
         }
         if (req.method === "POST" && action === "close") {
           // Both optional: skipping the reason, or sending no body at all, still closes the card.
-          const { reason, note, from } = await optionalBody(req);
+          const input = await optionalBody(req), { reason, note } = input;
           if (reason != null && !isCloseReason(reason)) throw new Error(`reason must be one of ${closeReasons.join(", ")}`);
           if (note != null && (typeof note !== "string" || note.length > 500)) throw new Error("note must be text of at most 500 characters");
           if (typeof note === "string" && note.trim() && reason == null) throw new Error("A note needs a reason; use reason other for free text");
-          send(res, 200, board.closeReview(id, { reason: isCloseReason(reason) ? reason : undefined, note: typeof note === "string" ? note : undefined, from: fromStatus(from) })); return;
+          send(res, 200, board.closeReview(id, { reason: isCloseReason(reason) ? reason : undefined, note: typeof note === "string" ? note : undefined, ...expected(input) })); return;
         }
         if (req.method === "POST" && action === "status") {
-          const { status, withDependencies, from } = await body(req);
+          const input = await body(req), { status, withDependencies } = input, conditions = expected(input);
           if (status !== "triage" && status !== "ready" && status !== "done") throw new Error("Status must be triage, ready, or done");
           // Drag-to-Ready also brings the Triage cards this one waits on; the reply lists every card that moved, this one first.
-          if (withDependencies === true && status === "ready" && from === undefined) { send(res, 200, board.moveToReadyWithDependencies(id)); return; }
-          send(res, 200, board.setStatus(id, status, undefined, fromStatus(from))); return;
+          if (withDependencies === true && status === "ready" && !conditions.from && !conditions.followUp) { send(res, 200, board.moveToReadyWithDependencies(id)); return; }
+          send(res, 200, board.setStatus(id, status, undefined, conditions)); return;
         }
         if (req.method === "POST" && action === "stop") {
           const run = board.listRuns(id)[0];

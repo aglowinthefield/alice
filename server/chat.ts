@@ -276,7 +276,7 @@ export class Chats {
     if (!turn) return;
     turn.stopped = true;
     // Pi's tool processes share its pipes, so end the whole group or the turn would not finish until they exit.
-    try { if (process.platform !== "win32" && turn.child.pid) process.kill(-turn.child.pid, "SIGTERM"); else killTree(turn.child); } catch { killTree(turn.child); }
+    killTree(turn.child);
   }
 
   /** Stops any reply, then removes the chat and its Pi session file. */

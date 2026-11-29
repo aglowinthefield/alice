@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
+import { Input, Select } from "./components/ui/input";
 import { api } from "./api.js";
+import { PageHeader } from "./page-header.js";
 import type { LogEntry } from "../shared/wire.js";
 
 const levels = [
@@ -11,13 +13,11 @@ const levels = [
 type Level = (typeof levels)[number]["value"];
 const rank: Record<Level, number> = { debug: 0, info: 1, warn: 2, error: 3 };
 const levelColor: Record<Level, string> = {
-  debug: "text-muted-foreground",
+  debug: "text-ink-muted",
   info: "",
-  warn: "text-status-interrupted",
-  error: "text-destructive",
+  warn: "text-status-warning",
+  error: "text-status-danger",
 };
-const select =
-  "h-9 rounded-md border border-input bg-background px-3 text-sm shadow-sm";
 
 /** The server's own console output since it started, polled every two seconds. */
 export function Logs() {
@@ -81,40 +81,45 @@ export function Logs() {
 
   return (
     <div className="flex h-[calc(100vh_-_var(--titlebar-h))] flex-col">
-      <header className="flex flex-wrap items-center justify-between gap-4 border-b border-border px-6 py-6 lg:px-10">
-        <div>
-          <h1 className="text-[27px] font-semibold tracking-[-.05em]">Logs</h1>
-          <p className="mt-1 text-sm text-muted-foreground">
-            This Topiary server's output
-            {startedAt &&
-              ` since it started ${new Date(startedAt).toLocaleString()}`}
-            . Topiary keeps the last 2,000 lines.
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          <input
-            aria-label="Filter logs"
-            placeholder="Filter"
-            className={select}
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-          />
-          <select
-            aria-label="Log level"
-            className={select}
-            value={minLevel}
-            onChange={(event) => setMinLevel(event.target.value as Level)}
-          >
-            {levels.map((item) => (
-              <option key={item.value} value={item.value}>
-                {item.label}
-              </option>
-            ))}
-          </select>
-        </div>
-      </header>
+      <PageHeader
+        title="Logs"
+        below={
+          <>
+            {startedAt && (
+              <span>Since {new Date(startedAt).toLocaleString()}</span>
+            )}
+            <span>Last 2,000 lines</span>
+          </>
+        }
+        actions={
+          <>
+            <Input
+              aria-label="Filter logs"
+              placeholder="Filter"
+              className="w-48"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+            />
+            <Select
+              aria-label="Log level"
+              className="w-48"
+              value={minLevel}
+              onChange={(event) => setMinLevel(event.target.value as Level)}
+            >
+              {levels.map((item) => (
+                <option key={item.value} value={item.value}>
+                  {item.label}
+                </option>
+              ))}
+            </Select>
+          </>
+        }
+      />
       {error && (
-        <p role="alert" className="px-6 py-2 text-sm text-destructive lg:px-10">
+        <p
+          role="alert"
+          className="px-6 py-2 text-sm text-status-danger lg:px-10"
+        >
           Could not load logs: {error}
         </p>
       )}
@@ -126,10 +131,10 @@ export function Logs() {
             element.scrollHeight - element.scrollTop - element.clientHeight <
             40;
         }}
-        className="min-h-0 flex-1 overflow-auto px-6 py-4 font-mono text-xs lg:px-10"
+        className="min-h-0 flex-1 overflow-auto border-t border-ink px-6 py-4 font-mono text-xs lg:px-10"
       >
         {shown.length === 0 ? (
-          <p className="text-muted-foreground">
+          <p className="text-ink-muted">
             {entries.length ? "No lines match." : "No output yet."}
           </p>
         ) : (
@@ -139,7 +144,7 @@ export function Logs() {
               data-log-level={entry.level}
               className={`whitespace-pre-wrap break-words ${levelColor[entry.level]}`}
             >
-              <span className="text-muted-foreground">
+              <span className="text-ink-muted">
                 {new Date(entry.at).toLocaleTimeString()}
               </span>{" "}
               <span className="inline-block w-12 uppercase">{entry.level}</span>{" "}

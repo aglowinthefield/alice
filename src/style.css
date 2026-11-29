@@ -57,7 +57,6 @@
 [data-status="interrupted"] { --lane-status-color: var(--status-interrupted); }
 [data-status="done"] { --lane-status-color: var(--status-done); }
 [data-status="archived"] { --lane-status-color: var(--status-archived); }
-.lane-status-dot { background-color: var(--lane-status-color); }
 .lane-status-icon { color: var(--lane-status-color); }
 /* While a card is dragged, lanes it can move to are outlined in their status color; the rest fade. */
 .lane-drop[data-drop="valid"] { outline: 1px dashed var(--lane-status-color); outline-offset: 4px; }
@@ -91,8 +90,6 @@ body { margin: 0; min-width: 320px; background: var(--background); color: var(--
 /* Settings legends float so a fieldset's top rule runs straight above them; what follows starts below. */
 fieldset > legend + * { clear: both; }
 @layer base { button, input, textarea { font: inherit; } }
-/* Native selects pin the arrow to the edge; draw our own with room on the right. */
-select:not([multiple]) { appearance: none; padding-right: 1.75rem; background-repeat: no-repeat; background-position: right .6rem center; background-size: .7rem; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23888' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E"); }
 ::selection { background: var(--selection); color: var(--foreground); }
 ::-webkit-scrollbar { height: 8px; width: 8px; } ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 12px; }
 :focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
@@ -153,18 +150,17 @@ select:not([multiple]) { appearance: none; padding-right: 1.75rem; background-re
 .card-activity { position: relative; }
 .card-activity[data-activity="working"]::before {
   content: ""; position: absolute; inset: -1px; border-radius: inherit; padding: 1.5px; pointer-events: none;
-  background: conic-gradient(from var(--activity-angle), transparent 0deg 200deg, var(--primary) 320deg, transparent 360deg);
+  background: conic-gradient(from var(--activity-angle), transparent 0deg 200deg, var(--color-pen) 320deg, transparent 360deg);
   mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0);
   animation: activity-orbit 2.4s linear infinite;
 }
-.card-activity[data-activity="waiting"] { animation: activity-breathe 3.2s ease-in-out infinite; }
-.card-activity[data-turn="yours"] { border-color: color-mix(in srgb, var(--status-review) 70%, transparent); box-shadow: inset 3px 0 0 var(--status-review); }
-/* A left stripe marks what needs attention within a lane: your review or a failure. */
-.card-activity[data-stripe="failed"] { box-shadow: inset 3px 0 0 var(--status-failed); }
-.card-activity[data-activity="quiet"] { border-color: color-mix(in srgb, #d99a3a 70%, transparent); }
+/* The tile is a button around a house Card; the orbit draws on the button, the breathe and quiet colours on the card's
+   border. Your review and failures carry the card's status stripe instead. */
+.card-activity[data-activity="waiting"] > [data-slot="card"] { animation: activity-breathe 3.2s ease-in-out infinite; }
+.card-activity[data-activity="quiet"] > [data-slot="card"] { border-color: var(--color-status-warning); }
 @media (prefers-reduced-motion: reduce) {
-  .card-activity[data-activity="working"]::before { animation: none; background: var(--primary); }
-  .card-activity[data-activity="waiting"] { animation: none; border-style: dashed; }
+  .card-activity[data-activity="working"]::before { animation: none; background: var(--color-pen); }
+  .card-activity[data-activity="waiting"] > [data-slot="card"] { animation: none; border-style: dashed; }
 }
 
 /* .page-fade marks each page's <main>. On a page change src/main.tsx lines the veil up with that page and fades it out over

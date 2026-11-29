@@ -13,7 +13,10 @@ import type { Tone } from "./components/ui/badge";
 export type { Card, ReviewWait, Run } from "../shared/wire.js";
 export {
   agentApproved,
+  atSendBackLimit,
   cardActivity,
+  maxReviewerSendBacks,
+  sendBackText,
   needsYouLabels,
   needsYouStatuses,
   needsYourReview,

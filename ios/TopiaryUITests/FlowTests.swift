@@ -4,6 +4,7 @@ import XCTest
 ///   TOPIARY_URL    server address (default http://mochi:4317)
 ///   TOPIARY_BOARD  board id to open (use a scratch board; these tests create and move cards)
 ///   TOPIARY_CARD   a card in Review, for the review flows
+/// testRunConfirmationCancel turns the server's run confirmation setting on for its run and restores it after.
 /// Screenshots are written to /tmp/topiary-uitest-<name>.png.
 final class FlowTests: XCTestCase {
     var app: XCUIApplication!
@@ -85,10 +86,62 @@ final class FlowTests: XCTestCase {
     }
 
     /// Server JSON at `/api\(path)`, read straight from the server under test.
-    func serverJSON(_ path: String) async throws -> Any {
+    func serverJSON(_ path: String, method: String = "GET", body: [String: Any]? = nil) async throws -> Any {
         let base = Self.setting("URL") ?? "http://mochi:4317"
-        let (data, _) = try await URLSession.shared.data(from: XCTUnwrap(URL(string: "\(base)/api\(path)")))
+        var request = URLRequest(url: try XCTUnwrap(URL(string: "\(base)/api\(path)")))
+        request.httpMethod = method
+        if let body {
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        let (data, _) = try await URLSession.shared.data(for: request)
         return try JSONSerialization.jsonObject(with: data)
+    }
+
+    /// Turns on run confirmation, then checks that Start Pi run warns about the server account's access, offers the
+    /// trust model, and that Cancel leaves the new card Ready with no attempt. Restores the setting afterwards.
+    @MainActor func testRunConfirmationCancel() async throws {
+        let boardId = try XCTUnwrap(Self.setting("BOARD").flatMap { $0.isEmpty ? nil : $0 }, "set TOPIARY_BOARD to a scratch board")
+        let settingsJSON = try await serverJSON("/settings")
+        let settings = try XCTUnwrap(settingsJSON as? [String: Any])
+        let was = settings["confirmRunStart"] as? Bool ?? false
+        _ = try await serverJSON("/settings", method: "PATCH", body: ["confirmRunStart": true])
+        addTeardownBlock { [self] in _ = try? await serverJSON("/settings", method: "PATCH", body: ["confirmRunStart": was]) }
+        // The app reads settings when it starts, so relaunch it to pick up the change.
+        app.terminate()
+        app.launch()
+
+        let title = "UI test run confirm \(Int(Date().timeIntervalSince1970) % 100000)"
+        let new = app.buttons["New card"]
+        XCTAssertTrue(new.waitForExistence(timeout: 15))
+        new.tap()
+        let titleField = app.textFields["What needs doing?"]
+        XCTAssertTrue(titleField.waitForExistence(timeout: 5))
+        titleField.tap()
+        titleField.typeText(title)
+        app.buttons["Create"].tap()
+        let tile = app.buttons.containing(NSPredicate(format: "label CONTAINS %@", title)).firstMatch
+        XCTAssertTrue(tile.waitForExistence(timeout: 10), "created card appears on the board")
+        tile.tap()
+
+        let start = app.buttons["Start Pi run"]
+        XCTAssertTrue(start.waitForExistence(timeout: 5))
+        start.tap()
+        let alert = app.alerts.firstMatch
+        XCTAssertTrue(alert.waitForExistence(timeout: 5), "Start Pi run asks first")
+        let warning = alert.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "Topiary server account's files and credentials")).firstMatch
+        XCTAssertTrue(warning.exists, "the alert says Pi runs with the server account's access")
+        XCTAssertTrue(alert.buttons["What a run can do"].exists, "the alert offers the trust model")
+        shot("run-confirmation")
+        alert.buttons["Cancel"].tap()
+        let gone = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: alert)
+        XCTAssertEqual(XCTWaiter.wait(for: [gone], timeout: 5), .completed, "Cancel closes the alert")
+
+        XCTAssertTrue(app.staticTexts["Ready"].waitForExistence(timeout: 5), "the card is still Ready")
+        let cardList = try await serverJSON("/boards/\(boardId)/cards")
+        let card = try XCTUnwrap((cardList as? [[String: Any]])?.first { $0["title"] as? String == title }, "the card is on TOPIARY_BOARD")
+        XCTAssertEqual(card["status"] as? String, "ready", "Cancel started nothing")
+        XCTAssertEqual(card["attempts"] as? Int ?? 0, 0, "no attempt was made")
     }
 
     /// Captures on the TOPIARY_BOARD board from Today and checks with the server that it landed there in Triage.

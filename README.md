@@ -2,7 +2,7 @@
 
 <img src="docs/images/topiary.png" alt="Topiary" width="96" align="right" />
 
-A local kanban board that hands coding tasks to [Pi](https://pi.dev) agents, one Git worktree per card. Nothing reaches your `main` branch until you approve it.
+A local kanban board that hands coding tasks to [Pi](https://pi.dev) agents, one Git worktree per card. Topiary merges nothing into your `main` branch until you approve it.
 
 ![The Topiary board: cards in Triage and Ready lanes](docs/images/board.png)
 
@@ -20,8 +20,8 @@ A local kanban board that hands coding tasks to [Pi](https://pi.dev) agents, one
 
 You write down tasks. Agents work on them in the background, each in its own checkout, and you review the diffs when you're ready. You stay the one who decides what lands.
 
-- **Safe by default.** Every card gets its own worktree and branch (`topiary/CARD_ID`). Your checkout is never touched while an agent works.
-- **You approve.** A finished run only reaches **Review**. New boards start with unattended review on: an agent reviewer checks each finished card, and on a GitHub pull-request board its approval pushes the branch and opens a PR. Turn it off per board in its settings. Otherwise Topiary doesn't push, deploy, or write to an issue tracker unless you turn that on.
+- **A workspace per card.** Every card starts in its own worktree and branch (`topiary/CARD_ID`), so parallel runs don't share files. That's a starting point, not a boundary: Pi runs with the server account's files and credentials and can edit your main checkout too. The [trust model](docs/security.md) says what a run can reach.
+- **You approve.** A finished run only reaches **Review**. New boards start with unattended review on: an agent reviewer checks each finished card, and on a GitHub pull-request board its approval pushes the branch and opens a PR. Turn it off per board in its settings. Topiary also pushes CI fixes and conflict repairs to an open PR by itself; the [push table](docs/security.md#what-topiary-pushes) lists every case.
 - **Local.** One server on `127.0.0.1`, one SQLite file, no account.
 - **Parallel.** Several cards can run at once, and cards can wait on other cards.
 
@@ -77,7 +77,7 @@ Pick Topiary when you want coding tasks isolated per Git worktree, reviewed as d
 
 ## How to use
 
-You need Node 24, Git, and `pi` on your `PATH` with a configured provider.
+You need Node 24, Git, and [Pi](https://docs.pi.dev/latest/quickstart) 1.0.4 or newer as `pi` on your `PATH`, with a [model provider set up](https://docs.pi.dev/latest/providers).
 
 ```sh
 git clone <this repository> && cd topiary
@@ -148,8 +148,8 @@ npm run format         # fixes formatting in the covered frontend files
 
 ## Documentation
 
+- [Trust model](docs/security.md): what a run can read and write, the commands Topiary runs, what leaves your machine, what Topiary stores, and when it pushes. Pi is told not to commit, push, or publish, but **that isn't a sandbox**, so an agent can push wherever your credentials can. Only run agents on repositories you trust.
 - [Reference](docs/reference.md): every feature, setting, CLI command and environment variable.
-- **Safety:** Pi is told not to commit, push, or publish, but **that isn't a sandbox**. Only run agents on repositories you trust. The server has no authentication and listens on `127.0.0.1` only; see [Safety](docs/reference.md#safety) and [Hosting on another machine](docs/reference.md#hosting-on-another-machine).
 
 ## License
 

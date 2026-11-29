@@ -1,7 +1,7 @@
 // The board as a terminal sees it: the web board's lanes and card badges, as text. The badge rules come from
 // shared/card-state.ts, which the web app uses too (Node 24 strips its types), so the terminal and the browser
 // cannot disagree on "Your turn".
-import { cardActivity, needsYouStatuses, needsYourReview, reviewActionText, reviewWaitText, waitingOn } from "../shared/card-state.ts";
+import { cardActivity, needsYouStatuses, needsYourReview, reviewActionText, reviewWaitText, waitingOn, waitsOnDependencies } from "../shared/card-state.ts";
 import { repoName } from "../src/repo-appearance.ts";
 import { c, clip, paint, plain, width } from "./cli-style.mjs";
 
@@ -85,20 +85,22 @@ const plural = (count, word) => count ? `${count} ${word}${count === 1 ? "" : "s
  * Every board at once, for `running`. `work` is `/api/running`, the server's scheduler state: the runs, agent reviews,
  * PR drafts and automatic PR openings going now, shown longest first, and those it has queued (hook fixes waiting for a
  * run slot, drafts waiting for a drafting slot, cards waiting to have their PR opened). Then the cards waiting for you,
- * as Today lists them, leaving out cards Alice is handling itself (every card in `work` but a PR draft, which only
- * prepares the Approve dialog) and cards whose start is queued; and how many will start without you: those queued
- * items, Ready cards on boards with pickup on, queued starts and agent reviews in line.
+ * as Today lists them, leaving out cards Alice carries on with (`continues`: all of `work` but a PR draft written at
+ * Review for the Approve dialog) and cards whose start is queued; and how many will start without you: those queued
+ * items, Ready cards pickup will choose (on boards with pickup on and no integration error, not waiting on a
+ * dependency before a first attempt), queued starts and agent reviews in line. A card counts once per kind, so a
+ * draft still running from an earlier attempt does not hide its queued run or review.
  */
 export function runningView(work, cards, boards) {
-  const busy = new Set(work.map(item => item.cardId));
-  const handled = new Set(work.filter(item => item.kind !== "draft").map(item => item.cardId));
-  const pickup = new Set(boards.filter(item => item.autoPickupEnabled).map(item => item.repo));
+  const handled = new Set(work.filter(item => item.continues).map(item => item.cardId));
+  const doing = kind => new Set(work.filter(item => !item.queued && item.kind === kind).map(item => item.cardId));
+  const running = doing("run"), reviewing = doing("review");
+  const pickup = new Set(boards.filter(item => item.autoPickupEnabled && !item.integrationError).map(item => item.repo));
   const waiting = cards.filter(card => needsYouStatuses.includes(card.status) && !handled.has(card.id) && !card.startQueued && (card.status !== "review" || needsYourReview(card)))
     .sort((a, b) => needsYouStatuses.indexOf(a.status) - needsYouStatuses.indexOf(b.status) || (a.updatedAt ?? "").localeCompare(b.updatedAt ?? ""));
-  const later = cards.filter(card => !busy.has(card.id));
   const queued = kind => work.filter(item => item.queued && item.kind === kind).length;
-  const runs = later.filter(card => card.startQueued || (card.status === "ready" && !card.blocked && pickup.has(card.repo))).length + queued("run");
-  const reviews = later.filter(card => card.reviewWait === "agent_review" && card.reviewQueue).length;
+  const runs = cards.filter(card => !running.has(card.id) && (card.startQueued || (card.status === "ready" && !waitsOnDependencies(card) && pickup.has(card.repo)))).length + queued("run");
+  const reviews = cards.filter(card => !reviewing.has(card.id) && card.reviewWait === "agent_review" && card.reviewQueue).length;
   const drafts = queued("draft"), prs = queued("pr");
   return {
     active: work.filter(item => !item.queued).sort((a, b) => (a.startedAt ?? "").localeCompare(b.startedAt ?? "")),

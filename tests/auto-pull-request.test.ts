@@ -77,29 +77,52 @@ test("a failed automatic push is recorded for a person and not retried for the s
   } finally { item.close(); }
 });
 
-test("a card waiting for or having its pull request opened automatically is not waiting for you; a failed open is", async () => {
+test("an automatic pull request shows once in its phase: queued for a draft slot, drafting, then opening; a failed open asks for you", async () => {
   const { runningView } = await import(new URL("../scripts/cli-board.mjs", import.meta.url).href);
   const item = fixture();
   try {
     item.board.setAutoPullRequest(item.repoBoard.id, true);
     await later();
     const card = item.reviewedCard();
-    let release!: () => void;
-    const pushing = new Promise<void>(resolve => { release = resolve; });
-    let reached!: () => void;
-    const reachedPush = new Promise<void>(resolve => { reached = resolve; });
-    const auto = new AutoPullRequest(item.board, () => "f".repeat(64), item.draft, async () => { reached(); await pushing; throw new Error("GitHub CLI unavailable"); });
-    const work = () => runningWork(item.board, { runs: [], reviews: [], drafts: [], opening: auto.inProgress });
+    // Stand-ins for the server's drafter and push, keeping `drafts` and `pushing` as Readiness and pushDrafted do.
+    const drafts: { cardId: string; since: number | null; step: string }[] = [], pushing = new Map<string, number>();
+    const gate = () => { let open!: () => void; const shut = new Promise<void>(resolve => { open = resolve; }); return { open: () => open(), shut }; };
+    const slot = gate(), drafted = gate(), pushed = gate();
+    const step = { waiting: gate(), drafting: gate(), pushing: gate() };
+    const auto = new AutoPullRequest(item.board, () => "f".repeat(64), async current => {
+      const state = { cardId: current.id, since: null as number | null, step: "" };
+      drafts.push(state);
+      step.waiting.open();
+      await slot.shut;
+      Object.assign(state, { since: Date.parse("2026-01-01T10:00:00Z"), step: "Model is thinking" });
+      step.drafting.open();
+      await drafted.shut;
+      drafts.splice(drafts.indexOf(state), 1);
+      return { title: "t", body: "b" };
+    }, async current => {
+      pushing.set(current.id, Date.parse("2026-01-01T10:05:00Z"));
+      try { step.pushing.open(); await pushed.shut; throw new Error("GitHub CLI unavailable"); } finally { pushing.delete(current.id); }
+    });
+    const work = () => runningWork(item.board, { runs: [], reviews: [], drafts, opening: auto.inProgress, pushing });
+    const rows = () => work().map(entry => [entry.kind, entry.queued, entry.startedAt, entry.tool]);
     const view = () => runningView(work(), item.board.listCards(), item.board.listBoards());
-    assert.deepEqual(work().map(entry => [entry.kind, entry.cardId, entry.queued]), [["pr", card.id, true]], "queued for the scheduler");
-    assert.deepEqual([view().waiting, view().queued.prs], [[], 1]);
+    const counts = () => { const { waiting, active, queued } = view(); return { waiting: waiting.length, active: active.length, drafts: queued.drafts, prs: queued.prs }; };
+
+    assert.deepEqual(rows(), [["pr", true, null, ""]], "waiting for the scheduler");
+    assert.deepEqual(counts(), { waiting: 0, active: 0, drafts: 0, prs: 1 });
     const ticking = auto.tick();
-    await reachedPush;
-    assert.deepEqual(work().map(entry => [entry.kind, entry.queued, entry.tool]), [["pr", false, "pushing"]]);
-    assert.deepEqual([view().waiting, view().active.length], [[], 1]);
-    assert.equal(runningWork(item.board, { runs: [], reviews: [], drafts: [{ cardId: card.id, since: 1, step: "Model is thinking" }], opening: auto.inProgress })
-      .map(entry => `${entry.kind}:${entry.tool}`).join(), "pr:Model is thinking", "one row per card, showing its draft's step");
-    release();
+    await step.waiting.shut;
+    assert.deepEqual(rows(), [["pr", true, null, ""]], "claimed but waiting for a draft slot: still one queued row");
+    assert.deepEqual(counts(), { waiting: 0, active: 0, drafts: 0, prs: 1 });
+    slot.open();
+    await step.drafting.shut;
+    assert.deepEqual(rows(), [["draft", false, "2026-01-01T10:00:00.000Z", "Model is thinking"]], "a PR draft, timed from its slot");
+    assert.deepEqual(counts(), { waiting: 0, active: 1, drafts: 0, prs: 0 }, "and still not waiting for you");
+    drafted.open();
+    await step.pushing.shut;
+    assert.deepEqual(rows(), [["pr", false, "2026-01-01T10:05:00.000Z", "pushing"]], "opening the PR once the push starts");
+    assert.deepEqual(counts(), { waiting: 0, active: 1, drafts: 0, prs: 0 });
+    pushed.open();
     await ticking;
     assert.deepEqual(work(), [], "a failed open is not retried for this run");
     assert.deepEqual(view().waiting.map((entry: { id: string }) => entry.id), [card.id], "so the card asks for you again");

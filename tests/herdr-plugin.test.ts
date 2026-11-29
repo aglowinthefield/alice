@@ -1,22 +1,31 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const toggle = fileURLToPath(new URL("../herdr/toggle.mjs", import.meta.url));
+const toggleScript = fileURLToPath(new URL("../herdr/toggle.mjs", import.meta.url));
 
 // A stand-in for the herdr CLI: each session (socket) numbers its panes from w1:p2, as real sessions do, and closes
-// only its own plugin panes.
+// only its own plugin panes. With FAKE_HERDR_HOLD set, \`plugin pane open\` reports itself in that directory and waits
+// for a \`release\` file there before it answers, so a test can hold one toggle mid-open.
 const fakeHerdr = `#!/usr/bin/env node
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 const file = join(process.env.FAKE_HERDR_DIR, encodeURIComponent(process.env.HERDR_SOCKET_PATH) + ".json");
-const state = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : { next: 2, panes: [] };
+const load = () => existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : { next: 2, panes: [] };
+let state = load();
 const args = process.argv.slice(2).join(" ");
 const save = () => writeFileSync(file, JSON.stringify(state));
+const hold = process.env.FAKE_HERDR_HOLD;
+if (hold && args.startsWith("plugin pane open")) {
+  writeFileSync(join(hold, "opening-" + process.pid), "");
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  for (const end = Date.now() + 10000; !existsSync(join(hold, "release")) && Date.now() < end;) Atomics.wait(pause, 0, 0, 20);
+  state = load();
+}
 if (args.startsWith("plugin pane open")) {
   const id = "w1:p" + state.next++;
   state.panes.push(id); save();
@@ -37,7 +46,7 @@ test("the Herdr toggle closes only the view its own session opened, though sessi
   writeFileSync(fake, fakeHerdr);
   chmodSync(fake, 0o755);
   try {
-    const run = (socket: string) => execFileSync(process.execPath, [toggle], {
+    const run = (socket: string) => execFileSync(process.execPath, [toggleScript], {
       env: { ...process.env, HERDR_BIN_PATH: fake, HERDR_PLUGIN_STATE_DIR: states, HERDR_SOCKET_PATH: socket, FAKE_HERDR_DIR: dir },
     });
     const session = (socket: string) => {
@@ -61,5 +70,36 @@ test("the Herdr toggle closes only the view its own session opened, though sessi
     run(alpha);
     assert.deepEqual(session(alpha).panes, ["w1:p4"]);
     assert.equal(readdirSync(states).length, 1, "one saved ID per session");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("two toggles at once take turns: the second closes the view the first opened", { skip: process.platform === "win32" && "the plugin runs on Linux and macOS" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "alice-herdr-")), fake = join(dir, "herdr"), hold = join(dir, "hold");
+  writeFileSync(fake, fakeHerdr);
+  chmodSync(fake, 0o755);
+  mkdirSync(hold);
+  const socket = "/run/herdr/sessions/alpha/herdr.sock";
+  const env = { ...process.env, HERDR_BIN_PATH: fake, HERDR_PLUGIN_STATE_DIR: join(dir, "state"), HERDR_SOCKET_PATH: socket, FAKE_HERDR_DIR: dir, FAKE_HERDR_HOLD: hold };
+  const toggle = () => {
+    const child = spawn(process.execPath, [toggleScript], { env });
+    let stderr = "";
+    child.stderr.on("data", chunk => { stderr += chunk; });
+    return { stderr: () => stderr, done: new Promise<number | null>(resolve => child.on("close", resolve)) };
+  };
+  const openings = () => readdirSync(hold).filter(name => name.startsWith("opening-")).length;
+  const until = async (check: () => boolean) => { for (const end = Date.now() + 10_000; !check();) { if (Date.now() > end) throw new Error("timed out"); await new Promise(resolve => setImmediate(resolve)); } };
+  try {
+    const first = toggle();
+    await until(() => openings() === 1);
+    // The first toggle is opening its view. The second must wait for it rather than open another; without the lock
+    // it would reach Herdr's open too, and the test would see two openings.
+    const second = toggle();
+    await until(() => second.stderr().includes("Waiting for another toggle") || openings() > 1);
+    writeFileSync(join(hold, "release"), "");
+    assert.deepEqual(await Promise.all([first.done, second.done]), [0, 0]);
+    assert.equal(openings(), 1, "only one view was opened");
+    const panes = JSON.parse(readFileSync(join(dir, encodeURIComponent(socket) + ".json"), "utf8")).panes;
+    assert.deepEqual(panes, [], "and the second toggle closed it");
+    assert.deepEqual(readdirSync(join(dir, "state")), [], "no saved ID or lock is left behind");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

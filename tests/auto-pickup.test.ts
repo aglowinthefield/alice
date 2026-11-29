@@ -372,7 +372,7 @@ test("a refused push held by the run limit shows in running as a queued run, not
     item.board.recordPushFailure(refused.id, "abc123", "Unused exports (1)");
     assert.equal(item.worker.startHookFix(item.board.getCard(refused.id)!), false, "at the limit the fix waits");
     assert.equal(item.board.getCard(refused.id)!.startQueued, false, "a hook fix is not a queued start");
-    const work = () => runningWork(item.board, { runs: item.worker.activeRuns(), reviews: [], drafts: [], opening: new Map() });
+    const work = () => runningWork(item.board, { runs: item.worker.activeRuns(), reviews: [], drafts: [], opening: new Set(), pushing: new Map() });
     assert.deepEqual(work().map(entry => [entry.kind, entry.title, entry.queued]), [["run", "Busy", false], ["run", "Refused push", true]]);
     const view = runningView(work(), item.board.listCards(), item.board.listBoards());
     assert.deepEqual(view.waiting, [], "the refused card is the agent's next, not yours");

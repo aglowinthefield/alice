@@ -1,41 +1,52 @@
 import type { Board, Run } from "./board.js";
 import type { LiveActivity } from "./pi-events.js";
 
-/** One row of `GET /api/running`. `queued` rows have a null `startedAt`. */
-export type RunningItem = { kind: "run" | "review" | "draft" | "pr"; cardId: string; boardId: string; repo: string; title: string; startedAt: string | null; tool: string; queued: boolean };
+/**
+ * One row of `GET /api/running`. `queued` rows have a null `startedAt`. `continues` says Alice carries on with the card
+ * by itself afterwards, so it is not waiting for you; only a PR draft written at Review, for the Approve dialog, has it
+ * false.
+ */
+export type RunningItem = { kind: "run" | "review" | "draft" | "pr"; cardId: string; boardId: string; repo: string; title: string; startedAt: string | null; tool: string; queued: boolean; continues: boolean };
 
 /** The schedulers' state at one moment; see `runningWork`. */
 export type RunningSources = {
   runs: { run: Run; live: LiveActivity | null }[];
   reviews: { runId: string; cardId: string; tool: string }[];
+  /** PR drafts, written or waiting for a drafting slot (`since` null). */
   drafts: { cardId: string; since: number | null; step: string }[];
-  /** Automatic pull request openings in progress, by card, with when each started. */
-  opening: ReadonlyMap<string, number>;
+  /** Cards the automatic pull request scheduler is opening, from its claim until the push settles. */
+  opening: ReadonlySet<string>;
+  /** Automatic pushes in progress (an automatic opening's, or one after an agent approval), with when each started. */
+  pushing: ReadonlyMap<string, number>;
 };
 
 /**
- * What Alice does on every visible board without the operator, for `alice running`. Going now: runs, reviewer
- * agents, PR drafts, and automatic PR openings (`pr`, one row per card, showing its draft's step while it drafts).
- * Queued: hook fixes waiting for a run slot, PR drafts waiting for a drafting slot, and cards waiting to have their PR
- * opened automatically. `tool` is the agent's latest tool call or a draft's latest step, "" before the first.
+ * What Alice does on every visible board without the operator, for `alice running`. Going now: runs, reviewer agents,
+ * PR drafts and automatic pushes (`pr`). An automatic opening is one row in its current phase: queued while it waits
+ * for a drafting slot, a PR draft while its draft is written, and `pr` once it pushes. Queued as well: hook fixes
+ * waiting for a run slot, PR drafts waiting for a drafting slot, and cards waiting to have their PR opened
+ * automatically. `tool` is the agent's latest tool call or a draft's latest step, "" before the first.
  */
-export function runningWork(board: Board, { runs, reviews, drafts, opening }: RunningSources): RunningItem[] {
+export function runningWork(board: Board, { runs, reviews, drafts, opening, pushing }: RunningSources): RunningItem[] {
   const boards = new Map(board.listBoards().map(item => [item.repo, item.id]));
   const iso = (ms: number | null) => ms === null ? null : new Date(ms).toISOString();
-  const item = (kind: RunningItem["kind"], cardId: string, startedAt: string | null, tool: string): RunningItem[] => {
+  const item = (kind: RunningItem["kind"], cardId: string, startedAt: string | null, tool: string, continues = true): RunningItem[] => {
     const card = board.getCard(cardId), boardId = card && boards.get(card.repo);
-    return card && boardId ? [{ kind, cardId, boardId, repo: card.repo, title: card.title, startedAt, tool, queued: startedAt === null }] : [];
+    return card && boardId ? [{ kind, cardId, boardId, repo: card.repo, title: card.title, startedAt, tool, queued: startedAt === null, continues }] : [];
   };
-  const openingStep = (cardId: string) => {
-    const draft = drafts.find(entry => entry.cardId === cardId);
-    return !draft ? "pushing" : draft.since === null ? "waiting for a draft slot" : draft.step || "drafting";
+  const automatic = new Set([...opening, ...pushing.keys()]);
+  const phase = (cardId: string) => {
+    const pushed = pushing.get(cardId), draft = drafts.find(entry => entry.cardId === cardId);
+    return pushed !== undefined ? item("pr", cardId, iso(pushed), "pushing")
+      : draft?.since != null ? item("draft", cardId, iso(draft.since), draft.step)
+      : item("pr", cardId, null, "");
   };
   return [
     ...runs.flatMap(({ run, live }) => item("run", run.cardId, run.startedAt, live?.tool ?? "")),
     ...reviews.flatMap(review => item("review", review.cardId, board.getAutoReviewJob(review.runId)?.startedAt ?? "", review.tool)),
-    ...[...opening].flatMap(([cardId, since]) => item("pr", cardId, iso(since), openingStep(cardId))),
-    ...drafts.filter(draft => !opening.has(draft.cardId)).flatMap(draft => item("draft", draft.cardId, iso(draft.since), draft.step)),
+    ...[...automatic].flatMap(phase),
+    ...drafts.filter(draft => !automatic.has(draft.cardId)).flatMap(draft => item("draft", draft.cardId, iso(draft.since), draft.step, false)),
     ...board.listWaitingHookFixes().flatMap(card => item("run", card.id, null, "")),
-    ...board.listAutoPullRequestCandidates().filter(({ card }) => !opening.has(card.id)).flatMap(({ card }) => item("pr", card.id, null, "")),
+    ...board.listAutoPullRequestCandidates().filter(({ card }) => !automatic.has(card.id)).flatMap(({ card }) => item("pr", card.id, null, "")),
   ];
 }

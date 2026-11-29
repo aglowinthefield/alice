@@ -128,3 +128,53 @@ export function layout(lines) {
   flush();
   return out;
 }
+
+// Scroll keys for watch: j/k and the arrows move a line, space/b and Page Down/Up a screen, g/G jump to either end.
+const scrollKeys = { j: 1, "\x1b[B": 1, "\x1bOB": 1, k: -1, "\x1b[A": -1, "\x1bOA": -1, " ": "page", "\x1b[6~": "page", b: "-page", "\x1b[5~": "-page", g: -Infinity, G: Infinity };
+
+// Fetches with `load()` every 2 seconds and draws on the terminal's alternate screen until q or Ctrl-C. A failed fetch
+// keeps the last good data, and every draw (a resize too) lays it out again for the terminal's size, so a pane narrowed
+// during an outage still fits. `layout(data, { rows, cols })` returns lines, or `{ head, body }` whose head stays put
+// while the body scrolls. Tests pass their own terminal (out, input) and pause between fetches.
+export async function watch(load, layout, { out = process.stdout, input = process.stdin, pause = ms => new Promise(done => setTimeout(done, ms)) } = {}) {
+  let data, screen = { head: [], body: [] }, problem = "", offset = 0, updated = "", room = 1;
+  const leave = () => { if (input.isTTY) input.setRawMode(false); out.write("\x1b[?25h\x1b[?1049l"); process.exit(0); };
+  const draw = () => {
+    const rows = out.rows || 24;
+    if (data !== undefined) {
+      const next = layout(data, { rows, cols: out.columns || columns() });
+      screen = Array.isArray(next) ? { head: [], body: next } : next;
+    }
+    const shown = frame(screen, rows, offset);
+    offset = shown.top;
+    room = rows - screen.head.length - 1;
+    out.write(`\x1b[H\x1b[2J${[...shown.lines, footer({ problem, updated, scrolls: shown.scrolls }, out.columns || columns())].join("\n")}`);
+  };
+  process.on("SIGINT", leave);
+  out.on("resize", draw);
+  if (input.isTTY) {
+    input.setRawMode(true);
+    input.on("data", data => {
+      let moved = false;
+      for (const key of keyPresses(data)) {
+        if (key === "q" || key === "\x03") leave();
+        const step = scrollKeys[key];
+        if (step === undefined) continue;
+        // Clamp after each key, so k after G moves up from the last row rather than from past it.
+        offset = frame(screen, out.rows || 24, offset + (step === "page" ? room : step === "-page" ? -room : step)).top;
+        moved = true;
+      }
+      if (moved) draw();
+    });
+  }
+  out.write("\x1b[?1049h\x1b[?25l");
+  for (;;) {
+    try {
+      data = await load();
+      problem = "";
+      updated = new Date().toLocaleTimeString();
+    } catch (error) { problem = error instanceof Error ? error.message : String(error); }
+    draw();
+    await pause(2000);
+  }
+}

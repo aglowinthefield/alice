@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { createServer, type ServerResponse } from "node:http";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -19,19 +20,24 @@ const cards = [
 // Work going on two boards at once, for running: board-one has pickup on, board-two does not.
 const boardTwo = { ...board, id: "board-two", repo: "/tmp/other-project", autoPickupEnabled: false };
 const hoursAgo = (hours: number) => new Date(Date.now() - hours * 3_600_000).toISOString();
+// A board whose GitHub sync fails: pickup starts nothing there, so its Ready cards are not queued.
+const boardThree = { ...board, id: "board-three", repo: "/tmp/broken-project", integrationError: "gh auth expired" };
+// `continues` is false only for a PR draft written at Review for the Approve dialog: that card still waits for you.
 const activeWork = [
-  { kind: "review", cardId: "card-review", boardId: "board-two", repo: boardTwo.repo, title: "Raise small labels", startedAt: hoursAgo(1), tool: "read", queued: false },
-  { kind: "run", cardId: "card-run", boardId: board.id, repo: board.repo, title: "Fix the login redirect", startedAt: hoursAgo(2), tool: "bash", queued: false },
+  { kind: "review", cardId: "card-review", boardId: "board-two", repo: boardTwo.repo, title: "Raise small labels", startedAt: hoursAgo(1), tool: "read", queued: false, continues: true },
+  { kind: "run", cardId: "card-run", boardId: board.id, repo: board.repo, title: "Fix the login redirect", startedAt: hoursAgo(2), tool: "bash", queued: false, continues: true },
   // Server text with a tab, a line break and escape sequences, which must not split a piped record or reach the terminal.
-  { kind: "run", cardId: "card-run2", boardId: "board-two", repo: boardTwo.repo, title: "Tab\there\nand a line", startedAt: hoursAgo(0.75), tool: "\x1b[31medit\x1b[0m", queued: false },
-  { kind: "draft", cardId: "card-draft", boardId: "board-two", repo: boardTwo.repo, title: "Draft me", startedAt: hoursAgo(0.5), tool: "", queued: false },
+  { kind: "run", cardId: "card-run2", boardId: "board-two", repo: boardTwo.repo, title: "Tab\there\nand a line", startedAt: hoursAgo(0.75), tool: "\x1b[31medit\x1b[0m", queued: false, continues: true },
+  { kind: "draft", cardId: "card-draft", boardId: "board-two", repo: boardTwo.repo, title: "Draft me", startedAt: hoursAgo(0.5), tool: "", queued: false, continues: false },
+  // A draft still running from an earlier attempt must not hide the agent review its card is now in line for.
+  { kind: "draft", cardId: "card-line", boardId: "board-two", repo: boardTwo.repo, title: "In line", startedAt: hoursAgo(0.1), tool: "", queued: false, continues: false },
   // A PR draft waiting for a drafting slot counts as queued, not running.
-  { kind: "draft", cardId: "card-draft2", boardId: board.id, repo: board.repo, title: "Draft later", startedAt: null, tool: "", queued: true },
+  { kind: "draft", cardId: "card-draft2", boardId: board.id, repo: board.repo, title: "Draft later", startedAt: null, tool: "", queued: true, continues: false },
   // A refused push waiting for a run slot: a queued run, though its card is in Review and has no queued start.
-  { kind: "run", cardId: "card-hookfix", boardId: board.id, repo: board.repo, title: "Hook fix", startedAt: null, tool: "", queued: true },
+  { kind: "run", cardId: "card-hookfix", boardId: board.id, repo: board.repo, title: "Hook fix", startedAt: null, tool: "", queued: true, continues: true },
   // Automatic pull request openings: one going now, one waiting for the scheduler.
-  { kind: "pr", cardId: "card-pr-open", boardId: "board-two", repo: boardTwo.repo, title: "Open me", startedAt: hoursAgo(0.25), tool: "pushing", queued: false },
-  { kind: "pr", cardId: "card-pr-wait", boardId: "board-two", repo: boardTwo.repo, title: "Open me later", startedAt: null, tool: "", queued: true },
+  { kind: "pr", cardId: "card-pr-open", boardId: "board-two", repo: boardTwo.repo, title: "Open me", startedAt: hoursAgo(0.25), tool: "pushing", queued: false, continues: true },
+  { kind: "pr", cardId: "card-pr-wait", boardId: "board-two", repo: boardTwo.repo, title: "Open me later", startedAt: null, tool: "", queued: true, continues: true },
 ];
 const allCards = [
   { id: "card-run", title: "Fix the login redirect", repo: board.repo, status: "running", updatedAt: "2026-01-01" },
@@ -53,7 +59,10 @@ const allCards = [
   { id: "card-slot", title: "Held for a slot", repo: boardTwo.repo, status: "ready", startQueued: true, updatedAt: "2026-01-01" },
   { id: "card-line", title: "In line", repo: boardTwo.repo, status: "review", reviewWait: "agent_review", reviewQueue: { position: 1, of: 1 }, updatedAt: "2026-01-01" },
   { id: "card-idle", title: "Ready, pickup off", repo: boardTwo.repo, status: "ready", updatedAt: "2026-01-01" },
-  { id: "card-blocked", title: "Blocked", repo: board.repo, status: "ready", blocked: true, updatedAt: "2026-01-01" },
+  // Pickup's dependency rule: an unfinished dependency holds a first attempt, but not a retry, which has its worktree.
+  { id: "card-blocked", title: "Blocked", repo: board.repo, status: "ready", blocked: true, attempts: 0, updatedAt: "2026-01-01" },
+  { id: "card-retry-blocked", title: "Retry, dependency open", repo: board.repo, status: "ready", blocked: true, attempts: 1, updatedAt: "2026-01-01" },
+  { id: "card-sync-broken", title: "Ready, sync failing", repo: boardThree.repo, status: "ready", attempts: 0, updatedAt: "2026-01-01" },
   { id: "card-github", title: "On GitHub", repo: board.repo, status: "review", reviewWait: "github", updatedAt: "2026-01-01" },
   { id: "card-triage", title: "Someday", repo: board.repo, status: "triage", updatedAt: "2026-01-01" },
 ];
@@ -777,7 +786,7 @@ test("cards --all and --watch are cards-only, and --watch needs a terminal", asy
 });
 
 test("running lists work on every board, then what waits for you, then the queue; piped it keeps tab-separated lines", async () => {
-  const f = await fixture([board, boardTwo]);
+  const f = await fixture([board, boardTwo, boardThree]);
   try {
     const result = await f.run("running");
     assert.equal(result.code, 0, result.stderr);
@@ -788,17 +797,25 @@ test("running lists work on every board, then what waits for you, then the queue
       "running\trun\tcard-run2\t/tmp/other-project\tELAPSED\tedit\tTab here and a line",
       "running\tdraft\tcard-draft\t/tmp/other-project\tELAPSED\t-\tDraft me",
       "running\tpr\tcard-pr-open\t/tmp/other-project\tELAPSED\tpushing\tOpen me",
+      "running\tdraft\tcard-line\t/tmp/other-project\tELAPSED\t-\tIn line",
       "waiting\tcard-approved\t/tmp/other-project\tAgent approved\tAgent liked it",
       "waiting\tcard-draft\t/tmp/other-project\tPR ready\tDraft me",
       "waiting\tcard-pr-failed\t/tmp/other-project\tPR ready\tOpen failed",
       "waiting\tcard-broken\t/tmp/alice-project\tfailed\tBroken build",
-      "queued\t7\truns:4\treviews:1\tdrafts:1\tprs:1",
+      "queued\t8\truns:5\treviews:1\tdrafts:1\tprs:1",
     ]);
     assert.ok(lines.every(line => line.split("\t").length === { running: 7, waiting: 5, queued: 6 }[line.split("\t")[0]]), "every record keeps its column count");
     assert.doesNotMatch(result.stdout, /\x1b/, "no colour or escape sequences in a pipe");
     assert.ok(!f.requests.some(item => item.path.includes("/api/boards/")), "one request per source covers every board");
     const json = JSON.parse((await f.run("running", "--json")).stdout);
-    assert.deepEqual([json.active.length, json.waiting.length, json.queued], [5, 4, { total: 7, runs: 4, reviews: 1, drafts: 1, prs: 1 }]);
+    assert.deepEqual([json.active.length, json.waiting.length, json.queued], [6, 4, { total: 8, runs: 5, reviews: 1, drafts: 1, prs: 1 }]);
+    // Each queue rule on its own, so one mistake cannot hide behind another in the totals.
+    const { runningView } = await import(new URL("../scripts/cli-board.mjs", import.meta.url).href);
+    const runs = (...ids: string[]) => runningView([], allCards.filter(card => ids.includes(card.id)), [board, boardTwo, boardThree]).queued.runs;
+    assert.equal(runs("card-retry-blocked"), 1, "pickup retries a card whose dependency is unfinished");
+    assert.equal(runs("card-blocked"), 0, "but holds its first attempt");
+    assert.equal(runs("card-sync-broken"), 0, "and starts nothing on a board whose integration fails");
+    assert.equal(runningView(activeWork.filter(item => item.cardId === "card-line"), allCards.filter(card => card.id === "card-line"), [boardTwo]).queued.reviews, 1, "an old draft does not hide a queued review");
     assert.match((await f.run("running", "--board", "board-one")).stderr, /--board is not valid with running/);
   } finally { await f.close(); }
 });
@@ -822,6 +839,34 @@ test("a server error reaches the terminal on one line, in running and in the wat
     assert.equal(footer({ problem: "Alice 500: Database locked\n\x1b[2Jretry later" }, 40), "Alice 500: Database locked retry later");
     assert.equal(footer({ problem: "x".repeat(60) }, 40).length, 40, "clipped to the pane");
     assert.equal(footer({ updated: "10:00:00", scrolls: true }, 40), "10:00:00 · j/k scroll · q to quit");
+  } finally { if (before === undefined) delete process.env.FORCE_COLOR; else process.env.FORCE_COLOR = before; }
+});
+
+test("watch lays out its last data again when the pane shrinks during a server outage", async () => {
+  const { watch, width } = await import(new URL("../scripts/cli-style.mjs", import.meta.url).href);
+  const { runningScreen, runningView } = await import(new URL("../scripts/cli-board.mjs", import.meta.url).href);
+  const before = process.env.FORCE_COLOR;
+  process.env.FORCE_COLOR = "0";
+  try {
+    const frames: string[] = [];
+    const out = Object.assign(new EventEmitter(), { rows: 40, columns: 80, write: (text: string) => { frames.push(text); return true; } });
+    const loads = [async () => runningView(activeWork, allCards, [board, boardTwo, boardThree]), async () => { throw new Error("Cannot reach Alice at http://127.0.0.1:4317: connect ECONNREFUSED"); }];
+    let next!: () => void;
+    void watch(() => loads.shift()!(), (view: unknown, { rows, cols }: { rows: number; cols: number }) => runningScreen(view, { width: cols, rows }),
+      { out, input: { isTTY: false }, pause: () => new Promise<void>(resolve => { next = resolve; }) });
+    const screens = () => frames.filter(text => text.startsWith("\x1b[H")).map(text => text.slice("\x1b[H\x1b[2J".length).split("\n"));
+    const until = async (check: () => boolean) => { while (!check()) await new Promise(resolve => setImmediate(resolve)); };
+    await until(() => screens().length === 1);
+    assert.ok(screens()[0].some(line => width(line) > 40), "drawn for 80 columns first");
+    next();
+    await until(() => screens().length === 2);
+    Object.assign(out, { rows: 10, columns: 40 });
+    out.emit("resize");
+    const shrunk = screens()[2];
+    assert.equal(shrunk.length, 10, "fills the shorter pane");
+    assert.deepEqual(shrunk.filter(line => width(line) > 40), [], "no row wraps at 40 columns");
+    assert.equal(shrunk[0], "Running 6 · Waiting 4 · Queued 8", "the counts stay pinned at the top");
+    assert.match(shrunk.at(-1)!, /^Cannot reach Alice at .*…$/, "and the footer still says why it is stale");
   } finally { if (before === undefined) delete process.env.FORCE_COLOR; else process.env.FORCE_COLOR = before; }
 });
 

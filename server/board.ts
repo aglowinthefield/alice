@@ -16,6 +16,7 @@ import { conflictHotspotCards, conflictHotspotDays, type ConflictHotspot } from 
 import { classifyRuns, type RunKind } from "../src/run-kinds.js";
 import { repoColors, repoIcons, retiredRepoIcons, type RepoColor, type RepoIcon } from "../src/repo-appearance.js";
 import type { StatsInput } from "./stats.js";
+import { waitsOnDependencies } from "../shared/card-state.js";
 import type { Card, CardPriority, CardPullRequest, CardSource, CardStatus, ReviewAction, ReviewWait, Run, UsageFields } from "../shared/wire.js";
 export type { Card, CardPriority, CardPullRequest, CardSource, CardStatus, ReviewAction, ReviewWait, Run, UsageFields };
 export { reviewActionLabels } from "../shared/card-state.js";
@@ -87,8 +88,6 @@ export function sourceFromKey(key: string | null): CardSource | null {
 export type CardRef = { id: string; title: string; status: CardStatus };
 // A dependency is finished once it is Done or archived. Until then the dependent card is blocked.
 const finishedStatuses = "('done', 'archived')";
-/** Unstarted blocked cards wait; a card that already has attempts has its worktree and may retry. */
-export const waitsOnDependencies = (card: Pick<Card, "blocked" | "attempts">) => card.blocked && card.attempts === 0;
 type CardRow = Omit<Card, "dependsOn" | "blocked" | "reviewWait" | "reviewQueue" | "reviewAction" | "startQueued" | "startQueuedForSlot" | "locallyMerged" | "planOnly" | "createdCardIds" | "failureSummary"> & { createdCardIds: string | null; dependsOn: string; blocked: number; locallyMerged: number; planOnly: number; failedError: string | null; failedKind: string | null };
 /** A file on a card. `messageId` is set when it was sent with a discussion message. */
 export type Attachment = { id: string; cardId: string; messageId: string | null; name: string; type: string; size: number; createdAt: string };
@@ -954,10 +953,12 @@ export class Board {
   listAutoPullRequestCandidates(): { card: Card; run: Run }[] {
     const result: { card: Card; run: Run }[] = [];
     for (const repoBoard of this.listBoards().filter(item => item.integration === "github-pr" && item.autoPullRequestEnabled)) {
-      const ids = this.db.prepare(`SELECT id FROM cards WHERE repo=? AND status='review'`).all(repoBoard.repo) as { id: string }[];
-      for (const { id } of ids) {
-        const card = this.getCard(id), run = this.listRuns(id)[0];
-        if (card && run && this.awaitsAutoPullRequest(repoBoard, card, run)) result.push({ card, run });
+      // One query per board, so the board and its review queue are built once rather than once per card: the scheduler
+      // and `alice running` both ask every few seconds.
+      const rows = this.db.prepare(`${cardQuery} WHERE cards.repo=? AND cards.status='review' GROUP BY cards.id`).all(repoBoard.repo) as CardRow[];
+      for (const card of this.toCards(rows)) {
+        const run = this.listRuns(card.id)[0];
+        if (run && this.awaitsAutoPullRequest(repoBoard, card, run)) result.push({ card, run });
       }
     }
     return result.sort((a, b) => a.run.finishedAt!.localeCompare(b.run.finishedAt!));

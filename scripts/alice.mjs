@@ -7,7 +7,7 @@ import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { doctor, report } from "./doctor.mjs";
 import { commandHelp, overview, suggest, usageLine } from "./cli-help.mjs";
-import { c, columns, footer, frame, keyPresses, layout, paint, plain, pretty } from "./cli-style.mjs";
+import { c, columns, layout, paint, plain, pretty, watch } from "./cli-style.mjs";
 import { renderBoard, renderRunning, runningLines, runningScreen, runningView } from "./cli-board.mjs";
 import { ACTIONS as SERVICE_ACTIONS, service } from "./service.mjs";
 import { openUrl, runTui } from "./cli-tui.mjs";
@@ -172,51 +172,6 @@ function print(data, json, lines) {
   else for (const line of pretty() ? layout(lines) : lines) console.log(line);
 }
 
-// Scroll keys for watch: j/k and the arrows move a line, space/b and Page Down/Up a screen, g/G jump to either end.
-const scrollKeys = { j: 1, "\x1b[B": 1, "\x1bOB": 1, k: -1, "\x1b[A": -1, "\x1bOA": -1, " ": "page", "\x1b[6~": "page", b: "-page", "\x1b[5~": "-page", g: -Infinity, G: Infinity };
-
-// Redraws on the terminal's alternate screen every 2 seconds until q or Ctrl-C, keeping the last good screen when a
-// fetch fails. `render({ rows })` returns lines, or `{ head, body }` whose head stays put while the body scrolls.
-async function watch(render) {
-  const out = process.stdout, input = process.stdin;
-  let screen = { head: [], body: [] }, problem = "", offset = 0, updated = "", room = 1;
-  const leave = () => { if (input.isTTY) input.setRawMode(false); out.write("\x1b[?25h\x1b[?1049l"); process.exit(0); };
-  const draw = () => {
-    const rows = out.rows || 24, shown = frame(screen, rows, offset);
-    offset = shown.top;
-    room = rows - screen.head.length - 1;
-    out.write(`\x1b[H\x1b[2J${[...shown.lines, footer({ problem, updated, scrolls: shown.scrolls }, columns())].join("\n")}`);
-  };
-  process.on("SIGINT", leave);
-  out.on("resize", draw);
-  if (input.isTTY) {
-    input.setRawMode(true);
-    input.on("data", data => {
-      let moved = false;
-      for (const key of keyPresses(data)) {
-        if (key === "q" || key === "\x03") leave();
-        const step = scrollKeys[key];
-        if (step === undefined) continue;
-        // Clamp after each key, so k after G moves up from the last row rather than from past it.
-        offset = frame(screen, out.rows || 24, offset + (step === "page" ? room : step === "-page" ? -room : step)).top;
-        moved = true;
-      }
-      if (moved) draw();
-    });
-  }
-  out.write("\x1b[?1049h\x1b[?25l");
-  for (;;) {
-    try {
-      const next = await render({ rows: out.rows || 24 });
-      screen = Array.isArray(next) ? { head: [], body: next } : next;
-      problem = "";
-      updated = new Date().toLocaleTimeString();
-    } catch (error) { problem = error instanceof Error ? error.message : String(error); }
-    draw();
-    await new Promise(done => setTimeout(done, 2000));
-  }
-}
-
 // A usage mistake, so it exits 2 like other CLIs (house-style references/cli.md).
 function unknown(name) {
   const near = suggest(name);
@@ -312,7 +267,7 @@ async function main() {
   if (command === "running") {
     if (opts.board) throw new Error("--board is not valid with running; it covers every board");
     const load = async () => runningView(...await Promise.all(["/api/running", "/api/cards", "/api/boards"].map(route => request(origin, route))));
-    if (opts.watch) return watch(({ rows }) => load().then(view => runningScreen(view, { width: columns(), rows })));
+    if (opts.watch) return watch(load, (view, { rows, cols }) => runningScreen(view, { width: cols, rows }));
     const view = await load();
     if (opts.json) console.log(JSON.stringify(view, null, 2));
     else for (const line of pretty() ? renderRunning(view, { width: columns() }) : runningLines(view)) console.log(line);
@@ -357,7 +312,7 @@ async function main() {
   const path = `/api/boards/${encodeURIComponent(board.id)}`;
   if (command === "cards") {
     const draw = cards => renderBoard(cards, { width: columns(), all: opts.all, title: board.repo.replace(homedir(), "~") });
-    if (opts.watch) return watch(() => request(origin, `${path}/cards`).then(draw));
+    if (opts.watch) return watch(() => request(origin, `${path}/cards`), draw);
     const cards = await request(origin, `${path}/cards`);
     if (pretty() && !opts.json) for (const line of draw(cards)) console.log(line);
     else print(cards, opts.json, cards.map(item => `${item.id}\t${item.status}\tpriority:${priorityName(item.priority)}\tattempts:${item.attempts ?? 0}\treview-rounds:${item.reviewRounds ?? 0}\t${item.title}`));

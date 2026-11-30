@@ -5,10 +5,10 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 
 // Updates for a hosted Topiary checkout. A timer fetches origin/main (scripts/update.sh); this lists what the fetch
 // brought in, plus anything merged into the checked-out main since the server started (approving a card merges it
-// locally), so the UI can show a changelog. It installs only on request.
+// locally), so the UI can show a changelog.
 // An update that touches only the browser UI swaps the new build in at once. Anything the server process runs (its
 // own files, the src modules it imports, dependencies, scripts) needs a restart, which the caller does after
-// draining active runs.
+// draining active runs; the timer installs those only while nothing is running.
 
 export type { UpdateCommit, UpdateState } from "../shared/api.js";
 import type { UpdateCommit, UpdateState } from "../shared/api.js";
@@ -81,14 +81,14 @@ export class Updates {
   }
 
   /**
-   * The update timer's tick: re-reads what is pending and installs it straight away when it is UI-only. Updates that
-   * need a restart wait for someone to ask, since they pause new runs. A failed automatic install is not retried
-   * until something new lands.
+   * The update timer's tick: re-reads what is pending and installs it straight away when it is UI-only, or when
+   * `idle` says nothing is running. A restart while work runs would pause new runs until it drains, so that waits
+   * for someone to ask. A failed automatic install is not retried until something new lands.
    */
-  async poll(): Promise<void> {
+  async poll(idle = false): Promise<void> {
     if (this.installing) return;
     this.refresh();
-    if (this.commits.length === 0 || this.restart) return;
+    if (this.commits.length === 0 || (this.restart && !idle)) return;
     if (this.target() === this.failedTarget) return;
     await this.apply();
     // Read after the attempt: a fast-forward can land before the build fails.

@@ -193,6 +193,16 @@ export const COMMANDS = [
     examples: [["topiary service install", ""], ["topiary service install --host 100.64.0.10", "listen on a tailnet address"], ["topiary service restart", "after editing topiary.env"]],
   },
   {
+    name: "backup", group: "Setup", summary: "copy the database into the data directory's backups folder",
+    details: "Copies <data dir>/topiary.sqlite to <data dir>/backups/topiary-<schema version>-<UTC time>.sqlite and prints the path. The server may keep running. Topiary also takes one before every migration, and keeps the newest five.",
+  },
+  {
+    name: "restore-backup", group: "Setup", args: "FILE", summary: "replace the database with a backup",
+    full: "FILE",
+    details: "Stop the server first. The current database is backed up before it is replaced, so a restore can be undone the same way. On its next start the server migrates an older backup to the current schema.",
+    examples: [["topiary restore-backup ~/.local/share/topiary/backups/topiary-6-20261201T093000000Z.sqlite", ""]],
+  },
+  {
     name: "doctor", group: "Setup", summary: "check tools, data, server and boards",
     full: "[--json]",
     details: "Checks Node, git, pi, gh, worktrunk, the data directory, the server and each board, printing PASS, WARN or FAIL per check; it exits 1 if any check fails. Against a remote TOPIARY_URL it checks only the server and boards.",

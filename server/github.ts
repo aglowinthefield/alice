@@ -557,6 +557,10 @@ export class GitHubSync {
       return;
     }
     if (pr.state === "CLOSED") {
+      // The closed PR a card ran again past (`prClosedNumber`) stays unlinked, so Approve opens a new one; reopened and
+      // linked again, it counts. Read the card now, not from the start of the sync: a rerun may have begun since.
+      const fresh = this.board.getCard(card.id);
+      if (fresh?.prClosedNumber === pr.number && fresh.prNumber !== pr.number) return;
       console.log(`[sync ${repo}] card ${card.id.slice(0, 8)} PR #${pr.number} was closed without merging`);
       this.board.recordPullRequest(card.id, { ...pr, checks });
       this.board.closePullRequestUnmerged(card.id, `Pull request #${pr.number} was closed without merging. Reopen it on GitHub, or run the card again and approve to open a new one.`);

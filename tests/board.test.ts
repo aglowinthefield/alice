@@ -210,19 +210,19 @@ test("settings default to notifications off and persist across restarts", () => 
   const dir = mkdtempSync(join(tmpdir(), "topiary-test-"));
   try {
     const path = join(dir, "board.sqlite"), first = new Board(path);
-    assert.deepEqual(first.getSettings(), { confirmRunStart: false, notifyOnReview: false, cardDetailsLayout: "dialog", theme: "default", density: "default", showCardModels: false, agentModels: emptyAgentModels(), discordWebhookUrl: "", telemetryEnabled: false, maxActiveAgents: 0 });
-    assert.deepEqual(first.updateSettings({ confirmRunStart: true }), { confirmRunStart: true, notifyOnReview: false, cardDetailsLayout: "dialog", theme: "default", density: "default", showCardModels: false, agentModels: emptyAgentModels(), discordWebhookUrl: "", telemetryEnabled: false, maxActiveAgents: 0 });
+    assert.deepEqual(first.getSettings(), { confirmRunStart: false, notifyOnReview: false, cardDetailsLayout: "dialog", theme: "default", density: "default", showCardModels: false, agentModels: emptyAgentModels(), webhookUrl: "", webhookFormat: "json", telemetryEnabled: false, maxActiveAgents: 0 });
+    assert.deepEqual(first.updateSettings({ confirmRunStart: true }), { confirmRunStart: true, notifyOnReview: false, cardDetailsLayout: "dialog", theme: "default", density: "default", showCardModels: false, agentModels: emptyAgentModels(), webhookUrl: "", webhookFormat: "json", telemetryEnabled: false, maxActiveAgents: 0 });
     assert.equal(first.updateSettings({ density: "cozy" }).density, "cozy");
     assert.equal(first.updateSettings({ showCardModels: true }).showCardModels, true);
     assert.equal(first.updateSettings({ showCardModels: false }).showCardModels, false);
     assert.equal(first.updateSettings({ density: "default" }).density, "default");
-    assert.deepEqual(first.updateSettings({ cardDetailsLayout: "side" }), { confirmRunStart: true, notifyOnReview: false, cardDetailsLayout: "side", theme: "default", density: "default", showCardModels: false, agentModels: emptyAgentModels(), discordWebhookUrl: "", telemetryEnabled: false, maxActiveAgents: 0 });
-    assert.deepEqual(first.updateSettings({ theme: "compline", notifyOnReview: true }), { confirmRunStart: true, notifyOnReview: true, cardDetailsLayout: "side", theme: "compline", density: "default", showCardModels: false, agentModels: emptyAgentModels(), discordWebhookUrl: "", telemetryEnabled: false, maxActiveAgents: 0 });
+    assert.deepEqual(first.updateSettings({ cardDetailsLayout: "side" }), { confirmRunStart: true, notifyOnReview: false, cardDetailsLayout: "side", theme: "default", density: "default", showCardModels: false, agentModels: emptyAgentModels(), webhookUrl: "", webhookFormat: "json", telemetryEnabled: false, maxActiveAgents: 0 });
+    assert.deepEqual(first.updateSettings({ theme: "compline", notifyOnReview: true }), { confirmRunStart: true, notifyOnReview: true, cardDetailsLayout: "side", theme: "compline", density: "default", showCardModels: false, agentModels: emptyAgentModels(), webhookUrl: "", webhookFormat: "json", telemetryEnabled: false, maxActiveAgents: 0 });
     first.close();
     const second = new Board(path);
-    assert.deepEqual(second.getSettings(), { confirmRunStart: true, notifyOnReview: true, cardDetailsLayout: "side", theme: "compline", density: "default", showCardModels: false, agentModels: emptyAgentModels(), discordWebhookUrl: "", telemetryEnabled: false, maxActiveAgents: 0 });
-    assert.deepEqual(second.updateSettings({ theme: "light" }), { confirmRunStart: true, notifyOnReview: true, cardDetailsLayout: "side", theme: "light", density: "default", showCardModels: false, agentModels: emptyAgentModels(), discordWebhookUrl: "", telemetryEnabled: false, maxActiveAgents: 0 });
-    assert.deepEqual(second.updateSettings({ theme: "default" }), { confirmRunStart: true, notifyOnReview: true, cardDetailsLayout: "side", theme: "default", density: "default", showCardModels: false, agentModels: emptyAgentModels(), discordWebhookUrl: "", telemetryEnabled: false, maxActiveAgents: 0 });
+    assert.deepEqual(second.getSettings(), { confirmRunStart: true, notifyOnReview: true, cardDetailsLayout: "side", theme: "compline", density: "default", showCardModels: false, agentModels: emptyAgentModels(), webhookUrl: "", webhookFormat: "json", telemetryEnabled: false, maxActiveAgents: 0 });
+    assert.deepEqual(second.updateSettings({ theme: "light" }), { confirmRunStart: true, notifyOnReview: true, cardDetailsLayout: "side", theme: "light", density: "default", showCardModels: false, agentModels: emptyAgentModels(), webhookUrl: "", webhookFormat: "json", telemetryEnabled: false, maxActiveAgents: 0 });
+    assert.deepEqual(second.updateSettings({ theme: "default" }), { confirmRunStart: true, notifyOnReview: true, cardDetailsLayout: "side", theme: "default", density: "default", showCardModels: false, agentModels: emptyAgentModels(), webhookUrl: "", webhookFormat: "json", telemetryEnabled: false, maxActiveAgents: 0 });
     second.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
@@ -236,8 +236,46 @@ test("existing settings databases gain the Default theme without losing preferen
     legacy.exec("INSERT INTO settings VALUES (1, 1, 'side')");
     legacy.close();
     const board = new Board(path);
-    assert.deepEqual(board.getSettings(), { confirmRunStart: true, notifyOnReview: false, cardDetailsLayout: "side", theme: "default", density: "default", showCardModels: false, agentModels: emptyAgentModels(), discordWebhookUrl: "", telemetryEnabled: false, maxActiveAgents: 0 });
+    assert.deepEqual(board.getSettings(), { confirmRunStart: true, notifyOnReview: false, cardDetailsLayout: "side", theme: "default", density: "default", showCardModels: false, agentModels: emptyAgentModels(), webhookUrl: "", webhookFormat: "json", telemetryEnabled: false, maxActiveAgents: 0 });
     board.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+/** A settings table as the Discord-only Topiary left it. */
+function legacyWebhookDatabase(dir: string, discordWebhookUrl: string) {
+  const path = join(dir, "board.sqlite");
+  const legacy = new DatabaseSync(path);
+  legacy.exec("CREATE TABLE settings (id INTEGER PRIMARY KEY CHECK(id=1), confirmRunStart INTEGER NOT NULL, cardDetailsLayout TEXT NOT NULL DEFAULT 'dialog', theme TEXT NOT NULL DEFAULT 'default', discordWebhookUrl TEXT NOT NULL DEFAULT '')");
+  legacy.prepare("INSERT INTO settings(id, confirmRunStart, discordWebhookUrl) VALUES (1, 0, ?)").run(discordWebhookUrl);
+  legacy.close();
+  return path;
+}
+
+test("a blank legacy Discord webhook leaves the general webhook empty in JSON", () => {
+  const dir = mkdtempSync(join(tmpdir(), "topiary-webhook-migration-"));
+  try {
+    const board = new Board(legacyWebhookDatabase(dir, ""));
+    assert.deepEqual([board.getSettings().webhookUrl, board.getSettings().webhookFormat], ["", "json"]);
+    board.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a saved Discord webhook moves over in Discord format, and survives a rollback and a re-upgrade", () => {
+  const dir = mkdtempSync(join(tmpdir(), "topiary-webhook-migration-"));
+  try {
+    const path = legacyWebhookDatabase(dir, "https://discord.com/api/webhooks/1/a");
+    const upgraded = new Board(path);
+    assert.deepEqual([upgraded.getSettings().webhookUrl, upgraded.getSettings().webhookFormat], ["https://discord.com/api/webhooks/1/a", "discord"]);
+    upgraded.updateSettings({ webhookUrl: "https://example.com/hook", webhookFormat: "json" });
+    upgraded.close();
+    // An older Topiary still reads and writes its own column.
+    const rolledBack = new DatabaseSync(path);
+    assert.equal((rolledBack.prepare("SELECT discordWebhookUrl FROM settings WHERE id=1").get() as { discordWebhookUrl: string }).discordWebhookUrl, "https://discord.com/api/webhooks/1/a");
+    rolledBack.exec("UPDATE settings SET discordWebhookUrl='https://discord.com/api/webhooks/2/b' WHERE id=1");
+    rolledBack.close();
+    const reupgraded = new Board(path);
+    assert.deepEqual([reupgraded.getSettings().webhookUrl, reupgraded.getSettings().webhookFormat], ["https://example.com/hook", "json"]);
+    reupgraded.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -249,8 +287,8 @@ test("a Compline database can save Light without losing its preferences", () => 
     old.exec("CREATE TABLE settings (id INTEGER PRIMARY KEY CHECK(id=1), confirmRunStart INTEGER NOT NULL, cardDetailsLayout TEXT NOT NULL, theme TEXT NOT NULL DEFAULT 'default' CHECK(theme IN ('default', 'compline'))); INSERT INTO settings VALUES (1, 1, 'side', 'compline')");
     old.close();
     const board = new Board(path);
-    assert.deepEqual(board.getSettings(), { confirmRunStart: true, notifyOnReview: false, cardDetailsLayout: "side", theme: "compline", density: "default", showCardModels: false, agentModels: emptyAgentModels(), discordWebhookUrl: "", telemetryEnabled: false, maxActiveAgents: 0 });
-    assert.deepEqual(board.updateSettings({ theme: "light" }), { confirmRunStart: true, notifyOnReview: false, cardDetailsLayout: "side", theme: "light", density: "default", showCardModels: false, agentModels: emptyAgentModels(), discordWebhookUrl: "", telemetryEnabled: false, maxActiveAgents: 0 });
+    assert.deepEqual(board.getSettings(), { confirmRunStart: true, notifyOnReview: false, cardDetailsLayout: "side", theme: "compline", density: "default", showCardModels: false, agentModels: emptyAgentModels(), webhookUrl: "", webhookFormat: "json", telemetryEnabled: false, maxActiveAgents: 0 });
+    assert.deepEqual(board.updateSettings({ theme: "light" }), { confirmRunStart: true, notifyOnReview: false, cardDetailsLayout: "side", theme: "light", density: "default", showCardModels: false, agentModels: emptyAgentModels(), webhookUrl: "", webhookFormat: "json", telemetryEnabled: false, maxActiveAgents: 0 });
     board.close();
     const reopened = new Board(path);
     assert.equal(reopened.getSettings().theme, "light");
@@ -267,7 +305,7 @@ test("a database from before Hearth can save it without losing density or models
       INSERT INTO settings VALUES (1, 1, 'side', 'light', 1, '{}', 'cozy');`);
     old.close();
     const board = new Board(path);
-    assert.deepEqual(board.updateSettings({ theme: "hearth" }), { confirmRunStart: true, notifyOnReview: true, cardDetailsLayout: "side", theme: "hearth", density: "cozy", showCardModels: false, agentModels: emptyAgentModels(), discordWebhookUrl: "", telemetryEnabled: false, maxActiveAgents: 0 });
+    assert.deepEqual(board.updateSettings({ theme: "hearth" }), { confirmRunStart: true, notifyOnReview: true, cardDetailsLayout: "side", theme: "hearth", density: "cozy", showCardModels: false, agentModels: emptyAgentModels(), webhookUrl: "", webhookFormat: "json", telemetryEnabled: false, maxActiveAgents: 0 });
     board.close();
     const reopened = new Board(path);
     assert.equal(reopened.getSettings().theme, "hearth");
@@ -283,7 +321,7 @@ test("an older Dark preference maps to the unchanged Default palette", () => {
     old.exec("CREATE TABLE settings (id INTEGER PRIMARY KEY CHECK(id=1), confirmRunStart INTEGER NOT NULL, cardDetailsLayout TEXT NOT NULL, theme TEXT NOT NULL DEFAULT 'dark' CHECK(theme IN ('dark', 'light'))); INSERT INTO settings VALUES (1, 1, 'side', 'dark')");
     old.close();
     const board = new Board(path);
-    assert.deepEqual(board.getSettings(), { confirmRunStart: true, notifyOnReview: false, cardDetailsLayout: "side", theme: "default", density: "default", showCardModels: false, agentModels: emptyAgentModels(), discordWebhookUrl: "", telemetryEnabled: false, maxActiveAgents: 0 });
+    assert.deepEqual(board.getSettings(), { confirmRunStart: true, notifyOnReview: false, cardDetailsLayout: "side", theme: "default", density: "default", showCardModels: false, agentModels: emptyAgentModels(), webhookUrl: "", webhookFormat: "json", telemetryEnabled: false, maxActiveAgents: 0 });
     assert.equal(board.updateSettings({ theme: "compline" }).theme, "compline");
     board.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -640,7 +678,7 @@ test("older databases gain inheriting Pi model settings; repository overrides re
     legacy.prepare("INSERT INTO boards(id, repo) VALUES (?, ?)").run("old", dir);
     legacy.close();
     const board = new Board(path);
-    assert.deepEqual(board.getSettings(), { confirmRunStart: true, notifyOnReview: true, cardDetailsLayout: "side", theme: "light", density: "default", showCardModels: false, agentModels: emptyAgentModels(), discordWebhookUrl: "", telemetryEnabled: false, maxActiveAgents: 0 });
+    assert.deepEqual(board.getSettings(), { confirmRunStart: true, notifyOnReview: true, cardDetailsLayout: "side", theme: "light", density: "default", showCardModels: false, agentModels: emptyAgentModels(), webhookUrl: "", webhookFormat: "json", telemetryEnabled: false, maxActiveAgents: 0 });
     assert.deepEqual(board.getBoard("old")?.agentModels, emptyAgentModels());
     assert.deepEqual(board.agentModelFor(dir, "work"), { model: "", thinking: "" });
     assert.throws(() => board.updateSettings({ agentModels: { work: { model: "--version", thinking: "" } } as never }), /model must be/);

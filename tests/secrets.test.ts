@@ -76,7 +76,7 @@ test("a run with the Discord webhook set leaves no copy of it in the logs or the
     // The agent echoes the webhook every way a run stores text: streamed and split before its last character, its
     // token alone, in its report and on stderr. It also records whether it inherited the webhook from the server.
     const pi = script(join(home, "pi-fake"), [
-      `printf '%s' "\${TOPIARY_DISCORD_WEBHOOK_URL:-none}" > "${join(home, "pi-env")}"`,
+      `printf '%s' "\${TOPIARY_DISCORD_WEBHOOK_URL:-none} \${ALICE_DISCORD_WEBHOOK_URL:-none}" > "${join(home, "pi-env")}"`,
       emit({ type: "turn_start" }),
       emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: `Posting to ${hook.slice(0, -1)}` } }),
       waitFor(go),
@@ -92,7 +92,7 @@ test("a run with the Discord webhook set leaves no copy of it in the logs or the
     const port = await freePort(), url = `http://127.0.0.1:${port}`;
     server = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
       cwd: process.cwd(),
-      env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, TOPIARY_DATA_DIR: dataDir, TOPIARY_PORT: String(port), TOPIARY_PI_BIN: pi, TOPIARY_WT_BIN: "", TOPIARY_DISCORD_WEBHOOK_URL: hook },
+      env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, TOPIARY_DATA_DIR: dataDir, TOPIARY_PORT: String(port), TOPIARY_PI_BIN: pi, TOPIARY_WT_BIN: "", TOPIARY_DISCORD_WEBHOOK_URL: hook, ALICE_DISCORD_WEBHOOK_URL: hook },
       stdio: ["ignore", "pipe", "pipe"],
     });
     const child = server;
@@ -128,7 +128,7 @@ test("a run with the Discord webhook set leaves no copy of it in the logs or the
     assert.equal(run.report, "Report: the webhook is [redacted]; its token is [redacted]");
     assert.match(run.error, /; stderr: (?:.|\n)*x{100}$/, "the error keeps the end of stderr");
     assert.ok(!run.error.includes(suffix), `a cap on stderr does not keep the end of the token: ${run.error.slice(-1600, -1400)}`);
-    assert.equal(readFileSync(join(home, "pi-env"), "utf8"), "none", "agents do not inherit the webhook");
+    assert.equal(readFileSync(join(home, "pi-env"), "utf8"), "none none", "agents do not inherit either legacy webhook variable");
     assert.ok(!posts[0].includes(partial), "the Discord message does not repeat the webhook");
 
     const exited = new Promise(resolve => child.once("exit", resolve));
@@ -152,9 +152,9 @@ test("a webhook saved in Settings is kept there and nowhere else in the database
   try {
     mkdirSync(repo); execFileSync("git", ["-C", repo, "init", "-q", "-b", "main"]);
     const board = new Board(path), repoBoard = board.addRepo(repo);
-    board.updateSettings({ discordWebhookUrl: hook });
-    board.updateSettings({ discordWebhookUrl: hook, theme: "default" });
-    assert.equal(board.getSettings().discordWebhookUrl, hook, "saving the same webhook again keeps it");
+    board.updateSettings({ webhookUrl: hook });
+    board.updateSettings({ webhookUrl: hook, theme: "default" });
+    assert.equal(board.getSettings().webhookUrl, hook, "saving the same webhook again keeps it");
     const card = board.createCard({ repo, title: "Leak", body: `post to ${hook}` });
     board.setStatus(card.id, "ready");
     const run = board.claim(card.id);

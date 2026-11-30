@@ -58,7 +58,7 @@ function serverInfo(status, settings) {
     const models = Object.entries(settings.agentModels ?? {}).map(([role, { model, thinking } = {}]) => `${role} ${model || "default"}${thinking ? ` (${thinking})` : ""}`);
     if (models.length) rows.push({ name: "server models", detail: models.join(", ") });
     rows.push({ name: "server telemetry", detail: !settings.telemetryAvailable ? "no endpoint" : settings.telemetryEnabled ? "on" : "off" });
-    rows.push({ name: "server discord", detail: settings.discordWebhookUrl ? "webhook set" : "no webhook" });
+    rows.push({ name: "server webhook", detail: settings.webhookUrl ? `${settings.webhookFormat ?? "json"} webhook set` : "no webhook" });
   }
   return rows.map(row => ({ status: "info", ...row }));
 }

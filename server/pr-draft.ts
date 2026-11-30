@@ -1,5 +1,4 @@
-import { spawn } from "node:child_process";
-import { command, killTree } from "./platform.js";
+import { killTree, spawnTree } from "./platform.js";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { Card, Run } from "./board.js";
@@ -151,28 +150,23 @@ function progressLine(line: string): string {
   return "";
 }
 
-/** How long a stopped drafting agent gets to exit after SIGTERM before Topiary kills it outright. */
-const stopGraceMs = 30_000;
-
 function runPi(piBin: string, prompt: string, cwd: string, models: string[], onProgress: (step: string) => void, signal?: AbortSignal): Promise<string> {
   // One turn, no tools: the prompt already carries the diff and the writing style, so skills, MCP and
   // AGENTS.md would only add startup time. Extensions stay on: the Anthropic OAuth and multi-pass plugins are extensions.
   const args = ["--print", "--mode", "json", "--no-session", "--no-tools", "--no-mcp", "--no-skills", "--no-context-files", "--thinking", "low", ...models, "--", prompt];
   return new Promise((resolve, reject) => {
-    // Detached on POSIX so Pi leads its own process group, which killTree signals: a helper Pi started that holds the
-    // output pipes is stopped too, even after Pi has exited, so `close` fires.
-    const child = spawn(...command(piBin, args), { cwd, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, IMPRESSION_SESSION: "off" }, detached: process.platform !== "win32" });
-    let stdout = "", stderr = "", exceeded = false, replaced = false, escalation: ReturnType<typeof setTimeout> | undefined;
-    // Stops Pi and its children, then forces them if Pi has not exited in time. The promise settles on `close`, once Pi is gone.
+    const child = spawnTree(piBin, args, { cwd, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, IMPRESSION_SESSION: "off" } });
+    let stdout = "", stderr = "", exceeded = false, replaced = false, stopped = false;
+    // Stops Pi and what it started; killTree forces them if they outlast SIGTERM. The promise settles on `close`, once Pi is gone.
     const stop = () => {
-      if (escalation) return;
+      if (stopped) return;
+      stopped = true;
       killTree(child);
-      escalation = setTimeout(() => killTree(child, "SIGKILL"), stopGraceMs);
     };
     const timer = setTimeout(() => { exceeded = true; stop(); }, 3 * 60_000);
     const abort = () => { replaced = true; stop(); };
     if (signal?.aborted) abort(); else signal?.addEventListener("abort", abort, { once: true });
-    const settle = () => { clearTimeout(timer); clearTimeout(escalation); signal?.removeEventListener("abort", abort); };
+    const settle = () => { clearTimeout(timer); signal?.removeEventListener("abort", abort); };
     let pending = "";
     child.stdout?.on("data", (chunk: Buffer) => {
       stdout += chunk.toString();

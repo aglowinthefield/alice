@@ -2,7 +2,7 @@ import { dataDir as defaultDataDir } from "./data-dir.js";
 import { Webhook, isWebhookUrl, webhookUrlRule, legacyWebhookVariables, webhookTarget } from "./webhook.js";
 import { readyFlags } from "../src/card-lint.js";
 import { isTheme, themeNames, type ThemeName } from "../src/themes.js";
-import { command } from "./platform.js";
+import { command, finishTreeKills } from "./platform.js";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { chmodSync, closeSync, createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync } from "node:fs";
 import { execFile } from "node:child_process";
@@ -24,6 +24,7 @@ import { discuss, discussionPrompt } from "./discuss.js";
 import { Chats, writeTopic } from "./chat.js";
 import { chatImagePath, publishChatImages, rasterType } from "./chat-images.js";
 import { draftPullRequest } from "./pr-draft.js";
+import { runningWork } from "./running.js";
 import { Readiness } from "./readiness.js";
 import { createWithUploads, StagedUploads } from "./staged-uploads.js";
 import { attachmentPath, attachmentsPrompt, removeAttachmentFiles, removeCardAttachmentFiles, safeFileName, storeUpload, sweepOrphanAttachments } from "./attachments.js";
@@ -88,6 +89,8 @@ const worker = new Worker(board, dataDir, piBin, process.env.TOPIARY_WT_BIN ?? "
   env: { TOPIARY_URL: `http://${cliHost.includes(":") ? `[${cliHost}]` : cliHost}:${port}`, TOPIARY_ALLOW_REMOTE: "1" },
 });
 const integration = new Integration(board, dataDir);
+// A local card that conflicts with main (at Approve, or after another card merges) goes to Pi unattended, like a PR's conflict.
+integration.startConflictRepair = (card, why) => worker.start(card, "manual", why);
 // github-pr boards: the PR draft and the repository's hooks run when a run reaches Review, so Approve only pushes.
 const readiness = new Readiness(board, integration, {
   draft: (card, run, onProgress, signal) => {
@@ -126,10 +129,15 @@ async function draftForPullRequest(card: Card, fingerprint: string, lead: string
   if (draft.problem) throw new Error(`${lead}: ${draft.problem}. Use Approve and open PR`);
   return draft;
 }
+/** Automatic pushes in progress, by card, with when each started, for `topiary running`. */
+const pushing = new Map<string, number>();
 async function pushDrafted(card: Card, fingerprint: string, draft: { title: string; body: string }, pushedBy: "agent-review" | "auto-pull-request", handoff?: string): Promise<Card> {
-  const opened = await sendBackRefusedPush(card, () => openPullRequest(card, fingerprint, draft, pushedBy, handoff));
-  void githubSync.syncBoard(board.boardForRepo(card.repo)!.id);
-  return opened;
+  pushing.set(card.id, Date.now());
+  try {
+    const opened = await sendBackRefusedPush(card, () => openPullRequest(card, fingerprint, draft, pushedBy, handoff));
+    void githubSync.syncBoard(board.boardForRepo(card.repo)!.id);
+    return opened;
+  } finally { pushing.delete(card.id); }
 }
 // On a github-pr board an agent approval opens the PR (drafted like the Approve dialog's), and the card waits on GitHub.
 const autoReview = new AutoReview(board, integration, piBin, card => worker.start(card, "manual", sendBackReason),
@@ -176,6 +184,7 @@ const githubSync = new GitHubSync(board, dataDir, github, process.env.TOPIARY_WT
   card => worker.start(card, "manual", board.getCiFeedback(card.id)?.source === "comment" ? "to make the changes requested on the pull request" : "to fix failing CI on the pull request"),
   card => sendBackRefusedPush(card, () => openPullRequest(card, integration.reviewFingerprint(card), undefined, "ci-fix")));
 githubSync.onMerged = cardId => integration.updateDependents(cardId);
+githubSync.onMainMoved = repo => integration.mainMoved(repo);
 /** The machine-wide agent limit in force and how many agents run now, for Settings and the CLI. */
 const agentSlots = () => { const { limit, active } = board.machineCapacity(); return { activeAgentsLimit: limit, activeAgents: active }; };
 // Posts a message to the Settings webhook, or a legacy variable's, when a run finishes.
@@ -443,6 +452,9 @@ const server = createServer(async (req, res) => {
       const repos = new Set(board.listBoards().map(item => item.repo));
       send(res, 200, worker.withLive(board.listCards().filter(card => repos.has(card.repo) && card.status !== "archived"))); return;
     }
+    if (path === "/api/running" && req.method === "GET") {
+      send(res, 200, runningWork(board, { runs: worker.activeRuns(), reviews: autoReview.inProgress, drafts: readiness.drafts(), opening: autoPullRequest.inProgress, pushing })); return;
+    }
     if (path === "/api/stats" && req.method === "GET") {
       const params = new URL(req.url ?? "/", "http://localhost").searchParams;
       const range = params.get("days") ?? "30";
@@ -451,7 +463,7 @@ const server = createServer(async (req, res) => {
       const repo = params.get("repo");
       const visible = new Set(board.listBoards().map(item => item.repo));
       if (repo && !visible.has(repo)) { send(res, 404, { error: "Board not found" }); return; }
-      const input = board.statsInput();
+      const input = board.statsInput({ churn: true });
       // Removed boards stay out, like the Today view.
       send(res, 200, buildStats({ runs: input.runs.filter(item => visible.has(item.repo)), reviews: input.reviews.filter(item => visible.has(item.repo)), cards: input.cards.filter(item => visible.has(item.repo)), closes: input.closes.filter(item => visible.has(item.repo)) }, { days, repo })); return;
     }
@@ -1033,7 +1045,7 @@ const shutdown = (signal: "SIGINT" | "SIGTERM" | "SIGBREAK" | "SIGHUP") => {
   // Open keep-alive and event-stream connections would keep the process alive, and their requests would hit a closed database.
   server.close(); server.closeAllConnections(); clearInterval(updateTimer); push.stop(); autoPickup.shutdown(); githubSync.shutdown(); pullFeed.shutdown(); chats.shutdown();
   // No new runs from here on: a push refused by a hook would otherwise start a fix run after the workers were stopped. The refusal stays recorded for the next start.
-  worker.stopStarts(); void Promise.all([autoReview.shutdown(), autoPullRequest.drain()]).then(() => worker.shutdown(`server received ${signal}`)).then(() => telemetry.shutdown()).then(() => { board.close(); closeSync(lock); unlinkSync(lockPath); if (process.connected) process.disconnect(); process.exit(); }); };
+  worker.stopStarts(); void Promise.all([autoReview.shutdown(), autoPullRequest.drain()]).then(() => worker.shutdown(`server received ${signal}`)).then(finishTreeKills).then(() => telemetry.shutdown()).then(() => { board.close(); closeSync(lock); unlinkSync(lockPath); if (process.connected) process.disconnect(); process.exit(); }); };
 // The dev supervisor (scripts/dev-server.mjs) asks for a drain before reloading code, so
 // integrating one card into this checkout does not kill other cards' Pi runs.
 const startDrain = (onDrained: () => void) => {

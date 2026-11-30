@@ -2,8 +2,8 @@ import * as childProcess from "node:child_process";
 import { createHistogram } from "node:perf_hooks";
 
 /**
- * Measures whether blocking child processes stall the server. Server modules import `execFileSync` and `spawnSync`
- * from here instead of node:child_process. Each takes a call-site label first, `<file>.<function>.<step>` such as
+ * Measures whether blocking child processes stall the server. Server modules import `execFileSync` from here
+ * instead of node:child_process. It takes a call-site label first, `<file>.<function>.<step>` such as
  * `integration.approve.fast-forward`, unique to one call in the source, and records how long the call blocked under it.
  * Helpers like `git()` take the label from their caller. A call that blocks longer than `warnAfterMs` logs a warning.
  * The event-loop delay is sampled alongside. Both start empty on every restart; /metrics shows them (docs/metrics.md).
@@ -49,12 +49,6 @@ export function execFileSync(site: string, file: string, args: readonly string[]
 export function execFileSync(site: string, file: string, args?: readonly string[], options?: childProcess.ExecFileSyncOptions): string | Buffer;
 export function execFileSync(site: string, file: string, args?: readonly string[], options?: childProcess.ExecFileSyncOptions) {
   return timed(site, () => childProcess.execFileSync(file, args, options));
-}
-
-export function spawnSync(site: string, command: string, args: readonly string[], options: childProcess.SpawnSyncOptionsWithStringEncoding): childProcess.SpawnSyncReturns<string>;
-export function spawnSync(site: string, command: string, args?: readonly string[], options?: childProcess.SpawnSyncOptions): childProcess.SpawnSyncReturns<string | Buffer>;
-export function spawnSync(site: string, command: string, args?: readonly string[], options?: childProcess.SpawnSyncOptions) {
-  return timed(site, () => childProcess.spawnSync(command, args, options));
 }
 
 /** Call durations so far, and the event-loop delay since the last read, which this read starts afresh. */

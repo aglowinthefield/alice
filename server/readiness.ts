@@ -16,6 +16,9 @@ export type HookCheck = { state: "queued" | "running" | "passed" | "failed" | "u
 export type ReadinessProgress = { startedAt: number; steps: { at: number; text: string }[] };
 type Stored = { draft?: PullRequestDraft; hooks?: HookCheck };
 type Job = { runId: string; abort: AbortController; progress: ReadinessProgress; draft?: Promise<PullRequestDraft>; hooks?: Promise<void>; hookState?: HookCheck };
+/** A draft from its request until its promise settles: when its agent started (null while it waits for a slot) and its latest step. */
+type DraftState = { cardId: string; since: number | null; step: string };
+type PendingDraft = DraftState & { repo: string; title: string };
 type SlotWaiter = { key: string; start: () => void };
 
 /** Hook failures in a row sent back to the agent from Review before Topiary leaves the next one for a person. */
@@ -35,9 +38,9 @@ export class Readiness {
   private jobs = new Map<string, Job>();
   private repoQueues = new Map<string, Promise<void>>();
   private drafting = 0;
+  /** Drafts from their request until their agent has exited; see `drafts` and `activeWork`. */
+  private pendingDrafts = new Set<PendingDraft>();
   private draftWaiters: (() => void)[] = [];
-  /** Drafts being written now, from taking a slot until their agent has exited. */
-  private drafts = new Set<ActiveWork>();
   /** Each card's latest draft, so a draft for a newer attempt waits until the one it replaces has stopped. */
   private cardDrafts = new Map<string, Promise<PullRequestDraft>>();
   /** Drafts written at Review that wait for a machine agent slot, oldest first; see `agentSlot`. */
@@ -119,27 +122,31 @@ export class Readiness {
     const slot = background ? draftSlotKey(run.id) : undefined;
     const previous = this.cardDrafts.get(card.id);
     const pending = (async () => {
-      // Queued before anything awaits, so a request for the draft (`draft`) or a new attempt (`cancel`) finds it.
-      const slotted = slot ? this.agentSlot(slot, job.abort.signal) : undefined;
-      slotted?.catch(() => {});
-      // A replaced draft keeps its slot and its Running now series until its agent exits, so a card never shows two.
-      await previous?.catch(() => {});
-      await slotted;
+      // Kept apart from the job, which a new attempt replaces while this draft still runs or waits for its slot.
+      const state: PendingDraft = { cardId: card.id, repo: card.repo, title: card.title, since: null, step: "" };
+      this.pendingDrafts.add(state);
       try {
-        await this.draftSlot();
-        const { signal } = job.abort;
-        const drafting: ActiveWork = { kind: "pr_draft", repo: card.repo, cardId: card.id, title: card.title, startedAt: Date.now() };
+        // Queued before anything awaits, so a request for the draft (`draft`) or a new attempt (`cancel`) finds it.
+        const slotted = slot ? this.agentSlot(slot, job.abort.signal) : undefined;
+        slotted?.catch(() => {});
+        // A replaced draft keeps its slot and its Running now series until its agent exits, so a card never shows two.
+        await previous?.catch(() => {});
+        await slotted;
         try {
-          if (signal.aborted) throw new Error("A newer attempt replaced this run before its draft started");
-          const fresh = this.board.getCard(card.id);
-          if (slot && (!fresh || this.latest(fresh)?.id !== run.id)) throw new Error("The card moved on before its pull request draft started");
-          this.drafts.add(drafting);
-          // An agent's draft can quote anything it saw, so it is redacted before it is kept or shown.
-          const draft = redactValue(await this.deps.draft(card, run, text => this.step(job, text), signal));
-          if (draft.source === "agent" || !draft.problem) this.save(run, { draft });
-          return draft;
-        } finally { this.drafts.delete(drafting); this.releaseDraftSlot(); }
-      } finally { if (slot) this.board.releaseAgentSlot(slot); }
+          await this.draftSlot();
+          const { signal } = job.abort;
+          try {
+            if (signal.aborted) throw new Error("A newer attempt replaced this run before its draft started");
+            const fresh = this.board.getCard(card.id);
+            if (slot && (!fresh || this.latest(fresh)?.id !== run.id)) throw new Error("The card moved on before its pull request draft started");
+            state.since = Date.now();
+            // An agent's draft can quote anything it saw, so it is redacted before it is kept or shown.
+            const draft = redactValue(await this.deps.draft(card, run, text => { state.step = text; this.step(job, text); }, signal));
+            if (draft.source === "agent" || !draft.problem) this.save(run, { draft });
+            return draft;
+          } finally { this.releaseDraftSlot(); }
+        } finally { if (slot) this.board.releaseAgentSlot(slot); }
+      } finally { this.pendingDrafts.delete(state); }
     })();
     job.draft = pending;
     this.cardDrafts.set(card.id, pending);
@@ -150,8 +157,10 @@ export class Readiness {
       () => { if (job.draft === pending) job.draft = undefined; });
     return pending;
   }
-  /** The drafts being written now, for the metrics' Running now table. */
-  get activeWork(): ActiveWork[] { return [...this.drafts]; }
+  /** The drafts being written now (not those waiting for a slot), for the metrics' Running now table. */
+  get activeWork(): ActiveWork[] {
+    return [...this.pendingDrafts].flatMap(({ cardId, repo, title, since }) => since === null ? [] : [{ kind: "pr_draft" as const, repo, cardId, title, startedAt: since }]);
+  }
   private async draftSlot(): Promise<void> {
     if (this.drafting < draftConcurrency) { this.drafting++; return; }
     await new Promise<void>(resolve => this.draftWaiters.push(resolve));
@@ -272,6 +281,8 @@ export class Readiness {
     return hooks?.state === "passed" ? hooks.candidate : null;
   }
 
+  /** The pull request drafts being written now, each with its latest step (see `progressLine`), and those waiting for a slot (`since` null). */
+  drafts(): DraftState[] { return [...this.pendingDrafts].map(({ cardId, since, step }) => ({ cardId, since, step })); }
   /** What the PR dialog shows: the steps so far, and the hook check (in progress or stored). */
   status(cardId: string): { progress: ReadinessProgress; hooks: HookCheck | null } {
     const card = this.board.getCard(cardId), run = card && this.board.listRuns(cardId)[0];

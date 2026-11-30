@@ -25,6 +25,7 @@ What this domain refuses. Each id is written in full as `server/I1` elsewhere. I
 - The CLI never follows a redirect from its server to another host. Today it checks only the configured URL, and fetch follows redirects.
 - Secrets never reach logs, transcripts or pull request bodies (card b1082f8b).
 - Each schema migration runs once, in its own transaction, and a failed one stops startup (card ae5e6723, PR #116).
+- Startup refuses a database whose `user_version` is above what the code knows, naming both versions, before any migration runs (card 61de31fe).
 
 ## Standing questions
 

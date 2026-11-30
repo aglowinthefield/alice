@@ -36,7 +36,10 @@ const dir = join(import.meta.dirname, "migrations");
 export const migrations: Migration[] = await Promise.all(migrationOrder(readdirSync(dir)).map(async file =>
   ({ name: file.slice(0, -3), up: (await import(pathToFileURL(join(dir, file)).href)).default })));
 
-/** Runs each migration the database hasn't recorded, each in its own transaction. A failure rolls that one back and stops. */
+/**
+ * Runs each migration the database hasn't recorded, each in its own transaction. A failure rolls that one back and stops.
+ * Refuses a database whose user_version is above what this code knows, since a newer release changed its schema.
+ */
 export function migrate(db: DatabaseSync, list: Migration[] = migrations): void {
   // The runner's transaction guard is setAuthorizer, so on older Node every start would fail inside the first migration.
   const tooOld = nodeTooOld(process.versions.node);
@@ -46,6 +49,9 @@ export function migrate(db: DatabaseSync, list: Migration[] = migrations): void 
     throw new Error(`Migration ${name} must export a plain synchronous function, not an async function or a generator`);
   const path = db.location();
   if (!path) throw new Error("Migrations need a database file");
+  // Running on a schema this code has never seen could misread or overwrite what a newer release wrote.
+  const found = (db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version, known = legacyVersions + list.length;
+  if (found > known) throw new Error(`The database at ${path} is at schema version ${found}, but this Topiary only knows up to version ${known}. A newer Topiary has upgraded it, so update Topiary rather than run this older release against it.`);
   const applied = (conn: DatabaseSync) => new Set(conn.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='migrations'").get()
     ? (conn.prepare("SELECT name FROM migrations").all() as { name: string }[]).map(row => row.name) : []);
   for (const { name, up } of list.filter(migration => !applied(db).has(migration.name))) {

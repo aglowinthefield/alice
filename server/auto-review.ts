@@ -250,7 +250,7 @@ export class AutoReview {
     if (this.draining) return;
     // A card whose parent merged during its review is brought up to date first, so the review it gets next sees
     // current main. Rare, and only checked when something waits.
-    if (this.board.listDeferredDependentUpdates().length) {
+    if (this.board.listDeferredDependentUpdates().length || this.board.listDeferredConflictChecks().length) {
       try { await this.integration.retryDeferredDependents(); }
       catch (error) { console.error(`Could not retry dependent updates: ${String(error)}`); }
     }
@@ -295,11 +295,14 @@ export class AutoReview {
     let fingerprint = "", work = "", reviewedWork = "";
     /** Whether the hand-off below comes from the work alone, so `keepHandoff` may reuse it; never a reviewer failure. */
     let fromWorkAlone = false;
+    /** Why the approval may no longer act on its own: unattended review was turned off, or back on, during the review. */
+    const settingsChanged = () => {
+      const current = this.board.getBoard(repoBoard.id);
+      return !current?.autoReviewEnabled || current.autoReviewEnabledAt !== repoBoard.autoReviewEnabledAt ? "Auto-review was disabled or its settings changed" : "";
+    };
     /** The checks of an approval whose work was verified unchanged; kept if opening the pull request fails. */
     let approvedChecks: string[] | undefined;
-    // Local main moves while a review runs (another card merges, an update fast-forwards it), which changes the
-    // fingerprint but not this card's work. Only a new run or a new tree stops the review; when only main moved,
-    // carry on with the fingerprint for the current main.
+    // Only a new run or a new tree stops the review. The fingerprint is read again, so what follows acts on the current one.
     const stillSameWork = (latest: Card, during: string) => {
       const now = this.integration.reviewState(latest);
       if (now.work !== work) {
@@ -344,7 +347,9 @@ export class AutoReview {
       const latest = this.board.getCard(card.id);
       if (!latest || latest.title !== card.title || latest.body !== card.body) throw new PublicReviewError("Card changed during agent review");
       stillSameWork(latest, "agent review");
-      if (verdict.verdict === "request_changes" && this.sendBack && this.board.reviewerSendBacks(card.id) < maxReviewerSendBacks) {
+      // Topiary's own conflict repair on a local board is never sent back for another run: its findings go to a person.
+      const repair = !pullRequests && this.board.repairMergeRun(card.id) === run.id;
+      if (verdict.verdict === "request_changes" && this.sendBack && !repair && this.board.reviewerSendBacks(card.id) < maxReviewerSendBacks) {
         this.board.finishAutoReview(run.id, "needs_human", `Sent back to the implementer: ${verdict.reason}`, fingerprint, verdict.changes, "", { reviewed });
         try { this.sendBack(latest); console.log(`Auto-review sent card ${card.id} back to its implementer`); }
         catch (error) {
@@ -368,17 +373,23 @@ export class AutoReview {
         // On a pull-request board with automatic pull requests this hand-off opens a draft PR carrying these findings.
         const findings = findingsText(verdict);
         const checks = { humanChecks: verdict.humanChecks };
-        this.board.finishAutoReview(run.id, "needs_human", `Agent requested ${verdict.verdict === "request_changes" ? "changes" : "human review"}: ${verdict.reason}${verdict.changes ? ` ${JSON.stringify(verdict.changes)}` : ""}`, fingerprint, undefined, verdict.verdict === "request_changes" ? `The agent reviewer asked for changes, and the card is out of reruns:\n\n${findings}` : `The agent reviewer left this for a person:\n\n${findings}`, { ...checks, reviewedWork });
+        if (repair) this.board.takeRepairMerge(card.id);
+        const handoff = verdict.verdict !== "request_changes" ? `The agent reviewer left this for a person:\n\n${findings}`
+          : repair ? `The agent reviewer asked for changes to Topiary's automatic conflict repair, which goes to a person instead of another run:\n\n${findings}`
+            : `The agent reviewer asked for changes, and the card is out of reruns:\n\n${findings}`;
+        this.board.finishAutoReview(run.id, "needs_human", `Agent requested ${verdict.verdict === "request_changes" ? "changes" : "human review"}: ${verdict.reason}${verdict.changes ? ` ${JSON.stringify(verdict.changes)}` : ""}`, fingerprint, undefined, handoff, { ...checks, reviewedWork });
         console.error(`Auto-review left card ${card.id} for a human: ${verdict.verdict}`);
         return;
       }
       const checks = { humanChecks: verdict.humanChecks };
       // The work is verified unchanged, so a failed draft or push below still leaves this list for the person.
       approvedChecks = verdict.humanChecks;
-      // Nothing merges into local main without a person: on a local board, and on a pull-request board where Topiary
-      // cannot push, the agent's approval is advice and the card waits in Review for Approve.
+      // On a local board, and on a pull-request board where Topiary cannot push, the agent's approval is advice and the
+      // card waits in Review for Approve. The exception is the automatic repair of a local card's conflict with main,
+      // which merges without a second Approve when it changed only the conflicting files.
       if (!pullRequests || !this.openPullRequest) {
         this.board.finishAutoReview(run.id, "approved", verdict.reason, fingerprint, undefined, "", checks);
+        if (!pullRequests && this.integration.mergeRepairedConflict(latest, fingerprint, verdict.humanChecks ?? [], () => settingsChanged().toLowerCase())) this.board.markAutoReviewMerged(run.id);
         return;
       }
       // A card it depends on merged during this review, so the approved tree is on an old main. The next tick brings
@@ -387,8 +398,7 @@ export class AutoReview {
         this.board.finishAutoReview(run.id, "approved", `${verdict.reason}\n\nA card this one depends on merged during the review, so Topiary brings it up to date with main and reviews it again before opening the pull request.`, fingerprint, undefined, "", checks);
         return;
       }
-      const current = this.board.getBoard(repoBoard.id);
-      if (!current?.autoReviewEnabled || current.autoReviewEnabledAt !== repoBoard.autoReviewEnabledAt) throw new PublicReviewError("Auto-review was disabled or its settings changed");
+      if (settingsChanged()) throw new PublicReviewError(settingsChanged());
       // The PR is where the work waits now: GitHub's checks and reviews decide the merge, and the card goes Done
       // when the PR merges. Pushing runs the repository's pre-push hook; a refusal goes back to the implementer.
       this.board.setAutoReviewProgress(run.id, "Agent approved; pushing the branch and opening the pull request…");

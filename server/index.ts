@@ -88,6 +88,8 @@ const worker = new Worker(board, dataDir, piBin, process.env.TOPIARY_WT_BIN ?? "
   env: { TOPIARY_URL: `http://${cliHost.includes(":") ? `[${cliHost}]` : cliHost}:${port}`, TOPIARY_ALLOW_REMOTE: "1" },
 });
 const integration = new Integration(board, dataDir);
+// A local card that conflicts with main (at Approve, or after another card merges) goes to Pi unattended, like a PR's conflict.
+integration.startConflictRepair = (card, why) => worker.start(card, "manual", why);
 // github-pr boards: the PR draft and the repository's hooks run when a run reaches Review, so Approve only pushes.
 const readiness = new Readiness(board, integration, {
   draft: (card, run, onProgress) => {
@@ -176,6 +178,7 @@ const githubSync = new GitHubSync(board, dataDir, github, process.env.TOPIARY_WT
   card => worker.start(card, "manual", board.getCiFeedback(card.id)?.source === "comment" ? "to make the changes requested on the pull request" : "to fix failing CI on the pull request"),
   card => sendBackRefusedPush(card, () => openPullRequest(card, integration.reviewFingerprint(card), undefined, "ci-fix")));
 githubSync.onMerged = cardId => integration.updateDependents(cardId);
+githubSync.onMainMoved = repo => integration.mainMoved(repo);
 /** The machine-wide agent limit in force and how many agents run now, for Settings and the CLI. */
 const agentSlots = () => { const { limit, active } = board.machineCapacity(); return { activeAgentsLimit: limit, activeAgents: active }; };
 // Posts a message to the Settings webhook, or a legacy variable's, when a run finishes.

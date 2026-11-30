@@ -1,14 +1,15 @@
 #!/usr/bin/env node
 import { createReadStream } from "node:fs";
-import { stat } from "node:fs/promises";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, extname, resolve, sep } from "node:path";
+import { basename, dirname, extname, join, resolve, sep } from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { doctor, report } from "./doctor.mjs";
 import { commandHelp, overview, suggest, usageLine } from "./cli-help.mjs";
 import { c, columns, layout, paint, pretty } from "./cli-style.mjs";
 import { renderBoard } from "./cli-board.mjs";
+import { agentApproved, approveAllOrder, approveInOrder, mergesLocally } from "../shared/card-state.ts";
 import { ACTIONS as SERVICE_ACTIONS, service } from "./service.mjs";
 import { openUrl, runTui } from "./cli-tui.mjs";
 import { formatVersion, readVersion } from "./version.mjs";
@@ -79,6 +80,18 @@ async function request(origin, path, method = "GET", input, timeoutMs = 10000) {
   const data = await response.json().catch(() => null);
   if (!response.ok) throw new Error(`Alice ${response.status}: ${data?.error ?? response.statusText}`);
   return data;
+}
+
+// What `alice approve-approved` last listed, per server and board: `--yes` approves exactly those cards.
+const previewFile = () => join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "alice", "approve-approved.json");
+async function readPreviews() {
+  try { return JSON.parse(await readFile(previewFile(), "utf8")); } catch { return {}; }
+}
+async function savePreview(key, cards) {
+  const previews = await readPreviews();
+  if (cards) previews[key] = cards; else delete previews[key];
+  await mkdir(dirname(previewFile()), { recursive: true });
+  await writeFile(previewFile(), JSON.stringify(previews));
 }
 
 function selectBoard(boards, selector) {
@@ -206,11 +219,7 @@ async function main() {
     return;
   }
   const variadic = ["start", "recover", "archive", "add", "purge-attachments", "attach"];
-<<<<<<< 971fc1a8d5ac522e009ca99043a8290f0aafca68
-  const expected = { service: 1, doctor: 0, open: 0, limits: 0, agents: 0, board: 0, "board-add": 0, pr: 1, boards: 0, cards: 0, tui: 0, create: 0, ready: 1, triage: 1, runs: 1, conflicts: 0, sentinels: 0, "sentinel-pause": 1, "sentinel-resume": 1, "sentinel-run": 1, show: 1, edit: 1, restore: 1, close: 1, "approve-approved": 0, stats: 0, depend: 1, undepend: 1 };
-=======
-  const expected = { service: 1, doctor: 0, open: 0, limits: 0, agents: 0, board: 0, "board-add": 0, pr: 1, boards: 0, cards: 0, tui: 0, create: 0, ready: 1, triage: 1, runs: 1, conflicts: 0, show: 1, edit: 1, restore: 1, close: 1, stats: 0, depend: 1, undepend: 1 };
->>>>>>> c828ce9a2b1a91d316b39a1b74a58b16226f2df4
+  const expected = { "approve-approved": 0, service: 1, doctor: 0, open: 0, limits: 0, agents: 0, board: 0, "board-add": 0, pr: 1, boards: 0, cards: 0, tui: 0, create: 0, ready: 1, triage: 1, runs: 1, conflicts: 0, show: 1, edit: 1, restore: 1, close: 1, stats: 0, depend: 1, undepend: 1 };
   if (!(command in expected) && command !== "pickup" && !variadic.includes(command)) throw unknown(command);
   if ((command === "board" || command === "board-add" || command === "open") && args.length > 1 || command === "pr" && args.length > 2) throw new Error(`Invalid arguments for ${command}\n${usageLine(command)}`);
   if (command === "attach" && args.length < 2) throw new Error(`attach needs a card ID and at least one file\n${usageLine(command)}`);
@@ -400,17 +409,40 @@ async function main() {
     const card = await request(origin, `${path}/cards/${args[0]}/close`, "POST", closeReason ? { reason: closeReason, ...(opts.note ? { note: opts.note } : {}) } : {});
     print(card, opts.json, [cardLine(card)]);
   } else if (command === "approve-approved") {
-    const queue = await request(origin, `${path}/approve-approved`);
-    if (!queue.length) { print({ merged: [], stopped: null, remaining: [] }, opts.json, ["No agent-approved cards are waiting for Approve"]); return; }
-    const count = `${queue.length} agent-approved card${queue.length === 1 ? "" : "s"}`;
-    if (!opts.yes) throw new Error(`Approve all merges ${count} into local main, oldest first:\n${queue.map(item => `  ${item.id}\t${item.title}`).join("\n")}\nRepeat with --yes to approve ${queue.length === 1 ? "it" : "them"}.`);
-    // Only the cards listed above are sent, so one approved meanwhile waits for the next run. Merges can take minutes.
-    const result = await request(origin, `${path}/approve-approved`, "POST", { cardIds: queue.map(item => item.id) }, 30 * 60_000);
-    const later = result.remaining.filter(item => item.id !== result.stopped?.id);
+    // A loop over the single-card Approve, the same as the web app's button: no batch state on the server, so a run
+    // that dies part-way leaves normal approvals behind and the rest waiting in Review.
+    if (!mergesLocally(board)) throw new Error("Approve all merges into local main, and this board's cards go through GitHub pull requests");
+    const cards = approveAllOrder((await request(origin, `${path}/cards`)).filter(agentApproved)).map(item => ({ id: item.id, title: item.title, updatedAt: item.updatedAt }));
+    const none = () => print({ merged: [], stopped: null, notMerged: [] }, opts.json, ["No agent-approved cards are waiting for Approve"]);
+    // --yes approves exactly what the preview listed, so the preview is kept on this machine, per server and board.
+    const key = `${origin.origin} ${board.id}`;
+    if (!opts.yes) {
+      await savePreview(key, cards.length ? cards.map(item => ({ id: item.id, title: item.title })) : null);
+      if (!cards.length) return none();
+      throw new Error(`Approve all merges ${cards.length} agent-approved card${cards.length === 1 ? "" : "s"} into local main, oldest first:\n${cards.map(item => `  ${item.id}\t${item.title}`).join("\n")}\nTo approve exactly these, run:\n  alice approve-approved --board ${board.id} --yes`);
+    }
+    const listed = (await readPreviews())[key];
+    if (!listed && !cards.length) return none();
+    if (!listed) throw new Error(`Run alice approve-approved --board ${board.id} first: --yes approves exactly the cards it lists`);
+    const added = cards.filter(item => !listed.some(seen => seen.id === item.id)), gone = listed.filter(seen => !cards.some(item => item.id === seen.id));
+    if (added.length || gone.length) throw new Error([
+      "The agent-approved cards changed since the list, so nothing merged:",
+      ...added.map(item => `  + ${item.id}\t${item.title}\tapproved since`),
+      ...gone.map(item => `  - ${item.id}\t${item.title}\tno longer waiting for Approve`),
+      `Run alice approve-approved --board ${board.id} to list them again.`,
+    ].join("\n"));
+    // One confirmation per preview: a second --yes needs a new list.
+    await savePreview(key, null);
+    const result = await approveInOrder(cards, async card => {
+      // Merges can take minutes.
+      const reply = await request(origin, `${path}/cards/${card.id}/approve`, "POST", { agentApproved: true }, 10 * 60_000);
+      // Anything but this card, now Done, means the approval did not land as expected: stop rather than carry on.
+      if (reply?.id !== card.id || reply.status !== "done") throw new Error("Alice's reply did not show this card approved and Done; check it before approving the rest");
+    });
     print(result, opts.json, [
       ...result.merged.map(item => `${item.id}\tmerged\t${item.title}`),
       ...(result.stopped ? [`${result.stopped.id}\tstopped\t${result.stopped.title}\t${result.stopped.reason}`] : []),
-      ...later.map(item => `${item.id}\tstill in review\t${item.title}`),
+      ...result.notMerged.filter(item => item.id !== result.stopped?.id).map(item => `${item.id}\tnot merged\t${item.title}`),
     ]);
     if (result.stopped) process.exitCode = 1;
   } else if (command === "archive" || command === "restore") {

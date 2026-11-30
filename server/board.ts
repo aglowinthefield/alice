@@ -409,8 +409,8 @@ export class Board {
     if (!jobColumns.has("interruptions")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN interruptions INTEGER NOT NULL DEFAULT 0");
     if (!jobColumns.has("changes")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN changes TEXT NOT NULL DEFAULT ''");
     if (!jobColumns.has("requeued")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN requeued INTEGER NOT NULL DEFAULT 0");
-    // The run and tree the reviewer saw (`run:tree`). Unlike the fingerprint it ignores main, so Approve all can tell
-    // "main moved" from "the work changed". Older reviews keep '' and fall back to the fingerprint.
+    // The run, tree and diff base the reviewer saw (`run:tree:base`). Unlike the fingerprint it ignores main's tip, so
+    // Approve all can tell "main moved" from "the work changed". Older reviews keep '' and fall back to the fingerprint.
     if (!jobColumns.has("work")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN work TEXT NOT NULL DEFAULT ''");
     if (!jobColumns.has("handoff")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN handoff TEXT NOT NULL DEFAULT ''");
     if (!jobColumns.has("handoffPending")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN handoffPending INTEGER NOT NULL DEFAULT 0");

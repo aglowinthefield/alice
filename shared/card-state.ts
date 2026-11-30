@@ -2,6 +2,63 @@
 // type stripping, so import only types here: a value import would need a ".ts" specifier Node can resolve.
 import type { Card, CardStatus, ReviewAction, ReviewWait } from "./wire.js";
 
+/**
+ * Whether Approve merges a board's cards into local main: not on a pull-request board, and not where GitHub's main
+ * only accepts pull requests unless someone chose Local merge. Approve all and its lane button follow it too.
+ */
+export const mergesLocally = (board: {
+  integration?: string;
+  githubMainProtected?: boolean | null;
+  integrationChosen?: boolean;
+}): boolean =>
+  board.integration !== "github-pr" &&
+  !(board.githubMainProtected && !board.integrationChosen);
+
+type CardRef = { id: string; title: string };
+/** What Approve all did: the cards it merged, the card it stopped at and why, and the cards it did not merge. */
+export type ApproveAllResult = {
+  merged: CardRef[];
+  stopped: (CardRef & { reason: string }) | null;
+  notMerged: CardRef[];
+};
+
+/** Approve all's order: oldest first, as the Today page lists them. */
+export const approveAllOrder = <T extends CardRef & { updatedAt: string }>(
+  cards: T[],
+): T[] =>
+  [...cards].sort(
+    (a, b) =>
+      a.updatedAt.localeCompare(b.updatedAt) || a.id.localeCompare(b.id),
+  );
+
+/**
+ * Approve all, for the web app and `alice approve-approved`: approves `cards` oldest first with the single-card Approve
+ * (`approve`), one at a time, and stops at the first that fails. It keeps no state of its own, so every card it got to is
+ * a normal approval, and if it dies part-way the rest simply wait in Review.
+ */
+export async function approveInOrder<T extends CardRef & { updatedAt: string }>(
+  cards: T[],
+  approve: (card: T) => Promise<unknown>,
+): Promise<ApproveAllResult> {
+  const ordered = approveAllOrder(cards),
+    ref = (card: T): CardRef => ({ id: card.id, title: card.title });
+  const merged: CardRef[] = [];
+  for (const [index, card] of ordered.entries()) {
+    try {
+      await approve(card);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      return {
+        merged,
+        stopped: { ...ref(card), reason },
+        notMerged: ordered.slice(index).map(ref),
+      };
+    }
+    merged.push(ref(card));
+  }
+  return { merged, stopped: null, notMerged: [] };
+}
+
 export const reviewActionLabels: Record<ReviewAction, string> = {
   pr_ready: "PR ready",
   accept_findings: "Accept findings",

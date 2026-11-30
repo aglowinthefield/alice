@@ -10,16 +10,13 @@ import type { Card, CardPriority, CardStatus } from "../shared/wire.js";
 import type { RepoColor, RepoIcon } from "./repo-appearance.js";
 import type { Tone } from "./components/ui/badge";
 
-export type {
-  ApproveAllResult,
-  Card,
-  ReviewAction,
-  ReviewWait,
-  Run,
-} from "../shared/wire.js";
+export type { Card, ReviewAction, ReviewWait, Run } from "../shared/wire.js";
 export {
   agentApproved,
+  approveAllOrder,
+  approveInOrder,
   cardActivity,
+  mergesLocally,
   needsYouLabels,
   needsYouStatuses,
   needsYourReview,
@@ -33,6 +30,7 @@ export {
   todaySections,
   waitingOn,
 } from "../shared/card-state.js";
+export type { ApproveAllResult } from "../shared/card-state.js";
 export type Status = CardStatus;
 /** Each card status's house tone. src/style.css maps the --status-* colours the same way. */
 export const statusTone: Record<Status, Tone> = {

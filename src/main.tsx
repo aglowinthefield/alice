@@ -123,6 +123,9 @@ import {
   needsYourReview,
   needsYouStatuses,
   agentApproved,
+  approveAllOrder,
+  approveInOrder,
+  mergesLocally,
   reviewActionText,
   reviewOrder,
   reviewWaitText,
@@ -147,6 +150,7 @@ import { Logs } from "./logs.js";
 import { applyTheme } from "./apply-theme.js";
 import { UpdateNotice } from "./update-notice.js";
 import { ConfirmHost, confirmAction } from "./confirm.js";
+import { ApproveAllReport } from "./approve-all.js";
 import {
   CommandPalette,
   modKey,
@@ -1031,6 +1035,8 @@ export function App() {
   const [editing, setEditing] = useState<Card | null>(null);
   const [error, setError] = useState("");
   const [mergeConflicts, setMergeConflicts] = useState<MergeConflict[]>([]);
+  const [approveAllReport, setApproveAllReport] =
+    useState<ApproveAllResult | null>(null);
   const [busy, setBusy] = useState(false);
   // The card being dragged and the lanes it may drop on; see dropTargets.
   const [dragging, setDragging] = useState<{
@@ -1469,11 +1475,12 @@ export function App() {
     }
   };
   // Approve all: merges the agent-approved cards you confirmed, oldest first, and stops at the first that cannot merge.
-  const approveAgentApproved = async (target: Board, approved: Card[]) => {
+  const approveAgentApproved = async (target: Board, cards: Card[]) => {
+    const approved = approveAllOrder(cards);
     const count = `${approved.length} agent-approved card${approved.length === 1 ? "" : "s"}`;
     if (
       !(await confirmAction(
-        `Merge ${count} into local main, oldest first? Alice stops at the first card that conflicts, fails or changed since the agent reviewed it, and leaves it and the rest in Review.`,
+        `Merge ${count} into local main, oldest first: ${approved.map((card) => `"${card.title}"`).join(", ")}? Alice stops at the first card that conflicts, fails or changed since the agent reviewed it, and leaves it and the rest in Review.`,
         {
           title: `Approve ${count}?`,
           confirmLabel: `Approve ${approved.length}`,
@@ -1481,19 +1488,33 @@ export function App() {
       ))
     )
       return;
-    let stopped = "";
-    await action(async () => {
-      const result = await api<ApproveAllResult>(
-        `/boards/${target.id}/approve-approved`,
-        {
-          method: "POST",
-          body: JSON.stringify({ cardIds: approved.map((card) => card.id) }),
-        },
-      );
-      if (result.stopped)
-        stopped = `Approve all merged ${result.merged.length} of ${result.merged.length + result.remaining.length} and stopped at "${result.stopped.title}": ${result.stopped.reason}. ${result.remaining.length === 1 ? "It stays" : `It and ${result.remaining.length - 1} more stay`} in Review.`;
-    });
-    if (stopped) setError(stopped);
+    setBusy(true);
+    setError("");
+    try {
+      // Each card goes through the single-card Approve; the server checks it is still the work the agent approved.
+      const result = await approveInOrder(approved, async (card) => {
+        try {
+          await api<Card>(`/boards/${target.id}/cards/${card.id}/approve`, {
+            method: "POST",
+            body: JSON.stringify({ agentApproved: true }),
+          });
+        } catch (err) {
+          const conflict = (err as { conflict?: MergeConflict }).conflict;
+          if (!conflict) throw err;
+          setMergeConflicts((previous) => [
+            ...previous.filter((item) => item.cardId !== conflict.cardId),
+            conflict,
+          ]);
+          throw new Error(
+            `${(err as Error).message}: ${conflict.files.join(", ")}`,
+          );
+        }
+      });
+      setApproveAllReport(result);
+    } finally {
+      setBusy(false);
+      refresh();
+    }
   };
   const resetPickupLimit = async (target: Board) => {
     if (!target.autoPickupEnabled) return;
@@ -1932,6 +1953,10 @@ export function App() {
       <WindowControls />
       <div ref={pageFadeVeil} aria-hidden="true" className="page-fade-veil" />
       <ConfirmHost />
+      <ApproveAllReport
+        result={approveAllReport}
+        onClose={() => setApproveAllReport(null)}
+      />
       <ReadyCheckHost />
       {sidebarHidden && (
         <button
@@ -2943,7 +2968,7 @@ export function App() {
                         </span>
                         {column.id === "review" &&
                           currentBoard &&
-                          currentBoard.integration !== "github-pr" &&
+                          mergesLocally(currentBoard) &&
                           approvedOnBoard.length > 0 && (
                             <button
                               type="button"

@@ -16,7 +16,21 @@ const cards = [
   { id: "card-old", title: "Old work", body: "", repo: board.repo, status: "archived", attempts: 0, reviewRounds: 0 },
 ];
 
+// Listed out of order: Approve all goes oldest first. Handed off waits for a person, so it is never approved.
+const approveBoard = { ...board, id: "board-approve", repo: resolve("/tmp/approve-project"), integration: "local" };
+const review = { repo: approveBoard.repo, status: "review", reviewWait: null, attempts: 1, reviewRounds: 0 };
+const approveCards = [
+  { ...review, id: "card-c", title: "Third", reviewAction: "agent_approved", updatedAt: "2026-01-03T00:00:00.000Z" },
+  { ...review, id: "card-a", title: "First", reviewAction: "agent_approved", updatedAt: "2026-01-01T00:00:00.000Z" },
+  { ...review, id: "card-h", title: "Handed off", reviewAction: "needs_you", updatedAt: "2025-12-01T00:00:00.000Z" },
+  { ...review, id: "card-b", title: "Second", reviewAction: "agent_approved", updatedAt: "2026-01-02T00:00:00.000Z" },
+];
+
+/** Replies the fake server gives to Approve, by card id, in place of the card in Done. */
+const approveReplies = new Map<string, unknown>();
+
 async function fixture(boards: object[] = [board]) {
+  const state = mkdtempSync(join(tmpdir(), "alice-cli-state-"));
   const requests: { method: string; path: string; input: unknown }[] = [];
   const server = createServer(async (req, res) => {
     let text = "";
@@ -71,17 +85,10 @@ async function fixture(boards: object[] = [board]) {
       data = { ...cards[0], dependsOn: [other], blocked: true };
     }
     else if (/^\/api\/boards\/board-one\/cards\/card-one\/dependencies\/[\w-]+$/.test(path) && req.method === "DELETE") data = { ...cards[0], dependsOn: [], blocked: false };
-<<<<<<< 971fc1a8d5ac522e009ca99043a8290f0aafca68
-    else if (path === `/api/boards/${board.id}/sentinels`) data = [{ sentinel: { id: "sen-one", kind: "pr-health", enabled: true, intervalMs: 300000, nextRunAt: "2026-01-01T00:05:00Z" }, runs: [{ status: "succeeded", startedAt: "2026-01-01T00:00:00Z" }], jobs: [] }];
-    else if (path === "/api/sentinels/sen-one" && req.method === "PATCH") data = { id: "sen-one", kind: "pr-health", enabled: (input as { enabled: boolean }).enabled, nextRunAt: "2026-01-01T00:05:00Z" };
-    else if (path === `/api/boards/${board.id}/approve-approved` && req.method === "GET") data = [{ id: "card-a", title: "First" }, { id: "card-b", title: "Second" }, { id: "card-c", title: "Third" }];
-    else if (path === `/api/boards/${board.id}/approve-approved` && req.method === "POST") data = {
-      merged: [{ id: "card-a", title: "First" }],
-      stopped: { id: "card-b", title: "Second", reason: "Changes conflict with current main: second.txt" },
-      remaining: [{ id: "card-b", title: "Second" }, { id: "card-c", title: "Third" }],
-    };
-=======
->>>>>>> c828ce9a2b1a91d316b39a1b74a58b16226f2df4
+    // Approve all: the board lists its cards, and approving Second conflicts.
+    else if (path === "/api/boards/board-approve/cards" && req.method === "GET") data = approveCards;
+    else if (/^\/api\/boards\/board-approve\/cards\/card-b\/approve$/.test(path)) { res.writeHead(409); res.end(JSON.stringify({ error: "Changes conflict with current main", code: "merge_conflict", files: ["second.txt"] })); return; }
+    else if (/^\/api\/boards\/board-approve\/cards\/[\w-]+\/approve$/.test(path) && req.method === "POST") data = approveReplies.get(path.split("/")[5]) ?? { ...approveCards.find(item => item.id === path.split("/")[5]), status: "done" };
     else if (path === `/api/boards/${board.id}/conflicts`) data = [{ cardId: "card-one", details: "merge conflict" }];
     else if (path === `/api/boards/${board.id}/settings` && req.method === "PATCH") data = { ...board, ...(input as object) };
     else if (path === `/api/boards/${board.id}/auto-pickup/reset-limit` && req.method === "POST") data = { ...board, autoPickupStarts: 0, autoPickupNextAt: null };
@@ -91,7 +98,8 @@ async function fixture(boards: object[] = [board]) {
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const port = (server.address() as { port: number }).port;
   const runAt = async (url: string, cwd: string | undefined, ...args: string[]) => {
-    const child = spawn(process.execPath, [cli, ...args], { cwd, env: { ...process.env, ALICE_URL: url, FORCE_COLOR: "", NO_COLOR: "" } });
+    // The CLI's own state (approve-approved's last list) stays in this fixture.
+    const child = spawn(process.execPath, [cli, ...args], { cwd, env: { ...process.env, ALICE_URL: url, XDG_STATE_HOME: state, FORCE_COLOR: "", NO_COLOR: "" } });
     let stdout = "", stderr = "";
     for await (const chunk of child.stdout) stdout += chunk;
     for await (const chunk of child.stderr) stderr += chunk;
@@ -100,7 +108,7 @@ async function fixture(boards: object[] = [board]) {
   };
   const runIn = (cwd: string | undefined, ...args: string[]) => runAt(`http://127.0.0.1:${port}`, cwd, ...args);
   const run = (...args: string[]) => runIn(undefined, ...args);
-  return { requests, run, runIn, runAt, port, close: () => new Promise<void>(resolve => server.close(() => resolve())) };
+  return { requests, run, runIn, runAt, port, close: () => new Promise<void>(resolve => server.close(() => { rmSync(state, { recursive: true, force: true }); resolve(); })) };
 }
 
 test("ALICE_URL without a scheme falls back to HTTP when HTTPS does not answer", async () => {
@@ -479,18 +487,63 @@ test("purge-attachments needs --yes and reports what each card lost", async () =
   } finally { await f.close(); }
 });
 
-test("approve-approved names the count and merges nothing without --yes, then reports where it stopped", async () => {
-  const f = await fixture();
+test("approve-approved lists the agent-approved cards, then approves each oldest first and stops at the first failure", async () => {
+  // Run from inside another board's repository: the printed command must still approve the board that was listed.
+  const here = realpathSync(mkdtempSync(join(tmpdir(), "alice-other-board-")));
+  const f = await fixture([{ ...board, id: "board-here", repo: here }, approveBoard, { ...approveBoard, id: "board-pr", integration: "github-pr" }]);
   try {
-    const asked = await f.run("approve-approved");
-    assert.notEqual(asked.code, 0);
-    assert.match(asked.stderr, /merges 3 agent-approved cards into local main, oldest first:\n  card-a\tFirst\n  card-b\tSecond\n  card-c\tThird\nRepeat with --yes/);
-    assert.equal(f.requests.filter(r => r.method === "POST").length, 0);
-    const approved = await f.run("approve-approved", "--yes");
+    const asked = await f.runIn(here, "approve-approved", "--board", approveBoard.id);
+    assert.equal(asked.code, 1);
+    assert.match(asked.stderr, /merges 3 agent-approved cards into local main, oldest first:\n  card-a\tFirst\n  card-b\tSecond\n  card-c\tThird\nTo approve exactly these, run:\n  alice approve-approved --board board-approve --yes\n/);
+    assert.equal(f.requests.filter(r => r.method === "POST").length, 0, "nothing merges without --yes");
+    const printed = asked.stderr.match(/^  alice (approve-approved .+)$/m)![1].split(" ");
+    const approved = await f.runIn(here, ...printed);
     assert.equal(approved.code, 1, "stopping early is a failure");
-    assert.equal(approved.stdout, "card-a\tmerged\tFirst\ncard-b\tstopped\tSecond\tChanges conflict with current main: second.txt\ncard-c\tstill in review\tThird\n");
-    assert.deepEqual(f.requests.filter(r => r.method === "POST").map(r => [r.path, r.input]), [[`/api/boards/${board.id}/approve-approved`, { cardIds: ["card-a", "card-b", "card-c"] }]]);
-  } finally { await f.close(); }
+    assert.equal(approved.stdout, "card-a\tmerged\tFirst\ncard-b\tstopped\tSecond\tAlice 409: Changes conflict with current main\ncard-c\tnot merged\tThird\n");
+    // One single-card Approve per card, in order, and none after the conflict or for the handed-off card.
+    assert.deepEqual(f.requests.filter(r => r.method === "POST").map(r => [r.path, r.input]), [
+      ["/api/boards/board-approve/cards/card-a/approve", { agentApproved: true }],
+      ["/api/boards/board-approve/cards/card-b/approve", { agentApproved: true }],
+    ]);
+    assert.match((await f.run("approve-approved", "--board", "board-pr", "--yes")).stderr, /cards go through GitHub pull requests/);
+    assert.equal(f.requests.filter(r => r.method === "POST").length, 2);
+    // A confirmation is used up: the next --yes needs a new list.
+    assert.match((await f.run("approve-approved", "--board", approveBoard.id, "--yes")).stderr, /Run alice approve-approved --board board-approve first/);
+    assert.equal(f.requests.filter(r => r.method === "POST").length, 2);
+  } finally { await f.close(); rmSync(here, { recursive: true, force: true }); }
+});
+
+test("approve-approved --yes refuses, showing the difference, when the cards changed since the list", async () => {
+  const f = await fixture([approveBoard]);
+  const second = approveCards.findIndex(item => item.id === "card-b");
+  const removed = approveCards[second];
+  try {
+    assert.match((await f.run("approve-approved", "--yes")).stderr, /Run alice approve-approved --board board-approve first/, "--yes alone needs a list first");
+    assert.equal((await f.run("approve-approved")).code, 1);
+    // Second stops waiting and Fourth is approved after the list.
+    approveCards.splice(second, 1, { ...removed, id: "card-d", title: "Fourth", updatedAt: "2026-01-04T00:00:00.000Z" });
+    const refused = await f.run("approve-approved", "--yes");
+    assert.equal(refused.code, 1);
+    assert.match(refused.stderr, /The agent-approved cards changed since the list, so nothing merged:\n  \+ card-d\tFourth\tapproved since\n  - card-b\tSecond\tno longer waiting for Approve\nRun alice approve-approved --board board-approve to list them again\./);
+    assert.equal(f.requests.filter(r => r.method === "POST").length, 0);
+    // Listing again shows the new set, and confirming it approves those cards.
+    assert.match((await f.run("approve-approved")).stderr, /card-a\tFirst\n  card-c\tThird\n  card-d\tFourth\n/);
+    assert.equal((await f.run("approve-approved", "--yes")).stdout, "card-a\tmerged\tFirst\ncard-c\tmerged\tThird\ncard-d\tmerged\tFourth\n");
+  } finally { approveCards.splice(second, 1, removed); await f.close(); }
+});
+
+test("approve-approved stops when a reply is not the card approved and Done", async () => {
+  for (const reply of [{ id: "card-a", status: "review" }, { id: "card-other", status: "done" }, {}]) {
+    const f = await fixture([approveBoard]);
+    approveReplies.set("card-a", reply);
+    try {
+      await f.run("approve-approved");
+      const result = await f.run("approve-approved", "--yes");
+      assert.equal(result.code, 1, JSON.stringify(reply));
+      assert.equal(result.stdout, "card-a\tstopped\tFirst\tAlice's reply did not show this card approved and Done; check it before approving the rest\ncard-b\tnot merged\tSecond\ncard-c\tnot merged\tThird\n");
+      assert.equal(f.requests.filter(r => r.method === "POST").length, 1, "nothing after the bad reply");
+    } finally { approveReplies.clear(); await f.close(); }
+  }
 });
 
 test("stats prints per-lane counts and pickup state for the selected board", async () => {

@@ -459,17 +459,6 @@ const server = createServer(async (req, res) => {
         return { ...pr, card: card ? { id: card.id, title: card.title, status: card.status, prChecks: card.prChecks ?? null } : null };
       })); return;
     }
-    // Approve all: GET lists the agent-approved queue, POST approves the cards the person confirmed, oldest first.
-    const approveAllRoute = path.match(/^\/api\/boards\/([\w-]+)\/approve-approved$/);
-    if (approveAllRoute && (req.method === "GET" || req.method === "POST")) {
-      const repoBoard = board.getBoard(approveAllRoute[1]);
-      if (!repoBoard) { send(res, 404, { error: "Board not found" }); return; }
-      if (req.method === "GET") { send(res, 200, integration.agentApprovedQueue(repoBoard.repo).map(card => ({ id: card.id, title: card.title }))); return; }
-      const { cardIds } = await body(req);
-      if (!Array.isArray(cardIds) || !cardIds.length || cardIds.length > 500 || !cardIds.every(value => typeof value === "string" && /^[\w-]+$/.test(value)))
-        throw new Error("cardIds must list the agent-approved cards you confirmed");
-      send(res, 200, await integration.approveAgentApproved(repoBoard.repo, cardIds as string[])); return;
-    }
     const pickupResetRoute = path.match(/^\/api\/boards\/([\w-]+)\/auto-pickup\/reset-limit$/);
     if (pickupResetRoute && req.method === "POST") {
       const repoBoard = board.getBoard(pickupResetRoute[1]);
@@ -852,7 +841,13 @@ const server = createServer(async (req, res) => {
           send(res, 200, { ...draft, hooks: readiness.status(id).hooks }); return;
         }
         if (req.method === "POST" && action === "approve") {
-          const { fingerprint, title, body: prBody } = await body(req);
+          const { fingerprint, title, body: prBody, agentApproved } = await body(req);
+          // Approve all (the UI and `alice approve-approved`) approves each card on what the agent reviewer saw, not a diff
+          // the person opened. The board and card are read again after the body: either can change while it arrives.
+          if (agentApproved === true) {
+            if (!board.getBoard(repoBoard.id) || board.getCard(id)?.repo !== repoBoard.repo) { send(res, 404, { error: "Card not found on this board" }); return; }
+            send(res, 200, integration.approveAgentApproved(id)); return;
+          }
           if (typeof fingerprint !== "string" || !/^[a-f0-9]{64}$/.test(fingerprint)) throw new Error("Open the review diff before approving");
           if (repoBoard.integration === "github-pr") {
             if ((title !== undefined || prBody !== undefined) && (typeof title !== "string" || !title.trim() || title.length > 250 || typeof prBody !== "string" || prBody.length > 20_000))

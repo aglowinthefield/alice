@@ -106,11 +106,11 @@ export const COMMANDS = [
     options: [["--reason REASON", "duplicate, wrong-approach, not-needed, superseded or other"], ["--note TEXT", "free text with the reason, up to 500 characters"], BOARD, JSON_OUT],
   },
   {
-    name: "approve-approved", group: "Runs", args: "--yes", summary: "merge every agent-approved card, oldest first",
-    full: "[--board ID|PATH] --yes [--json]",
-    details: "Local boards only. Approves the Review cards the agent reviewer approved, oldest first, the same way Approve does. It stops at the first card that conflicts, fails or changed since the agent reviewed it, notes why on that card, and leaves it and the later cards in Review. Without --yes it lists the cards and merges nothing. Exits 1 when it stopped early.",
-    options: [BOARD, ["--yes", "confirm the merges"], JSON_OUT],
-    examples: [["alice approve-approved", "list what would merge"], ["alice approve-approved --yes", ""]],
+    name: "approve-approved", group: "Runs", args: "[--yes]", summary: "merge every agent-approved card, oldest first",
+    full: "[--yes] [--board ID|PATH] [--json]",
+    details: "Local boards only. Without --yes it lists the Review cards the agent reviewer approved and remembers the list on this machine. With --yes it lists them again and, if they are still exactly the listed cards, approves each in turn the same way Approve does; if the list changed it shows the difference and merges nothing. It stops at the first card that conflicts, fails, changed since the agent reviewed it, or whose approval Alice does not confirm, and prints which cards merged and which did not. Each list confirms one run. Exits 1 when it stopped early or refused.",
+    options: [["--yes", "approve the cards the last list showed"], BOARD, JSON_OUT],
+    examples: [["alice approve-approved", "list what would merge"], ["alice approve-approved --yes", "approve exactly those, oldest first"]],
   },
   {
     name: "conflicts", group: "Runs", summary: "cards whose merge conflicts",

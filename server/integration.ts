@@ -3,8 +3,8 @@ import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { Board, isSentinelJob, type Card } from "./board.js";
-import type { ApproveAllResult } from "../shared/wire.js";
+import { Board, type Card } from "./board.js";
+import { mergesLocally } from "../shared/card-state.js";
 import { boardGithubRepo, commentOnPullRequest, fetchOrigin, type GitHub, postPullRequestComment } from "./github.js";
 import { cardTitle, pullRequestBody, readPullRequestRules } from "./pr-draft.js";
 import { semanticTitleProblem } from "../src/pr-title.js";
@@ -375,7 +375,9 @@ export class Integration {
       gitCommand(worktree, ["add", "-A"], index);
       const tree = gitCommand(worktree, ["write-tree"], index);
       const fingerprint = createHash("sha256").update(JSON.stringify({ run: run.id, main, base, tree })).digest("hex");
-      const work = `${run.id}:${tree}`;
+      // The run, the tree and the base the diff is taken from. Main moving on keeps the base; a branch moved onto another
+      // base does not, since the same tree on a new base is a different diff (it can delete what the new base added).
+      const work = `${run.id}:${tree}:${base}`;
       if (!includeFiles && !summary) return { fingerprint, work, tree, main, files: [] as ReviewDiff["files"], paths: [] as string[], patchChars: null as number | null, unsupported: false };
       const paths = gitCommand(worktree, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", base, tree], undefined, true).split("\0").filter(Boolean);
       if (summary) {
@@ -424,7 +426,7 @@ export class Integration {
   // Cheap staleness check: the fingerprint alone, without building any patches.
   reviewFingerprint(card: Card): string { return this.snapshot(card, false).fingerprint; }
 
-  /** The fingerprint and the work it covers (run and tree), from one snapshot. */
+  /** The fingerprint and the work it covers (run, tree and diff base), from one snapshot. */
   reviewState(card: Card): { fingerprint: string; work: string } {
     const { fingerprint, work } = this.snapshot(card, false);
     return { fingerprint, work };
@@ -973,7 +975,7 @@ export class Integration {
   approve(card: Card, reviewedFingerprint: string): Card {
     if (this.board.integrationFor(card.repo) === "github-pr") throw new Error("This board integrates through GitHub pull requests; Approve opens a pull request instead of merging locally");
     const repoBoard = this.board.boardForRepo(card.repo);
-    if (repoBoard?.githubMainProtected && !repoBoard.integrationChosen)
+    if (repoBoard && !mergesLocally(repoBoard))
       throw new Error(`main on ${githubRepo(repoBoard.remoteUrl) ?? repoBoard.remoteUrl} only accepts pull requests, so merging into local main would leave it ahead of GitHub. Switch Integration to GitHub pull requests in the board's settings, or choose Local merge there to merge locally anyway`);
     const { repo, worktree, run } = this.location(card);
     const job = this.board.getAutoReviewJob(run.id);
@@ -1039,56 +1041,32 @@ export class Integration {
     }
   }
 
-  /** A local board's agent-approved Review cards, oldest first: the queue Approve all walks, in the Today page's order. */
-  agentApprovedQueue(repo: string): Card[] {
-    return this.board.listCards(repo)
-      .filter(card => card.reviewAction === "agent_approved" && !isSentinelJob(card))
-      .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt) || a.id.localeCompare(b.id));
+  /**
+   * Approve for a card the agent reviewer approved, without a diff the person opened. It reads the card and its latest
+   * review afresh, so an approval that turned into a hand-off meanwhile is refused, and the card's work (run, tree and
+   * diff base) must be what the reviewer saw. Main moving on (an earlier card in Approve all merging) keeps the work, so
+   * the cards approve one after another.
+   */
+  approveAgentApproved(cardId: string): Card {
+    const card = this.board.getCard(cardId);
+    if (!card || card.reviewAction !== "agent_approved") throw new Error("This card is not agent-approved; review the diff and approve it yourself");
+    const { repo, run } = this.reviewedRun(card, false), job = this.board.getAutoReviewJob(run.id);
+    if (job?.state !== "approved") throw new Error("This card is not agent-approved; review the diff and approve it yourself");
+    const now = this.reviewState(card);
+    if (job.work ? job.work !== now.work : !this.reviewedOnEarlierMain(repo, job.fingerprint, now.work))
+      throw new Error(job.work ? "The work or its diff base changed since the agent reviewed it; review the diff and approve it yourself"
+        : "The agent review is from an older version of Alice and its work cannot be matched any more. Run the agent review again, or review the diff and approve it yourself");
+    return this.approve(card, now.fingerprint);
   }
 
-  private approvingAll = new Set<string>();
   /**
-   * Approves the agent-approved cards among `cardIds` (the ones the person confirmed) oldest first, through `approve`.
-   * It stops at the first card that conflicts, fails or whose work changed since the agent reviewed it, notes the
-   * reason on that card, and leaves it and every later card in Review. Cards that are not agent-approved are never
-   * touched. It yields between cards so the server keeps answering while a long queue merges.
+   * Reviews from before the work was recorded kept only the fingerprint, which also covers main's tip at review time.
+   * They still describe this work if some recent tip of main, with today's run, tree and diff base, gives the same
+   * fingerprint: the same test the recorded work makes, without needing to know when Approve all started.
    */
-  async approveAgentApproved(repo: string, cardIds: string[]): Promise<ApproveAllResult> {
-    if (this.board.integrationFor(repo) === "github-pr") throw new Error("This board integrates through GitHub pull requests; Approve all only merges on local boards");
-    if (this.approvingAll.has(repo)) throw new Error("Approve all is already running on this board");
-    this.approvingAll.add(repo);
-    try {
-      const confirmed = new Set(cardIds);
-      const queue = this.agentApprovedQueue(repo).filter(card => confirmed.has(card.id));
-      const result: ApproveAllResult = { merged: [], stopped: null, remaining: [] };
-      for (const [index, queued] of queue.entries()) {
-        if (index) await new Promise(resolve => setImmediate(resolve));
-        const reason = this.approveIfStillReviewed(queued.id);
-        if (reason === null) { result.merged.push({ id: queued.id, title: queued.title }); continue; }
-        this.board.noteCard(queued.id, `Approve all stopped at this card and left it in Review: ${reason}`);
-        result.stopped = { id: queued.id, title: queued.title, reason };
-        result.remaining = queue.slice(index).map(card => ({ id: card.id, title: card.title }));
-        break;
-      }
-      return result;
-    } finally { this.approvingAll.delete(repo); }
-  }
-  /** Approves one card from the Approve all queue. Returns null once it merged, or why it did not. */
-  private approveIfStillReviewed(cardId: string): string | null {
-    const card = this.board.getCard(cardId);
-    if (!card || card.reviewAction !== "agent_approved") return "It is no longer agent-approved";
-    try {
-      const job = this.board.getAutoReviewJob(this.board.listRuns(card.id)[0].id);
-      const now = this.reviewState(card);
-      // Main moving (an earlier card in this queue merging) changes the fingerprint but not the reviewed work.
-      // Reviews recorded before `work` existed can only be matched on the fingerprint.
-      const unchanged = job?.work ? job.work === now.work : job?.fingerprint === now.fingerprint;
-      if (!unchanged) return "Its work changed since the agent reviewed it; review the diff and approve it yourself";
-      const done = this.approve(card, now.fingerprint);
-      return done.status === "done" ? null : `Approve left it ${done.status}`;
-    } catch (error) {
-      if (error instanceof IntegrationConflictError) return `${error.message}: ${error.files.slice(0, 10).join(", ")}${error.files.length > 10 ? ", …" : ""}`;
-      return error instanceof Error ? error.message : String(error);
-    }
+  private reviewedOnEarlierMain(repo: string, fingerprint: string, work: string): boolean {
+    const [run, tree, base] = work.split(":");
+    return git(repo, "rev-list", "--first-parent", "--max-count=1000", "main").split("\n")
+      .some(main => createHash("sha256").update(JSON.stringify({ run, main, base, tree })).digest("hex") === fingerprint);
   }
 }

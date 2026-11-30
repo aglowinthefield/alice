@@ -97,7 +97,8 @@ Outside that directory:
 
 | When | What Topiary pushes | Who decided |
 | --- | --- | --- |
-| Local board, Approve | Nothing, unless **Push main to origin after merging** is on. Then `git push origin main`. | You. The agent reviewer never merges on a local board. |
+| Local board, Approve | Nothing, unless **Push main to origin after merging** is on. Then `git push origin main`. | You |
+| Unattended review approves an automatic conflict repair (local board) | The repaired card merges into local `main`; nothing is pushed unless **Push main to origin after merging** is on. Only when the repair changed nothing but the files that conflicted; see [Conflict repair on local boards](reference.md#conflict-repair-on-local-boards). | The agent reviewer. Otherwise the agent reviewer never merges on a local board. |
 | Pull request board, Approve | `topiary/<card>`, then `gh pr create` or an update to the open PR | You |
 | Unattended review approves (pull request board) | `topiary/<card>` and the PR | The agent reviewer |
 | **Open pull requests automatically** is on | `topiary/<card>` and its first PR, as soon as a run reaches Review | Nobody reviewed it; the PR comment says so |
@@ -107,7 +108,7 @@ Outside that directory:
 | **Publish as PR** | The approved commit to `topiary/<card>` | You |
 | `/topiary` comment on the card's PR | Nothing on its own. The new attempt goes through review like any run. | You, or the agent reviewer if unattended review is on |
 
-Unattended review starts on for every board you add, so on a pull-request board an agent's approval pushes unless you turn it off. Turning it off doesn't stop CI fixes and conflict repairs from pushing to an open PR.
+Unattended review starts on for every board you add, so on a pull-request board an agent's approval pushes unless you turn it off, and on a local board an agent-approved conflict repair merges into `main`. Turning it off doesn't stop CI fixes and conflict repairs from pushing to an open PR.
 
 CI fixes and conflict repairs share one automatic push. It waits for you when the run has draft review comments or requested changes, or when an approval is already in progress.
 

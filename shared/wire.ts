@@ -38,7 +38,8 @@ export type LiveActivity = { tool: string; turn: number; since: string };
 /**
  * Why a Review card is not waiting for a person: an agent is reviewing it (or is about to), Topiary is about to send
  * its failing CI back to Pi, or its PR is waiting on GitHub (checks, merge queue, the merge reaching main). A rerun the
- * agent reviewer or a person asked for that is waiting for a free run slot (`rerun_queued`) is the agent's turn too.
+ * agent reviewer or a person asked for, or an automatic conflict repair on a local board, waiting for a free run slot
+ * (`rerun_queued`) is the agent's turn too.
  */
 export type ReviewWait = "agent_review" | "ci_fix" | "github" | "rerun_queued";
 /**
@@ -238,6 +239,34 @@ export type Stats = {
   cardStatus: { status: string; count: number }[];
   /** Closes without merging in range, by reason ('' = not given), most common first, a skipped reason last among ties. A card closed twice counts twice. */
   closeReasons: { reason: string; count: number }[];
+  /** Newest week first; within a week, the busiest board first. */
+  churn: ChurnRow[];
+};
+export type SendBackReason = "verification" | "visual" | "writeup" | "code";
+type ChurnCard = {
+  id: string;
+  title: string;
+  runs: number;
+  attempts: number;
+  cost: number;
+};
+/** One board's week (Monday, UTC). `cost` is run plus agent review spend; `reworkCost` is runs after the first attempt. */
+export type ChurnRow = {
+  repo: string;
+  week: string;
+  runs: number;
+  cards: number;
+  runsPerCard: number | null;
+  cost: number;
+  reworkCost: number;
+  reworkShare: number | null;
+  reworkByKind: Partial<Record<RunKind, number>>;
+  sendBacks: number;
+  sendBackReasons: Record<SendBackReason, number>;
+  /** Runs Topiary killed at the run timeout, and runs a person stopped, read from the line Topiary wrote when it stopped them. */
+  timeouts: number;
+  stops: number;
+  topCards: ChurnCard[];
 };
 
 export type LogLevel = "debug" | "info" | "warn" | "error";

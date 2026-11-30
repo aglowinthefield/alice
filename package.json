@@ -12,7 +12,8 @@
   },
   "scripts": {
     "dev": "concurrently -k \"node scripts/dev-server.mjs\" \"TOPIARY_VITE_PORT=15173 vite --host 127.0.0.1\"",
-    "build": "npm run format:check && npm run lint && knip && tsrs -b && vite build",
+    "build": "npm run format:check && npm run lint && knip && tsrs -b && tsx server/openapi.ts --check && vite build",
+    "openapi": "tsx server/openapi.ts",
     "dev:ui": "vite --host 127.0.0.1",
     "desktop:dev": "tauri dev",
     "desktop:build": "tauri build",

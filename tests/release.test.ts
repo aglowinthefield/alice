@@ -7,6 +7,8 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 const script = fileURLToPath(new URL("../scripts/release.mjs", import.meta.url));
+/** The checked-in API contract, which carries the package version in `info.version`. */
+const contract = JSON.parse(readFileSync(fileURLToPath(new URL("../docs/openapi.json", import.meta.url)), "utf8")) as { info: { version: string }; paths: unknown; components: unknown };
 
 function git(cwd: string, ...args: string[]) {
   return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
@@ -29,6 +31,8 @@ function fixture() {
   writeFileSync(join(dir, "src-tauri/Cargo.toml"), '[package]\nname = "demo-desktop"\nversion = "0.1.0"\n\n[dependencies]\nserde = { version = "1" }\n');
   writeFileSync(join(dir, "src-tauri/Cargo.lock"), '[[package]]\nname = "serde"\nversion = "1.0.0"\n\n[[package]]\nname = "demo-desktop"\nversion = "0.1.0"\n');
   writeFileSync(join(dir, "CHANGELOG.md"), "# Changelog\n\n## Unreleased\n");
+  mkdirSync(join(dir, "docs"));
+  writeFileSync(join(dir, "docs/openapi.json"), json({ ...contract, info: { ...contract.info, version: "0.1.0" } }));
   git(dir, "add", ".");
   git(dir, "commit", "-qm", "Initial");
   return dir;
@@ -65,6 +69,10 @@ test("release bumps versions, writes the changelog, commits and tags without pus
     const cargoLock = read("src-tauri/Cargo.lock");
     assert.match(cargoLock, /name = "serde"\nversion = "1.0.0"/);
     assert.match(cargoLock, /name = "demo-desktop"\nversion = "0.2.0"/);
+    // The tagged release's API contract names the new version and is otherwise unchanged.
+    const released = JSON.parse(git(dir, "show", "v0.2.0:docs/openapi.json"));
+    assert.equal(released.info.version, "0.2.0");
+    assert.deepEqual({ paths: released.paths, components: released.components }, { paths: contract.paths, components: contract.components });
 
     const changelog = read("CHANGELOG.md");
     assert.match(changelog, /^# Changelog\n\n## Unreleased\n\n## 0\.2\.0 - \d{4}-\d{2}-\d{2}\n\n- Second change\n- First change\n$/);

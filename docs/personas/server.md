@@ -25,6 +25,7 @@ What this domain refuses. Each id is written in full as `server/I1` elsewhere. I
 - The CLI never follows a redirect from its server to another host. Today it checks only the configured URL, and fetch follows redirects.
 - Secrets never reach logs, transcripts or pull request bodies (card b1082f8b).
 - Each schema migration runs once, in its own transaction, and a failed one stops startup (card ae5e6723, PR #116).
+- Every API route is declared once in `server/contract.ts`, with its request and response schemas: the route table refuses a route missing from either side, `docs/openapi.json` is generated from it and the build fails when that file is stale, and `tests/contract.test.ts` checks every route's answers against it (card cf67c9dd).
 
 ## Standing questions
 
@@ -39,6 +40,7 @@ Nothing here costs money directly; a hole here lets someone else start paid runs
 ## Key files
 
 - `server/index.ts`: binding, host and origin checks, routes.
+- `server/contract.ts`: every route's schemas, from which `docs/openapi.json` is generated. The response shapes are in `shared/api.ts`; `src/model.ts` derives the UI's types from them.
 - `server/updates.ts`: hosted updates and restarts.
 - `scripts/topiary.mjs`: the CLI and its server URL check.
 - `server/board.ts`: the schema.

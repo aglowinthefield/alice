@@ -82,7 +82,7 @@ test("a Review card is brought up to date with main when the card it depends on 
     assert.equal(child.status, "review");
     assert.equal(child.reviewWait, "agent_review", "agent review is queued again on the updated work");
     assert.deepEqual(f.board.listMergeFailures(f.repo), []);
-    assert.match(f.note(child.id), /Brought up to date with main \([0-9a-f]{12}\) after "Parent" merged\. Agent review runs again/);
+    assert.match(f.note(child.id), /Brought up to date with main \([0-9a-f]{12}\) after "Parent" merged\. Agent review is queued again/);
     assert.deepEqual(f.integration.review(child).files.map(file => file.path).sort(), ["child.txt", "notes.txt"], "the review diff shows only the child's own work");
 
     // The updated child still approves and lands on top of the parent.
@@ -262,5 +262,83 @@ test("a parent that merges during the dependent's agent review updates it after 
     assert.deepEqual(reviews(), ["without-parent", "with-parent"], "the child was reviewed again, on the updated tree");
     assert.equal(f.board.getAutoReviewJob(f.child.run.id)?.state, "approved");
     assert.deepEqual(f.board.listDeferredDependentUpdates(), []);
+  } finally { f.close(); }
+});
+
+test("a dependent out of reviewer send-backs keeps its hand-off when brought up to date, instead of another agent review", async () => {
+  const f = fixture();
+  const log = join(f.dir, "reviews.log"), piBin = join(f.dir, "fake-pi");
+  const settled = [
+    JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: '{"verdict":"needs_human","reason":"Needs a product call"}' }] } }),
+    JSON.stringify({ type: "agent_settled", aborted: false }),
+  ].join("\n");
+  writeFileSync(piBin, `#!/bin/sh\necho reviewed >> '${log}'\ncat <<'EVENTS'\n${settled}\nEVENTS\n`);
+  chmodSync(piBin, 0o755);
+  const reviews = () => readFileSync(log, "utf8").trim().split("\n").length;
+  try {
+    writeFileSync(join(f.parent.worktree, "README.md"), "original\nfrom parent\n");
+    f.parent.finish();
+    const enabledAt = f.board.setAutoReview(f.board.boardForRepo(f.repo)!.id, true).autoReviewEnabledAt!;
+    while (new Date().toISOString() <= enabledAt) { /* The child's run must finish after auto-review was enabled. */ }
+    writeFileSync(join(f.child.worktree, "notes.txt"), "notes\nfrom child\n");
+    f.child.finish();
+    // The reviewer already sent this card back twice.
+    for (const id of ["old-1", "old-2"]) f.board.sqlite.prepare("INSERT INTO auto_review_jobs(cardId,runId,state,startedAt,changes) VALUES (?,?,'needs_human','2020-01-01T00:00:00.000Z','[{}]')").run(f.child.card.id, id);
+    const auto = new AutoReview(f.board, f.integration, piBin);
+    await auto.tick();
+    const handoff = f.board.autoReviewHandoff(f.child.run.id);
+    assert.match(handoff ?? "", /Needs a product call/);
+
+    f.approve(f.board.getCard(f.parent.card.id)!);
+    await f.integration.dependentUpdatesSettled();
+    assert.equal(git(f.child.worktree, "rev-parse", "HEAD"), git(f.repo, "rev-parse", "main"), "the child was brought up to date");
+    await auto.tick();
+    assert.equal(reviews(), 1, "no second agent review");
+    assert.equal(f.board.autoReviewHandoff(f.child.run.id), handoff);
+    const child = f.board.getCard(f.child.card.id)!;
+    assert.equal(child.reviewWait, null, "the person's turn, not the agent's");
+    assert.equal(f.board.getAutoReviewJob(f.child.run.id)?.fingerprint, f.integration.reviewFingerprint(child));
+    assert.match(f.note(child.id), /Kept the agent reviewer's hand-off without reviewing again/);
+  } finally { f.close(); }
+});
+
+test("on a pull-request board, a dependent out of send-backs brought up to date with origin/main keeps its hand-off while local main lags", async () => {
+  const f = fixture();
+  const log = join(f.dir, "reviews.log"), piBin = join(f.dir, "fake-pi");
+  const settled = [
+    JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: '{"verdict":"needs_human","reason":"Needs a product call"}' }] } }),
+    JSON.stringify({ type: "agent_settled", aborted: false }),
+  ].join("\n");
+  writeFileSync(piBin, `#!/bin/sh\necho reviewed >> '${log}'\ncat <<'EVENTS'\n${settled}\nEVENTS\n`);
+  chmodSync(piBin, 0o755);
+  const reviews = () => readFileSync(log, "utf8").trim().split("\n").length;
+  try {
+    const repoBoard = f.board.boardForRepo(f.repo)!;
+    f.board.setRemoteUrl(repoBoard.id, "https://github.com/example/repo");
+    f.board.setIntegration(repoBoard.id, "github-pr");
+    git(f.repo, "update-ref", "refs/remotes/origin/main", "main");
+    const enabledAt = f.board.setAutoReview(repoBoard.id, true).autoReviewEnabledAt!;
+    while (new Date().toISOString() <= enabledAt) { /* The child's run must finish after auto-review was enabled. */ }
+    writeFileSync(join(f.child.worktree, "notes.txt"), "notes\nfrom child\n");
+    f.child.finish();
+    for (const id of ["old-1", "old-2"]) f.board.sqlite.prepare("INSERT INTO auto_review_jobs(cardId,runId,state,startedAt,changes) VALUES (?,?,'needs_human','2020-01-01T00:00:00.000Z','[{}]')").run(f.child.card.id, id);
+    const auto = new AutoReview(f.board, f.integration, piBin);
+    await auto.tick();
+    const handoff = f.board.autoReviewHandoff(f.child.run.id);
+    assert.match(handoff ?? "", /Needs a product call/);
+
+    // The parent's pull request merged on GitHub and was fetched: origin/main moves, local main does not.
+    writeFileSync(join(f.parent.worktree, "parent.txt"), "from parent\n");
+    git(f.parent.worktree, "add", "parent.txt");
+    git(f.parent.worktree, ...commitArgs, "parent");
+    git(f.repo, "update-ref", "refs/remotes/origin/main", git(f.parent.worktree, "rev-parse", "HEAD"));
+    const [result] = await f.integration.updateDependents(f.parent.card.id);
+    assert.equal(result.outcome, "updated", result.detail);
+    assert.equal(git(f.child.worktree, "rev-parse", "HEAD"), git(f.repo, "rev-parse", "refs/remotes/origin/main"), "the child has origin/main");
+    assert.notEqual(git(f.repo, "rev-parse", "main"), git(f.repo, "rev-parse", "refs/remotes/origin/main"), "local main lags behind");
+    await auto.tick();
+    assert.equal(reviews(), 1, "no second agent review");
+    assert.equal(f.board.autoReviewHandoff(f.child.run.id), handoff);
+    assert.match(f.note(f.child.card.id), /Kept the agent reviewer's hand-off without reviewing again/);
   } finally { f.close(); }
 });

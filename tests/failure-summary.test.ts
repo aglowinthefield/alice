@@ -68,8 +68,8 @@ test("a tool call reads as one short line, without the worktree prefix or secret
   assert.equal(describeToolCall({ query: "x" }), '{"query":"x"}');
   assert.equal(describeToolCall(undefined), "");
   assert.equal(
-    describeToolCall({ command: "export SILK_DB_TEST_URL=postgres://postgres:pw@localhost:5432/silk API_TOKEN='abc def' && psql postgres://u:secret@db/x" }),
-    "export SILK_DB_TEST_URL=<redacted> API_TOKEN=<redacted> && psql postgres://<redacted>@db/x",
+    describeToolCall({ command: "export APP_DB_TEST_URL=postgres://postgres:pw@localhost:5432/app API_TOKEN='abc def' && psql postgres://u:secret@db/x" }),
+    "export APP_DB_TEST_URL=<redacted> API_TOKEN=<redacted> && psql postgres://<redacted>@db/x",
   );
   assert.equal(describeToolCall({ command: "x".repeat(300) }).length, 200);
 });

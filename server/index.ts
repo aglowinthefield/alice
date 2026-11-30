@@ -1,13 +1,14 @@
 import { dataDir as defaultDataDir } from "./data-dir.js";
-import { Discord } from "./discord.js";
+import { Webhook, legacyWebhookVariables, webhookTarget } from "./webhook.js";
 import { readyFlags } from "../src/card-lint.js";
 import { command } from "./platform.js";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { z } from "zod";
 import { HttpError, matchRoute, route, routeTable, runRoute } from "./router.js";
-import { boardSettingGroup, boardSettings, cardEdit, cardFields, cardIds, cardSelection, chatMessageRule, chatModel, chatView, closeReview, destructured, discussionMessage, fingerprint, humanCheck, newCard, newCardOnly, pullNumber, pullRequestDraft, repoPath, reviewComment, rule, settingsPatch, statusMove } from "./schemas.js";
+import { boardSettingGroup, boardSettings, cardEdit, cardFields, cardIds, cardSelection, chatMessageRule, chatModel, chatView, closeReview, destructured, discussionMessage, fingerprint, humanCheck, newCard, newCardOnly, pullNumber, resolveCreate, pullRequestDraft, repoPath, reviewComment, rule, settingsPatch, statusMove } from "./schemas.js";
 import { chmodSync, closeSync, createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync } from "node:fs";
-import { execFile, execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
+import { blockingStats, execFileSync } from "./blocking.js";
 import { homedir, hostname } from "node:os";
 import { randomUUID } from "node:crypto";
 import { join, extname, isAbsolute, resolve, sep } from "node:path";
@@ -26,7 +27,7 @@ import { Chats, writeTopic } from "./chat.js";
 import { chatImagePath, publishChatImages, rasterType } from "./chat-images.js";
 import { draftPullRequest } from "./pr-draft.js";
 import { Readiness } from "./readiness.js";
-import { StagedUploads } from "./staged-uploads.js";
+import { createWithUploads, StagedUploads } from "./staged-uploads.js";
 import { attachmentPath, attachmentsPrompt, removeAttachmentFiles, removeCardAttachmentFiles, safeFileName, storeUpload, sweepOrphanAttachments } from "./attachments.js";
 
 import { PullRequestFeed } from "./pull-request-feed.js";
@@ -39,18 +40,22 @@ import { LogBuffer } from "./logs.js";
 import { Updates, installScript, promoteStagedUi } from "./updates.js";
 import { PushNotifications, pushSubscription } from "./push.js";
 import { Telemetry, doctorCheck, errorType, runOutcome } from "./telemetry.js";
+import { machineChecks, sharedRun } from "./doctor.js";
 import { addEnvSecrets, addWebhookSecret } from "./secrets.js";
 
 // Secret values in this environment are hidden from logs, stored transcripts and PR bodies. Agents, hooks and every
-// other child inherit this environment, and none of them needs the webhook, so it leaves the environment here.
-const envDiscordWebhook = process.env.TOPIARY_DISCORD_WEBHOOK_URL;
-delete process.env.TOPIARY_DISCORD_WEBHOOK_URL;
+// other child inherit this environment, and none of them needs the webhook, so the legacy webhook variables leave the
+// environment here.
+const legacyWebhooks: Record<string, string | undefined> = Object.fromEntries(legacyWebhookVariables.map(name => [name, process.env[name]]));
+for (const name of legacyWebhookVariables) delete process.env[name];
 addEnvSecrets();
-addWebhookSecret(envDiscordWebhook);
+for (const url of Object.values(legacyWebhooks)) addWebhookSecret(url);
 
 // The Logs view reads this process's console output from here.
 const logs = new LogBuffer();
 logs.captureConsole();
+// The setup screen's checks. Requests share one run, since each run starts Pi and gh.
+const doctorChecks = sharedRun(() => machineChecks(process.env, board.listBoards()));
 
 const dataDir = defaultDataDir();
 logs.persist(join(dataDir, "logs", "topiary.log"));
@@ -151,7 +156,7 @@ const autoPickup = new AutoPickup(board, worker);
 const version = (() => {
   let packageVersion = "unknown", commit: string | null = null, date: string | null = null;
   try { packageVersion = JSON.parse(readFileSync(join(process.cwd(), "package.json"), "utf8")).version ?? packageVersion; } catch { /* keep unknown */ }
-  try { [commit, date] = execFileSync("git", ["-C", process.cwd(), "log", "-1", "--format=%h%x09%cI"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim().split("\t"); } catch { /* not a checkout */ }
+  try { [commit, date] = execFileSync("index.version.log", "git", ["-C", process.cwd(), "log", "-1", "--format=%h%x09%cI"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim().split("\t"); } catch { /* not a checkout */ }
   return { version: packageVersion, commit, date };
 })();
 // Usage telemetry is off unless TOPIARY_TELEMETRY_ENDPOINT is set and the operator turns it on in Settings. See docs/telemetry.md.
@@ -175,8 +180,9 @@ const githubSync = new GitHubSync(board, dataDir, github, process.env.TOPIARY_WT
 githubSync.onMerged = cardId => integration.updateDependents(cardId);
 /** The machine-wide agent limit in force and how many agents run now, for Settings and the CLI. */
 const agentSlots = () => { const { limit, active } = board.machineCapacity(); return { activeAgentsLimit: limit, activeAgents: active }; };
-// Posts a message to a Discord channel when a run finishes. The webhook comes from Settings, or TOPIARY_DISCORD_WEBHOOK_URL when Settings has none.
-new Discord(board, () => board.getSettings().discordWebhookUrl || envDiscordWebhook);
+// Posts a message to the Settings webhook, or a legacy variable's, when a run finishes.
+new Webhook(board, () => webhookTarget(board.getSettings(), legacyWebhooks));
+for (const name of legacyWebhookVariables) if (legacyWebhooks[name]) console.warn(`${name} is deprecated and goes away in the next release. Paste the URL into Settings > Webhook with the Discord format instead.`);
 /**
  * Runs a push. When the repository's pre-push hook refuses it, the hook's output goes back to the card's coding agent
  * as a new run, like failed CI, and the card (now running) is returned. At the run limit the output waits for a free
@@ -246,7 +252,7 @@ function repoRoot(value: unknown) {
   let root: string;
   try {
     root = realpathSync.native(path);
-    const gitRoot = execFileSync("git", ["-C", root, "rev-parse", "--show-toplevel"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+    const gitRoot = execFileSync("index.repoRoot.rev-parse", "git", ["-C", root, "rev-parse", "--show-toplevel"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
     if (realpathSync.native(gitRoot) !== root) throw new Error("Not a Git repository root");
   } catch { throw new Error(`Repository path is not an existing Git repository root: ${input}`); }
   return root;
@@ -287,7 +293,7 @@ const routes = routeTable([
   // Prometheus metrics for the operator's own monitoring; off unless TOPIARY_METRICS=1. See docs/metrics.md.
   route("GET", "/metrics", { disabled: () => process.env.TOPIARY_METRICS === "1" ? undefined : "Metrics are off. Set TOPIARY_METRICS=1 to serve them." }, ({ res }) => {
     res.writeHead(200, { "Content-Type": "text/plain; version=0.0.4; charset=utf-8", "Cache-Control": "no-store" });
-    res.end(renderMetrics(board.statsInput(), { runs: worker.activeCount, reviews: autoReview.activeCount, pullRequests: autoPullRequest.activeCount }, version.version));
+    res.end(renderMetrics(board.statsInput(), { runs: worker.activeCount, reviews: autoReview.activeCount, pullRequests: autoPullRequest.activeCount }, version.version, blockingStats()));
   }),
   route("GET", "/api/status", {}, ({ res }) => {
     // The cards behind the runs still going, so the update notice can say what it is waiting for.
@@ -329,6 +335,8 @@ const routes = routeTable([
     if (Array.isArray(checks)) for (const name of checks.slice(0, 50)) { const check = doctorCheck(name); if (check) telemetry.count("topiary.doctor.failures", { "doctor.check": check }); }
     send(res, 202, { ok: true });
   }),
+  // The setup screen's checks: the tools and data directory on this server's machine, with a fix for each failure.
+  route("GET", "/api/doctor", {}, async ({ res }) => send(res, 200, await doctorChecks())),
   route("GET", "/api/models", {}, async ({ res }) => send(res, 200, await listModels())),
   route("GET", "/api/path-suggestions", {}, ({ res, query }) => {
     const input = query.get("path") ?? "";
@@ -354,7 +362,13 @@ const routes = routeTable([
     } catch { /* Missing or unreadable directories have no suggestions. */ }
     send(res, 200, suggestions);
   }),
-  route("GET", "/api/repository-root", {}, ({ res, query }) => send(res, 200, { root: repoRoot(query.get("path")) })),
+  route("GET", "/api/repository-root", {}, ({ res, query }) => {
+    const root = repoRoot(query.get("path"));
+    // Card worktrees start from HEAD, so the UI refuses a repository with no commit yet and says how to make one.
+    let hasCommit = true;
+    try { execFileSync("index.repo-check.rev-parse", "git", ["-C", root, "rev-parse", "--verify", "--quiet", "HEAD"], { stdio: "ignore" }); } catch { hasCommit = false; }
+    send(res, 200, { root, hasCommit });
+  }),
   route("GET", "/api/boards", {}, ({ res }) => {
     const counts = board.cardCounts(), fresh = board.newCardCounts(), unread = board.chatUnreadCounts(), hotspots = board.conflictHotspots();
     send(res, 200, board.listBoards().map(item => ({ ...item, conflictHotspots: hotspots[item.repo] ?? [], cardCounts: counts[item.repo] ?? {}, newCards: fresh[item.repo] ?? 0, chatUnread: unread[item.id] ?? 0 })));
@@ -462,6 +476,18 @@ const routes = routeTable([
     board.dismissConflictHotspot(repoBoard.repo, (await body()).file);
     send(res, 200, { ok: true });
   }),
+  // A client whose create reply was lost settles that create before it sends an edited draft: { card } is the card the
+  // key made, or null once the key is closed, so a late request under it makes no card (409 card_changed).
+  route("POST", "/api/boards/:board/resolve-create", { body: resolveCreate }, async ({ res, params, body }) => {
+    const key = (await body()).idempotencyKey ?? null;
+    if (key === null) throw new Error("Send the idempotencyKey of the create to settle");
+    // Looked up after the body arrives, so a board renamed meanwhile is settled under its new path. An archived board
+    // keeps its cards, so it can still answer for one.
+    const repoBoard = board.getBoard(params.board, true);
+    if (!repoBoard) throw new HttpError(404, "Board not found");
+    const card = board.resolveIdempotencyKey(repoBoard.repo, key);
+    send(res, 200, { card: card && worker.withLive(originMain.annotate(repoBoard, [card]))[0] });
+  }),
   // Files for a card that doesn't exist yet. The new-card dialog uploads them here, then one create claims them by ID,
   // so the card is made with its files in its lane by a single request that its idempotency key makes safe to repeat.
   route("POST", "/api/boards/:board/uploads", {}, async ({ req, res, params }) => {
@@ -558,18 +584,16 @@ const routes = routeTable([
   }),
   route("GET", "/api/boards/:board/cards", {}, ({ res, params }) => { const repoBoard = boardOf(params.board); send(res, 200, worker.withLive(originMain.annotate(repoBoard, board.listCards(repoBoard.repo)))); }),
   route("POST", "/api/boards/:board/cards", { body: newCard, checks: { created: newCardOnly } }, async ({ res, params, body, check }) => {
-    const repoBoard = boardOf(params.board), input = await body(), key = input.idempotencyKey ?? null;
+    boardOf(params.board);
+    const input = await body(), key = input.idempotencyKey ?? null;
+    // Looked up again now the body is here: the board may have been renamed or removed while it arrived.
+    const target = boardOf(params.board);
     // A repeated key returns the board's existing card unchanged, whatever its status, before the new card's fields are checked.
-    const existing = key === null ? undefined : board.getCardByIdempotencyKey(repoBoard.repo, key);
+    const existing = key === null ? undefined : board.getCardByIdempotencyKey(target.repo, key);
     if (existing) { send(res, 200, existing); return; }
     const { dependsOn, triage, uploads: uploadIds } = check("created", input);
-    const uploads = staged.take(uploadIds ?? [], repoBoard.repo);
-    // The files move inside the card's transaction; if the card isn't made they move back for another try.
-    send(res, 201, staged.attach(move => board.createCard({ ...cardInput(input), repo: repoBoard.repo, idempotencyKey: key, dependsOn: dependsOn ?? [], origin: input.origin === "ui" ? "ui" : "api", source: input.source, triage,
-      inTransaction: made => { for (const upload of uploads) {
-        board.addAttachment({ id: upload.id, cardId: made.id, name: upload.name, type: upload.type, size: upload.size });
-        move(upload, attachmentPath(dataDir, { cardId: made.id, id: upload.id, name: upload.name }));
-      } } })));
+    const uploads = staged.take(uploadIds ?? [], target.repo);
+    send(res, 201, createWithUploads(board, staged, dataDir, { ...cardInput(input), repo: target.repo, idempotencyKey: key, dependsOn: dependsOn ?? [], origin: input.origin === "ui" ? "ui" : "api", source: input.source, triage }, uploads));
   }),
   route("PATCH", "/api/boards/:board/cards/:card", { body: cardEdit }, async ({ res, params, body }) => {
     const { repoBoard, item } = cardOf(params), input = await body();
@@ -783,8 +807,11 @@ server.listen(port, bindHost, () => { console.log(`Topiary listening on http://$
   for (const cardId of board.takeQueuedStarts()) {
     const card = board.getCard(cardId);
     if (!card || ["triage", "running", "done", "archived"].includes(card.status)) continue;
-    try { worker.start(card, "manual", "from a start queued during the last restart", undefined, true); }
+    const why = "from a start queued during the last restart";
+    try { worker.start(card, "manual", why, undefined, true); }
     catch (error) {
+      // The board's run limit is full (a restart retry may hold the slot): wait for a free slot instead of dropping it.
+      if (error instanceof RunLimitError) { board.queueStart(cardId, { why }); continue; }
       const message = error instanceof Error ? error.message : String(error);
       board.noteCard(cardId, `A start queued during the last restart could not run: ${message}`);
       console.error(`Queued start for card ${cardId} failed: ${message}`);

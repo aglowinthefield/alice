@@ -4,7 +4,7 @@ This page covers what a Topiary run can read and write, which commands Topiary r
 
 ## Can an agent push to my remote?
 
-**Yes, if the Topiary server's account can.** Pi runs as that account, usually you, with the server's environment: its SSH agent, Git credential helper, `gh` login, and any tokens in the environment except `TOPIARY_DISCORD_WEBHOOK_URL`. Topiary doesn't sandbox it.
+**Yes, if the Topiary server's account can.** Pi runs as that account, usually you, with the server's environment: its SSH agent, Git credential helper, `gh` login, and any tokens in the environment except `TOPIARY_DISCORD_WEBHOOK_URL` and `ALICE_DISCORD_WEBHOOK_URL`. Topiary doesn't sandbox it.
 
 The prompt tells a card run not to commit, push, open a PR, merge, deploy, or post externally, and that instruction is the only thing stopping it.
 
@@ -30,7 +30,7 @@ Every Pi process Topiary starts runs with the server account's permissions. Its 
 - Board chat works in your main checkout. It is told to edit files there only when you ask.
 - The prompt for a CI fix run authorizes `gh pr edit`, `gh pr comment`, and `gh run rerun --failed` on that card's own pull request. It is still told not to push.
 - Every process can reach Topiary's API, which has no authentication. Card runs get `TOPIARY_URL` so `topiary attach` can save evidence, and board chat drives the board through the CLI. An agent could start, approve, or archive cards the same way you can.
-- `IMPRESSION_SESSION` is `read` for card runs and `off` for reviewers, drafts, and chat topics, so [Impression](https://github.com/aglowinthefield/impression) never uploads their transcripts. Chats and discussions run with your own setting.
+- `IMPRESSION_SESSION` is `read` for card runs and `off` for reviewers, drafts, and chat topics, so Impression never uploads their transcripts. Chats and discussions run with your own setting.
 
 ## Commands Topiary runs
 
@@ -57,7 +57,7 @@ flowchart LR
   pi -->|prompts, files and command output the agent reads| provider[Model provider]
   pi -->|whatever your extensions and MCP servers do| other[Their services]
   server -->|fetch, push topiary/CARD, gh API| github[GitHub or your origin]
-  server -.->|opt-in: card title, run summary or error| discord[Discord webhook]
+  server -.->|opt-in: card title, repository, run summary or error| webhook[Your webhook URL]
   server -.->|opt-in: card title and repository, encrypted| webpush[Browser push service]
   server -.->|opt-in: anonymous counts| otlp[Your OTLP endpoint]
 ```
@@ -66,7 +66,7 @@ flowchart LR
 - **Your Git remote.** Topiary runs `git fetch origin` on any board whose repository has an `origin`, including local-merge boards. It pushes only in the cases below.
 - **GitHub, in pull request mode.** Pushed branches, PR titles and bodies (with the run summary), and Topiary's PR comments are visible to anyone who can see the repository. Card screenshots are never published.
 - **GitHub branch rules.** A board with a GitHub remote link calls `gh api` to check branch protection, whichever mode it uses.
-- **Discord webhook**, when you set one in Settings or `TOPIARY_DISCORD_WEBHOOK_URL`: the card title, the run summary or the error for a failed run, the attempt number, and the run's model cost.
+- **Your webhook**, when you set one in Settings (or, until the next release, `TOPIARY_DISCORD_WEBHOOK_URL` or `ALICE_DISCORD_WEBHOOK_URL`): the card title, the run summary or the error for a failed run, the attempt number and the run's model cost. The JSON format also sends the card and run ids and the repository path. It goes to whatever `http` or `https` URL is set, and anyone who can reach the server can change that URL.
 - **Web Push**, when you turn on notifications in a browser: the card title, repository name, and a short status, encrypted for that browser and delivered through the browser vendor's push service.
 - **Telemetry**, only with both `TOPIARY_TELEMETRY_ENDPOINT` set and the Settings toggle on. [docs/telemetry.md](telemetry.md) lists every field.
 - **Topiary's own updates**, under `topiary service`: a fetch from Topiary's repository every 2 minutes, and npm packages whenever an update installs, which UI-only updates do without asking.
@@ -77,14 +77,14 @@ The server listens on `127.0.0.1` with no login. If you bind it elsewhere, anyon
 
 Everything sits in `~/.local/share/topiary/` (`TOPIARY_DATA_DIR` changes it):
 
-- `topiary.sqlite`: boards, cards, attempts, run reports, assistant text from transcripts, costs, review and discussion comments, chat messages, settings, and Web Push subscriptions. The Discord webhook URL is stored here in plain text.
+- `topiary.sqlite`: boards, cards, attempts, run reports, assistant text from transcripts, costs, review and discussion comments, chat messages, settings, and Web Push subscriptions. The webhook URL is stored here in plain text.
 - Board chat messages store an excerpt of each tool call the chat agent made: up to 500 characters of its input and 4,000 of its output. The full chat session is separate, under `chat-sessions/`.
 - For card runs, Topiary doesn't keep Pi's raw tool event stream, but failure and stuck records can quote part of a tool call, such as the command or path a run was stuck on.
 - `worktrees/<card>/`: each card's checkout. Pull request boards remove it once the PR merges; local-merge boards keep it.
 - `attachments/<card>/`: files attached to cards and discussions, kept until you purge them.
 - `chat-sessions/`: Pi sessions and images for board chats.
 - `logs/topiary.log`: the server's console output, rotated at 10 MB with 3 old files kept. It includes Pi's stderr from failed runs, which can hold request details.
-- Topiary writes `[redacted]` in place of the Discord webhook and of environment values of 12 or more characters whose names contain `TOKEN`, `SECRET`, `KEY`, `PASSWORD` or `WEBHOOK`, in its log, stored transcripts, chats, and pull requests. Other secrets an agent reads, such as files or `gh` output, are stored as Pi wrote them.
+- Topiary writes `[redacted]` in place of the webhook URL and of environment values of 12 or more characters whose names contain `TOKEN`, `SECRET`, `KEY`, `PASSWORD` or `WEBHOOK`, in its log, stored transcripts, chats, and pull requests. Other secrets an agent reads, such as files or `gh` output, are stored as Pi wrote them.
 - `push-vapid.json` (mode `0600`), the Web Push key, plus `server.lock`, `wrap-up/`, and `integrations/` scratch space.
 
 Outside that directory:

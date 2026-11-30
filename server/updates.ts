@@ -1,4 +1,5 @@
-import { execFile, execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
+import { execFileSync } from "./blocking.js";
 import { cpSync, existsSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 
@@ -46,7 +47,7 @@ export class Updates {
     private onInstalled: () => void,
     private onUiInstalled: () => void = () => promoteStagedUi(root, { keepOldAssets: true }),
   ) {
-    this.serverHead = this.installedHead = this.revParse("HEAD");
+    this.serverHead = this.installedHead = this.revParse("updates.constructor.rev-parse", "HEAD");
     this.serverFiles = serverModules(root);
   }
 
@@ -60,11 +61,11 @@ export class Updates {
    */
   refresh(): void {
     try {
-      if (this.git("rev-parse", "--abbrev-ref", "HEAD") !== "main") { this.commits = []; this.restart = false; return; }
+      if (this.git("updates.refresh.rev-parse", "rev-parse", "--abbrev-ref", "HEAD") !== "main") { this.commits = []; this.restart = false; return; }
       // Newest first: what origin/main would bring in, then what was merged locally since startup. Merge commits are
       // left out: approving a card adds a "Merge card:" commit on top of the card's own, which would list it twice.
       const ranges = [this.originMain() && "HEAD..refs/remotes/origin/main", this.installedHead && `${this.installedHead}..HEAD`];
-      const log = ranges.filter((range): range is string => !!range).map(range => this.git("log", "--no-merges", "--format=%h%x09%s", range)).filter(Boolean).join("\n");
+      const log = ranges.filter((range): range is string => !!range).map(range => this.git("updates.refresh.log", "log", "--no-merges", "--format=%h%x09%s", range)).filter(Boolean).join("\n");
       // A reworked card lands one commit per attempt under the same subject; list it once, under the newest.
       const seen = new Set<string>();
       this.commits = (log ? log.split("\n") : []).flatMap(line => {
@@ -135,7 +136,7 @@ export class Updates {
       console.error(`UI update failed: ${this.error}`);
       return;
     }
-    this.installedHead = this.revParse("HEAD");
+    this.installedHead = this.revParse("updates.run.rev-parse", "HEAD");
     this.installing = false;
     console.log(`Installed UI-only update (${count}); no restart needed.`);
     this.refresh();
@@ -144,21 +145,21 @@ export class Updates {
   /** Whether moving from the running server's commit to `target` changes anything the server process loads. */
   private needsRestart(target: string): boolean {
     if (!this.serverHead) return true;
-    const changed = this.git("diff", "--name-only", this.serverHead, target).split("\n").filter(Boolean);
+    const changed = this.git("updates.needsRestart.diff", "diff", "--name-only", this.serverHead, target).split("\n").filter(Boolean);
     return changed.some(path => !uiOnly(path, this.serverFiles));
   }
 
   /** What an install would land on: the fetched origin/main and the checked-out HEAD. */
-  private target(): string { return `${this.originMain() ?? ""}:${this.revParse("HEAD") ?? ""}`; }
+  private target(): string { return `${this.originMain() ?? ""}:${this.revParse("updates.target.rev-parse", "HEAD") ?? ""}`; }
 
-  private originMain(): string | null { return this.revParse("refs/remotes/origin/main"); }
+  private originMain(): string | null { return this.revParse("updates.originMain.rev-parse", "refs/remotes/origin/main"); }
 
-  private revParse(ref: string): string | null {
-    try { return this.git("rev-parse", "--verify", "-q", ref); } catch { return null; }
+  private revParse(site: string, ref: string): string | null {
+    try { return this.git(site, "rev-parse", "--verify", "-q", ref); } catch { return null; }
   }
 
-  private git(...args: string[]): string {
-    return execFileSync("git", ["-C", this.root, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  private git(site: string, ...args: string[]): string {
+    return execFileSync(site, "git", ["-C", this.root, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
   }
 }
 

@@ -11,7 +11,7 @@ import { repoColors, repoIcons } from "../src/repo-appearance.js";
 import { maxStaleReviewDays } from "../src/stale-review.js";
 import { themeNames } from "../src/themes.js";
 import { cardPriority, cardSource, closeReasons } from "./board.js";
-import { isDiscordWebhookUrl } from "./discord.js";
+import { isWebhookUrl, webhookUrlRule } from "./webhook.js";
 import { maxMachineAgents } from "./repo-limits.js";
 
 export const rule = (error: string) => ({ error });
@@ -57,15 +57,18 @@ const checkedRule = rule("checked must hold the title and body you checked");
 export const cardEdit = cardFields.extend({ from: fromTriage, checked: z.object({ title: z.string(checkedRule), body: z.string(checkedRule) }, checkedRule).optional() });
 const keyRule = rule("Idempotency key must be 1 to 200 characters"), dependsOnRule = rule("dependsOn must be an array of card IDs");
 const uploadsRule = rule("uploads must be an array of upload IDs");
+const idempotencyKey = z.string(keyRule).max(200, keyRule).refine(value => value.trim() !== "", keyRule).nullish();
 /** A new card. Its dependencies, Triage choice and uploads are checked only once the idempotency key is known to be new, so a replay still returns the card. */
 export const newCard = cardFields.extend({
-  idempotencyKey: z.string(keyRule).max(200, keyRule).refine(value => value.trim() !== "", keyRule).nullish(),
+  idempotencyKey,
   dependsOn: z.unknown().optional(),
   triage: z.unknown().optional(),
   uploads: z.unknown().optional(),
   source: cardSource,
   origin: z.unknown().optional(),
 });
+/** Settling a create whose reply was lost: the create's idempotency key, which the handler requires. */
+export const resolveCreate = destructured({ idempotencyKey });
 export const newCardOnly = z.object({
   triage: z.boolean(rule("triage must be true or false")).optional(),
   uploads: z.array(z.string(uploadsRule), uploadsRule).max(50, uploadsRule).nullish(),
@@ -73,14 +76,15 @@ export const newCardOnly = z.object({
 });
 
 const agentsRule = rule(`Agents at once must be 0 (automatic) or from 1 to ${maxMachineAgents}`);
-const webhookRule = rule("discordWebhookUrl must be empty or a https://discord.com/api/webhooks/ URL");
+const webhookRule = rule(`webhookUrl must be empty or ${webhookUrlRule}`);
 export const settingsPatch = z.object({
   confirmRunStart: z.boolean(rule("confirmRunStart must be a boolean")).optional(),
   notifyOnReview: z.boolean(rule("notifyOnReview must be a boolean")).optional(),
   cardDetailsLayout: z.enum(["dialog", "side"], rule("cardDetailsLayout must be dialog or side")).optional(),
   theme: z.enum(themeNames, rule(`theme must be one of: ${themeNames.join(", ")}`)).optional(),
   density: z.enum(["compact", "default", "cozy"], rule("density must be compact, default, or cozy")).optional(),
-  discordWebhookUrl: z.string(webhookRule).refine(value => value === "" || isDiscordWebhookUrl(value), webhookRule).optional(),
+  webhookUrl: z.string(webhookRule).refine(value => value === "" || isWebhookUrl(value), webhookRule).optional(),
+  webhookFormat: z.enum(["json", "discord"], rule("webhookFormat must be json or discord")).optional(),
   showCardModels: z.boolean(rule("showCardModels must be a boolean")).optional(),
   telemetryEnabled: z.boolean(rule("telemetryEnabled must be a boolean")).optional(),
   maxActiveAgents: z.int(rule("maxActiveAgents must be an integer, 0 for automatic")).min(0, agentsRule).max(maxMachineAgents, agentsRule).optional(),

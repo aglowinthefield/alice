@@ -4,7 +4,7 @@ import type { Card, MergeConflict } from "./model.js";
  * A key for one card the web app creates. Sending it again after a lost reply returns the card the first request made.
  * getRandomValues, unlike randomUUID, also works when the board is opened over plain http on another machine.
  */
-const newIdempotencyKey = () =>
+export const newIdempotencyKey = () =>
   `ui:${Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
 
 export async function api<T>(path: string, options?: RequestInit): Promise<T> {

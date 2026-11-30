@@ -61,7 +61,15 @@ import {
 import "highlight.js/styles/github-dark.css";
 import "./style.css";
 import { FilePicker, formatSize, stageUpload } from "./attachments.js";
-import { ago, api, CardDraft, date, listModels, type Created } from "./api.js";
+import {
+  ago,
+  api,
+  CardDraft,
+  date,
+  listModels,
+  newIdempotencyKey,
+  type Created,
+} from "./api.js";
 import { applyOrder, laneName, moveId } from "./model.js";
 import {
   agentPhases,

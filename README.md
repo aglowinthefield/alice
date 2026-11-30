@@ -8,7 +8,6 @@ A local kanban board that hands coding tasks to [Pi](https://pi.dev) agents, one
 
 - [Why Topiary](#why-topiary)
 - [Problems it solves](#problems-it-solves)
-- [Topiary and Hermes](#topiary-and-hermes)
 - [How to use](#how-to-use)
 - [Platforms](#platforms)
 - [A tour](#a-tour)
@@ -47,34 +46,6 @@ flowchart LR
 - **Spend is invisible.** Each attempt shows its tokens and cost, the board shows the last 24 hours, and an optional daily budget stops automatic pickup.
 - **Babysitting.** Opt-in automatic pickup starts Ready cards for you, and unattended review (on for new boards) checks finished cards, sends fixable problems back, and opens the PR on pull-request boards without you.
 
-## Topiary and Hermes
-
-[Hermes](https://github.com/NousResearch/hermes-agent) is a general-purpose agent, and it ships its own [Kanban board](https://hermes-agent.nousresearch.com/docs/user-guide/features/kanban) for routing tasks between agent profiles. Topiary is narrower: a board for coding work, built around Git and review of the diff.
-
-| | Topiary | Hermes Kanban |
-| --- | --- | --- |
-| Board, cards and dependencies | ✅ | ✅ |
-| Local SQLite, no account | ✅ | ✅ |
-| Review lane before Done | ✅ | ✅ |
-| Retries and attempt history | ✅ | ✅ |
-| Git worktree per card | ✅ Always, branch `topiary/CARD_ID` | ⚠️ Opt-in; the default workspace is a scratch directory |
-| Review the code diff in the UI | ✅ | ❌ |
-| Line comments on the diff, sent back as feedback | ✅ | ❌ |
-| One-click merge into local `main` | ✅ | ❌ |
-| Open a PR on approval | ✅ | ✅ |
-| Unattended reviewer agent | ✅ On for new boards, runs the repository's checks itself | ✅ Automatic `sdlc-review` reviewer |
-| Per-attempt tokens and cost | ✅ | ❌ |
-| 24-hour spend and a daily budget that stops pickup | ✅ | ❌ |
-| Dependency graph visualizer | ✅ | ❌ |
-| `doctor` command to check your setup | ✅ | ✅ |
-| Multiple agent profiles and roles | ❌ Pi only | ✅ |
-| Automatic task decomposition | ❌ | ✅ |
-| Several boards | ✅ One per repository | ✅ |
-
-✅ means supported, ⚠️ means partly, ❌ means not supported. For Hermes, ❌ means I didn't find it in its Kanban docs, which change quickly, so check them before relying on a row.
-
-Pick Topiary when you want coding tasks isolated per Git worktree, reviewed as diffs, and approved before anything lands. Pick Hermes Kanban when you need a fleet of differently configured agents.
-
 ## How to use
 
 You need Node 24.10, Git, and [Pi](https://docs.pi.dev/latest/quickstart) 1.0.4 or newer as `pi` on your `PATH`, with a [model provider set up](https://docs.pi.dev/latest/providers).
@@ -87,10 +58,11 @@ npm run dev
 
 Open http://127.0.0.1:5173, then:
 
-1. **Add a repository** by entering its Git root (an absolute or `~/` path). It needs at least one commit.
-2. **Create a card.** New cards start in **Ready**; tick **Start in Triage** to hold one you're unsure of.
-3. **Start it.** Starting a run uses paid model tokens. With auto pickup on, Topiary starts Ready cards itself within the board's limits.
-4. **Review.** When Pi finishes, read the diff, then **Approve and merge into local main** (or **Approve and open PR** on a GitHub pull request board), or **Request changes**.
+1. **Set up.** With no boards, Topiary opens a setup screen that checks Node, Git and your Git identity, Pi and its models, gh, Worktrunk and the data directory, and shows the command or step that fixes each problem.
+2. **Add a repository** by entering its Git root (an absolute or `~/` path). It needs at least one commit.
+3. **Create a card.** Setup offers a small first card, fixing typos in the README, with its expected cost; it waits in **Triage** until you move it to Ready. Other new cards start in **Ready**; tick **Start in Triage** to hold one you're unsure of.
+4. **Start it.** Starting a run uses paid model tokens. With auto pickup on, Topiary starts Ready cards itself within the board's limits.
+5. **Review.** When Pi finishes, read the diff, then **Approve and merge into local main** (or **Approve and open PR** on a GitHub pull request board), or **Request changes**.
 
 Uncommitted files in your checkout don't appear in card worktrees.
 
@@ -127,7 +99,7 @@ These screenshots come from a demo board with real runs. Pi finished one card an
 ## What's next
 
 - Read-only Linear import into local cards, keyed by issue ID. Topiary won't write to Linear.
-- Better process identity checks for interrupted runs, beyond PID liveness.
+- Better process identity checks for interrupted runs on macOS and Windows, beyond PID liveness. Linux already checks the process's working directory.
 - External CI before approval and automatic card creation.
 
 ## Contributing
@@ -151,6 +123,7 @@ npm run format         # fixes formatting in the covered frontend files
 
 - [Trust model](docs/security.md): what a run can read and write, the commands Topiary runs, what leaves your machine, what Topiary stores, and when it pushes. Pi is told not to commit, push, or publish, but **that isn't a sandbox**, so an agent can push wherever your credentials can. Only run agents on repositories you trust.
 - [Reference](docs/reference.md): every feature, setting, CLI command and environment variable.
+- [Topiary and Hermes](docs/hermes.md): how Topiary compares with Hermes's Kanban board.
 
 ## License
 

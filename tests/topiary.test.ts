@@ -569,11 +569,11 @@ test("doctor exits promptly with its own status when the telemetry route stalls"
 test("doctor ends with INFO rows for the CLI's TOPIARY_* variables and the server's settings, hiding secrets", async () => {
   const { doctor, report } = await import(new URL("../scripts/doctor.mjs", import.meta.url).href);
   const checks = await doctor({
-    env: { TOPIARY_URL: "mochi", TOPIARY_DISCORD_WEBHOOK_URL: "https://discord.example/hook/secret", PATH: "/usr/bin" },
-    origin: new URL("http://mochi:4317"), local: false,
+    env: { TOPIARY_URL: "topiary", TOPIARY_DISCORD_WEBHOOK_URL: "https://discord.example/hook/secret", PATH: "/usr/bin" },
+    origin: new URL("http://topiary:4317"), local: false,
     fetchBoards: async () => [],
-    fetchStatus: async () => ({ version: "1.2.3", hostname: "mochi", activeRuns: 2, draining: true }),
-    fetchSettings: async () => ({ agentModels: { work: { model: "claude", thinking: "high" }, review: { model: "", thinking: "" } }, telemetryAvailable: true, telemetryEnabled: false, discordWebhookUrl: "https://discord.example/hook/secret" }),
+    fetchStatus: async () => ({ version: "1.2.3", hostname: "topiary", activeRuns: 2, draining: true }),
+    fetchSettings: async () => ({ agentModels: { work: { model: "claude", thinking: "high" }, review: { model: "", thinking: "" } }, telemetryAvailable: true, telemetryEnabled: false, webhookUrl: "https://discord.example/hook/secret", webhookFormat: "discord" }),
     cliPath: "/opt/topiary/scripts/topiary.mjs",
   });
   const lines = report(checks);
@@ -581,12 +581,12 @@ test("doctor ends with INFO rows for the CLI's TOPIARY_* variables and the serve
   assert.deepEqual(info, [
     "INFO\tcli path\t/opt/topiary/scripts/topiary.mjs",
     "INFO\tenv TOPIARY_DISCORD_WEBHOOK_URL\tset (hidden)",
-    "INFO\tenv TOPIARY_URL\tmochi",
-    "INFO\tserver host\tmochi",
+    "INFO\tenv TOPIARY_URL\ttopiary",
+    "INFO\tserver host\ttopiary",
     "INFO\tserver runs\t2 active, draining for an update",
     "INFO\tserver models\twork claude (high), review default",
     "INFO\tserver telemetry\toff",
-    "INFO\tserver discord\twebhook set",
+    "INFO\tserver webhook\tdiscord webhook set",
   ]);
   assert.ok(!lines.some((line: string) => line.includes("secret")), "secret values never print");
   assert.equal(lines.at(-1), "2 passed, 0 warnings, 0 failed", "INFO rows stay out of the count");
@@ -594,8 +594,8 @@ test("doctor ends with INFO rows for the CLI's TOPIARY_* variables and the serve
 });
 
 test("doctor fails Node before 24.10, whose node:sqlite lacks the setAuthorizer migrations need, and passes 24.10 on", async () => {
-  const { nodeCheck } = await import(new URL("../scripts/doctor.mjs", import.meta.url).href);
-  assert.deepEqual(nodeCheck("24.9.0"), { status: "fail", name: "node", detail: "Topiary needs Node 24.10 or newer, not v24.9.0" });
+  const { nodeCheck } = await import("../server/doctor.ts");
+  assert.deepEqual(nodeCheck("24.9.0"), { status: "fail", name: "node", detail: "Topiary needs Node 24.10 or newer, not v24.9.0", fix: "Install Node 24.10 or newer from https://nodejs.org" });
   assert.deepEqual(nodeCheck("24.10.0"), { status: "pass", name: "node", detail: "v24.10.0" });
   assert.equal(nodeCheck("25.0.0").status, "pass");
   assert.equal(nodeCheck("23.11.0").status, "fail");

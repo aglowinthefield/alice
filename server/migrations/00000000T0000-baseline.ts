@@ -5,7 +5,7 @@ import type { DatabaseSync } from "node:sqlite";
 // later migrations know exactly what came before and don't. PRAGMA user_version 1 to 5 marked the one-off backfills
 // below before migrations were recorded by name.
 //
-// Every default and backfill rule below is a copy of the app's value on main at commit f0fc313, not an import, so changing
+// Every default and backfill rule below is a copy of the app's value on main at commit 186d8aa, not an import, so changing
 // the app later never changes what this migration writes. A new default needs a new migration.
 const now = () => new Date().toISOString();
 const defaultStaleReviewDays = 3;
@@ -94,6 +94,8 @@ export default function baseline(db: DatabaseSync): void {
     CREATE TABLE IF NOT EXISTS card_events (id INTEGER PRIMARY KEY AUTOINCREMENT, cardId TEXT NOT NULL, at TEXT NOT NULL, fromStatus TEXT, toStatus TEXT, reason TEXT NOT NULL DEFAULT '');
     CREATE INDEX IF NOT EXISTS card_events_card ON card_events(cardId, id);
     CREATE TABLE IF NOT EXISTS pr_request_acks (commentId TEXT PRIMARY KEY, at TEXT NOT NULL);
+    -- Keys of creates a client gave up on (see resolveIdempotencyKey): a late request under one makes no card.
+    CREATE TABLE IF NOT EXISTS closed_idempotency_keys (repo TEXT NOT NULL, key TEXT NOT NULL, closedAt TEXT NOT NULL, PRIMARY KEY(repo, key));
     -- Every status change lands here, whichever code path made it. The method that made it then fills in the reason (see explain).
     CREATE TRIGGER IF NOT EXISTS card_status_events AFTER UPDATE OF status ON cards WHEN OLD.status IS NOT NEW.status BEGIN
       INSERT INTO card_events(cardId, at, fromStatus, toStatus) VALUES (NEW.id, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), OLD.status, NEW.status);
@@ -121,7 +123,7 @@ export default function baseline(db: DatabaseSync): void {
   // 1 for a card made outside the board UI (CLI, chat, agents, scripts, plans) until the operator opens the board.
   // Cards that exist before this column are not new, and a card made in the board UI never is.
   if (!cardColumns.has("unseen")) db.exec("ALTER TABLE cards ADD COLUMN unseen INTEGER NOT NULL DEFAULT 0");
-  for (const column of ["prOverrideUrl TEXT", "prNumber INTEGER", "prUrl TEXT", "prState TEXT", "prChecks TEXT", "prError TEXT", "ciReworks INTEGER NOT NULL DEFAULT 0", "ciReworkSha TEXT", "prPushedRunId TEXT", "prCiPending INTEGER NOT NULL DEFAULT 0", "createdCardIds TEXT", "conflictRepairs INTEGER NOT NULL DEFAULT 0", "conflictRepairKey TEXT", "prCommentsSeen TEXT", "autoRetries INTEGER NOT NULL DEFAULT 0", "autoRetryAt TEXT", "prStatusComment TEXT"])
+  for (const column of ["prOverrideUrl TEXT", "prNumber INTEGER", "prUrl TEXT", "prState TEXT", "prChecks TEXT", "prError TEXT", "ciReworks INTEGER NOT NULL DEFAULT 0", "ciReworkSha TEXT", "prPushedRunId TEXT", "prCiPending INTEGER NOT NULL DEFAULT 0", "createdCardIds TEXT", "conflictRepairs INTEGER NOT NULL DEFAULT 0", "conflictRepairKey TEXT", "prCommentsSeen TEXT", "prClosedNumber INTEGER", "autoRetries INTEGER NOT NULL DEFAULT 0", "autoRetryAt TEXT", "prStatusComment TEXT"])
     if (!cardColumns.has(column.split(" ")[0])) db.exec(`ALTER TABLE cards ADD COLUMN ${column}`);
   if (!cardColumns.has("prPushedRunId")) {
     // Before this column, a PR was opened from the latest run unless a CI fix run came after it. When a fix run may
@@ -170,7 +172,14 @@ export default function baseline(db: DatabaseSync): void {
   if (!migratedSettings.has("notifyOnReview")) db.exec("ALTER TABLE settings ADD COLUMN notifyOnReview INTEGER NOT NULL DEFAULT 0 CHECK(notifyOnReview IN (0, 1))");
   if (!migratedSettings.has("agentModels")) db.exec("ALTER TABLE settings ADD COLUMN agentModels TEXT NOT NULL DEFAULT '{}'");
   if (!migratedSettings.has("showCardModels")) db.exec("ALTER TABLE settings ADD COLUMN showCardModels INTEGER NOT NULL DEFAULT 0 CHECK(showCardModels IN (0, 1))");
+  // The Discord-only webhook became a general one. discordWebhookUrl stays, unused, so an older Topiary rolled back to still finds its URL.
   if (!migratedSettings.has("discordWebhookUrl")) db.exec("ALTER TABLE settings ADD COLUMN discordWebhookUrl TEXT NOT NULL DEFAULT ''");
+  if (!migratedSettings.has("webhookUrl") || !migratedSettings.has("webhookFormat")) {
+    if (!migratedSettings.has("webhookUrl")) db.exec("ALTER TABLE settings ADD COLUMN webhookUrl TEXT NOT NULL DEFAULT ''");
+    if (!migratedSettings.has("webhookFormat")) db.exec("ALTER TABLE settings ADD COLUMN webhookFormat TEXT NOT NULL DEFAULT 'json' CHECK(webhookFormat IN ('json', 'discord'))");
+    // A saved Discord URL keeps the Discord format. A webhook saved in the new setting is newer and wins.
+    db.exec("UPDATE settings SET webhookUrl=discordWebhookUrl, webhookFormat='discord' WHERE discordWebhookUrl<>'' AND webhookUrl=''");
+  }
   if (!migratedSettings.has("telemetryEnabled")) db.exec("ALTER TABLE settings ADD COLUMN telemetryEnabled INTEGER NOT NULL DEFAULT 0 CHECK(telemetryEnabled IN (0, 1))");
   // Agents at once across every board; 0 means automatic (see machineAgentLimit in server/repo-limits.ts).
   if (!migratedSettings.has("maxActiveAgents")) db.exec("ALTER TABLE settings ADD COLUMN maxActiveAgents INTEGER NOT NULL DEFAULT 0");
@@ -290,6 +299,8 @@ export default function baseline(db: DatabaseSync): void {
   if (!jobColumns.has("humanChecksGeneration")) db.exec("ALTER TABLE auto_review_jobs ADD COLUMN humanChecksGeneration INTEGER NOT NULL DEFAULT 0");
   if (!jobColumns.has("handoff")) db.exec("ALTER TABLE auto_review_jobs ADD COLUMN handoff TEXT NOT NULL DEFAULT ''");
   if (!jobColumns.has("handoffPending")) db.exec("ALTER TABLE auto_review_jobs ADD COLUMN handoffPending INTEGER NOT NULL DEFAULT 0");
+  if (!jobColumns.has("reviewedWork")) db.exec("ALTER TABLE auto_review_jobs ADD COLUMN reviewedWork TEXT NOT NULL DEFAULT ''");
+  if (!jobColumns.has("reusedFrom")) db.exec("ALTER TABLE auto_review_jobs ADD COLUMN reusedFrom TEXT NOT NULL DEFAULT ''");
   if (!jobColumns.has("reviewedBase")) db.exec("ALTER TABLE auto_review_jobs ADD COLUMN reviewedBase TEXT NOT NULL DEFAULT ''");
   if (!jobColumns.has("reviewedTree")) db.exec("ALTER TABLE auto_review_jobs ADD COLUMN reviewedTree TEXT NOT NULL DEFAULT ''");
   // Older attempts and reviews keep NULL usage so the UI shows "—" rather than an invented 0.

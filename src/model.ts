@@ -13,9 +13,12 @@ import type { Tone } from "./components/ui/badge";
 export type { Card, ReviewWait, Run } from "../shared/wire.js";
 export {
   agentApproved,
+  approveAllOrder,
+  approveInOrder,
   atSendBackLimit,
   cardActivity,
   maxReviewerSendBacks,
+  mergesLocally,
   sendBackText,
   needsYouLabels,
   needsYouStatuses,
@@ -30,6 +33,7 @@ export {
   todaySections,
   waitingOn,
 } from "../shared/card-state.js";
+export type { ApproveAllResult } from "../shared/card-state.js";
 export type Status = CardStatus;
 /** Each card status's house tone. src/style.css maps the --status-* colours the same way. */
 export const statusTone: Record<Status, Tone> = {

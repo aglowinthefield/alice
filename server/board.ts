@@ -18,7 +18,8 @@ import { defaultStaleReviewDays, validateStaleReviewDays } from "../src/stale-re
 import { conflictHotspotCards, conflictHotspotDays, type ConflictHotspot } from "../src/model.js";
 import { classifyRuns, type RunKind } from "../src/run-kinds.js";
 import { repoColors, repoIcons, retiredRepoIcons, type RepoColor, type RepoIcon } from "../src/repo-appearance.js";
-import type { StatsInput } from "./stats.js";
+import { parseTime, type StatsInput } from "./stats.js";
+import type { ActiveWork } from "./metrics.js";
 import { waitsOnDependencies } from "../shared/card-state.js";
 import type { Card, CardPriority, CardSource, CardStatus, ReviewAction, ReviewWait, Run, UsageFields } from "../shared/wire.js";
 export type { Card, CardPriority, CardSource, CardStatus, ReviewAction, ReviewWait, Run };
@@ -119,7 +120,9 @@ export type Approval = { cardId: string; runId: string; candidate: string; prepa
  * `handoff` is what Topiary posts on the draft pull request it opens when the review leaves the card for a person on a
  * board with automatic pull requests; empty for jobs from before it was kept.
  */
-export type AutoReviewJob = { cardId: string; runId: string; state: "running" | "needs_human" | "approved" | "merged" | "pull_request"; details: string; fingerprint: string; startedAt: string; finishedAt: string | null; agent: string; interruptions: number; requeued: number; changes: string; handoff: string; handoffPending: number;
+export type AutoReviewJob = { cardId: string; runId: string; state: "running" | "needs_human" | "approved" | "merged" | "pull_request"; details: string; fingerprint: string;
+  /** The run, tree and diff base the reviewer saw (`run:tree:base`); see the column comment. Empty for older reviews. */
+  work: string; startedAt: string; finishedAt: string | null; agent: string; interruptions: number; requeued: number; changes: string; handoff: string; handoffPending: number;
   /** JSON list of checks only a person can do, from an approve or needs_human verdict; empty when none. */
   humanChecks: string;
   /** JSON list of the indexes into `humanChecks` a person has ticked for this run. */
@@ -509,6 +512,9 @@ export class Board {
     if (!jobColumns.has("interruptions")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN interruptions INTEGER NOT NULL DEFAULT 0");
     if (!jobColumns.has("changes")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN changes TEXT NOT NULL DEFAULT ''");
     if (!jobColumns.has("requeued")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN requeued INTEGER NOT NULL DEFAULT 0");
+    // The run, tree and diff base the reviewer saw (`run:tree:base`). Unlike the fingerprint it ignores main's tip, so
+    // Approve all can tell "main moved" from "the work changed". Older reviews keep '' and fall back to the fingerprint.
+    if (!jobColumns.has("work")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN work TEXT NOT NULL DEFAULT ''");
     if (!jobColumns.has("humanChecks")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN humanChecks TEXT NOT NULL DEFAULT ''");
     if (!jobColumns.has("humanChecksTicked")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN humanChecksTicked TEXT NOT NULL DEFAULT ''");
     if (!jobColumns.has("humanChecksRevision")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN humanChecksRevision INTEGER NOT NULL DEFAULT 0");
@@ -1103,6 +1109,13 @@ export class Board {
   holdAgentSlot(key: string): void { this.queuedForAgentSlot.delete(key); this.heldAgentSlots.add(key); }
   /** Frees the slot `key` holds, or drops it from the queue. */
   releaseAgentSlot(key: string): void { this.queuedForAgentSlot.delete(key); this.heldAgentSlots.delete(key); }
+  /** The card and start time of each of these runs, for the metrics' Running now table. Reads no transcripts. */
+  runsGoingNow(runIds: string[]): ActiveWork[] {
+    if (!runIds.length) return [];
+    const rows = this.db.prepare(`SELECT runs.cardId, runs.startedAt, cards.repo, cards.title FROM runs JOIN cards ON cards.id=runs.cardId WHERE runs.id IN (${runIds.map(() => "?").join(",")})`)
+      .all(...runIds) as { cardId: string; startedAt: string; repo: string; title: string }[];
+    return rows.map(row => ({ kind: "run", repo: row.repo, cardId: row.cardId, title: row.title, startedAt: parseTime(row.startedAt) ?? Date.now() }));
+  }
   /** The machine's agent slots: the limit in force and how many are taken. */
   machineCapacity(): { limit: number; active: number; setting: number } {
     const setting = this.getSettings().maxActiveAgents;
@@ -1406,14 +1419,14 @@ export class Board {
       // A requeued job keeps its row, so the interrupted attempt's spend and agent still count. A real review of a
       // reused hand-off counts as a review again.
       this.db.prepare(`INSERT INTO auto_review_jobs(cardId,runId,state,startedAt,inputTokens,outputTokens,cacheReadTokens,cacheWriteTokens,cost) VALUES (?,?,'running',?,0,0,0,0,0)
-        ON CONFLICT(runId) DO UPDATE SET state='running', details='', fingerprint='', reviewedWork='', reusedFrom='', approvedTree='', humanChecks='', humanChecksTicked='', humanChecksRevision=humanChecksRevision+1, humanChecksGeneration=humanChecksGeneration+1, startedAt=excluded.startedAt, finishedAt=NULL, requeued=0 WHERE requeued=1`).run(cardId, runId, now());
+        ON CONFLICT(runId) DO UPDATE SET state='running', details='', fingerprint='', work='', reviewedWork='', reusedFrom='', approvedTree='', humanChecks='', humanChecksTicked='', humanChecksRevision=humanChecksRevision+1, humanChecksGeneration=humanChecksGeneration+1, startedAt=excluded.startedAt, finishedAt=NULL, requeued=0 WHERE requeued=1`).run(cardId, runId, now());
       this.db.exec("COMMIT");
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
   }
   finishAutoReview(runId: string, state: "needs_human" | "approved" | "merged" | "pull_request", details: string, fingerprint = "", changes?: { path: string; line?: number; comment: string }[], handoff = "",
-    { humanChecks, reviewed, reviewedWork = "", approvedTree = "" }: { humanChecks?: string[]; reviewed?: { base: string; tree: string }; reviewedWork?: string; approvedTree?: string } = {}): void {
-    this.db.prepare("UPDATE auto_review_jobs SET state=?, details=?, fingerprint=?, finishedAt=?, changes=?, handoff=?, humanChecks=?, humanChecksTicked='', humanChecksRevision=humanChecksRevision+1, humanChecksGeneration=humanChecksGeneration+1, reviewedBase=?, reviewedTree=?, reviewedWork=?, approvedTree=? WHERE runId=? AND state='running'")
-      .run(state, redact(details).slice(0, 4000), fingerprint, now(), changes ? JSON.stringify(redactValue(changes)) : "", redact(handoff), humanChecks?.length ? JSON.stringify(redactValue(humanChecks)) : "", reviewed?.base ?? "", reviewed?.tree ?? "", reviewedWork, approvedTree, runId);
+    { humanChecks, reviewed, reviewedWork = "", work = "", approvedTree = "" }: { humanChecks?: string[]; reviewed?: { base: string; tree: string }; reviewedWork?: string; work?: string; approvedTree?: string } = {}): void {
+    this.db.prepare("UPDATE auto_review_jobs SET state=?, details=?, fingerprint=?, work=?, finishedAt=?, changes=?, handoff=?, humanChecks=?, humanChecksTicked='', humanChecksRevision=humanChecksRevision+1, humanChecksGeneration=humanChecksGeneration+1, reviewedBase=?, reviewedTree=?, reviewedWork=?, approvedTree=? WHERE runId=? AND state='running'")
+      .run(state, redact(details).slice(0, 4000), fingerprint, work, now(), changes ? JSON.stringify(redactValue(changes)) : "", redact(handoff), humanChecks?.length ? JSON.stringify(redactValue(humanChecks)) : "", reviewed?.base ?? "", reviewed?.tree ?? "", reviewedWork, approvedTree, runId);
   }
   /**
    * Keeps the reviewer hand-off on `fromRunId` (this run's own, or the card's previous run's) for `runId` at `fingerprint`

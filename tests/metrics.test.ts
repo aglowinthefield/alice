@@ -28,7 +28,7 @@ test("finished runs become counters and a duration histogram; running ones wait 
     reviews: [{ repo: "/code/app", cardId: "c1", state: "merged", agent: "x", startedAt: "2026-01-01 11:00:00", finishedAt: "2026-01-01 11:01:00", cost: 0.25 }, { repo: "/code/app", cardId: "c1", state: "running", agent: "x", startedAt: "2026-01-01 11:00:00", finishedAt: null, cost: 7 }],
     cards: [{ repo: "/code/app", id: "c1", title: "One", status: "ready", createdAt: "", updatedAt: "", attempts: 1, reviewRounds: 2, ciReworks: 1 }, { repo: "/code/app", id: "c2", title: "Two", status: "ready", createdAt: "", updatedAt: "", attempts: 0, reviewRounds: 0, ciReworks: 0 }],
     closes: [],
-  }, { runs: 1, reviews: 0, pullRequests: 2 }, "1.2.3", blockingStats());
+  }, { runs: 1, reviews: 0, pullRequests: 2, work: [] }, "1.2.3", blockingStats());
 
   assert.equal(sample(text, 'topiary_info{version="1.2.3"}'), 1);
   assert.equal(sample(text, 'topiary_runs_total{repo="/code/app",agent="anthropic/opus",status="review",started_by="operator"}'), 2);
@@ -52,7 +52,7 @@ test("finished runs become counters and a duration histogram; running ones wait 
 });
 
 test("label values are escaped", () => {
-  const text = renderMetrics({ runs: [], reviews: [], cards: [{ repo: 'C:\\code\\"odd"\nrepo', id: "c1", title: "Odd", status: "ready", createdAt: "", updatedAt: "", attempts: 0, reviewRounds: 0, ciReworks: 0 }], closes: [] }, { runs: 0, reviews: 0, pullRequests: 0 }, "1", blockingStats());
+  const text = renderMetrics({ runs: [], reviews: [], cards: [{ repo: 'C:\\code\\"odd"\nrepo', id: "c1", title: "Odd", status: "ready", createdAt: "", updatedAt: "", attempts: 0, reviewRounds: 0, ciReworks: 0 }], closes: [] }, { runs: 0, reviews: 0, pullRequests: 0, work: [] }, "1", blockingStats());
   assert.equal(sample(text, 'topiary_cards{repo="C:\\\\code\\\\\\"odd\\"\\nrepo",status="ready"}'), 1);
 });
 
@@ -67,7 +67,7 @@ test("each slow Git call is timed under its own call site and logs a one-line wa
   try { compareWithOriginMain(join(dir, "odd\nrepo")); }
   finally { console.warn = warn; process.env.PATH = previousPath; rmSync(dir, { recursive: true, force: true }); }
 
-  const text = renderMetrics({ runs: [], reviews: [], cards: [], closes: [] }, { runs: 0, reviews: 0, pullRequests: 0 }, "1", blockingStats());
+  const text = renderMetrics({ runs: [], reviews: [], cards: [], closes: [] }, { runs: 0, reviews: 0, pullRequests: 0, work: [] }, "1", blockingStats());
   for (const site of ["origin.compareWithOriginMain.rev-parse", "origin.compareWithOriginMain.rev-list"]) {
     const series = (suffix: string, le?: string) => `topiary_blocking_call_duration_seconds_${suffix}{site="${site}"${le ? `,le="${le}"` : ""}}`;
     assert.equal(sample(text, series("count")), 1, site);

@@ -1,4 +1,5 @@
 import { test } from "node:test";
+import { blockingStats } from "../server/blocking.js";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { execFileSync } from "node:child_process";
@@ -1022,7 +1023,7 @@ async function outOfSendBacks(fakePi = (calls: string) => `#!/bin/sh\necho revie
       return run;
     },
     reviews: () => existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n").length : 0,
-    reviewMetric: () => renderMetrics(item.board.statsInput(), { runs: 0, reviews: 0, pullRequests: 0 }, "test").split("\n").filter(line => line.startsWith("topiary_agent_reviews_total")),
+    reviewMetric: () => renderMetrics(item.board.statsInput(), { runs: 0, reviews: 0, pullRequests: 0 }, "test", blockingStats()).split("\n").filter(line => line.startsWith("topiary_agent_reviews_total")),
     history: () => cardHistory(item.board.getCard(cardId)!, item.board.listCardEvents(cardId), item.board.listRuns(cardId), item.board.listAutoReviewJobs(cardId)).map(entry => entry.text),
   };
 }

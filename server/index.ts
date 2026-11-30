@@ -1,11 +1,12 @@
 import { dataDir as defaultDataDir } from "./data-dir.js";
-import { Discord, isDiscordWebhookUrl } from "./discord.js";
+import { Webhook, isWebhookUrl, webhookUrlRule, legacyWebhookVariables, webhookTarget } from "./webhook.js";
 import { readyFlags } from "../src/card-lint.js";
 import { isTheme, themeNames, type ThemeName } from "../src/themes.js";
 import { command } from "./platform.js";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { chmodSync, closeSync, createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync } from "node:fs";
-import { execFile, execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
+import { blockingStats, execFileSync } from "./blocking.js";
 import { homedir, hostname } from "node:os";
 import { randomUUID } from "node:crypto";
 import { join, extname, isAbsolute, resolve, sep } from "node:path";
@@ -41,11 +42,12 @@ import { machineChecks, sharedRun } from "./doctor.js";
 import { addEnvSecrets, addWebhookSecret } from "./secrets.js";
 
 // Secret values in this environment are hidden from logs, stored transcripts and PR bodies. Agents, hooks and every
-// other child inherit this environment, and none of them needs the webhook, so it leaves the environment here.
-const envDiscordWebhook = process.env.TOPIARY_DISCORD_WEBHOOK_URL;
-delete process.env.TOPIARY_DISCORD_WEBHOOK_URL;
+// other child inherit this environment, and none of them needs the webhook, so the legacy webhook variables leave the
+// environment here.
+const legacyWebhooks: Record<string, string | undefined> = Object.fromEntries(legacyWebhookVariables.map(name => [name, process.env[name]]));
+for (const name of legacyWebhookVariables) delete process.env[name];
 addEnvSecrets();
-addWebhookSecret(envDiscordWebhook);
+for (const url of Object.values(legacyWebhooks)) addWebhookSecret(url);
 
 // The Logs view reads this process's console output from here.
 const logs = new LogBuffer();
@@ -152,7 +154,7 @@ const autoPickup = new AutoPickup(board, worker);
 const version = (() => {
   let packageVersion = "unknown", commit: string | null = null, date: string | null = null;
   try { packageVersion = JSON.parse(readFileSync(join(process.cwd(), "package.json"), "utf8")).version ?? packageVersion; } catch { /* keep unknown */ }
-  try { [commit, date] = execFileSync("git", ["-C", process.cwd(), "log", "-1", "--format=%h%x09%cI"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim().split("\t"); } catch { /* not a checkout */ }
+  try { [commit, date] = execFileSync("index.version.log", "git", ["-C", process.cwd(), "log", "-1", "--format=%h%x09%cI"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim().split("\t"); } catch { /* not a checkout */ }
   return { version: packageVersion, commit, date };
 })();
 // Usage telemetry is off unless TOPIARY_TELEMETRY_ENDPOINT is set and the operator turns it on in Settings. See docs/telemetry.md.
@@ -176,8 +178,9 @@ const githubSync = new GitHubSync(board, dataDir, github, process.env.TOPIARY_WT
 githubSync.onMerged = cardId => integration.updateDependents(cardId);
 /** The machine-wide agent limit in force and how many agents run now, for Settings and the CLI. */
 const agentSlots = () => { const { limit, active } = board.machineCapacity(); return { activeAgentsLimit: limit, activeAgents: active }; };
-// Posts a message to a Discord channel when a run finishes. The webhook comes from Settings, or TOPIARY_DISCORD_WEBHOOK_URL when Settings has none.
-new Discord(board, () => board.getSettings().discordWebhookUrl || envDiscordWebhook);
+// Posts a message to the Settings webhook, or a legacy variable's, when a run finishes.
+new Webhook(board, () => webhookTarget(board.getSettings(), legacyWebhooks));
+for (const name of legacyWebhookVariables) if (legacyWebhooks[name]) console.warn(`${name} is deprecated and goes away in the next release. Paste the URL into Settings > Webhook with the Discord format instead.`);
 /**
  * Runs a push. When the repository's pre-push hook refuses it, the hook's output goes back to the card's coding agent
  * as a new run, like failed CI, and the card (now running) is returned. At the run limit the output waits for a free
@@ -305,7 +308,7 @@ function repoRoot(value: unknown) {
   let root: string;
   try {
     root = realpathSync.native(path);
-    const gitRoot = execFileSync("git", ["-C", root, "rev-parse", "--show-toplevel"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+    const gitRoot = execFileSync("index.repoRoot.rev-parse", "git", ["-C", root, "rev-parse", "--show-toplevel"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
     if (realpathSync.native(gitRoot) !== root) throw new Error("Not a Git repository root");
   } catch { throw new Error(`Repository path is not an existing Git repository root: ${input}`); }
   return root;
@@ -334,7 +337,7 @@ const server = createServer(async (req, res) => {
     if (path === "/metrics" && req.method === "GET") {
       if (process.env.TOPIARY_METRICS !== "1") { send(res, 404, { error: "Metrics are off. Set TOPIARY_METRICS=1 to serve them." }); return; }
       res.writeHead(200, { "Content-Type": "text/plain; version=0.0.4; charset=utf-8", "Cache-Control": "no-store" });
-      res.end(renderMetrics(board.statsInput(), { runs: worker.activeCount, reviews: autoReview.activeCount, pullRequests: autoPullRequest.activeCount }, version.version));
+      res.end(renderMetrics(board.statsInput(), { runs: worker.activeCount, reviews: autoReview.activeCount, pullRequests: autoPullRequest.activeCount }, version.version, blockingStats()));
       return;
     }
     if (path === "/api/status" && req.method === "GET") {
@@ -371,13 +374,14 @@ const server = createServer(async (req, res) => {
     }
     if (path === "/api/settings" && req.method === "PATCH") {
       const input = await body(req);
-      if (!("confirmRunStart" in input) && !("notifyOnReview" in input) && !("cardDetailsLayout" in input) && !("theme" in input) && !("density" in input) && !("showCardModels" in input) && !("agentModels" in input) && !("discordWebhookUrl" in input) && !("telemetryEnabled" in input) && !("maxActiveAgents" in input)) throw new Error("Specify a setting to update");
+      if (!("confirmRunStart" in input) && !("notifyOnReview" in input) && !("cardDetailsLayout" in input) && !("theme" in input) && !("density" in input) && !("showCardModels" in input) && !("agentModels" in input) && !("webhookUrl" in input) && !("webhookFormat" in input) && !("telemetryEnabled" in input) && !("maxActiveAgents" in input)) throw new Error("Specify a setting to update");
       if ("confirmRunStart" in input && typeof input.confirmRunStart !== "boolean") throw new Error("confirmRunStart must be a boolean");
       if ("notifyOnReview" in input && typeof input.notifyOnReview !== "boolean") throw new Error("notifyOnReview must be a boolean");
       if ("cardDetailsLayout" in input && input.cardDetailsLayout !== "dialog" && input.cardDetailsLayout !== "side") throw new Error("cardDetailsLayout must be dialog or side");
       if ("theme" in input && !isTheme(input.theme)) throw new Error(`theme must be one of: ${themeNames.join(", ")}`);
       if ("density" in input && input.density !== "compact" && input.density !== "default" && input.density !== "cozy") throw new Error("density must be compact, default, or cozy");
-      if ("discordWebhookUrl" in input && (typeof input.discordWebhookUrl !== "string" || (input.discordWebhookUrl !== "" && !isDiscordWebhookUrl(input.discordWebhookUrl)))) throw new Error("discordWebhookUrl must be empty or a https://discord.com/api/webhooks/ URL");
+      if ("webhookUrl" in input && (typeof input.webhookUrl !== "string" || (input.webhookUrl !== "" && !isWebhookUrl(input.webhookUrl)))) throw new Error(`webhookUrl must be empty or ${webhookUrlRule}`);
+      if ("webhookFormat" in input && input.webhookFormat !== "json" && input.webhookFormat !== "discord") throw new Error("webhookFormat must be json or discord");
       if ("showCardModels" in input && typeof input.showCardModels !== "boolean") throw new Error("showCardModels must be a boolean");
       if ("telemetryEnabled" in input && typeof input.telemetryEnabled !== "boolean") throw new Error("telemetryEnabled must be a boolean");
       if ("maxActiveAgents" in input && !Number.isSafeInteger(input.maxActiveAgents)) throw new Error("maxActiveAgents must be an integer, 0 for automatic");
@@ -393,7 +397,8 @@ const server = createServer(async (req, res) => {
         density: "density" in input ? input.density as "compact" | "default" | "cozy" : undefined,
         showCardModels: "showCardModels" in input ? input.showCardModels as boolean : undefined,
         agentModels: "agentModels" in input ? validateAgentModels(input.agentModels) : undefined,
-        discordWebhookUrl: "discordWebhookUrl" in input ? input.discordWebhookUrl as string : undefined,
+        webhookUrl: "webhookUrl" in input ? input.webhookUrl as string : undefined,
+        webhookFormat: "webhookFormat" in input ? input.webhookFormat as "json" | "discord" : undefined,
         maxActiveAgents: "maxActiveAgents" in input ? input.maxActiveAgents as number : undefined,
       }), telemetryAvailable: telemetry.available, ...agentSlots() }); return;
     }
@@ -428,7 +433,7 @@ const server = createServer(async (req, res) => {
       const root = repoRoot(new URL(req.url ?? "/", "http://localhost").searchParams.get("path"));
       // Card worktrees start from HEAD, so the UI refuses a repository with no commit yet and says how to make one.
       let hasCommit = true;
-      try { execFileSync("git", ["-C", root, "rev-parse", "--verify", "--quiet", "HEAD"], { stdio: "ignore" }); } catch { hasCommit = false; }
+      try { execFileSync("index.repo-check.rev-parse", "git", ["-C", root, "rev-parse", "--verify", "--quiet", "HEAD"], { stdio: "ignore" }); } catch { hasCommit = false; }
       send(res, 200, { root, hasCommit }); return;
     }
     if (path === "/api/boards" && req.method === "GET") { const counts = board.cardCounts(), fresh = board.newCardCounts(), unread = board.chatUnreadCounts(), hotspots = board.conflictHotspots(); send(res, 200, board.listBoards().map(item => ({ ...item, conflictHotspots: hotspots[item.repo] ?? [], cardCounts: counts[item.repo] ?? {}, newCards: fresh[item.repo] ?? 0, chatUnread: unread[item.id] ?? 0 }))); return; }

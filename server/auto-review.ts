@@ -1,5 +1,6 @@
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
+import { execFileSync } from "./blocking.js";
 import { command, killTree } from "./platform.js";
 import { Board, RunLimitError, type Attachment, type Card, type RepoBoard, type Run } from "./board.js";
 import { agentsInStream, settledReply, usageInStream } from "./agent.js";
@@ -100,7 +101,7 @@ function previousReviewPrompt({ changes, since }: PreviousReview): string {
 export function personaPaths(worktree: string): string[] {
   try {
     // -z keeps names unquoted; only blobs count, so a submodule or directory named *.md is skipped.
-    return execFileSync("git", ["-C", worktree, "ls-tree", "-r", "-z", "refs/heads/main", "--", "docs/personas"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })
+    return execFileSync("auto-review.personaPaths.ls-tree", "git", ["-C", worktree, "ls-tree", "-r", "-z", "refs/heads/main", "--", "docs/personas"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })
       .split("\0").map(entry => /^\d+ blob [0-9a-f]+\t(docs\/personas\/[^/]+\.md)$/.exec(entry)?.[1]).filter((path): path is string => !!path).sort();
   } catch { return []; }
 }
@@ -326,7 +327,7 @@ export class AutoReview {
       const pullRequests = this.board.integrationFor(card.repo) === "github-pr";
       const attachments: Attachment[] = this.board.listAttachments(card.id);
       const worktree = run.worktree;
-      const mergeBase = (ref: string) => execFileSync("git", ["-C", worktree, "merge-base", ref, "HEAD"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+      const mergeBase = (ref: string) => execFileSync("auto-review.process.merge-base", "git", ["-C", worktree, "merge-base", ref, "HEAD"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
       const base = mergeBase("main");
       // A pull-request card is rebased onto origin/main, which local main can lag, so its replay base comes from there.
       let replayBase = base;

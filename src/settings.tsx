@@ -175,13 +175,12 @@ export function SettingsPage({
               </Group>
               <Group title="Notifications">
                 <PushNotificationsField onError={setError} />
-                <DiscordWebhookField
-                  key={settings?.discordWebhookUrl ?? ""}
-                  value={settings?.discordWebhookUrl ?? ""}
+                <WebhookField
+                  key={`${settings?.webhookUrl} ${settings?.webhookFormat}`}
+                  url={settings?.webhookUrl ?? ""}
+                  format={settings?.webhookFormat ?? "json"}
                   disabled={locked}
-                  onSave={(discordWebhookUrl) =>
-                    saveSettings({ discordWebhookUrl })
-                  }
+                  onSave={saveSettings}
                 />
               </Group>
               <Group title="Cards" disabled={locked}>
@@ -403,38 +402,76 @@ function VersionFooter() {
   );
 }
 
-function DiscordWebhookField({
-  value,
+/** URL and format save together, once focus leaves the field or the format changes, so picking a format right after typing a URL is one save. */
+function WebhookField({
+  url,
+  format,
   disabled,
   onSave,
 }: {
-  value: string;
+  url: string;
+  format: "json" | "discord";
   disabled: boolean;
-  onSave: (url: string) => void;
+  onSave: (update: {
+    webhookUrl: string;
+    webhookFormat: "json" | "discord";
+  }) => void;
 }) {
-  const [draft, setDraft] = useState(value);
+  const [draft, setDraft] = useState(url);
+  const save = (webhookFormat: "json" | "discord") => {
+    if (draft.trim() !== url || webhookFormat !== format)
+      onSave({ webhookUrl: draft.trim(), webhookFormat });
+  };
   return (
-    <label className="block border-b border-hairline py-3">
-      <span className="block text-sm text-ink">Discord webhook</span>
-      <Input
-        type="password"
-        autoComplete="off"
-        spellCheck={false}
-        className="mt-2"
-        placeholder="https://discord.com/api/webhooks/..."
-        value={draft}
-        disabled={disabled}
-        onChange={(event) => setDraft(event.target.value)}
-        onBlur={() => {
-          if (draft.trim() !== value) onSave(draft.trim());
-        }}
-      />
-      <span className="mt-1 block text-xs leading-relaxed text-ink-muted">
-        Topiary posts to this channel when a run finishes. If this is empty,
-        Topiary uses TOPIARY_DISCORD_WEBHOOK_URL. If both are empty, Topiary
-        does not post.
+    <div
+      className="border-b border-hairline py-3"
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) save(format);
+      }}
+      // Pressing a label or the help text would blur the URL box before the label moves focus to its control, saving
+      // the URL alone. Keep focus where it is; the label still moves it on click.
+      onMouseDown={(event) => {
+        if (
+          !(event.target instanceof HTMLInputElement) &&
+          !(event.target instanceof HTMLSelectElement)
+        )
+          event.preventDefault();
+      }}
+    >
+      <label className="block">
+        <span className="block text-sm text-ink">Webhook</span>
+        <Input
+          type="password"
+          autoComplete="off"
+          spellCheck={false}
+          className="mt-2"
+          placeholder="https://example.com/hooks/topiary"
+          value={draft}
+          disabled={disabled}
+          onChange={(event) => setDraft(event.target.value)}
+        />
+      </label>
+      <label className="mt-3 flex items-center gap-3 text-sm text-ink">
+        <span>Format</span>
+        <Select
+          aria-label="Webhook format"
+          value={format}
+          disabled={disabled}
+          onChange={(event) => save(event.target.value as "json" | "discord")}
+          className="w-40"
+        >
+          <option value="json">JSON</option>
+          <option value="discord">Discord</option>
+        </Select>
+      </label>
+      <span className="mt-2 block text-xs leading-relaxed text-ink-muted">
+        Topiary posts to this URL when a run is ready for review or fails.
+        Choose Discord for a Discord channel webhook. When this is empty and the
+        server sets TOPIARY_DISCORD_WEBHOOK_URL or ALICE_DISCORD_WEBHOOK_URL,
+        Topiary posts there in Discord format until the next release; otherwise
+        it does not post.
       </span>
-    </label>
+    </div>
   );
 }
 

@@ -6,7 +6,7 @@ import { sharedCacheEnv } from "./shared-cache-env.js";
 import { validateSharedCaches, type SharedCache } from "../shared/shared-caches.js";
 import { defaultChatModel, parseAgentModels, parseBoardAgentModels, resolveAgentModel, validateAgentModel, validateAgentModels, validateBoardAgentModels, type AgentModel, type AgentModels, type AgentPhase, type BoardAgentModels } from "../shared/agent-models.js";
 import { githubRepo, parsePullRequestUrl } from "./github-url.js";
-import { atMachineCapacity, atRunCapacity, autoStartRefusal, machineAgentLimit, maxMachineAgents, budgetReached, dailyStartsReached, loopGuards, nextStartAt, runLimits } from "./repo-limits.js";
+import { atMachineCapacity, atRunCapacity, autoStartRefusal, freeAgentSlots, freeReviewSlots, machineAgentLimit, maxMachineAgents, budgetReached, dailyStartsReached, loopGuards, nextStartAt, runLimits } from "./repo-limits.js";
 import { runTimeoutMinutes, validateRunCostLimit, validateRunTimeoutMinutes } from "../shared/run-limits.js";
 import { classifyProviderFailure, isProviderFailureKind, type ProviderFailureKind } from "./provider-failure.js";
 import { summarizeFailure } from "./failure-summary.js";
@@ -133,6 +133,12 @@ const boardFields = "id, repo, icon, color, remoteUrl, autoReviewEnabled, autoRe
 /** Where a card was created: the board's own UI, or anywhere else (CLI, chat, agents, GitHub, plans). */
 export type CardOrigin = "ui" | "api";
 const now = () => new Date().toISOString();
+/** How many of `items` there are, reading no more than `most` of them. */
+function countUpTo(items: Iterable<unknown>, most: number): number {
+  let count = 0;
+  if (most > 0) for (const _ of items) if (++count >= most) break;
+  return count;
+}
 /** Minutes an automatic run that failed on a `transient` or `rate-limit` provider error waits before pickup retries its card. */
 const autoRetryDelaysMinutes = loopGuards.autoRetryDelaysMinutes;
 /** A status change (fromStatus/toStatus set) or a note (both null), with why it happened. */
@@ -278,7 +284,7 @@ export class Board {
     // 1 for a card made outside the board UI (CLI, chat, agents, scripts, plans) until the operator opens the board.
     // Cards that exist before this column are not new, and a card made in the board UI never is.
     if (!cardColumns.has("unseen")) this.db.exec("ALTER TABLE cards ADD COLUMN unseen INTEGER NOT NULL DEFAULT 0");
-    for (const column of ["prOverrideUrl TEXT", "prNumber INTEGER", "prUrl TEXT", "prState TEXT", "prChecks TEXT", "prError TEXT", "ciReworks INTEGER NOT NULL DEFAULT 0", "ciReworkSha TEXT", "prPushedRunId TEXT", "prCiPending INTEGER NOT NULL DEFAULT 0", "createdCardIds TEXT", "conflictRepairs INTEGER NOT NULL DEFAULT 0", "conflictRepairKey TEXT", "prCommentsSeen TEXT", "autoRetries INTEGER NOT NULL DEFAULT 0", "autoRetryAt TEXT"])
+    for (const column of ["prOverrideUrl TEXT", "prNumber INTEGER", "prUrl TEXT", "prState TEXT", "prChecks TEXT", "prError TEXT", "ciReworks INTEGER NOT NULL DEFAULT 0", "ciReworkSha TEXT", "prPushedRunId TEXT", "prCiPending INTEGER NOT NULL DEFAULT 0", "createdCardIds TEXT", "conflictRepairs INTEGER NOT NULL DEFAULT 0", "conflictRepairKey TEXT", "prCommentsSeen TEXT", "autoRetries INTEGER NOT NULL DEFAULT 0", "autoRetryAt TEXT", "prStatusComment TEXT"])
       if (!cardColumns.has(column.split(" ")[0])) this.db.exec(`ALTER TABLE cards ADD COLUMN ${column}`);
     if (!cardColumns.has("prPushedRunId")) {
       // Before this column, a PR was opened from the latest run unless a CI fix run came after it. When a fix run may
@@ -653,6 +659,10 @@ export class Board {
   recordPullRequestPush(cardId: string, runId: string): void {
     this.db.prepare("UPDATE cards SET prPushedRunId=? WHERE id=?").run(runId, cardId);
   }
+  /** Remembers Topiary's status comment on the card's PR (`owner/repo#number:commentId`). */
+  setPrStatusComment(cardId: string, value: string): void {
+    this.db.prepare("UPDATE cards SET prStatusComment=? WHERE id=?").run(value, cardId);
+  }
   recordPullRequestError(cardId: string, error: string): void {
     this.db.prepare("UPDATE cards SET prError=? WHERE id=?").run(redact(error).slice(0, 4000), cardId);
   }
@@ -950,10 +960,25 @@ export class Board {
     const row = this.db.prepare(`SELECT ${boardFields} FROM boards WHERE repo=? AND archived=0`).get(repo) as BoardRow | undefined;
     return row ? this.toBoard(row).autoPickupStarts : 0;
   }
-  /** Agents working now on every board: card runs and agent reviews. */
+  /**
+   * Agents Topiary runs outside card runs and agent reviews, by key: automatic pull requests (drafted with Pi and pushed
+   * through the repository's hooks) and pull request drafts written at Review. A review that opens its pull request
+   * already holds a slot. Only this process runs them, so a restart starts both sets empty.
+   */
+  private heldAgentSlots = new Set<string>();
+  /** Such work waiting for an agent slot, by key. `waitingForAgentSlot` counts it, so pickup leaves it a slot. */
+  private queuedForAgentSlot = new Set<string>();
+  /** Agents working now on every board: card runs, agent reviews and pull request drafts. */
   activeAgents(): number {
-    return (this.db.prepare("SELECT (SELECT COUNT(*) FROM cards WHERE status='running') + (SELECT COUNT(*) FROM auto_review_jobs WHERE state='running') AS n").get() as { n: number }).n;
+    return (this.db.prepare("SELECT (SELECT COUNT(*) FROM cards WHERE status='running') + (SELECT COUNT(*) FROM auto_review_jobs WHERE state='running') AS n").get() as { n: number }).n +
+      this.heldAgentSlots.size;
   }
+  /** Queues work outside card runs and reviews for an agent slot; `holdAgentSlot` takes it. */
+  queueForAgentSlot(key: string): void { this.queuedForAgentSlot.add(key); }
+  /** Takes an agent slot for work outside card runs and reviews, which stops waiting if it was queued. */
+  holdAgentSlot(key: string): void { this.queuedForAgentSlot.delete(key); this.heldAgentSlots.add(key); }
+  /** Frees the slot `key` holds, or drops it from the queue. */
+  releaseAgentSlot(key: string): void { this.queuedForAgentSlot.delete(key); this.heldAgentSlots.delete(key); }
   /** The machine's agent slots: the limit in force and how many are taken. */
   machineCapacity(): { limit: number; active: number; setting: number } {
     const setting = this.getSettings().maxActiveAgents;
@@ -963,10 +988,33 @@ export class Board {
   atMachineCapacity(): boolean {
     return atMachineCapacity(this.getSettings().maxActiveAgents, this.activeAgents());
   }
-  /** Why pickup may not start another card on this board now (machine, board capacity, daily starts or budget), or null. */
-  autoStartRefusal(repoBoard: RepoBoard): ReturnType<typeof autoStartRefusal> {
+  /**
+   * Why pickup may not start another card on this board now (machine, board capacity, daily starts or budget), or null.
+   * `waiting` is `waitingForAgentSlot()`, which a scan over every pickup board takes once; a claim leaves it out to count afresh.
+   */
+  autoStartRefusal(repoBoard: RepoBoard, waiting?: number): ReturnType<typeof autoStartRefusal> {
+    const setting = this.getSettings().maxActiveAgents, active = this.activeAgents();
     return autoStartRefusal(repoBoard, { running: this.runningCount(repoBoard.repo), starts: repoBoard.autoPickupStarts, cost24h: repoBoard.cost24h,
-      machine: { setting: this.getSettings().maxActiveAgents, active: this.activeAgents() } });
+      machine: { setting, active, waiting: waiting ?? this.waitingForAgentSlot(setting, active) } });
+  }
+  /**
+   * Finished cards that only the machine's agent limit keeps from their next step: work queued with
+   * `queueForAgentSlot`, agent reviews (on each board, up to its free review slots) and automatic pull requests. Pickup
+   * needs no more than the free agent slots, so counting stops there and a full machine reads no Review cards at all.
+   */
+  waitingForAgentSlot(setting = this.getSettings().maxActiveAgents, active = this.activeAgents()): number {
+    const free = freeAgentSlots(setting, active);
+    let waiting = Math.min(free, this.queuedForAgentSlot.size);
+    for (const repoBoard of this.listBoards()) {
+      if (waiting >= free) break;
+      if (repoBoard.autoReviewEnabled) {
+        const reviewing = (this.db.prepare("SELECT COUNT(*) AS n FROM auto_review_jobs JOIN cards ON cards.id=auto_review_jobs.cardId WHERE auto_review_jobs.state='running' AND cards.repo=?")
+          .get(repoBoard.repo) as { n: number }).n;
+        waiting += countUpTo(this.awaitingReview(repoBoard), Math.min(free - waiting, freeReviewSlots(repoBoard, reviewing)));
+      }
+      waiting += countUpTo(this.awaitingAutoPullRequest(repoBoard), free - waiting);
+    }
+    return waiting;
   }
   /** Days a card may sit in Review before it counts as stale (0 turns the mark and the digest off). */
   setStaleReviewDays(id: string, days: unknown): RepoBoard {
@@ -980,10 +1028,13 @@ export class Board {
     this.db.prepare("UPDATE boards SET limitsEnabled=? WHERE id=?").run(enabled ? 1 : 0, id);
     return this.getBoard(id)!;
   }
-  listAutoPickupCandidates(): { card: Card; board: RepoBoard }[] {
+  /** `waiting` is `waitingForAgentSlot()` when the caller has it already; otherwise it is counted once for every board. */
+  listAutoPickupCandidates(waiting?: number): { card: Card; board: RepoBoard }[] {
     const result: { card: Card; board: RepoBoard }[] = [];
-    for (const repoBoard of this.listBoards().filter(item => item.autoPickupEnabled)) {
-      if (repoBoard.integrationError || this.autoStartRefusal(repoBoard)) continue;
+    const boards = this.listBoards().filter(item => item.autoPickupEnabled);
+    if (boards.length) waiting ??= this.waitingForAgentSlot();
+    for (const repoBoard of boards) {
+      if (repoBoard.integrationError || this.autoStartRefusal(repoBoard, waiting)) continue;
       // One query per board, not one card lookup per Ready card: pickup asks every 2 seconds.
       // A card waiting out its retry backoff is skipped until its time comes.
       const rows = this.db.prepare(`${cardQuery} WHERE cards.repo=? AND cards.status='ready' AND (cards.autoRetryAt IS NULL OR cards.autoRetryAt<=?)
@@ -1026,17 +1077,23 @@ export class Board {
    * hook that keeps refusing the agent's fixes cannot loop forever.
    */
   listAutoPullRequestCandidates(): { card: Card; run: Run }[] {
-    const result: { card: Card; run: Run }[] = [];
-    for (const repoBoard of this.listBoards().filter(item => item.integration === "github-pr" && item.autoPullRequestEnabled)) {
-      const ids = this.db.prepare(`SELECT id FROM cards WHERE repo=? AND status='review'`).all(repoBoard.repo) as { id: string }[];
-      for (const { id } of ids) {
-        const card = this.getCard(id), run = this.listRuns(id)[0];
-        if (card && run && this.awaitsAutoPullRequest(repoBoard, card, run)) result.push({ card, run });
-      }
-    }
-    return result.sort((a, b) => a.run.finishedAt!.localeCompare(b.run.finishedAt!));
+    return this.listBoards().flatMap(repoBoard => [...this.awaitingAutoPullRequest(repoBoard)])
+      .sort((a, b) => a.run.finishedAt!.localeCompare(b.run.finishedAt!))
+      .flatMap(({ cardId, run }) => { const card = this.getCard(cardId); return card ? [{ card, run }] : []; });
   }
-  private awaitsAutoPullRequest(repoBoard: RepoBoard, card: Card, run: Run): boolean {
+  /**
+   * The board's Review cards waiting for an automatic pull request, in no particular order. It reads only the columns
+   * eligibility needs: a full card also places every Review card in the review queue, which counting cannot afford.
+   */
+  private *awaitingAutoPullRequest(repoBoard: RepoBoard): Generator<{ cardId: string; run: Run }> {
+    if (repoBoard.integration !== "github-pr" || !repoBoard.autoPullRequestEnabled) return;
+    const cards = this.db.prepare(`SELECT id, prOverrideUrl, prPushedRunId FROM cards WHERE repo=? AND status='review'`).all(repoBoard.repo) as Pick<Card, "id" | "prOverrideUrl" | "prPushedRunId">[];
+    for (const card of cards) {
+      const run = this.listRuns(card.id)[0];
+      if (run && this.awaitsAutoPullRequest(repoBoard, card, run)) yield { cardId: card.id, run };
+    }
+  }
+  private awaitsAutoPullRequest(repoBoard: RepoBoard, card: Pick<Card, "id" | "prOverrideUrl" | "prPushedRunId">, run: Run): boolean {
     const attempts = this.db.prepare("SELECT COUNT(*) AS n, SUM(runId=?) AS tried FROM auto_pull_requests WHERE cardId=?").get(run.id, card.id) as { n: number; tried: number | null };
     return run.status === "review" && !!run.finishedAt && !!repoBoard.autoPullRequestEnabledAt && run.finishedAt > repoBoard.autoPullRequestEnabledAt &&
       !run.ciFix && !card.prOverrideUrl && !card.prPushedRunId && !attempts.tried && attempts.n < loopGuards.autoPullRequestPushes &&
@@ -1055,21 +1112,29 @@ export class Board {
     // Requested changes stay on the job for a manual retry; a handoff marks them as findings for a person instead of a rerun.
     return job?.state === "needs_human" && (job.changes === "" || job.handoff !== "") ? job.handoff || "The agent review did not reach a verdict." : null;
   }
-  /** Records that Topiary is opening `runId`'s pull request on its own. False when the run is no longer a candidate. */
+  /**
+   * Records that Topiary is opening `runId`'s pull request on its own, which holds an agent slot until
+   * `finishAutoPullRequest`. False when the run is no longer a candidate.
+   */
   claimAutoPullRequest(cardId: string, runId: string): boolean {
     if (!this.listAutoPullRequestCandidates().some(item => item.card.id === cardId && item.run.id === runId)) return false;
-    return this.db.prepare("INSERT OR IGNORE INTO auto_pull_requests(runId, cardId, at) VALUES (?, ?, ?)").run(runId, cardId, now()).changes === 1;
+    const claimed = this.db.prepare("INSERT OR IGNORE INTO auto_pull_requests(runId, cardId, at) VALUES (?, ?, ?)").run(runId, cardId, now()).changes === 1;
+    if (claimed) this.holdAgentSlot(`pull-request:${runId}`);
+    return claimed;
   }
+  /** The automatic pull request `claimAutoPullRequest` started has opened or failed, and its agent slot is free. */
+  finishAutoPullRequest(runId: string): void { this.releaseAgentSlot(`pull-request:${runId}`); }
   /** The board's Review cards whose agent review has not started, oldest finished run first: the order they start in. */
   private reviewsAwaiting(repoBoard: RepoBoard): { cardId: string; run: Run }[] {
-    if (!repoBoard.autoReviewEnabled) return [];
+    return [...this.awaitingReview(repoBoard)].sort((a, b) => a.run.finishedAt!.localeCompare(b.run.finishedAt!));
+  }
+  private *awaitingReview(repoBoard: RepoBoard): Generator<{ cardId: string; run: Run }> {
+    if (!repoBoard.autoReviewEnabled) return;
     const ids = this.db.prepare(`SELECT id FROM cards WHERE repo=? AND status='review'`).all(repoBoard.repo) as { id: string }[];
-    const waiting: { cardId: string; run: Run }[] = [];
     for (const { id } of ids) {
       const run = this.listRuns(id)[0];
-      if (run && this.awaitsAutoReview(repoBoard, id, run)) waiting.push({ cardId: id, run });
+      if (run && this.awaitsAutoReview(repoBoard, id, run)) yield { cardId: id, run };
     }
-    return waiting.sort((a, b) => a.run.finishedAt!.localeCompare(b.run.finishedAt!));
   }
   /**
    * Topiary changed a Review card's work itself (brought it up to date with main), so a finished agent review of the

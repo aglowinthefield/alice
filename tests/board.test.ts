@@ -1,6 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Board, reportFromOutput, CardChangedError } from "../server/board.js";
@@ -543,22 +545,74 @@ test("existing repository boards gain removal support on upgrade", () => {
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("restart preserves interrupted work as blocked rather than dispatching it again", () => {
+test("restart keeps a run whose Pi process is still running interrupted until it is gone", async () => {
   const dir = mkdtempSync(join(tmpdir(), "topiary-test-"));
+  const pi = spawn(process.execPath, ["-e", "setInterval(() => {}, 1e6)"], { cwd: dir, stdio: "ignore" });
   try {
     const path = join(dir, "board.sqlite");
     const first = new Board(path);
     const card = first.createCard({ title: "A ticket", body: "", repo: dir });
     first.setStatus(card.id, "ready");
-    first.claim(card.id);
+    first.attach(first.claim(card.id).id, pi.pid!, dir);
     first.close();
     const second = new Board(path);
     second.recoverInterruptedRuns();
-    assert.equal(second.listCards()[0]?.status, "interrupted");
+    assert.equal(second.getCard(card.id)?.status, "interrupted");
+    assert.equal(second.isStartQueued(card.id), false);
     assert.throws(() => second.claim(card.id), /interrupted/);
+    assert.throws(() => second.resolveInterrupted(card.id), /may still be running/);
+    pi.kill();
+    await once(pi, "exit");
     assert.equal(second.resolveInterrupted(card.id).status, "failed");
     assert.equal(second.claim(card.id).attempt, 2);
     second.close();
+  } finally { pi.kill(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("restart releases a run whose Pi process is gone and starts it again once", () => {
+  const dir = mkdtempSync(join(tmpdir(), "topiary-test-"));
+  try {
+    const path = join(dir, "board.sqlite");
+    const first = new Board(path);
+    // A PID no process has, and on Linux a live PID (this test's) whose directory isn't the run's worktree.
+    const pids = [4_194_305, ...(process.platform === "linux" ? [process.pid] : [])];
+    const cards = pids.map(pid => {
+      const card = first.createCard({ title: `PID ${pid}`, body: "", repo: dir });
+      first.setStatus(card.id, "ready");
+      first.attach(first.claim(card.id).id, pid, join(dir, "worktree"));
+      return card;
+    });
+    first.close();
+    const second = new Board(path);
+    second.recoverInterruptedRuns();
+    for (const card of cards) {
+      assert.equal(second.getCard(card.id)?.status, "failed", card.title);
+      assert.equal(second.listRuns(card.id)[0]?.status, "interrupted");
+      assert.match(second.listCardEvents(card.id).at(-1)?.reason ?? "", /process is gone, so the card was released/);
+    }
+    // The retry waits for a run slot rather than replaying straight away like a start queued during a drain.
+    assert.deepEqual(second.takeQueuedStarts(), []);
+    assert.deepEqual(second.listSlotQueuedStarts().map(item => [item.card.id, item.why]), cards.map(card => [card.id, "after a server restart cut off attempt 1"]));
+    second.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a second interruption in a row leaves the card in Failed without starting it again", () => {
+  const dir = mkdtempSync(join(tmpdir(), "topiary-test-"));
+  try {
+    const path = join(dir, "board.sqlite");
+    const board = new Board(path);
+    const card = board.createCard({ title: "A ticket", body: "", repo: dir });
+    board.setStatus(card.id, "ready");
+    board.claim(card.id);
+    board.recoverInterruptedRuns();
+    assert.deepEqual(board.listSlotQueuedStarts().map(item => item.card.id), [card.id]);
+    assert.equal(board.claim(card.id).attempt, 2);
+    board.recoverInterruptedRuns();
+    assert.equal(board.getCard(card.id)?.status, "failed");
+    assert.equal(board.isStartQueued(card.id), false);
+    assert.match(board.listCardEvents(card.id).at(-1)?.reason ?? "", /second attempt in a row/);
+    board.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

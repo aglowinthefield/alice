@@ -982,8 +982,11 @@ server.listen(port, bindHost, () => { console.log(`Topiary listening on http://$
   for (const cardId of board.takeQueuedStarts()) {
     const card = board.getCard(cardId);
     if (!card || ["triage", "running", "done", "archived"].includes(card.status)) continue;
-    try { worker.start(card, "manual", "from a start queued during the last restart", undefined, true); }
+    const why = "from a start queued during the last restart";
+    try { worker.start(card, "manual", why, undefined, true); }
     catch (error) {
+      // The board's run limit is full (a restart retry may hold the slot): wait for a free slot instead of dropping it.
+      if (error instanceof RunLimitError) { board.queueStart(cardId, { why }); continue; }
       const message = error instanceof Error ? error.message : String(error);
       board.noteCard(cardId, `A start queued during the last restart could not run: ${message}`);
       console.error(`Queued start for card ${cardId} failed: ${message}`);

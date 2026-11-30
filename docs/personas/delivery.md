@@ -42,4 +42,4 @@ Reviews, CI fixes and conflict repairs are agent runs. Conflict repairs were a q
 ## How to run things here
 
 - `npm ci`, then `npm test` (Node 24) and `npm run build`.
-- Focused: `node --import tsx --import ./tests/setup.ts --test tests/auto-review.test.ts tests/github-pr.test.ts tests/integration.test.ts`.
+- Focused: `node --import tsx --import ./tests/setup.ts --test tests/auto-review.test.ts tests/github-pr*.test.ts tests/integration.test.ts`.

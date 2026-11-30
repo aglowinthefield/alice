@@ -121,6 +121,10 @@ export type AutoReviewJob = { cardId: string; runId: string; state: "running" | 
   humanChecksRevision: number;
   /** Goes up only when a re-review is queued, starts or finishes, so a client knows a list was replaced even when its checks read the same. */
   humanChecksGeneration: number;
+  /** JSON `{ base, tree, text }`: the merge base, tree and card text a reviewer hand-off judged (see `AutoReview`); empty for every other outcome. */
+  reviewedWork: string;
+  /** The run whose hand-off this row repeats for a later attempt, without an agent review; empty for a real review. */
+  reusedFrom: string;
   /** The merge base with main and the Git tree a send-back reviewed, so the next review can diff what changed since; empty otherwise. */
   reviewedBase: string;
   reviewedTree: string } & UsageFields;
@@ -158,7 +162,7 @@ const cardQuery = `SELECT cards.*, COALESCE(SUM(runs.turns), 0) AS turns, COALES
   (SELECT COUNT(DISTINCT rc.runId) FROM review_comments rc WHERE rc.cardId=cards.id AND rc.state='requested') AS reviewRounds,
   CASE WHEN EXISTS (SELECT 1 FROM boards b WHERE b.repo=cards.repo AND b.autoReviewEnabled=1) THEN ${reviewerSendBackCount} END AS reviewerSendBacks,
   COALESCE((SELECT latest.agent FROM runs latest WHERE latest.cardId=cards.id ORDER BY latest.attempt DESC LIMIT 1), '') AS runAgent,
-  COALESCE((SELECT job.agent FROM auto_review_jobs job WHERE job.cardId=cards.id ORDER BY job.startedAt DESC LIMIT 1), '') AS reviewAgent,
+  COALESCE((SELECT job.agent FROM auto_review_jobs job WHERE job.cardId=cards.id AND job.reusedFrom='' ORDER BY job.startedAt DESC LIMIT 1), '') AS reviewAgent,
   (SELECT latest.lastActivityAt FROM runs latest WHERE latest.cardId=cards.id ORDER BY latest.attempt DESC LIMIT 1) AS lastActivityAt,
   -- Cards that reached Review before status changes were recorded fall back to their last update.
   CASE WHEN cards.status='review' THEN COALESCE((SELECT MAX(e.at) FROM card_events e WHERE e.cardId=cards.id AND e.toStatus='review'), cards.updatedAt) END AS reviewSince,
@@ -458,6 +462,8 @@ export class Board {
     if (!jobColumns.has("humanChecksGeneration")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN humanChecksGeneration INTEGER NOT NULL DEFAULT 0");
     if (!jobColumns.has("handoff")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN handoff TEXT NOT NULL DEFAULT ''");
     if (!jobColumns.has("handoffPending")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN handoffPending INTEGER NOT NULL DEFAULT 0");
+    if (!jobColumns.has("reviewedWork")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN reviewedWork TEXT NOT NULL DEFAULT ''");
+    if (!jobColumns.has("reusedFrom")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN reusedFrom TEXT NOT NULL DEFAULT ''");
     if (!jobColumns.has("reviewedBase")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN reviewedBase TEXT NOT NULL DEFAULT ''");
     if (!jobColumns.has("reviewedTree")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN reviewedTree TEXT NOT NULL DEFAULT ''");
     // Older attempts and reviews keep NULL usage so the UI shows "—" rather than an invented 0.
@@ -1139,6 +1145,7 @@ export class Board {
   /**
    * Topiary changed a Review card's work itself (brought it up to date with main), so a finished agent review of the
    * old work no longer counts and the card goes back in the queue. Returns whether an agent review is now waiting.
+   * A card out of reviewer send-backs whose own changes stayed the same keeps its hand-off there; see `AutoReview.keepHandoff`.
    */
   requeueAutoReview(cardId: string, runId: string): boolean {
     const card = this.getCard(cardId), run = this.getRun(runId), repoBoard = card && this.boardForRepo(card.repo);
@@ -1232,11 +1239,11 @@ export class Board {
   getAutoReviewJob(runId: string): AutoReviewJob | undefined {
     return this.db.prepare("SELECT * FROM auto_review_jobs WHERE runId=?").get(runId) as AutoReviewJob | undefined;
   }
-  /** Every run, agent review and card, for the Statistics page to aggregate; see server/stats.ts. */
+  /** Every run, agent review (not hand-offs reused without one) and card, for the Statistics page and metrics; see server/stats.ts. */
   statsInput(): StatsInput {
     return {
       runs: this.db.prepare(`SELECT cards.repo AS repo, runs.cardId, runs.status, runs.startedBy, runs.agent, runs.ciFix, runs.startedAt, runs.finishedAt, runs.cost, runs.inputTokens, runs.outputTokens, runs.cacheReadTokens, runs.cacheWriteTokens, runs.cacheTasks, runs.cacheHits, runs.cacheSavedMs FROM runs JOIN cards ON cards.id=runs.cardId WHERE runs.startedAt IS NOT NULL`).all() as StatsInput["runs"],
-      reviews: this.db.prepare(`SELECT cards.repo AS repo, job.state, job.agent, job.startedAt, job.finishedAt, job.cost FROM auto_review_jobs job JOIN cards ON cards.id=job.cardId`).all() as StatsInput["reviews"],
+      reviews: this.db.prepare(`SELECT cards.repo AS repo, job.state, job.agent, job.startedAt, job.finishedAt, job.cost FROM auto_review_jobs job JOIN cards ON cards.id=job.cardId WHERE job.reusedFrom=''`).all() as StatsInput["reviews"],
       cards: this.db.prepare(`SELECT repo, status, createdAt, updatedAt, reviewRounds, ciReworks, attempts FROM (SELECT cards.*, (SELECT COUNT(*) FROM runs WHERE runs.cardId=cards.id) AS attempts, (SELECT COUNT(DISTINCT rc.runId) FROM review_comments rc WHERE rc.cardId=cards.id AND rc.state='requested') AS reviewRounds FROM cards)`).all() as StatsInput["cards"],
       closes: this.db.prepare(`SELECT cards.repo AS repo, e.at, e.closeReason AS reason FROM card_events e JOIN cards ON cards.id=e.cardId WHERE e.closeReason IS NOT NULL`).all() as StatsInput["closes"],
     };
@@ -1249,16 +1256,38 @@ export class Board {
     try {
       const candidate = this.listAutoReviewCandidates().find(item => item.card.id === cardId && item.run.id === runId);
       if (!candidate) throw new Error("Auto-review is not eligible for this card");
-      // A requeued job keeps its row, so the interrupted attempt's spend and agent still count.
+      // A requeued job keeps its row, so the interrupted attempt's spend and agent still count. A real review of a
+      // reused hand-off counts as a review again.
       this.db.prepare(`INSERT INTO auto_review_jobs(cardId,runId,state,startedAt,inputTokens,outputTokens,cacheReadTokens,cacheWriteTokens,cost) VALUES (?,?,'running',?,0,0,0,0,0)
-        ON CONFLICT(runId) DO UPDATE SET state='running', details='', fingerprint='', humanChecks='', humanChecksTicked='', humanChecksRevision=humanChecksRevision+1, humanChecksGeneration=humanChecksGeneration+1, startedAt=excluded.startedAt, finishedAt=NULL, requeued=0 WHERE requeued=1`).run(cardId, runId, now());
+        ON CONFLICT(runId) DO UPDATE SET state='running', details='', fingerprint='', reviewedWork='', reusedFrom='', humanChecks='', humanChecksTicked='', humanChecksRevision=humanChecksRevision+1, humanChecksGeneration=humanChecksGeneration+1, startedAt=excluded.startedAt, finishedAt=NULL, requeued=0 WHERE requeued=1`).run(cardId, runId, now());
       this.db.exec("COMMIT");
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
   }
   finishAutoReview(runId: string, state: "needs_human" | "approved" | "merged" | "pull_request", details: string, fingerprint = "", changes?: { path: string; line?: number; comment: string }[], handoff = "",
-    { humanChecks, reviewed }: { humanChecks?: string[]; reviewed?: { base: string; tree: string } } = {}): void {
-    this.db.prepare("UPDATE auto_review_jobs SET state=?, details=?, fingerprint=?, finishedAt=?, changes=?, handoff=?, humanChecks=?, humanChecksTicked='', humanChecksRevision=humanChecksRevision+1, humanChecksGeneration=humanChecksGeneration+1, reviewedBase=?, reviewedTree=? WHERE runId=? AND state='running'")
-      .run(state, redact(details).slice(0, 4000), fingerprint, now(), changes ? JSON.stringify(redactValue(changes)) : "", redact(handoff), humanChecks?.length ? JSON.stringify(redactValue(humanChecks)) : "", reviewed?.base ?? "", reviewed?.tree ?? "", runId);
+    { humanChecks, reviewed, reviewedWork = "" }: { humanChecks?: string[]; reviewed?: { base: string; tree: string }; reviewedWork?: string } = {}): void {
+    this.db.prepare("UPDATE auto_review_jobs SET state=?, details=?, fingerprint=?, finishedAt=?, changes=?, handoff=?, humanChecks=?, humanChecksTicked='', humanChecksRevision=humanChecksRevision+1, humanChecksGeneration=humanChecksGeneration+1, reviewedBase=?, reviewedTree=?, reviewedWork=? WHERE runId=? AND state='running'")
+      .run(state, redact(details).slice(0, 4000), fingerprint, now(), changes ? JSON.stringify(redactValue(changes)) : "", redact(handoff), humanChecks?.length ? JSON.stringify(redactValue(humanChecks)) : "", reviewed?.base ?? "", reviewed?.tree ?? "", reviewedWork, runId);
+  }
+  /**
+   * Keeps the reviewer hand-off on `fromRunId` (this run's own, or the card's previous run's) for `runId` at `fingerprint`
+   * instead of starting an agent review, and says why in the card's history. False when the run is no longer a candidate.
+   */
+  keepAutoReview(cardId: string, runId: string, fromRunId: string, fingerprint: string): boolean {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const kept = this.listAutoReviewCandidates().some(item => item.card.id === cardId && item.run.id === runId) && (runId === fromRunId
+        // The same run keeps its row, so its spend and ticked checks stay.
+        ? this.db.prepare("UPDATE auto_review_jobs SET fingerprint=?, requeued=0 WHERE runId=? AND requeued=1 AND state='needs_human'").run(fingerprint, runId).changes === 1
+        // A new run gets a copy marked reused: it cost nothing, names no agent, asks for no rerun, and is not a review.
+        : this.db.prepare(`INSERT OR IGNORE INTO auto_review_jobs(cardId,runId,state,details,fingerprint,startedAt,finishedAt,handoff,humanChecks,reviewedWork,reusedFrom,inputTokens,outputTokens,cacheReadTokens,cacheWriteTokens,cost)
+          SELECT cardId, ?, 'needs_human', details, ?, ?, ?, handoff, humanChecks, reviewedWork, CASE WHEN reusedFrom<>'' THEN reusedFrom ELSE runId END, 0, 0, 0, 0, 0
+          FROM auto_review_jobs WHERE runId=? AND cardId=? AND state='needs_human'`)
+          .run(runId, fingerprint, now(), now(), fromRunId, cardId).changes === 1);
+      this.db.exec("COMMIT");
+      const source = this.getRun(this.getAutoReviewJob(runId)?.reusedFrom || runId);
+      if (kept) this.noteCard(cardId, `Kept the agent reviewer's hand-off${source && source.id !== runId ? ` on attempt ${source.attempt}` : ""} without reviewing again: the card is out of reviewer send-backs, and only main moved under its changes since that review.`);
+      return kept;
+    } catch (error) { this.db.exec("ROLLBACK"); throw error; }
   }
   /** Ticks or unticks one of the checks the agent reviewer left for a person on this run. Ticks belong to the run. */
   tickHumanCheck(cardId: string, runId: string, revision: number, index: number, ticked: boolean): AutoReviewJob {

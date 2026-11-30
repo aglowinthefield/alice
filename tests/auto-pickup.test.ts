@@ -1,6 +1,7 @@
 import { test, mock } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
+import { preMigrationDatabase } from "./pre-migration.js";
 import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -154,24 +155,23 @@ test("an explicit disable or a pause never resumes by itself", async () => {
     assert.equal(item.board.listRuns(waiting.id).length, 0);
   } finally { await item.close(); }
 });
-test("boards an older version paused for a failed run resume on startup", async () => {
-  const item = fixture();
+test("boards an older version paused for a failed run resume on startup", () => {
+  const dir = mkdtempSync(join(tmpdir(), "topiary-auto-pickup-"));
   let reopened: Board | undefined;
   try {
-    item.board.setAutoPickup(item.repoBoard.id, true, 1);
-    const db = new DatabaseSync(join(item.dir, "board.sqlite"));
+    const path = join(dir, "board.sqlite"), db = preMigrationDatabase(path);
     try {
       db.exec("ALTER TABLE boards ADD COLUMN autoPickupResumeOnResolution INTEGER NOT NULL DEFAULT 0");
-      db.prepare("UPDATE boards SET autoPickupEnabled=0, autoPickupError=?, autoPickupResumeOnResolution=1 WHERE id=?")
-        .run("An automatic run failed; inspect and integrate its card before pickup resumes", item.repoBoard.id);
+      db.prepare("INSERT INTO boards(id, repo, autoPickupEnabled, pickupConcurrency, autoPickupError, autoPickupResumeOnResolution) VALUES ('b1', ?, 0, 1, ?, 1)")
+        .run(join(dir, "repo"), "An automatic run failed; inspect and integrate its card before pickup resumes");
     } finally { db.close(); }
-    reopened = new Board(join(item.dir, "board.sqlite"));
-    assert.equal(reopened.getBoard(item.repoBoard.id)?.autoPickupEnabled, true);
-    assert.equal(reopened.getBoard(item.repoBoard.id)?.autoPickupError, "");
-    const check = new DatabaseSync(join(item.dir, "board.sqlite"));
+    reopened = new Board(path);
+    assert.equal(reopened.getBoard("b1")?.autoPickupEnabled, true);
+    assert.equal(reopened.getBoard("b1")?.autoPickupError, "");
+    const check = new DatabaseSync(path);
     try { assert.equal((check.prepare("SELECT COUNT(*) AS n FROM pragma_table_info('boards') WHERE name='autoPickupResumeOnResolution'").get() as { n: number }).n, 0); }
     finally { check.close(); }
-  } finally { reopened?.close(); await item.close(); }
+  } finally { reopened?.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 test("with limits off, a used-up start limit and budget do not stop pickup, and concurrency still does", async () => {
   const item = fixture();

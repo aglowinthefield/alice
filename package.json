@@ -7,6 +7,9 @@
   "bin": {
     "topiary": "./scripts/topiary.mjs"
   },
+  "engines": {
+    "node": ">=24.10"
+  },
   "scripts": {
     "dev": "concurrently -k \"node scripts/dev-server.mjs\" \"TOPIARY_VITE_PORT=15173 vite --host 127.0.0.1\"",
     "build": "npm run format:check && npm run lint && knip && tsrs -b && vite build",
@@ -44,7 +47,8 @@
     "recharts": "^3.10.1",
     "tailwindcss": "^4.1.16",
     "three": "^0.186.1",
-    "web-push": "^4.0.0"
+    "web-push": "^4.0.0",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.12.4",

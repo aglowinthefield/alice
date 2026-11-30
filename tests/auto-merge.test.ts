@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { Board } from "../server/board.js";
+import { migrate, migrations } from "../server/migrate.js";
 import { Integration } from "../server/integration.js";
 import { fixture, type Fixture, git, commitArgs, reviewedCard, approve } from "./github-pr-fixture.js";
 
@@ -308,22 +308,18 @@ test("auto-merge: main going red during a pass stops the next merge in that pass
   } finally { f.cleanup(); }
 });
 
-test("auto-merge: Merge automatically is on for new boards, and an upgrade turns it on for every board but silk-remix", () => {
+test("auto-merge: Merge automatically is on for new boards, and its migration turns it on for every existing board but silk-remix", () => {
   const f = fixture();
   try {
     assert.equal(f.repoBoard.autoMergeEnabled, true);
-    const path = join(f.dir, "upgrade.sqlite");
-    let board = new Board(path);
-    const widgets = board.addRepo(f.repo), remix = board.addRepo(f.upstream.replace(/upstream$/, "silk-remix"));
-    board.close();
+    const path = join(f.dir, "upgrade.sqlite"), name = migrations.find(item => item.name.endsWith("-auto-merge"))!.name;
     const handle = new DatabaseSync(path);
-    handle.exec("ALTER TABLE boards DROP COLUMN autoMergeEnabled; ALTER TABLE boards DROP COLUMN autoMergePausedSha");
-    handle.close();
-    board = new Board(path);
     try {
-      assert.equal(board.getBoard(widgets.id)!.autoMergeEnabled, true);
-      assert.equal(board.getBoard(remix.id)!.autoMergeEnabled, false);
-      assert.equal(board.getBoard(widgets.id)!.autoMergePausedSha, "");
-    } finally { board.close(); }
+      migrate(handle, migrations.filter(item => item.name < name));
+      handle.prepare("INSERT INTO boards(id, repo) VALUES ('widgets', ?), ('remix', ?)").run(f.repo, f.upstream.replace(/upstream$/, "silk-remix"));
+      migrate(handle);
+      const rows = handle.prepare("SELECT id, autoMergeEnabled, autoMergePausedSha FROM boards ORDER BY id").all();
+      assert.deepEqual(rows.map(row => ({ ...row })), [{ id: "remix", autoMergeEnabled: 0, autoMergePausedSha: "" }, { id: "widgets", autoMergeEnabled: 1, autoMergePausedSha: "" }]);
+    } finally { handle.close(); }
   } finally { f.cleanup(); }
 });

@@ -1,0 +1,523 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawn, execFileSync } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+// Every API route answers a valid body and the invalid bodies main already rejected with main's status code. The
+// table was recorded against main's hand-written handlers, so it passes there unchanged; a difference is a regression
+// in the route table or its schemas. Where a valid body still fails on the card's state, the expected error shows the
+// body got past validation.
+
+async function freePort(): Promise<number> {
+  const listener = createServer();
+  await new Promise<void>(resolve => listener.listen(0, "127.0.0.1", resolve));
+  const address = listener.address();
+  if (!address || typeof address === "string") throw new Error("No test port");
+  await new Promise<void>(resolve => listener.close(() => resolve()));
+  return address.port;
+}
+function gitRepo(path: string) {
+  mkdirSync(path, { recursive: true });
+  execFileSync("git", ["init", "-q", path]);
+  writeFileSync(join(path, "README.md"), "parity\n");
+  execFileSync("git", ["-C", path, "add", "."]);
+  execFileSync("git", ["-C", path, "-c", "user.name=Parity", "-c", "user.email=parity@example.invalid", "commit", "-qm", "init"]);
+}
+
+/** A body sent as is, with its own Content-Type; anything else is sent as JSON, and undefined sends no body. */
+type Raw = { raw: string; type: string };
+const raw = (text: string, type = "application/json"): Raw => ({ raw: text, type });
+const isRaw = (body: unknown): body is Raw => typeof body === "object" && body !== null && "raw" in body && "type" in body;
+/** Method, path under /api (or /metrics), body, main's status, and a pattern main's error matched. */
+type Case = [string, string, unknown, number, RegExp?];
+const hex = "a".repeat(64);
+
+test("every route accepts and rejects request bodies as main did", async () => {
+  const home = mkdtempSync(join(tmpdir(), "topiary-parity-"));
+  const bin = join(home, "bin");
+  mkdirSync(bin);
+  for (const name of ["pi", "gh"]) { writeFileSync(join(bin, name), "#!/bin/sh\nexit 1\n"); chmodSync(join(bin, name), 0o755); }
+  const repos = Object.fromEntries(["local", "github", "renamed", "rename-target", "added"].map(name => [name, join(home, name)]));
+  for (const path of Object.values(repos)) gitRepo(path);
+  const port = await freePort();
+  const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
+    cwd: process.cwd(),
+    env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, USERPROFILE: home, TOPIARY_DATA_DIR: join(home, "data"), TOPIARY_PORT: String(port), TOPIARY_PI_BIN: join(bin, "pi"), TOPIARY_GH_BIN: join(bin, "gh"), TOPIARY_WT_BIN: "", TOPIARY_METRICS: "" },
+    stdio: ["ignore", "pipe", "pipe", "ipc"],
+  });
+  let output = "";
+  child.stderr?.on("data", chunk => { output += chunk.toString(); });
+  const base = `http://127.0.0.1:${port}`;
+  const call = async (method: string, path: string, body?: unknown) => {
+    const sent = body === undefined ? {} : isRaw(body) ? { headers: { "Content-Type": body.type }, body: body.raw } : { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
+    const response = await fetch(base + (path.startsWith("/metrics") ? path : "/api" + path), { method, ...sent });
+    const text = await response.text();
+    let data: { error?: unknown; id?: unknown } = {};
+    try { data = JSON.parse(text) ?? {}; } catch { /* not JSON */ }
+    return { status: response.status, data };
+  };
+  try {
+    const deadline = Date.now() + 60_000;
+    while (true) {
+      try { await fetch(base + "/api/boards"); break; }
+      catch {
+        if (child.exitCode !== null || Date.now() > deadline) throw new Error("Server did not start: " + output);
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+    }
+    // Fixtures: a local board with cards and chats, a GitHub board, and a board to rename.
+    const board = async (repo: string) => (await call("POST", "/boards", { repo })).data.id as string;
+    const A = await board(repos.local), G = await board(repos.github), R = await board(repos.renamed);
+    await call("PATCH", `/boards/${G}/settings`, { remoteUrl: "https://github.com/example/parity" });
+    assert.equal((await call("PATCH", `/boards/${G}/settings`, { integration: "github-pr" })).status, 200);
+    const card = async (on: string, title: string) => (await call("POST", `/boards/${on}/cards`, { title, body: "" })).data.id as string;
+    const T = await card(A, "Triage"), S = await card(A, "Status"), Dc = await card(A, "Discussion"), GT = await card(G, "GitHub");
+    const archived = await card(A, "Archive");
+    assert.equal((await call("POST", `/boards/${A}/cards/${archived}/close`, {})).status, 200);
+    const closing = [await card(A, "Close 1"), await card(A, "Close 2"), await card(A, "Close 3"), await card(A, "Close 4")];
+    const chat = async () => (await call("POST", `/boards/${A}/chats`, {})).data.id as string;
+    const C = await chat(), C2 = await chat(), C3 = await chat();
+    const a = `/boards/${A}`, t = `${a}/cards/${T}`, gt = `/boards/${G}/cards/${GT}`, c = `${a}/chats/${C}`;
+    const settings = `${a}/settings`, pickup = { autoPickupEnabled: false, autoPickupToggle: true, pickupConcurrency: 1 };
+    const newCard = { title: "New", body: "" };
+    // A valid body that the card's state then refuses: any error but the pull request field check.
+    const accepted = /^(?!Pull request title)/;
+
+    const cases: Case[] = [
+      ["GET", "/metrics", undefined, 404],
+      ["GET", "/status", undefined, 200],
+      ["GET", "/push/key", undefined, 200],
+      ["POST", "/push/subscriptions", { endpoint: "https://push.example/a", keys: { p256dh: "k", auth: "a" }, extra: 1 }, 201],
+      ["POST", "/push/subscriptions", { endpoint: "http://push.example/a", keys: { p256dh: "k", auth: "a" } }, 400],
+      ["POST", "/push/subscriptions", { endpoint: "https://push.example/a" }, 400],
+      ["POST", "/push/subscriptions", { endpoint: "https://push.example/a", keys: { p256dh: "k", auth: "a".repeat(101) } }, 400],
+      ["POST", "/push/subscriptions", { endpoint: "https://push.example/a", keys: "k" }, 400],
+      ["POST", "/push/subscriptions", raw("[]"), 400],
+      ["POST", "/push/subscriptions", raw("null"), 400],
+      ["POST", "/push/subscriptions", raw("{}", "text/plain"), 400],
+      ["POST", "/push/subscriptions", undefined, 400],
+      ["DELETE", "/push/subscriptions", { endpoint: "https://push.example/a" }, 200],
+      ["DELETE", "/push/subscriptions", { endpoint: 5 }, 400],
+      ["DELETE", "/push/subscriptions", {}, 400],
+      ["POST", "/update", undefined, 400],
+      ["GET", "/logs?after=x", undefined, 400],
+      ["GET", "/logs?after=0", undefined, 200],
+      ["GET", "/settings", undefined, 200],
+      ["PATCH", "/settings", { confirmRunStart: false, extra: 1 }, 200],
+      ["PATCH", "/settings", {}, 400],
+      ["PATCH", "/settings", { extra: 1 }, 400],
+      ["PATCH", "/settings", raw("[]"), 400],
+      ["PATCH", "/settings", raw("5"), 400],
+      ["PATCH", "/settings", raw("null"), 400],
+      ["PATCH", "/settings", raw("   "), 400],
+      ["PATCH", "/settings", raw("{}", "text/plain"), 400],
+      ["PATCH", "/settings", { confirmRunStart: "no" }, 400],
+      ["PATCH", "/settings", { notifyOnReview: null }, 400],
+      ["PATCH", "/settings", { cardDetailsLayout: "side" }, 200],
+      ["PATCH", "/settings", { cardDetailsLayout: "top" }, 400],
+      ["PATCH", "/settings", { theme: "nope" }, 400],
+      ["PATCH", "/settings", { density: "cozy" }, 200],
+      ["PATCH", "/settings", { density: "huge" }, 400],
+      ["PATCH", "/settings", { webhookUrl: "" }, 200],
+      ["PATCH", "/settings", { webhookUrl: "https://example.com/hook" }, 200],
+      ["PATCH", "/settings", { webhookUrl: "ftp://example.com/hook" }, 400],
+      ["PATCH", "/settings", { webhookUrl: 5 }, 400],
+      ["PATCH", "/settings", { webhookFormat: "discord" }, 200],
+      ["PATCH", "/settings", { webhookFormat: "slack" }, 400],
+      ["PATCH", "/settings", { showCardModels: 1 }, 400],
+      ["PATCH", "/settings", { telemetryEnabled: true }, 400],
+      ["PATCH", "/settings", { telemetryEnabled: false }, 200],
+      ["PATCH", "/settings", { telemetryEnabled: "yes" }, 400],
+      ["PATCH", "/settings", { maxActiveAgents: 0 }, 200],
+      ["PATCH", "/settings", { maxActiveAgents: 1.5 }, 400],
+      ["PATCH", "/settings", { maxActiveAgents: -1 }, 400],
+      ["PATCH", "/settings", { maxActiveAgents: 999 }, 400],
+      ["PATCH", "/settings", { maxActiveAgents: "2" }, 400],
+      ["PATCH", "/settings", { agentModels: { work: { model: " openai/parity ", thinking: "low" } } }, 200],
+      ["PATCH", "/settings", { agentModels: { work: { model: "a b" } } }, 400],
+      ["PATCH", "/settings", { agentModels: { work: { model: "x".repeat(201) } } }, 400],
+      ["PATCH", "/settings", { agentModels: { work: { model: "-flag" } } }, 400],
+      ["PATCH", "/settings", { agentModels: { work: { thinking: "loud" } } }, 400],
+      ["PATCH", "/settings", { agentModels: { work: { model: "x", extra: 1 } } }, 400],
+      ["PATCH", "/settings", { agentModels: { lunch: {} } }, 400],
+      ["PATCH", "/settings", { agentModels: [] }, 400],
+      ["PATCH", "/settings", { agentModels: null }, 400],
+      ["PATCH", "/settings", { agentModels: { work: null } }, 400],
+      ["PATCH", "/settings", raw('{"agentModels":{"work":{"__proto__":null}}}'), 400],
+      ["PATCH", "/settings", { agentModels: {} }, 200],
+      ["POST", "/telemetry/doctor", { checks: ["git"] }, 202],
+      ["POST", "/telemetry/doctor", { checks: "git" }, 202],
+      ["POST", "/telemetry/doctor", {}, 202],
+      ["POST", "/telemetry/doctor", raw("[]"), 202],
+      ["POST", "/telemetry/doctor", raw("5"), 202],
+      ["POST", "/telemetry/doctor", raw("null"), 400],
+      ["POST", "/telemetry/doctor", raw("{}", "text/plain"), 400],
+      ["GET", "/path-suggestions?path=relative", undefined, 200],
+      ["GET", "/repository-root?path=", undefined, 400],
+      ["GET", "/boards", undefined, 200],
+      ["GET", "/cards", undefined, 200],
+      ["GET", "/running", undefined, 200],
+      ["GET", "/stats?days=x", undefined, 400],
+      ["GET", "/stats", undefined, 200],
+      ["POST", "/boards", { repo: repos.added }, 201],
+      ["POST", "/boards", { repo: repos.added }, 400],
+      ["POST", "/boards", { repo: "   " }, 400],
+      ["POST", "/boards", { repo: "" }, 400],
+      ["POST", "/boards", { repo: 5 }, 400],
+      ["POST", "/boards", {}, 400],
+      ["POST", "/boards", { repo: "relative/path" }, 400],
+      ["POST", "/boards", raw("{}", "text/plain"), 400],
+      ["PATCH", `/boards/${R}`, { repo: " " }, 400],
+      ["PATCH", `/boards/${R}`, { repo: 5 }, 400],
+      ["PATCH", `/boards/${R}`, { repo: repos["rename-target"] }, 200],
+      ["PATCH", "/boards/missing", { repo: repos["rename-target"] }, 404],
+      ["DELETE", "/boards/missing", undefined, 404],
+      ["GET", a, undefined, 404],
+      ["POST", a + "/pull-requests/12/merge", undefined, 400],
+      ["POST", a + "/pull-requests/abc/merge", undefined, 404],
+      ["POST", "/boards/missing/pull-requests/1/merge", undefined, 404],
+      ["POST", a + "/auto-pickup/reset-limit", undefined, 400, /not currently reached/],
+      ["POST", a + "/sync", undefined, 400],
+      ["POST", "/boards/missing/sync", undefined, 404],
+      ["PATCH", settings, { icon: "juniper", color: "violet" }, 200],
+      ["PATCH", settings, { icon: "juniper" }, 400],
+      ["PATCH", settings, { icon: "rocket", color: "violet" }, 400],
+      ["PATCH", settings, { icon: 1, color: "violet" }, 400],
+      ["PATCH", settings, { icon: "juniper", color: "violet", staleReviewDays: 3 }, 400],
+      ["PATCH", settings, { agentModels: {} }, 200],
+      ["PATCH", settings, { agentModels: { retry: { model: "openai/parity" } } }, 200],
+      ["PATCH", settings, { agentModels: { retry: { model: 7 } } }, 400],
+      ["PATCH", settings, { agentModels: {}, limitsEnabled: true }, 400],
+      ["PATCH", settings, { integration: "local" }, 200],
+      ["PATCH", settings, { integration: "svn" }, 400],
+      ["PATCH", settings, { integration: "github-pr" }, 400],
+      ["PATCH", settings, { integration: "local", extra: 1 }, 400],
+      ["PATCH", settings, { remoteUrl: "" }, 200],
+      ["PATCH", settings, { remoteUrl: 5 }, 400],
+      ["PATCH", settings, { remoteUrl: "ftp://example.com/x" }, 400],
+      ["PATCH", settings, { remoteUrl: "", extra: 1 }, 400],
+      ["PATCH", settings, pickup, 200],
+      ["PATCH", settings, { ...pickup, sharedCaches: false, theme: "x" }, 400, /Update auto-pickup separately/],
+      ["PATCH", settings, { autoPickupEnabled: false }, 200],
+      ["PATCH", settings, { pickupConcurrency: 1 }, 200],
+      ["PATCH", settings, { pickupDailyLimit: 5, pickupCostBudget: null }, 200],
+      ["PATCH", settings, { pickupConcurrency: 9 }, 400],
+      ["PATCH", settings, { autoPickupEnabled: false, pickupConcurrency: 1 }, 400, /Send autoPickupEnabled on its own/],
+      ["PATCH", settings, { autoPickupEnabled: false, autoPickupToggle: false }, 400, /autoPickupToggle must be true/],
+      ["PATCH", settings, { autoPickupToggle: true }, 400, /autoPickupToggle must be true/],
+      ["PATCH", settings, { pickupConcurrency: 1, autoPickupToggle: true }, 400, /autoPickupToggle must be true/],
+      ["PATCH", settings, { runTimeoutMinutes: 30, autoPickupToggle: true }, 400, /autoPickupToggle must be true/],
+      ["PATCH", settings, { runTimeoutMinutes: 30 }, 200],
+      ["PATCH", settings, { runCostLimit: 2.5 }, 200],
+      ["PATCH", settings, { runTimeoutMinutes: 60, runCostLimit: null }, 200],
+      ["PATCH", settings, { runTimeoutMinutes: 5 }, 400, /Run time limit must be/],
+      ["PATCH", settings, { runTimeoutMinutes: 30.5 }, 400, /Run time limit must be/],
+      ["PATCH", settings, { runTimeoutMinutes: "30" }, 400, /Run time limit must be/],
+      ["PATCH", settings, { runCostLimit: 0 }, 400, /Per-run cost limit/],
+      ["PATCH", settings, { runCostLimit: "1" }, 400, /Per-run cost limit/],
+      ["PATCH", settings, { runTimeoutMinutes: 30, staleReviewDays: 3 }, 400, /Update runTimeoutMinutes/],
+      ["PATCH", settings, { icon: "juniper", color: "violet", runCostLimit: 1 }, 400, /Update runTimeoutMinutes/],
+      ["PATCH", settings, { ...pickup, autoPickupEnabled: "no" }, 400],
+      ["PATCH", settings, { ...pickup, pickupConcurrency: 9 }, 400],
+      ["PATCH", settings, { ...pickup, pickupDailyLimit: 100 }, 400],
+      ["PATCH", settings, { ...pickup, pickupDailyLimit: 1.5 }, 400],
+      ["PATCH", settings, { ...pickup, pickupCostBudget: null }, 200],
+      ["PATCH", settings, { ...pickup, pickupCostBudget: 0 }, 400],
+      ["PATCH", settings, { ...pickup, pickupCostBudget: "5" }, 400],
+      ["PATCH", settings, { ...pickup, pickupCostBudget: 5 }, 200],
+      ["PATCH", settings, { ...pickup, agentModels: {} }, 400],
+      ["PATCH", settings, { sharedCaches: [] }, 200],
+      ["PATCH", settings, { sharedCaches: ["nx"] }, 400],
+      ["PATCH", settings, { sharedCaches: "turbo" }, 400],
+      ["PATCH", settings, { sharedCaches: [], extra: 1 }, 400],
+      ["PATCH", settings, { pushMainAfterMerge: false }, 200],
+      ["PATCH", settings, { pushMainAfterMerge: "no" }, 400],
+      ["PATCH", settings, { pushMainAfterMerge: false, extra: 1 }, 400],
+      ["PATCH", settings, { autoPullRequestEnabled: false }, 200],
+      ["PATCH", settings, { autoPullRequestEnabled: true }, 400],
+      ["PATCH", settings, { autoPullRequestEnabled: 1 }, 400],
+      ["PATCH", settings, { autoMergeEnabled: false }, 200],
+      ["PATCH", settings, { autoMergeEnabled: "no" }, 400],
+      ["PATCH", settings, { autoMergeEnabled: false, extra: 1 }, 400],
+      ["PATCH", settings, { autoReviewMaxFiles: 10 }, 200],
+      ["PATCH", settings, { autoReviewMaxFiles: 10, autoReviewMaxPatchChars: 1000 }, 200],
+      ["PATCH", settings, { autoReviewMaxFiles: -1 }, 400],
+      ["PATCH", settings, { autoReviewMaxPatchChars: 1.5 }, 400],
+      ["PATCH", settings, { autoReviewMaxFiles: 10, extra: 1 }, 400],
+      ["PATCH", settings, { staleReviewDays: 3 }, 200],
+      ["PATCH", settings, { staleReviewDays: -1 }, 400],
+      ["PATCH", settings, { staleReviewDays: 61 }, 400],
+      ["PATCH", settings, { staleReviewDays: "3" }, 400],
+      ["PATCH", settings, raw('{"staleReviewDays":3,"__proto__":null}'), 400],
+      ["PATCH", settings, { staleReviewDays: 3, limitsEnabled: "x" }, 400, /Update staleReviewDays separately/],
+      ["PATCH", settings, { limitsEnabled: false }, 200],
+      ["PATCH", settings, { limitsEnabled: 0 }, 400],
+      ["PATCH", settings, { autoReviewConcurrency: 2 }, 200],
+      ["PATCH", settings, { autoReviewConcurrency: 5 }, 400],
+      ["PATCH", settings, { autoReviewConcurrency: "2" }, 400],
+      ["PATCH", settings, { autoReviewEnabled: false }, 200],
+      ["PATCH", settings, { autoReviewEnabled: false, verificationCommand: "npm test" }, 200],
+      ["PATCH", settings, { autoReviewEnabled: false, extra: 1 }, 400],
+      ["PATCH", settings, { autoReviewEnabled: "no" }, 400],
+      ["PATCH", settings, { verificationCommand: "npm test" }, 400],
+      ["PATCH", settings, {}, 400],
+      ["PATCH", settings, { extra: 1 }, 400],
+      ["PATCH", settings, raw("[]"), 400],
+      ["PATCH", settings, raw("5"), 400],
+      ["PATCH", settings, raw("null"), 400],
+      ["PATCH", settings, raw('{"__proto__":null}'), 400],
+      ["PATCH", "/boards/missing/settings", { extra: 1 }, 404],
+      ["GET", a + "/local-merges", undefined, 400],
+      ["POST", a + "/main/reset", { tip: "a".repeat(40) }, 400, /^(?!Confirm the local main commit)/],
+      ["POST", a + "/main/reset", { tip: "xyz" }, 400],
+      ["POST", a + "/main/reset", {}, 400],
+      ["POST", a + "/cards-seen", { cardIds: [T] }, 200],
+      ["POST", a + "/cards-seen", { cardIds: "x" }, 400],
+      ["POST", a + "/cards-seen", { cardIds: [1] }, 400],
+      ["POST", a + "/cards-seen", {}, 400],
+      ["POST", "/boards/missing/cards-seen", { cardIds: [] }, 404],
+      ["GET", a + "/conflicts", undefined, 200],
+      ["POST", a + "/conflict-hotspots/dismiss", { file: "a.txt" }, 400, /No conflicts recorded/],
+      ["POST", a + "/conflict-hotspots/dismiss", { file: "" }, 400],
+      ["POST", a + "/conflict-hotspots/dismiss", { file: 5 }, 400],
+      ["POST", a + "/conflict-hotspots/dismiss", { file: "x".repeat(4097) }, 400],
+      ["POST", t + "/attachments?name=shot.png", raw("png bytes", "image/png"), 201],
+      ["POST", t + "/attachments", raw("png bytes", "image/png"), 400],
+      ["POST", t + "/attachments?name=shot.png", raw("png bytes", "nonsense"), 400],
+      ["GET", t + "/attachments", undefined, 200],
+      ["POST", a + "/uploads?name=notes.txt", raw("notes", "text/plain"), 201],
+      ["POST", a + "/uploads", raw("notes", "text/plain"), 400],
+      ["POST", a + "/uploads?name=notes.txt", raw("notes", "nonsense"), 400],
+      ["POST", "/boards/missing/uploads?name=notes.txt", raw("notes", "text/plain"), 404],
+      ["POST", a + "/resolve-create", { idempotencyKey: "parity-unused-key" }, 200],
+      ["POST", a + "/resolve-create", {}, 400, /Send the idempotencyKey/],
+      ["POST", a + "/resolve-create", { idempotencyKey: "" }, 400],
+      ["POST", "/boards/missing/resolve-create", { idempotencyKey: "parity-unused-key" }, 404],
+      ["GET", t + "/attachments/missing", undefined, 404],
+      ["GET", a + "/cards/missing/attachments", undefined, 404],
+      ["GET", "/boards/missing/cards/missing/attachments", undefined, 404],
+      ["DELETE", t + "/comments/missing", undefined, 400, /Only draft comments/],
+      ["DELETE", t + "/dependencies/missing", undefined, 400, /does not depend/],
+      ["POST", a + "/cards/archive", { cardIds: [archived] }, 200],
+      ["POST", a + "/cards/archive", { cardIds: [] }, 400, /Select between 1 and 500 cards/],
+      ["POST", a + "/cards/archive", { cardIds: "x" }, 400],
+      ["POST", a + "/cards/archive", { cardIds: [1] }, 400],
+      ["POST", a + "/cards/unarchive", { cardIds: [archived] }, 200],
+      ["POST", a + "/cards/purge-attachments", { cardIds: [] }, 400, /Select between 1 and 500 cards/],
+      ["POST", a + "/cards/purge-attachments", { cardIds: null }, 400],
+      ["GET", c + "/images/" + hex, undefined, 404],
+      ["GET", c + "/images/xyz", undefined, 404],
+      ["GET", a + "/chats", undefined, 200],
+      ["POST", a + "/chats", { model: "openai/parity", thinking: "low", extra: 1 }, 201],
+      ["POST", a + "/chats", raw("[]"), 201],
+      ["POST", a + "/chats", raw("5"), 201],
+      ["POST", a + "/chats", raw("null"), 400],
+      ["POST", a + "/chats", { model: "a b" }, 400],
+      ["POST", a + "/chats", { model: null }, 400],
+      ["POST", a + "/chats", { thinking: "loud" }, 400],
+      ["POST", a + "/chats", raw("{}", "text/plain"), 400],
+      ["GET", c, undefined, 200],
+      ["GET", a + "/chats/missing", undefined, 404],
+      ["PATCH", c, { model: "openai/other" }, 200],
+      ["PATCH", c, raw("[]"), 200],
+      ["PATCH", c, { thinking: 5 }, 400],
+      ["PATCH", c, raw("null"), 400],
+      ["POST", c + "/messages", { message: "  " }, 400],
+      ["POST", c + "/messages", { message: 5 }, 400],
+      ["POST", c + "/messages", { message: "x".repeat(16001) }, 400],
+      ["POST", c + "/view", { viewer: "v1", looking: true, revision: 1 }, 200],
+      ["POST", c + "/view", { viewer: "v 1", looking: true, revision: 1 }, 400],
+      ["POST", c + "/view", { viewer: "v1", looking: "y", revision: 1 }, 400],
+      ["POST", c + "/view", { viewer: "v1", looking: true, revision: 0 }, 400],
+      ["POST", c + "/view", { viewer: "v1", looking: true, revision: 1.5 }, 400],
+      ["POST", c + "/stop", undefined, 200],
+      ["POST", `${a}/chats/${C2}/discard`, undefined, 200],
+      ["DELETE", `${a}/chats/${C3}`, undefined, 200],
+      ["POST", c + "/messages", { message: "hello" }, 202],
+      ["GET", a + "/cards", undefined, 200],
+      ["POST", a + "/cards", newCard, 201],
+      ["POST", a + "/cards", { title: "  ", body: "" }, 400],
+      ["POST", a + "/cards", { title: "x".repeat(201), body: "" }, 400],
+      ["POST", a + "/cards", { title: "Ok", body: 5 }, 400],
+      ["POST", a + "/cards", { title: "Ok" }, 400],
+      ["POST", a + "/cards", { title: "Ok", body: "x".repeat(16001) }, 400],
+      ["POST", a + "/cards", { ...newCard, priority: "high" }, 201],
+      ["POST", a + "/cards", { ...newCard, priority: -100 }, 201],
+      ["POST", a + "/cards", { ...newCard, priority: 101 }, 400],
+      ["POST", a + "/cards", { ...newCard, priority: 1.5 }, 400],
+      ["POST", a + "/cards", { ...newCard, priority: null }, 400],
+      ["POST", a + "/cards", { ...newCard, priority: "soon" }, 400],
+      ["POST", a + "/cards", { ...newCard, source: "hermes" }, 201],
+      ["POST", a + "/cards", { ...newCard, source: null }, 201],
+      ["POST", a + "/cards", { ...newCard, source: "plan" }, 400],
+      ["POST", a + "/cards", { ...newCard, source: "Bad!" }, 400],
+      ["POST", a + "/cards", { ...newCard, idempotencyKey: "parity-key" }, 201],
+      ["POST", a + "/cards", { ...newCard, idempotencyKey: "parity-key" }, 200],
+      ["POST", a + "/cards", { ...newCard, idempotencyKey: "parity-key", dependsOn: "x" }, 200],
+      ["POST", a + "/cards", { ...newCard, idempotencyKey: "  " }, 400],
+      ["POST", a + "/cards", { ...newCard, idempotencyKey: "k".repeat(201) }, 400],
+      ["POST", a + "/cards", { ...newCard, idempotencyKey: 5 }, 400],
+      ["POST", a + "/cards", { ...newCard, dependsOn: [] }, 201],
+      ["POST", a + "/cards", { ...newCard, triage: true }, 201],
+      ["POST", a + "/cards", { ...newCard, triage: false }, 201],
+      ["POST", a + "/cards", { ...newCard, triage: "yes" }, 400],
+      ["POST", a + "/cards", { ...newCard, triage: null }, 400],
+      ["POST", a + "/cards", { ...newCard, idempotencyKey: "parity-key", triage: "yes", uploads: "x" }, 200],
+      ["POST", a + "/cards", { ...newCard, uploads: [] }, 201],
+      ["POST", a + "/cards", { ...newCard, uploads: null }, 201],
+      ["POST", a + "/cards", { ...newCard, uploads: "x" }, 400],
+      ["POST", a + "/cards", { ...newCard, uploads: [1] }, 400],
+      ["POST", a + "/cards", { ...newCard, uploads: Array(51).fill("a") }, 400],
+      ["POST", a + "/cards", { ...newCard, uploads: ["missing"] }, 400],
+      ["POST", a + "/cards", { ...newCard, dependsOn: "x" }, 400],
+      ["POST", a + "/cards", { ...newCard, dependsOn: ["bad id"] }, 400],
+      ["POST", a + "/cards", { ...newCard, dependsOn: Array(51).fill("a") }, 400],
+      ["POST", a + "/cards", raw("[]"), 400],
+      ["POST", a + "/cards", raw("null"), 400],
+      ["POST", a + "/cards", raw("{}", "text/plain"), 400],
+      ["POST", "/boards/missing/cards", newCard, 404],
+      ["PATCH", t, { title: "Triage", body: "edited" }, 200],
+      ["PATCH", t, { title: "Triage", body: "", priority: "urgent" }, 200],
+      ["PATCH", t, { title: "", body: "" }, 400],
+      ["PATCH", t, { title: "Triage", body: "edited", from: "triage" }, 200],
+      ["PATCH", t, { title: "Triage", body: "edited", from: "ready" }, 400],
+      ["PATCH", t, { title: "Triage", body: "edited", from: null }, 400],
+      ["PATCH", t, { title: "Triage", body: "edited", checked: { title: "Triage", body: "edited" } }, 200],
+      ["PATCH", t, { title: "Triage", body: "edited", checked: { title: "Older", body: "" } }, 409],
+      ["PATCH", t, { title: "Triage", body: "edited", checked: { title: 1, body: "" } }, 400],
+      ["PATCH", t, { title: "Triage", body: "edited", checked: null }, 400],
+      ["PATCH", t, { title: "Triage", body: "edited", checked: "x" }, 400],
+      ["PATCH", t, { title: "Triage", body: "", priority: "x" }, 400],
+      ["PATCH", a + "/cards/missing", newCard, 404],
+      ["GET", t, undefined, 404],
+      ...["runs", "auto-review", "history", "push-progress", "approval", "ready-check", "dependencies", "discussion", "comments", "pr-draft"]
+        .map((action): Case => ["GET", t + "/" + action, undefined, 200]),
+      ["GET", t + "/review", undefined, 400, /Only a reviewed run/],
+      ["GET", t + "/follow-ups", undefined, 400, /runId must name/],
+      ["GET", t + "/follow-ups?runId=missing", undefined, 400, /runId must name/],
+      ["GET", a + "/cards/missing/follow-ups?runId=x", undefined, 404],
+      ["GET", t + "/review?fingerprint", undefined, 400, /Only a reviewed run/],
+      ["GET", a + "/cards/missing/runs", undefined, 404],
+      ["GET", "/boards/missing/cards", undefined, 404],
+      ["POST", t + "/dependencies", { dependsOn: "missing-card" }, 404],
+      ["POST", t + "/dependencies", { dependsOn: "bad id" }, 400],
+      ["POST", t + "/dependencies", { dependsOn: 5 }, 400],
+      ["POST", t + "/discussion", { message: "" }, 400],
+      ["POST", t + "/discussion", { message: 5 }, 400],
+      ["POST", t + "/discussion", { message: "x".repeat(4001) }, 400],
+      ["POST", t + "/discussion", { message: "hi", attachmentIds: "x" }, 400],
+      ["POST", t + "/discussion", { message: "hi", attachmentIds: ["bad id"] }, 400],
+      ["POST", t + "/discussion", { message: "hi", attachmentIds: null }, 400],
+      ["POST", `${a}/cards/${Dc}/discussion`, { message: "hello" }, 202],
+      ["POST", t + "/comments", { fingerprint: hex, path: "", line: 0, body: "note" }, 400, /Only a reviewed run/],
+      ["POST", t + "/comments", { fingerprint: "x", path: "", line: 0, body: "note" }, 400],
+      ["POST", t + "/comments", { fingerprint: hex, path: "", line: 1.5, body: "note" }, 400],
+      ["POST", t + "/comments", { fingerprint: hex, path: "", line: 0, body: "  " }, 400],
+      ["POST", t + "/comments", { fingerprint: hex, path: "", line: 0, body: "x".repeat(1001) }, 400],
+      ["POST", t + "/comments", { fingerprint: hex, path: 5, line: 0, body: "note" }, 400],
+      ["POST", t + "/request-changes", { fingerprint: hex }, 400, /Only a reviewed run/],
+      ["POST", t + "/request-changes", { fingerprint: "x" }, 400],
+      ["POST", t + "/request-changes", {}, 400],
+      ["POST", t + "/human-checks", { runId: "missing", revision: 1, index: 0, ticked: true }, 404, /Agent review not found/],
+      ["POST", t + "/human-checks", { runId: "bad id", revision: 1, index: 0, ticked: true }, 400, /Send runId, revision, index and ticked/],
+      ["POST", t + "/human-checks", { runId: "missing", revision: 1.5, index: 0, ticked: true }, 400, /Send runId/],
+      ["POST", t + "/human-checks", { runId: "missing", revision: 1, index: "0", ticked: true }, 400, /Send runId/],
+      ["POST", t + "/human-checks", { runId: "missing", revision: 1, index: 0, ticked: "yes" }, 400, /Send runId/],
+      ["POST", t + "/human-checks", {}, 400, /Send runId/],
+      ["POST", a + "/cards/missing/human-checks", { runId: "missing", revision: 1, index: 0, ticked: true }, 404],
+      ["DELETE", t + "/conflict", undefined, 200],
+      ["POST", t + "/start", undefined, 400, /Move this card to Ready/],
+      ["POST", t + "/start", raw("junk", "text/plain"), 400, /Move this card to Ready/],
+      ["POST", t + "/start", { currentMain: false }, 400, /Move this card to Ready/],
+      ["POST", t + "/start", raw("[]"), 400, /Move this card to Ready/],
+      ["POST", t + "/start", raw("5"), 400, /Move this card to Ready/],
+      ["POST", t + "/start", raw(""), 400, /Move this card to Ready/],
+      ["POST", t + "/start", { currentMain: "x" }, 400, /currentMain must be a boolean/],
+      ["POST", t + "/start", { currentMain: null }, 400, /currentMain must be a boolean/],
+      ["POST", t + "/start", { currentMain: true }, 400, /Only a Review card/],
+      ["POST", t + "/start", raw("   "), 400, /JSON/],
+      ["POST", t + "/start", raw("null"), 400],
+      ["POST", t + "/recover", undefined, 404],
+      ["DELETE", t + "/start", undefined, 200],
+      ["POST", t + "/pr-draft", {}, 400, /merges locally/],
+      ["POST", t + "/pr-draft", { fingerprint: 5 }, 400, /merges locally/],
+      ["POST", t + "/pr-draft", raw("[]"), 400, /merges locally/],
+      ["POST", t + "/pr-draft", raw("null"), 400],
+      ["POST", gt + "/pr-draft", {}, 400, /Work changed since review/],
+      ["POST", gt + "/pr-draft", { fingerprint: "x" }, 400],
+      ["POST", gt + "/pr-draft", { fingerprint: hex }, 400, /Only a reviewed run/],
+      ["POST", t + "/approve", { fingerprint: hex, title: 5, body: 6 }, 400, accepted],
+      ["POST", t + "/approve", { fingerprint: "x" }, 400, /Open the review diff/],
+      ["POST", t + "/approve", {}, 400, /Open the review diff/],
+      ["POST", gt + "/approve", { fingerprint: hex, title: 5 }, 400, /Pull request title/],
+      ["POST", gt + "/approve", { fingerprint: hex, title: "  ", body: "" }, 400, /Pull request title/],
+      ["POST", gt + "/approve", { fingerprint: hex, title: "T" }, 400, /Pull request title/],
+      ["POST", gt + "/approve", { fingerprint: hex, title: "x".repeat(251), body: "" }, 400, /Pull request title/],
+      ["POST", gt + "/approve", { fingerprint: hex, title: "T", body: "B" }, 400, accepted],
+      ["POST", t + "/create-plan", undefined, 400],
+      ["POST", t + "/accept-findings", { fingerprint: hex }, 400, /^(?!Open the review before accepting findings)/],
+      ["POST", t + "/accept-findings", { fingerprint: "x" }, 400, /Open the review before accepting findings/],
+      ["POST", t + "/publish", undefined, 400],
+      ["PUT", t + "/pull-request", { url: "" }, 200],
+      ["PUT", t + "/pull-request", { url: 5 }, 400],
+      ["PUT", t + "/pull-request", { url: "https://example.com/x" }, 400],
+      ["POST", t + "/withdraw", undefined, 400],
+      ["POST", t + "/resolve", { acknowledged: true }, 400, /^(?!Confirm that you inspected)/],
+      ["POST", t + "/resolve", { acknowledged: false }, 400, /Confirm that you inspected/],
+      ["POST", t + "/resolve", {}, 400, /Confirm that you inspected/],
+      ["POST", t + "/close", { reason: "bogus" }, 400],
+      ["POST", t + "/close", { note: "why" }, 400],
+      ["POST", t + "/close", { reason: "other", note: 5 }, 400],
+      ["POST", t + "/close", { reason: "other", note: "x".repeat(501) }, 400],
+      ["POST", t + "/close", raw("[]"), 400],
+      ["POST", t + "/close", raw("5"), 400],
+      ["POST", t + "/close", raw("x", "text/plain"), 400],
+      ["POST", t + "/close", raw("null"), 400],
+      ["POST", t + "/close", { from: "ready" }, 400],
+      ["POST", t + "/close", { followUp: null }, 400, /followUp must hold/],
+      ["POST", t + "/close", { followUp: { key: 1, title: "Triage" } }, 400, /followUp must hold/],
+      ["POST", t + "/close", { from: "triage", followUp: { key: "not-its-key", title: "Triage" } }, 409],
+      ["POST", `${a}/cards/${closing[0]}/close`, undefined, 200],
+      ["POST", `${a}/cards/${closing[1]}/close`, { reason: "duplicate" }, 200],
+      ["POST", `${a}/cards/${closing[2]}/close`, { reason: "other", note: "why", extra: 1 }, 200],
+      ["POST", `${a}/cards/${closing[3]}/close`, raw("   ", "text/plain"), 200],
+      ["POST", `${a}/cards/${S}/status`, { status: "ready" }, 200],
+      ["POST", `${a}/cards/${S}/status`, { status: "triage" }, 200],
+      ["POST", `${a}/cards/${S}/status`, { status: "ready", withDependencies: true }, 200],
+      ["POST", `${a}/cards/${S}/status`, { status: "triage", withDependencies: "x" }, 200],
+      ["POST", `${a}/cards/${S}/status`, { status: "ready", from: "triage" }, 200],
+      ["POST", `${a}/cards/${S}/status`, { status: "triage", from: "ready" }, 400],
+      ["POST", `${a}/cards/${S}/status`, { status: "running" }, 400],
+      ["POST", `${a}/cards/${S}/status`, {}, 400],
+      ["POST", `${a}/cards/${S}/status`, { status: "bogus", from: "ready" }, 400, /from must be triage/],
+      ["POST", `${a}/cards/${S}/status`, { status: "ready", followUp: "x" }, 400, /followUp must hold/],
+      ["POST", `${a}/cards/${S}/status`, { status: "ready", followUp: { key: "k", title: 5 } }, 400, /followUp must hold/],
+      ["POST", `${a}/cards/${S}/status`, { status: "ready", withDependencies: true, followUp: { key: "not-its-key", title: "Status" } }, 409],
+      ["POST", t + "/stop", undefined, 400],
+      ["PUT", t, newCard, 404],
+      // A body that is not an object, on every route that reads named fields.
+      ...[["DELETE", "/push/subscriptions"], ["POST", "/boards"], ["PATCH", `/boards/${R}`], ["POST", a + "/main/reset"], ["POST", a + "/cards-seen"],
+        ["POST", a + "/conflict-hotspots/dismiss"], ["POST", a + "/cards/archive"], ["POST", a + "/cards/purge-attachments"], ["POST", c + "/messages"],
+        ["POST", c + "/view"], ["PATCH", t], ["POST", t + "/dependencies"], ["POST", t + "/discussion"], ["POST", t + "/comments"],
+        ["POST", t + "/request-changes"], ["POST", t + "/approve"], ["POST", gt + "/approve"], ["POST", t + "/accept-findings"],
+        ["PUT", t + "/pull-request"], ["POST", t + "/resolve"], ["POST", t + "/status"], ["POST", t + "/human-checks"]]
+        .flatMap(([method, path]) => ["[]", "5", "null"].map((body): Case => [method, path, raw(body), 400])),
+      ["DELETE", `/boards/${R}`, undefined, 200],
+    ];
+    const results: Case[] = [];
+    for (const [method, path, body, , error] of cases) {
+      const answer = await call(method, path, body), message = String(answer.data.error ?? "");
+      // A case with a pattern keeps it when main's error still matches, so a mismatch prints the error it got.
+      results.push([method, path, body, answer.status, ...(error ? [error.test(message) ? error : message] : [])] as Case);
+    }
+    const describe = (list: Case[]) => list.map(([method, path, body, status, error], index) => [index, method, path, isRaw(body) ? body.type + " " + body.raw : JSON.stringify(body), status, error ? String(error) : ""].join(" "));
+    assert.deepEqual(describe(results), describe(cases));
+  } finally {
+    // Windows has no SIGTERM to send, so the server is asked over IPC there.
+    await new Promise<void>(resolve => { child.once("close", () => resolve()); if (process.platform === "win32") child.send({ type: "shutdown" }); else child.kill("SIGTERM"); });
+    rmSync(home, { recursive: true, force: true });
+  }
+});

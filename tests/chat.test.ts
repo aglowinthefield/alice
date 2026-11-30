@@ -6,6 +6,7 @@ import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { preMigrationDatabase } from "./pre-migration.js";
 import { Board } from "../server/board.js";
 import { Chats, applyPiEvent, chatSystemPrompt, parseTopic, replyText, topicPrompt, writeTopic, type ChatEvent } from "../server/chat.js";
 import type { ChatPart } from "../server/board.js";
@@ -168,8 +169,7 @@ test("chats saved before the picker move to the cheap chat default", () => {
   const dir = mkdtempSync(join(tmpdir(), "topiary-chat-"));
   try {
     const path = join(dir, "board.sqlite");
-    new Board(path).close();
-    const db = new DatabaseSync(path);
+    const db = preMigrationDatabase(path);
     db.exec("CREATE TABLE chats_old AS SELECT id, boardId, title, createdAt, updatedAt FROM chats; DROP TABLE chats; ALTER TABLE chats_old RENAME TO chats;");
     db.prepare("INSERT INTO chats VALUES ('c1', 'b1', 'Old', '2025-01-01', '2025-01-01')").run();
     db.close();

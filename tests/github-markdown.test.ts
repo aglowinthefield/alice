@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { githubMarkdown } from "../server/github-markdown.js";
 import { pullRequestBody } from "../server/pr-draft.js";
+import { postPullRequestComment, type GitHub } from "../server/github.js";
 
 const shot = "![before.png](/api/boards/b1/cards/c1/attachments/a1)";
 
@@ -51,4 +52,12 @@ test("githubMarkdown rewrites a link whose label holds code, but not a link writ
   assert.match(out, /Screenshot of button/);
   const code = "`![a](/api/boards/b/cards/c/attachments/a)`";
   assert.equal(githubMarkdown(code), code);
+});
+
+test("PR comments end in a text-only Posted by Topiary line, with Topiary links turned into text and no remote image", async () => {
+  const posted: unknown[][] = [];
+  const github = { comment: async (...args: unknown[]) => { posted.push(args); } } as unknown as GitHub;
+  await postPullRequestComment(github, "o/r", 7, `CI failed.\n${shot}`);
+  assert.deepEqual(posted, [["o/r", 7, `${githubMarkdown(`CI failed.\n${shot}`)}\n\nPosted by Topiary`]]);
+  assert.doesNotMatch(String(posted[0][2]), /<img|https?:|\/api\//);
 });

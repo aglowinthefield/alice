@@ -61,7 +61,7 @@ export function summarizeFailure(input: { error: string | null; failureKind: str
 /**
  * One line naming what a tool call was doing, for a killed run's error: a bash command, a file path, or the arguments.
  * Drops the worktree prefix agents repeat on every command and redacts values that look like secrets, since the error
- * reaches Discord.
+ * reaches the webhook.
  */
 export function describeToolCall(args: unknown, worktree?: string): string {
   const fields = args && typeof args === "object" ? args as Record<string, unknown> : {};

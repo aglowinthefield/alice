@@ -57,6 +57,7 @@ export type ReviewAction =
  * The pull request linked to a card on a github-pr board. `prOverrideUrl` replaces the branch lookup.
  * `prPushedRunId` is the run whose work Approve last pushed to the PR; a newer run needs Approve again.
  * `prCiPending` is set while Topiary holds a CI failure to send back to Pi (waiting for the other checks to settle).
+ * `prClosedNumber` is the closed PR the card ran again past; sync ignores it, so Approve opens a new one.
  */
 type CardPullRequest = {
   prOverrideUrl: string | null;
@@ -78,6 +79,7 @@ type CardPullRequest = {
   /** The main tip that run repairs against. */
   conflictRepairMain: string | null;
   prCommentsSeen: string | null;
+  prClosedNumber: number | null;
   /** Topiary's status comment on the card's PR, as `owner/repo#number:commentId`; see `updatePullRequestStatus`. */
   prStatusComment: string | null;
 };
@@ -250,4 +252,12 @@ export type LogEntry = {
   at: string;
   level: LogLevel;
   message: string;
+};
+
+/** One `topiary doctor` check. `fix` says what to run or do when it does not pass; backticks mark commands. INFO rows never pass or fail. */
+export type DoctorCheck = {
+  status: "pass" | "warn" | "fail" | "info";
+  name: string;
+  detail: string;
+  fix?: string;
 };

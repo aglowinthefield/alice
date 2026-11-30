@@ -92,9 +92,13 @@ export function machineAgentLimit(setting: number, cores = availableParallelism(
 }
 /** The most agents a person may allow at once. */
 export const maxMachineAgents = 32;
+/** How many more agents may start now across every board. */
+export function freeAgentSlots(setting: number, active: number): number {
+  return Math.max(0, machineAgentLimit(setting) - active);
+}
 /** Whether automatic work must wait for an agent slot. A run a person starts counts but is never refused. */
 export function atMachineCapacity(setting: number, active: number): boolean {
-  return active >= machineAgentLimit(setting);
+  return freeAgentSlots(setting, active) === 0;
 }
 
 /** Whether the board already runs as many cards as it may. */
@@ -102,18 +106,29 @@ export function atRunCapacity(board: LimitSettings, running: number): boolean {
   return running >= board.pickupConcurrency;
 }
 
+/** How many more agent reviews the board may run now. */
+export function freeReviewSlots(board: LimitSettings, reviewing: number): number {
+  return Math.max(0, board.autoReviewConcurrency - reviewing);
+}
 /** Whether the board already runs as many agent reviews as it may. */
 export function atReviewCapacity(board: LimitSettings, reviewing: number): boolean {
-  return reviewing >= board.autoReviewConcurrency;
+  return freeReviewSlots(board, reviewing) === 0;
 }
 
 /**
  * Why automatic pickup may not start another card on this board right now, or null when it may. `wait` means a slot
  * frees by itself (a run finishes, the 24-hour window moves); `budget` means spend has to age out or the budget rise.
+ * `machine.waiting` counts finishing work (agent reviews, automatic pull request drafts) that waits only for an agent
+ * slot. Each holds a free slot, so finishing work beats starting it: the 2-second pickup tick would otherwise take every
+ * slot a run frees before the 5-second review and pull request ticks see it.
  */
-export function autoStartRefusal(board: LimitSettings, usage: { running: number; starts: number; cost24h: number; machine?: { setting: number; active: number } }): { kind: "machine" | "capacity" | "daily" | "budget"; reason: string } | null {
-  if (usage.machine && atMachineCapacity(usage.machine.setting, usage.machine.active))
-    return { kind: "machine", reason: `Topiary is running ${usage.machine.active} agents, its limit across all boards` };
+export function autoStartRefusal(board: LimitSettings, usage: { running: number; starts: number; cost24h: number; machine?: { setting: number; active: number; waiting?: number } }): { kind: "machine" | "capacity" | "daily" | "budget"; reason: string } | null {
+  if (usage.machine) {
+    const { setting, active, waiting = 0 } = usage.machine;
+    if (atMachineCapacity(setting, active)) return { kind: "machine", reason: `Topiary is running ${active} agents, its limit across all boards` };
+    if (atMachineCapacity(setting, active + waiting))
+      return { kind: "machine", reason: `${waiting} finished card${waiting === 1 ? " waits" : "s wait"} for an agent slot to review it or draft its pull request, and finishing work goes first` };
+  }
   if (atRunCapacity(board, usage.running)) return { kind: "capacity", reason: `at its ${board.pickupConcurrency}-run concurrency limit` };
   if (dailyStartsReached(board, usage.starts)) return { kind: "daily", reason: `used its ${board.pickupDailyLimit} automatic starts for the last 24 hours` };
   if (budgetReached(board, usage.cost24h)) return { kind: "budget", reason: "reached its daily cost budget" };

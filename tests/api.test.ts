@@ -297,6 +297,10 @@ test("repository boards expand home paths, inherit roots, and isolate cards", as
     assert.equal((await request(`/boards/${second.id}/cards/${card.id}/review`)).status, 404);
     assert.equal((await request(`/boards/${first.id}/cards/${card.id}/review`)).status, 400);
     assert.equal((await request(`/boards/${first.id}/cards/${card.id}/approve`, "POST")).status, 400);
+    // Approve all approves each card on the agent's review; a card the agent did not approve is refused.
+    const notApproved = await request(`/boards/${first.id}/cards/${card.id}/approve`, "POST", { agentApproved: true });
+    assert.equal(notApproved.status, 400);
+    assert.match(notApproved.data.error, /not agent-approved/);
     assert.ok((await request(`/boards/${first.id}/cards`)).data.some((item: { id: string }) => item.id === card.id));
     assert.equal((await request(`/boards/${first.id}`, "PATCH", { repo: beta })).status, 400);
     // A client settles a create whose reply it lost; a key that made no card is closed.

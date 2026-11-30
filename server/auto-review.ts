@@ -405,7 +405,7 @@ export class AutoReview {
       // card waits in Review for Approve. The exception is the automatic repair of a local card's conflict with main,
       // which merges without a second Approve when it changed only the conflicting files.
       if (!pullRequests || !this.openPullRequest) {
-        this.board.finishAutoReview(run.id, "approved", verdict.reason, fingerprint, undefined, "", checks);
+        this.board.finishAutoReview(run.id, "approved", verdict.reason, fingerprint, undefined, "", { ...checks, work });
         if (!pullRequests && this.integration.mergeRepairedConflict(latest, fingerprint, verdict.humanChecks ?? [], () => settingsChanged().toLowerCase())) this.board.markAutoReviewMerged(run.id);
         return;
       }

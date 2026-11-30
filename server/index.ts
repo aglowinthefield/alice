@@ -462,7 +462,7 @@ const server = createServer(async (req, res) => {
       const repo = params.get("repo");
       const visible = new Set(board.listBoards().map(item => item.repo));
       if (repo && !visible.has(repo)) { send(res, 404, { error: "Board not found" }); return; }
-      const input = board.statsInput();
+      const input = board.statsInput({ churn: true });
       // Removed boards stay out, like the Today view.
       send(res, 200, buildStats({ runs: input.runs.filter(item => visible.has(item.repo)), reviews: input.reviews.filter(item => visible.has(item.repo)), cards: input.cards.filter(item => visible.has(item.repo)), closes: input.closes.filter(item => visible.has(item.repo)) }, { days, repo })); return;
     }

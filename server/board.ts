@@ -8,7 +8,7 @@ import { defaultChatModel, parseAgentModels, parseBoardAgentModels, resolveAgent
 import { githubRepo, parsePullRequestUrl } from "./github-url.js";
 import { atMachineCapacity, atRunCapacity, autoStartRefusal, machineAgentLimit, maxMachineAgents, budgetReached, dailyStartsReached, loopGuards, nextStartAt } from "./repo-limits.js";
 import { classifyProviderFailure, isProviderFailureKind, type ProviderFailureKind } from "./provider-failure.js";
-import { summarizeFailure } from "./failure-summary.js";
+import { isManualStop, isRunTimeout, summarizeFailure } from "./failure-summary.js";
 import type { ThemeName } from "../src/themes.js";
 import { parsePlan } from "../src/plan.js";
 import { defaultStaleReviewDays, validateStaleReviewDays } from "../src/stale-review.js";
@@ -1072,13 +1072,40 @@ export class Board {
   getAutoReviewJob(runId: string): AutoReviewJob | undefined {
     return this.db.prepare("SELECT * FROM auto_review_jobs WHERE runId=?").get(runId) as AutoReviewJob | undefined;
   }
-  /** Every run, agent review and card, for the Statistics page to aggregate; see server/stats.ts. */
-  statsInput(): StatsInput {
-    return {
-      runs: this.db.prepare(`SELECT cards.repo AS repo, runs.cardId, runs.status, runs.startedBy, runs.agent, runs.ciFix, runs.startedAt, runs.finishedAt, runs.cost, runs.inputTokens, runs.outputTokens, runs.cacheReadTokens, runs.cacheWriteTokens, runs.cacheTasks, runs.cacheHits, runs.cacheSavedMs FROM runs JOIN cards ON cards.id=runs.cardId WHERE runs.startedAt IS NOT NULL`).all() as StatsInput["runs"],
-      reviews: this.db.prepare(`SELECT cards.repo AS repo, job.state, job.agent, job.startedAt, job.finishedAt, job.cost FROM auto_review_jobs job JOIN cards ON cards.id=job.cardId`).all() as StatsInput["reviews"],
-      cards: this.db.prepare(`SELECT repo, status, createdAt, updatedAt, reviewRounds, ciReworks, attempts FROM (SELECT cards.*, (SELECT COUNT(*) FROM runs WHERE runs.cardId=cards.id) AS attempts, (SELECT COUNT(DISTINCT rc.runId) FROM review_comments rc WHERE rc.cardId=cards.id AND rc.state='requested') AS reviewRounds FROM cards)`).all() as StatsInput["cards"],
+  /**
+   * Every run, agent review and card, for the Statistics page and /metrics to aggregate; see server/stats.ts.
+   * `churn` adds what only the Statistics churn panel reads: each run's kind and whether Alice timed it out or a person stopped it, and each send-back's text.
+   * It reads card history and review comments, so /metrics leaves it off.
+   */
+  statsInput({ churn = false } = {}): StatsInput {
+    const rows = this.db.prepare(`SELECT cards.repo AS repo, runs.id, runs.cardId, runs.attempt, runs.status, runs.startedBy, runs.agent, runs.ciFix, runs.startedAt, runs.finishedAt, runs.cost, runs.inputTokens, runs.outputTokens, runs.cacheReadTokens, runs.cacheWriteTokens, runs.cacheTasks, runs.cacheHits, runs.cacheSavedMs${churn ? ", runs.recoveryOf, runs.error" : ""} FROM runs JOIN cards ON cards.id=runs.cardId WHERE runs.startedAt IS NOT NULL`).all() as (Omit<StatsInput["runs"][number], "kind" | "timedOut" | "stopped"> & { recoveryOf?: string | null; error?: string | null })[];
+    const reviews = this.db.prepare(`SELECT cards.repo AS repo, job.cardId, job.state, job.agent, job.startedAt, job.finishedAt, job.cost${churn ? ", job.details, job.changes" : ""} FROM auto_review_jobs job JOIN cards ON cards.id=job.cardId`).all() as (StatsInput["reviews"][number] & { details?: string; changes?: string })[];
+    const input = {
+      cards: this.db.prepare(`SELECT repo, id, title, status, createdAt, updatedAt, reviewRounds, ciReworks, attempts FROM (SELECT cards.*, (SELECT COUNT(*) FROM runs WHERE runs.cardId=cards.id) AS attempts, (SELECT COUNT(DISTINCT rc.runId) FROM review_comments rc WHERE rc.cardId=cards.id AND rc.state='requested') AS reviewRounds FROM cards)`).all() as StatsInput["cards"],
       closes: this.db.prepare(`SELECT cards.repo AS repo, e.at, e.closeReason AS reason FROM card_events e JOIN cards ON cards.id=e.cardId WHERE e.closeReason IS NOT NULL`).all() as StatsInput["closes"],
+    };
+    if (!churn) return { ...input, runs: rows, reviews };
+    // Rework classification, as on the card's Attempts tab: start reasons from card history plus the operator's requested changes.
+    const events = new Map<string, { toStatus: string | null; reason: string }[]>();
+    for (const event of this.db.prepare("SELECT cardId, toStatus, reason FROM card_events WHERE toStatus='running' AND reason LIKE 'Attempt %'").all() as { cardId: string; toStatus: string; reason: string }[])
+      events.set(event.cardId, [...(events.get(event.cardId) ?? []), event]);
+    const requested = new Set((this.db.prepare("SELECT DISTINCT runId FROM review_comments WHERE state='requested'").all() as { runId: string }[]).map(row => row.runId));
+    const byCard = new Map<string, (typeof rows)[number][]>();
+    for (const row of rows) byCard.set(row.cardId, [...(byCard.get(row.cardId) ?? []), row]);
+    const kinds = new Map<string, RunKind>();
+    for (const [cardId, runs] of byCard) for (const [id, kind] of classifyRuns(runs, events.get(cardId) ?? [], requested)) kinds.set(id, kind);
+    return {
+      ...input,
+      // Timeouts and stops come from the line Alice writes when it stops a run, as the worker reads it to continue a timed-out session.
+      runs: rows.map(({ recoveryOf: _recoveryOf, error = null, ...row }) => ({ ...row, kind: kinds.get(row.id) ?? "first", timedOut: isRunTimeout(error), stopped: isManualStop(error) })),
+      // Only a send-back saves the reviewer's requested changes, as reviewerSendBacks counts them. Its reason follows one of
+      // two prefixes: the send-back's own, or the one handOffSendBack writes when the rerun could not start.
+      reviews: reviews.map(({ details = "", changes = "", ...review }) => {
+        let comments: string[] = [];
+        try { comments = (JSON.parse(changes || "[]") as { comment?: string }[]).map(change => change.comment ?? ""); } catch { comments = []; }
+        const reason = details.replace(/^(?:Sent back to the implementer|Agent requested changes, but the rerun could not start): /, "");
+        return { ...review, sendBack: comments.length ? `${reason}\n${comments.join("\n")}`.trim() : null };
+      }),
     };
   }
   listAutoReviewJobs(cardId: string): AutoReviewJob[] {

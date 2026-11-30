@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
+import { isManualStop } from "./failure-summary.js";
 
 /**
  * Opt-in usage telemetry: counters only, sent as OTLP/HTTP JSON metrics to ALICE_TELEMETRY_ENDPOINT.
@@ -185,5 +186,5 @@ export class Telemetry {
 export function runOutcome(run: { status: string; error: string | null }): "alice.runs.finished" | "alice.runs.failed" | "alice.runs.stopped" | null {
   if (run.status === "review") return "alice.runs.finished";
   if (run.status !== "failed") return null;
-  return /Alice sent SIGTERM: manual stop/.test(run.error ?? "") ? "alice.runs.stopped" : "alice.runs.failed";
+  return isManualStop(run.error) ? "alice.runs.stopped" : "alice.runs.failed";
 }

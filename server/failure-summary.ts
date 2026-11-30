@@ -11,11 +11,35 @@ const providerSummaries: Record<ProviderFailureKind, string> = {
   unknown: "Provider request failed",
 };
 
-const RUN_TIMEOUT = /Alice sent SIGTERM: (\d+)-minute run timeout/;
+const KILL = /^(?:Pi exited \([^)]*\)|Worktrunk pre-start hooks stopped); (?:Alice|Bakery) sent SIGTERM: ([^;]*)/;
+const STDERR = "; stderr: ";
 
-/** True when Alice killed the run at its run timeout (see the worker's `finish` call), not for any other failure. */
-export function isRunTimeout(error: string | null): boolean {
-  return !!error && RUN_TIMEOUT.test(error);
+/**
+ * Why Alice killed a run, from the line the worker writes when it does: "Pi exited (…); Alice sent SIGTERM: <reason>"
+ * ("Bakery" before the rename). That line leads the error, or follows the worker's "[kind: description]; " note after a
+ * provider failure, and stderr comes after it. Provider text before it and stderr after it are never read, so a quoted
+ * timeout or stop there does not count. Null when Alice did not kill the run.
+ */
+function killReason(error: string | null | undefined): string | null {
+  if (!error) return null;
+  const own = KILL.exec(error);
+  if (own || error.startsWith("Pi exited (") || error.startsWith("Worktrunk")) return own?.[1] ?? null;
+  // A provider failure: the worker's exit line is the last one after a note, before the stderr that follows it.
+  const firstNote = error.indexOf("]; Pi exited (");
+  if (firstNote < 0) return null;
+  const stderr = error.indexOf(STDERR, firstNote);
+  const head = stderr < 0 ? error : error.slice(0, stderr);
+  return KILL.exec(head.slice(head.lastIndexOf("]; Pi exited (") + 3))?.[1] ?? null;
+}
+
+/** True when Alice killed the run at its run timeout, not for any other failure; the worker continues such a session. */
+export function isRunTimeout(error: string | null | undefined): boolean {
+  return /^\d+-minute run timeout$/.test(killReason(error) ?? "");
+}
+
+/** True when a person stopped the run, and Alice killed it for them. */
+export function isManualStop(error: string | null | undefined): boolean {
+  return killReason(error) === "manual stop";
 }
 
 /**
@@ -26,11 +50,12 @@ export function summarizeFailure(input: { error: string | null; failureKind: str
   const { error, failureKind } = input;
   if (isProviderFailureKind(failureKind)) return providerSummaries[failureKind];
   if (!error) return input.prState === "CLOSED" ? "PR closed unmerged" : null;
-  const timeout = error.match(RUN_TIMEOUT);
+  const killed = killReason(error);
+  const timeout = killed?.match(/^(\d+)-minute run timeout$/);
   const stuck = error.match(/; stuck in ([\w-]+) for (\d+) min/);
   if (timeout && stuck && Number(stuck[2]) >= 1) return `Timed out: ${stuck[1]} ran ${stuck[2]} min`;
   if (timeout) return `Timed out after ${timeout[1]} min`;
-  if (/Alice sent SIGTERM: manual stop/.test(error)) return "Stopped by hand";
+  if (killed === "manual stop") return "Stopped by hand";
   if (/Alice sent SIGTERM: server received SIGTERM|^Server restarted while this run was active/.test(error)) return "Server restarted mid-run";
   if (/termination source unknown/.test(error)) return "Killed by unknown signal";
   if (error.startsWith("Worktrunk pre-start hooks")) return "Worktree setup failed";

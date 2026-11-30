@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Statistics has a **Churn** panel with one row per board and week: runs, runs per card, rework's share of spend split by why each run happened, agent reviewer send-backs by reason (verification, visual or device, PR write-up, code), runs killed at the run timeout and runs you stopped, and links to the cards with the most runs that week. Timeouts and stops are read from the line Alice writes when it kills a run, so runs already in history count, and text quoted in a provider error or stderr never does.
 - Alice takes its look from the [@house registry](https://aglowinthefield.github.io/house/): ink on paper, with a blue pen for Alice's own marks. Today has one display title over small print, dense rows with Approve, Run again and Close, and Alice's line drawing naming the stale card that has waited longest. The current sidebar entry gets a pen circle, and sidebar entries are links, so a modified click opens a tab. The Default palette is the house one in light and dark; the other palettes keep their colours on the same roles, and card statuses share the house's seven tones, so Triage and Done now match.
 - An interrupted run no longer pauses automatic pickup. Its card waits in Interrupted for you, and pickup carries on with the next Ready card.
 - Empty lanes stay collapsed and can't be expanded, and lanes holding only Done or archived cards always start collapsed. The board's Auto-collapse checkbox and its `autoCollapseEmptySwimlanes` setting are gone.

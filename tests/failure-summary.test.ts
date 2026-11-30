@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { Board } from "../server/board.js";
-import { describeToolCall, summarizeFailure } from "../server/failure-summary.js";
+import { describeToolCall, isManualStop, isRunTimeout, summarizeFailure } from "../server/failure-summary.js";
+import { historicTimeout, providerQuotingTimeout, providerThenTimeout, stopQuotingTimeout, timeoutWithProviderStderr } from "./fixtures/run-errors.js";
 
 test("a failed run's error reads as a few words on why it failed", () => {
   const cases: [string | null, string | null, string | null][] = [
@@ -61,4 +62,23 @@ test("a tool call reads as one short line, without the worktree prefix or secret
     "export SILK_DB_TEST_URL=<redacted> API_TOKEN=<redacted> && psql postgres://<redacted>@db/x",
   );
   assert.equal(describeToolCall({ command: "x".repeat(300) }).length, 200);
+});
+
+test("timeouts and manual stops are read from the line Alice writes when it kills a run, not from provider text or stderr", () => {
+  const cases: [string | null, "timeout" | "stop" | null][] = [
+    [timeoutWithProviderStderr, "timeout"],
+    [historicTimeout, "timeout"],
+    [providerThenTimeout, "timeout"],
+    [providerQuotingTimeout, null],
+    [stopQuotingTimeout, "stop"],
+    ["Worktrunk pre-start hooks stopped; Alice sent SIGTERM: manual stop", "stop"],
+    ["Worktrunk pre-start hooks stopped; Alice sent SIGTERM: 10-minute Worktrunk hook timeout", null],
+    ["Pi exited (143); termination source unknown (Alice did not send SIGTERM); no settlement event; stderr: Alice sent SIGTERM: 60-minute run timeout", null],
+    [null, null],
+  ];
+  for (const [error, ending] of cases) {
+    assert.equal(isRunTimeout(error), ending === "timeout", `timeout: ${error}`);
+    assert.equal(isManualStop(error), ending === "stop", `stop: ${error}`);
+  }
+  assert.equal(summarizeFailure({ error: stopQuotingTimeout, failureKind: null }), "Stopped by hand");
 });

@@ -30,6 +30,11 @@ export const loopGuards = {
   failedConflictRepairs: 3,
   /** Conflict repairs of a card's pull request in all, so a file every merge touches can't be repaired forever. */
   conflictRepairs: 10,
+  /**
+   * Conflict repairs of a card on a local board in all, counted with its pull-request repairs. Nothing judges a local
+   * repair's outcome, so every one counts.
+   */
+  localConflictRepairs: 3,
   /** Runs of one card Topiary pushes to open its pull request without Approve. */
   autoPullRequestPushes: 3,
   /** Minutes before each automatic retry of a temporary provider failure; one entry per retry. */

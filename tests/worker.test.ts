@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { execFileSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
+import { insertCard, preMigrationDatabase } from "./pre-migration.js";
 import { Board } from "../server/board.js";
 import { PoisonedSessionError, Worker, wrapUpMessage, continuationMessage, sessionIntact } from "../server/worker.js";
 import { STUCK_MESSAGE } from "../server/stuck.js";
@@ -972,10 +973,8 @@ test("restart-time migration classifies provider failures already recorded, so t
   const dir = mkdtempSync(join(tmpdir(), "topiary-worker-"));
   try {
     const path = join(dir, "board.sqlite");
-    const first = new Board(path);
-    const card = first.createCard({ title: "Old", body: "", repo: dir });
-    first.close();
-    const db = new DatabaseSync(path);
+    const db = preMigrationDatabase(path), card = { id: "old" };
+    insertCard(db, { id: card.id, repo: dir, status: "failed" });
     db.exec("ALTER TABLE runs DROP COLUMN failureKind; ALTER TABLE runs DROP COLUMN recoveryOf");
     const error = `Pi exited (0); settled; Provider request failed (HTTP 400): ${JSON.parse(rejectedHistory)}; stderr: x`;
     db.prepare("INSERT INTO runs(id, cardId, attempt, status, sessionId, error, startedAt) VALUES ('r1', ?, 1, 'failed', 's', ?, '2026-01-01')").run(card.id, error);

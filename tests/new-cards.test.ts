@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { insertCard, preMigrationDatabase } from "./pre-migration.js";
 import { Board } from "../server/board.js";
 
 const withBoard = (run: (board: Board, dir: string) => void) => {
@@ -83,11 +83,9 @@ test("cards that exist before the upgrade are not new", () => {
   const dir = mkdtempSync(join(tmpdir(), "topiary-new-cards-"));
   try {
     const file = join(dir, "board.sqlite");
-    const first = new Board(file);
-    first.createCard({ title: "Old", body: "", repo: dir });
-    first.close();
-    const raw = new DatabaseSync(file);
+    const raw = preMigrationDatabase(file);
     raw.exec("ALTER TABLE cards DROP COLUMN unseen");
+    insertCard(raw, { id: "old", repo: dir });
     raw.close();
     const upgraded = new Board(file);
     assert.equal(upgraded.newCardCounts()[dir] ?? 0, 0);

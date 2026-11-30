@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { insertCard, preMigrationDatabase } from "./pre-migration.js";
 import { Board } from "../server/board.js";
 import { cardHistory } from "../server/card-history.js";
 
@@ -59,7 +60,7 @@ test("history rebuilds runs from before events were recorded and labels agent re
     raw.exec("DELETE FROM card_events");
     raw.close();
     const old = { ...board.getCard(card.id)!, createdAt: "2026-01-01T00:00:00.000Z" };
-    const job = { cardId: card.id, runId: run.id, state: "needs_human" as const, details: "Sent back to the implementer: fix the budget check", fingerprint: "", startedAt: "2026-01-01T00:00:01.000Z", finishedAt: "2026-01-01T00:00:02.000Z", agent: "", interruptions: 0, requeued: 0, changes: "[]", handoff: "", handoffPending: 0, humanChecks: "", humanChecksTicked: "", humanChecksRevision: 0, humanChecksGeneration: 0, reviewedWork: "", reusedFrom: "", reviewedBase: "", reviewedTree: "", inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, cost: 0 };
+    const job = { cardId: card.id, runId: run.id, state: "needs_human" as const, details: "Sent back to the implementer: fix the budget check", fingerprint: "", work: "", startedAt: "2026-01-01T00:00:01.000Z", finishedAt: "2026-01-01T00:00:02.000Z", agent: "", interruptions: 0, requeued: 0, changes: "[]", handoff: "", handoffPending: 0, humanChecks: "", humanChecksTicked: "", humanChecksRevision: 0, humanChecksGeneration: 0, reviewedWork: "", reusedFrom: "", reviewedBase: "", reviewedTree: "", inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, cost: 0 };
     const history = cardHistory(old, board.listCardEvents(card.id), board.listRuns(card.id), [job]);
     assert.deepEqual(history.map(h => h.text), ["Card created", "Agent reviewer requested changes of attempt 1", "Attempt 1 started", "Attempt 1 finished; waiting for review"]);
     assert.equal(history[1].detail, "fix the budget check");
@@ -106,14 +107,13 @@ test("an upgrade interrupted after adding closeReason finishes on the next start
   const dir = mkdtempSync(join(tmpdir(), "topiary-test-"));
   try {
     const file = join(dir, "board.sqlite");
-    let board = new Board(file);
-    const card = board.createCard({ title: "Old", body: "", repo: dir });
-    board.closeReview(card.id);
-    board.close();
-    const db = new DatabaseSync(file);
-    db.exec("ALTER TABLE card_events DROP COLUMN closeNote; UPDATE card_events SET closeReason=NULL");
+    const db = preMigrationDatabase(file), card = { id: "old" };
+    db.exec("ALTER TABLE card_events DROP COLUMN closeNote");
+    insertCard(db, { id: card.id, repo: dir });
+    db.prepare("UPDATE cards SET status='done' WHERE id=?").run(card.id);
+    db.exec("UPDATE card_events SET reason='Closed from triage without merging'");
     db.close();
-    board = new Board(file);
+    const board = new Board(file);
     try {
       assert.deepEqual(board.listCardEvents(card.id).map(event => [event.closeReason, event.closeNote]), [["", ""]]);
       const next = board.createCard({ title: "New", body: "", repo: dir });
@@ -127,16 +127,13 @@ test("closes recorded before reasons existed count as closes without a reason", 
   const dir = mkdtempSync(join(tmpdir(), "topiary-test-"));
   try {
     const file = join(dir, "board.sqlite");
-    let board = new Board(file);
-    const card = board.createCard({ title: "Old", body: "", repo: dir });
-    board.setStatus(card.id, "ready");
-    board.finish(board.claim(card.id).id, "review");
-    board.closeReview(card.id);
-    board.close();
-    const db = new DatabaseSync(file);
+    const db = preMigrationDatabase(file), card = { id: "old" };
     db.exec("ALTER TABLE card_events DROP COLUMN closeReason; ALTER TABLE card_events DROP COLUMN closeNote");
+    insertCard(db, { id: card.id, repo: dir });
+    for (const status of ["ready", "running", "review", "done"]) db.prepare("UPDATE cards SET status=? WHERE id=?").run(status, card.id);
+    db.exec("UPDATE card_events SET reason='Closed without merging; the worktree and branch stay, and Reopen brings it back to Review' WHERE toStatus='done'");
     db.close();
-    board = new Board(file);
+    const board = new Board(file);
     try {
       assert.deepEqual(board.listCardEvents(card.id).map(event => event.closeReason), [null, null, null, ""]);
       assert.deepEqual(board.statsInput().closes.map(item => item.reason), [""]);

@@ -5,7 +5,8 @@
     "scripts/pi-wrap-up.mjs",
     "public/sw.js",
     "desktop/connection.{js,css}",
-    "tests/*.test.{ts,tsx,mjs}"
+    "tests/*.test.{ts,tsx,mjs}",
+    "server/migrations/*.ts"
   ],
   "ignore": ["src/components/ui/**"],
   "ignoreBinaries": ["xdotool"]

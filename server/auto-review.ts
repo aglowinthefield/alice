@@ -1,4 +1,5 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import { command, killTree } from "./platform.js";
 import { Board, RunLimitError, type Attachment, type Card, type RepoBoard, type Run } from "./board.js";
 import { agentsInStream, settledReply, usageInStream } from "./agent.js";
@@ -18,6 +19,8 @@ const maxHumanChecks = 8;
 const maxHumanCheckLength = 200;
 /** A card goes back to its implementer at most this many times; after that a person decides. */
 const maxReviewerSendBacks = loopGuards.reviewerSendBacks;
+/** The card's text, hashed, for telling whether a later review would judge the same card. */
+const cardText = (card: Pick<Card, "title" | "body">) => createHash("sha256").update(JSON.stringify({ title: card.title, body: card.body })).digest("hex");
 /** Finishes the history line "Attempt N started …" of the run a reviewer send-back starts. */
 export const sendBackReason = "to apply the agent reviewer's requested changes";
 
@@ -265,10 +268,32 @@ export class AutoReview {
     }
     await Promise.all(started);
   }
+  /**
+   * A card out of reviewer send-backs whose text is unchanged and that differs from what the reviewer last handed to a
+   * person only by main moving under it would get the same hand-off again. That is this run's own hand-off requeued
+   * because Topiary brought it up to date with main, or the previous one under a CI fix or conflict repair that merged
+   * newer main in and changed none of the card's own changes. It keeps that hand-off for the new fingerprint instead.
+   * A manual retry is always reviewed, even with the same files. Returns whether it kept one.
+   */
+  private keepHandoff(card: Card, run: Run): boolean {
+    const previous = this.board.listAutoReviewJobs(card.id)[0];
+    if (previous?.state !== "needs_human" || !previous.reviewedWork || this.board.reviewerSendBacks(card.id) < maxReviewerSendBacks) return false;
+    // A run of this card's own is a candidate again only through `requeueAutoReview`.
+    if (previous.runId !== run.id && !run.ciFix) return false;
+    const reviewed = JSON.parse(previous.reviewedWork) as { base: string; tree: string; text: string };
+    if (reviewed.text !== cardText(card)) return false;
+    let now;
+    try { now = this.integration.onlyMainMoved(card, reviewed); }
+    catch { return false; } // The review that runs instead reports what is wrong.
+    return now.onlyMainMoved && this.board.keepAutoReview(card.id, run.id, previous.runId, now.fingerprint);
+  }
   private async process(card: Card, run: Run, repoBoard: RepoBoard): Promise<void> {
+    if (this.keepHandoff(card, run)) return;
     try { this.board.beginAutoReview(card.id, run.id); }
     catch { return; } // Another action changed the candidate before it could be claimed.
-    let fingerprint = "", work = "";
+    let fingerprint = "", work = "", reviewedWork = "";
+    /** Whether the hand-off below comes from the work alone, so `keepHandoff` may reuse it; never a reviewer failure. */
+    let fromWorkAlone = false;
     /** The checks of an approval whose work was verified unchanged; kept if opening the pull request fails. */
     let approvedChecks: string[] | undefined;
     // Local main moves while a review runs (another card merges, an update fast-forwards it), which changes the
@@ -288,10 +313,14 @@ export class AutoReview {
       const diff = this.integration.reviewSummary(card, needsPatchSize(repoBoard));
       fingerprint = diff.fingerprint;
       work = diff.work;
+      reviewedWork = diff.base ? JSON.stringify({ base: diff.base, tree: diff.tree, text: cardText(card) }) : "";
       if (!diff.paths.length) throw new PublicReviewError("Nothing changed on this card, so there is nothing to review");
       const tooBig = reviewDiffRefusal(repoBoard, { files: diff.paths.length, patchChars: diff.patchChars });
       if (tooBig) throw new PublicReviewError(tooBig);
-      if (diff.unsupported) throw new PublicReviewError("Binary, symlink, or submodule changes require human review");
+      if (diff.unsupported) {
+        fromWorkAlone = true;
+        throw new PublicReviewError("Binary, symlink, or submodule changes require human review");
+      }
       if (!run.worktree) throw new PublicReviewError("Card worktree is missing");
       // A pull-request board never merges locally; Topiary pushes the approved work and GitHub's checks gate the merge.
       const pullRequests = this.board.integrationFor(card.repo) === "github-pr";
@@ -338,7 +367,7 @@ export class AutoReview {
         // On a pull-request board with automatic pull requests this hand-off opens a draft PR carrying these findings.
         const findings = findingsText(verdict);
         const checks = { humanChecks: verdict.humanChecks };
-        this.board.finishAutoReview(run.id, "needs_human", `Agent requested ${verdict.verdict === "request_changes" ? "changes" : "human review"}: ${verdict.reason}${verdict.changes ? ` ${JSON.stringify(verdict.changes)}` : ""}`, fingerprint, undefined, verdict.verdict === "request_changes" ? `The agent reviewer asked for changes, and the card is out of reruns:\n\n${findings}` : `The agent reviewer left this for a person:\n\n${findings}`, checks);
+        this.board.finishAutoReview(run.id, "needs_human", `Agent requested ${verdict.verdict === "request_changes" ? "changes" : "human review"}: ${verdict.reason}${verdict.changes ? ` ${JSON.stringify(verdict.changes)}` : ""}`, fingerprint, undefined, verdict.verdict === "request_changes" ? `The agent reviewer asked for changes, and the card is out of reruns:\n\n${findings}` : `The agent reviewer left this for a person:\n\n${findings}`, { ...checks, reviewedWork });
         console.error(`Auto-review left card ${card.id} for a human: ${verdict.verdict}`);
         return;
       }
@@ -374,7 +403,7 @@ export class AutoReview {
       // Reviewer stderr can hold secrets, so the public pull request note never carries it. Only errors Topiary wrote
       // for this purpose are published; push, hook, git and reviewer failures stay local.
       const publicReason = error instanceof PublicReviewError ? reason : error instanceof ReviewerError ? "the agent reviewer failed or gave no usable verdict" : "Topiary hit an error; see the card's auto-review details";
-      this.board.finishAutoReview(run.id, "needs_human", reason, fingerprint, undefined, `The agent review stopped before a verdict: ${publicReason}`, { humanChecks: approvedChecks });
+      this.board.finishAutoReview(run.id, "needs_human", reason, fingerprint, undefined, `The agent review stopped before a verdict: ${publicReason}`, { humanChecks: approvedChecks, reviewedWork: fromWorkAlone ? reviewedWork : "" });
       console.error(`Auto-review left card ${card.id} for a human: ${reason}`);
     }
   }

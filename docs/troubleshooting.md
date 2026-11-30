@@ -2,12 +2,14 @@
 
 Each `WARN` and `FAIL` row from `topiary doctor` links to its section on this page, and each heading is the check's name as doctor prints it.
 
-Run doctor with `topiary doctor`, or `npm run topiary -- doctor` from the checkout. It exits 1 when any check fails.
+Run doctor with `topiary doctor`, or `npm run topiary -- doctor` from the checkout. It exits 1 when any check fails. While there are no boards, the setup screen in the browser runs the same tool checks.
+
+A tool check's row ends with `fix:` and the short fix. This page covers what to try when that isn't enough.
 
 On a terminal, the link prints on its own line under the row:
 
 ```
-FAIL  pi        pi 0.99.2 is too old; Topiary needs Pi 1.0.4 or newer. Run pi update, or see https://docs.pi.dev/latest/quickstart
+FAIL  pi        pi 0.99.2 is too old; Topiary needs Pi 1.0.4 or newer; fix: Run `pi update`, or see https://docs.pi.dev/latest/quickstart
                 help: https://github.com/aglowinthefield/topiary/blob/main/docs/troubleshooting.md#pi
 ```
 

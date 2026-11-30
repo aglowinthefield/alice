@@ -22,12 +22,12 @@ Then start one server. Both of these use port 4317 and the same data directory:
 
 ## Your first card
 
-1. **Check your setup** with `topiary doctor`, then **add a repository** by entering its Git root.
-2. **Create a card** describing the task, or run `topiary add fix the flaky login test` in that repository.
+1. **Add a repository** on the setup screen, which runs the `topiary doctor` checks and shows each fix.
+2. **Create a card**: take setup's small first card, or run `topiary add fix the flaky login test` in the repo.
 3. **Start it.** A run uses paid model tokens.
 4. **Review the diff** when Pi finishes, then **Approve and merge into local main** or **Request changes**.
 
-Docs: [Reference](docs/reference.md) · [CLI](docs/cli.md) · [Troubleshooting](docs/troubleshooting.md) · [Upgrading](docs/upgrading.md) · [Trust model](docs/security.md) · [Contributing](CONTRIBUTING.md)
+Docs: [Reference](docs/reference.md) · [CLI](docs/cli.md) · [Troubleshooting](docs/troubleshooting.md) · [Upgrading](docs/upgrading.md) · [Trust model](docs/security.md) · [Contributing](CONTRIBUTING.md) · [Hermes comparison](docs/hermes.md)
 
 ## A tour
 
@@ -77,34 +77,6 @@ flowchart LR
 - **Spend is invisible.** Each attempt shows its tokens and cost, the board shows the last 24 hours, and an optional daily budget stops automatic pickup.
 - **Babysitting.** Opt-in automatic pickup starts Ready cards for you, and unattended review (on for new boards) checks finished cards, sends fixable problems back, and opens the PR on pull-request boards without you.
 
-## Topiary and Hermes
-
-[Hermes](https://github.com/NousResearch/hermes-agent) is a general-purpose agent, and it ships its own [Kanban board](https://hermes-agent.nousresearch.com/docs/user-guide/features/kanban) for routing tasks between agent profiles. Topiary is narrower: a board for coding work, built around Git and review of the diff.
-
-| | Topiary | Hermes Kanban |
-| --- | --- | --- |
-| Board, cards and dependencies | ✅ | ✅ |
-| Local SQLite, no account | ✅ | ✅ |
-| Review lane before Done | ✅ | ✅ |
-| Retries and attempt history | ✅ | ✅ |
-| Git worktree per card | ✅ Always, branch `topiary/CARD_ID` | ⚠️ Opt-in; the default workspace is a scratch directory |
-| Review the code diff in the UI | ✅ | ❌ |
-| Line comments on the diff, sent back as feedback | ✅ | ❌ |
-| One-click merge into local `main` | ✅ | ❌ |
-| Open a PR on approval | ✅ | ✅ |
-| Unattended reviewer agent | ✅ On for new boards, runs the repository's checks itself | ✅ Automatic `sdlc-review` reviewer |
-| Per-attempt tokens and cost | ✅ | ❌ |
-| 24-hour spend and a daily budget that stops pickup | ✅ | ❌ |
-| Dependency graph visualizer | ✅ | ❌ |
-| `doctor` command to check your setup | ✅ | ✅ |
-| Multiple agent profiles and roles | ❌ Pi only | ✅ |
-| Automatic task decomposition | ❌ | ✅ |
-| Several boards | ✅ One per repository | ✅ |
-
-✅ means supported, ⚠️ means partly, ❌ means not supported. For Hermes, ❌ means I didn't find it in its Kanban docs, which change quickly, so check them before relying on a row.
-
-Pick Topiary when you want coding tasks isolated per Git worktree, reviewed as diffs, and approved before anything lands. Pick Hermes Kanban when you need a fleet of differently configured agents.
-
 ## Platforms
 
 | Part | Runs on | Status |
@@ -118,7 +90,7 @@ Both clients connect to a Topiary server you already run. The Tauri desktop clie
 ## What's next
 
 - Read-only Linear import into local cards, keyed by issue ID. Topiary won't write to Linear.
-- Better process identity checks for interrupted runs, beyond PID liveness.
+- Better process identity checks for interrupted runs on macOS and Windows, beyond PID liveness. Linux already checks the process's working directory.
 - External CI before approval and automatic card creation.
 
 ## License

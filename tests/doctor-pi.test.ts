@@ -28,8 +28,8 @@ test("doctor fails a Pi older than the minimum and links Pi's setup docs", async
     return stdout.split("\n").filter(line => /^\w+\tpi( models)?\t/.test(line));
   };
   const [old, models] = await doctorWith("0.99.2");
-  assert.equal(old, `FAIL\tpi\t${bin} 0.99.2 is too old; Topiary needs Pi ${PI_MIN_VERSION} or newer. Run pi update, or see ${PI_INSTALL_URL}; help: ${help}#pi`);
-  assert.equal(models, `FAIL\tpi models\tpi lists no models; set up a provider in Pi: ${PI_PROVIDERS_URL} (install help: ${PI_INSTALL_URL}); help: ${help}#pi-models`);
+  assert.equal(old, `FAIL\tpi\t${bin} 0.99.2 is too old; Topiary needs Pi ${PI_MIN_VERSION} or newer; fix: Run \`pi update\`, or see ${PI_INSTALL_URL}; help: ${help}#pi`);
+  assert.equal(models, `FAIL\tpi models\tpi lists no models; fix: Set up a provider in Pi (${PI_PROVIDERS_URL}): sign in with \`/login\` in \`${bin}\`, or set a provider API key such as ANTHROPIC_API_KEY; help: ${help}#pi-models`);
   assert.equal((await doctorWith(PI_MIN_VERSION))[0], `PASS\tpi\t${bin} ${PI_MIN_VERSION}`);
   assert.match((await doctorWith("10.0.0"))[0], /^PASS\tpi\t/, "each part compares as a number, not as text");
   assert.match((await doctorWith("pi dev build"))[0], /^WARN\tpi\t.*printed no version/);

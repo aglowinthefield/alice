@@ -1,5 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
+import { readlinkSync, realpathSync } from "node:fs";
 import { addAgent, type Usage } from "./agent.js";
 import type { CacheUsage } from "./turbo-summary.js";
 import { sharedCacheEnv } from "./shared-cache-env.js";
@@ -121,6 +122,10 @@ export type AutoReviewJob = { cardId: string; runId: string; state: "running" | 
   humanChecksRevision: number;
   /** Goes up only when a re-review is queued, starts or finishes, so a client knows a list was replaced even when its checks read the same. */
   humanChecksGeneration: number;
+  /** JSON `{ base, tree, text }`: the merge base, tree and card text a reviewer hand-off judged (see `AutoReview`); empty for every other outcome. */
+  reviewedWork: string;
+  /** The run whose hand-off this row repeats for a later attempt, without an agent review; empty for a real review. */
+  reusedFrom: string;
   /** The merge base with main and the Git tree a send-back reviewed, so the next review can diff what changed since; empty otherwise. */
   reviewedBase: string;
   reviewedTree: string } & UsageFields;
@@ -133,6 +138,24 @@ const boardFields = "id, repo, icon, color, remoteUrl, autoReviewEnabled, autoRe
 /** Where a card was created: the board's own UI, or anywhere else (CLI, chat, agents, GitHub, plans). */
 export type CardOrigin = "ui" | "api";
 const now = () => new Date().toISOString();
+
+/**
+ * Whether a run's Pi process may still be running. On Linux a PID counts only while its working directory is the run's
+ * worktree, so a PID the system handed to another process doesn't hold the card. A process Topiary can't inspect counts
+ * as running, which is the safe direction.
+ */
+function runProcessAlive(pid: number | null | undefined, worktree: string | null | undefined): boolean {
+  if (!pid) return false;
+  if (process.platform === "linux" && worktree) {
+    let cwd: string;
+    try { cwd = readlinkSync(`/proc/${pid}/cwd`).replace(/ \(deleted\)$/, ""); }
+    catch (error) { return (error as NodeJS.ErrnoException).code !== "ENOENT"; }
+    if (cwd === worktree) return true;
+    try { return cwd === realpathSync(worktree); } catch { return false; }
+  }
+  try { process.kill(pid, 0); return true; }
+  catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
+}
 /** How many of `items` there are, reading no more than `most` of them. */
 function countUpTo(items: Iterable<unknown>, most: number): number {
   let count = 0;
@@ -158,7 +181,7 @@ const cardQuery = `SELECT cards.*, COALESCE(SUM(runs.turns), 0) AS turns, COALES
   (SELECT COUNT(DISTINCT rc.runId) FROM review_comments rc WHERE rc.cardId=cards.id AND rc.state='requested') AS reviewRounds,
   CASE WHEN EXISTS (SELECT 1 FROM boards b WHERE b.repo=cards.repo AND b.autoReviewEnabled=1) THEN ${reviewerSendBackCount} END AS reviewerSendBacks,
   COALESCE((SELECT latest.agent FROM runs latest WHERE latest.cardId=cards.id ORDER BY latest.attempt DESC LIMIT 1), '') AS runAgent,
-  COALESCE((SELECT job.agent FROM auto_review_jobs job WHERE job.cardId=cards.id ORDER BY job.startedAt DESC LIMIT 1), '') AS reviewAgent,
+  COALESCE((SELECT job.agent FROM auto_review_jobs job WHERE job.cardId=cards.id AND job.reusedFrom='' ORDER BY job.startedAt DESC LIMIT 1), '') AS reviewAgent,
   (SELECT latest.lastActivityAt FROM runs latest WHERE latest.cardId=cards.id ORDER BY latest.attempt DESC LIMIT 1) AS lastActivityAt,
   -- Cards that reached Review before status changes were recorded fall back to their last update.
   CASE WHEN cards.status='review' THEN COALESCE((SELECT MAX(e.at) FROM card_events e WHERE e.cardId=cards.id AND e.toStatus='review'), cards.updatedAt) END AS reviewSince,
@@ -256,6 +279,8 @@ export class Board {
       CREATE TABLE IF NOT EXISTS card_events (id INTEGER PRIMARY KEY AUTOINCREMENT, cardId TEXT NOT NULL, at TEXT NOT NULL, fromStatus TEXT, toStatus TEXT, reason TEXT NOT NULL DEFAULT '');
       CREATE INDEX IF NOT EXISTS card_events_card ON card_events(cardId, id);
       CREATE TABLE IF NOT EXISTS pr_request_acks (commentId TEXT PRIMARY KEY, at TEXT NOT NULL);
+      -- Keys of creates a client gave up on (see resolveIdempotencyKey): a late request under one makes no card.
+      CREATE TABLE IF NOT EXISTS closed_idempotency_keys (repo TEXT NOT NULL, key TEXT NOT NULL, closedAt TEXT NOT NULL, PRIMARY KEY(repo, key));
       -- Every status change lands here, whichever code path made it. The method that made it then fills in the reason (see explain).
       CREATE TRIGGER IF NOT EXISTS card_status_events AFTER UPDATE OF status ON cards WHEN OLD.status IS NOT NEW.status BEGIN
         INSERT INTO card_events(cardId, at, fromStatus, toStatus) VALUES (NEW.id, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), OLD.status, NEW.status);
@@ -284,7 +309,7 @@ export class Board {
     // 1 for a card made outside the board UI (CLI, chat, agents, scripts, plans) until the operator opens the board.
     // Cards that exist before this column are not new, and a card made in the board UI never is.
     if (!cardColumns.has("unseen")) this.db.exec("ALTER TABLE cards ADD COLUMN unseen INTEGER NOT NULL DEFAULT 0");
-    for (const column of ["prOverrideUrl TEXT", "prNumber INTEGER", "prUrl TEXT", "prState TEXT", "prChecks TEXT", "prError TEXT", "ciReworks INTEGER NOT NULL DEFAULT 0", "ciReworkSha TEXT", "prPushedRunId TEXT", "prCiPending INTEGER NOT NULL DEFAULT 0", "createdCardIds TEXT", "conflictRepairs INTEGER NOT NULL DEFAULT 0", "conflictRepairKey TEXT", "prCommentsSeen TEXT", "autoRetries INTEGER NOT NULL DEFAULT 0", "autoRetryAt TEXT", "prStatusComment TEXT"])
+    for (const column of ["prOverrideUrl TEXT", "prNumber INTEGER", "prUrl TEXT", "prState TEXT", "prChecks TEXT", "prError TEXT", "ciReworks INTEGER NOT NULL DEFAULT 0", "ciReworkSha TEXT", "prPushedRunId TEXT", "prCiPending INTEGER NOT NULL DEFAULT 0", "createdCardIds TEXT", "conflictRepairs INTEGER NOT NULL DEFAULT 0", "conflictRepairKey TEXT", "prCommentsSeen TEXT", "prClosedNumber INTEGER", "autoRetries INTEGER NOT NULL DEFAULT 0", "autoRetryAt TEXT", "prStatusComment TEXT"])
       if (!cardColumns.has(column.split(" ")[0])) this.db.exec(`ALTER TABLE cards ADD COLUMN ${column}`);
     if (!cardColumns.has("prPushedRunId")) {
       // Before this column, a PR was opened from the latest run unless a CI fix run came after it. When a fix run may
@@ -458,6 +483,8 @@ export class Board {
     if (!jobColumns.has("humanChecksGeneration")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN humanChecksGeneration INTEGER NOT NULL DEFAULT 0");
     if (!jobColumns.has("handoff")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN handoff TEXT NOT NULL DEFAULT ''");
     if (!jobColumns.has("handoffPending")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN handoffPending INTEGER NOT NULL DEFAULT 0");
+    if (!jobColumns.has("reviewedWork")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN reviewedWork TEXT NOT NULL DEFAULT ''");
+    if (!jobColumns.has("reusedFrom")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN reusedFrom TEXT NOT NULL DEFAULT ''");
     if (!jobColumns.has("reviewedBase")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN reviewedBase TEXT NOT NULL DEFAULT ''");
     if (!jobColumns.has("reviewedTree")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN reviewedTree TEXT NOT NULL DEFAULT ''");
     // Older attempts and reviews keep NULL usage so the UI shows "—" rather than an invented 0.
@@ -495,9 +522,30 @@ export class Board {
   get sqlite(): DatabaseSync { return this.db; }
   recoverInterruptedRuns(): void {
     // Only the server calls this under the exclusive data-directory lock.
-    this.db.exec(`UPDATE runs SET status='interrupted', error='Server restarted while this run was active', finishedAt=datetime('now') WHERE status='running';
-      UPDATE cards SET status='interrupted' WHERE status='running';
-      UPDATE card_events SET reason='The server restarted while Pi was running' WHERE toStatus='interrupted' AND reason='';`);
+    // A run whose Pi process is gone (systemd stops the service's children with it) is released to Failed and started
+    // again once, like an agent review cut off by a restart. A second interruption in a row stays in Failed for a
+    // person. A run whose process may still be running waits in Interrupted for someone to inspect it. The retry waits
+    // for a free run slot like a refused send-back, so a restart never starts more runs than the board and machine allow.
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const runs = this.db.prepare("SELECT id, cardId, attempt, pid, worktree FROM runs WHERE status='running'").all() as Pick<Run, "id" | "cardId" | "attempt" | "pid" | "worktree">[];
+      for (const run of runs) {
+        this.db.prepare("UPDATE runs SET status='interrupted', error='Server restarted while this run was active', finishedAt=datetime('now') WHERE id=?").run(run.id);
+        if (this.getCard(run.cardId)?.status !== "running") continue;
+        if (runProcessAlive(run.pid, run.worktree)) continue; // the bulk update below interrupts the card
+        this.db.prepare("UPDATE cards SET status='failed', updatedAt=? WHERE id=?").run(now(), run.cardId);
+        const previous = this.db.prepare("SELECT status FROM runs WHERE cardId=? AND attempt<? ORDER BY attempt DESC LIMIT 1").get(run.cardId, run.attempt) as { status: string } | undefined;
+        if (previous?.status === "interrupted") {
+          this.explain(run.cardId, "The server restarted while Pi was running, for the second attempt in a row; its process is gone, so the card waits in Failed");
+        } else {
+          this.explain(run.cardId, "The server restarted while Pi was running; its process is gone, so the card was released and will start again");
+          this.queueStart(run.cardId, { why: `after a server restart cut off attempt ${run.attempt}` });
+        }
+      }
+      this.db.exec(`UPDATE cards SET status='interrupted' WHERE status='running';
+        UPDATE card_events SET reason='The server restarted while Pi was running' WHERE toStatus='interrupted' AND reason='';`);
+      this.db.exec("COMMIT");
+    } catch (error) { this.db.exec("ROLLBACK"); throw error; }
   }
   recoverAutoReviews(): void {
     // Only the server may call this, after obtaining its exclusive data-directory lock.
@@ -565,8 +613,9 @@ export class Board {
     return row.total;
   }
   listBoards(): RepoBoard[] { return (this.db.prepare(`SELECT ${boardFields} FROM boards WHERE archived=0 ORDER BY repo`).all() as BoardRow[]).map(row => this.toBoard(row)); }
-  getBoard(id: string): RepoBoard | undefined {
-    const row = this.db.prepare(`SELECT ${boardFields} FROM boards WHERE id=? AND archived=0`).get(id) as BoardRow | undefined;
+  /** An archived board is left out unless `includeArchived`; it keeps its cards, so a lookup may still need it. */
+  getBoard(id: string, includeArchived = false): RepoBoard | undefined {
+    const row = this.db.prepare(`SELECT ${boardFields} FROM boards WHERE id=?${includeArchived ? "" : " AND archived=0"}`).get(id) as BoardRow | undefined;
     return row && this.toBoard(row);
   }
   addRepo(repo: string, autoReview = true): RepoBoard {
@@ -1073,7 +1122,7 @@ export class Board {
    * card it sends back reruns, so only a run whose review ended in a hand-off to a person (or that no review covers,
    * because it finished before auto-review was turned on) is a candidate here, and its PR opens as a draft.
    * Only a card's first PR is opened this way: updating a pushed PR still takes Approve (CI fixes excepted, which
-   * GitHub sync pushes). Each run is tried once, and a card at most `loopGuards.autoPullRequestPushes` times, so a pre-push
+   * GitHub sync pushes), and so does replacing a PR that closed unmerged. Each run is tried once, and a card at most `loopGuards.autoPullRequestPushes` times, so a pre-push
    * hook that keeps refusing the agent's fixes cannot loop forever.
    */
   listAutoPullRequestCandidates(): { card: Card; run: Run }[] {
@@ -1087,16 +1136,16 @@ export class Board {
    */
   private *awaitingAutoPullRequest(repoBoard: RepoBoard): Generator<{ cardId: string; run: Run }> {
     if (repoBoard.integration !== "github-pr" || !repoBoard.autoPullRequestEnabled) return;
-    const cards = this.db.prepare(`SELECT id, prOverrideUrl, prPushedRunId FROM cards WHERE repo=? AND status='review'`).all(repoBoard.repo) as Pick<Card, "id" | "prOverrideUrl" | "prPushedRunId">[];
+    const cards = this.db.prepare(`SELECT id, prOverrideUrl, prPushedRunId, prClosedNumber FROM cards WHERE repo=? AND status='review'`).all(repoBoard.repo) as Pick<Card, "id" | "prOverrideUrl" | "prPushedRunId" | "prClosedNumber">[];
     for (const card of cards) {
       const run = this.listRuns(card.id)[0];
       if (run && this.awaitsAutoPullRequest(repoBoard, card, run)) yield { cardId: card.id, run };
     }
   }
-  private awaitsAutoPullRequest(repoBoard: RepoBoard, card: Pick<Card, "id" | "prOverrideUrl" | "prPushedRunId">, run: Run): boolean {
+  private awaitsAutoPullRequest(repoBoard: RepoBoard, card: Pick<Card, "id" | "prOverrideUrl" | "prPushedRunId" | "prClosedNumber">, run: Run): boolean {
     const attempts = this.db.prepare("SELECT COUNT(*) AS n, SUM(runId=?) AS tried FROM auto_pull_requests WHERE cardId=?").get(run.id, card.id) as { n: number; tried: number | null };
     return run.status === "review" && !!run.finishedAt && !!repoBoard.autoPullRequestEnabledAt && run.finishedAt > repoBoard.autoPullRequestEnabledAt &&
-      !run.ciFix && !card.prOverrideUrl && !card.prPushedRunId && !attempts.tried && attempts.n < loopGuards.autoPullRequestPushes &&
+      !run.ciFix && !card.prOverrideUrl && !card.prPushedRunId && !card.prClosedNumber && !attempts.tried && attempts.n < loopGuards.autoPullRequestPushes &&
       !this.hasRequestedChanges(card.id, run.id) && !this.hasDraftReviewComments(card.id, run.id) && !this.agentReviewPending(repoBoard, card.id, run);
   }
   /** Whether the agent reviewer still has a say on this run before a pull request may open: it is queued, running, or sent the card back. */
@@ -1139,6 +1188,7 @@ export class Board {
   /**
    * Topiary changed a Review card's work itself (brought it up to date with main), so a finished agent review of the
    * old work no longer counts and the card goes back in the queue. Returns whether an agent review is now waiting.
+   * A card out of reviewer send-backs whose own changes stayed the same keeps its hand-off there; see `AutoReview.keepHandoff`.
    */
   requeueAutoReview(cardId: string, runId: string): boolean {
     const card = this.getCard(cardId), run = this.getRun(runId), repoBoard = card && this.boardForRepo(card.repo);
@@ -1232,11 +1282,11 @@ export class Board {
   getAutoReviewJob(runId: string): AutoReviewJob | undefined {
     return this.db.prepare("SELECT * FROM auto_review_jobs WHERE runId=?").get(runId) as AutoReviewJob | undefined;
   }
-  /** Every run, agent review and card, for the Statistics page to aggregate; see server/stats.ts. */
+  /** Every run, agent review (not hand-offs reused without one) and card, for the Statistics page and metrics; see server/stats.ts. */
   statsInput(): StatsInput {
     return {
       runs: this.db.prepare(`SELECT cards.repo AS repo, runs.cardId, runs.status, runs.startedBy, runs.agent, runs.ciFix, runs.startedAt, runs.finishedAt, runs.cost, runs.inputTokens, runs.outputTokens, runs.cacheReadTokens, runs.cacheWriteTokens, runs.cacheTasks, runs.cacheHits, runs.cacheSavedMs FROM runs JOIN cards ON cards.id=runs.cardId WHERE runs.startedAt IS NOT NULL`).all() as StatsInput["runs"],
-      reviews: this.db.prepare(`SELECT cards.repo AS repo, job.state, job.agent, job.startedAt, job.finishedAt, job.cost FROM auto_review_jobs job JOIN cards ON cards.id=job.cardId`).all() as StatsInput["reviews"],
+      reviews: this.db.prepare(`SELECT cards.repo AS repo, job.state, job.agent, job.startedAt, job.finishedAt, job.cost FROM auto_review_jobs job JOIN cards ON cards.id=job.cardId WHERE job.reusedFrom=''`).all() as StatsInput["reviews"],
       cards: this.db.prepare(`SELECT repo, status, createdAt, updatedAt, reviewRounds, ciReworks, attempts FROM (SELECT cards.*, (SELECT COUNT(*) FROM runs WHERE runs.cardId=cards.id) AS attempts, (SELECT COUNT(DISTINCT rc.runId) FROM review_comments rc WHERE rc.cardId=cards.id AND rc.state='requested') AS reviewRounds FROM cards)`).all() as StatsInput["cards"],
       closes: this.db.prepare(`SELECT cards.repo AS repo, e.at, e.closeReason AS reason FROM card_events e JOIN cards ON cards.id=e.cardId WHERE e.closeReason IS NOT NULL`).all() as StatsInput["closes"],
     };
@@ -1249,16 +1299,38 @@ export class Board {
     try {
       const candidate = this.listAutoReviewCandidates().find(item => item.card.id === cardId && item.run.id === runId);
       if (!candidate) throw new Error("Auto-review is not eligible for this card");
-      // A requeued job keeps its row, so the interrupted attempt's spend and agent still count.
+      // A requeued job keeps its row, so the interrupted attempt's spend and agent still count. A real review of a
+      // reused hand-off counts as a review again.
       this.db.prepare(`INSERT INTO auto_review_jobs(cardId,runId,state,startedAt,inputTokens,outputTokens,cacheReadTokens,cacheWriteTokens,cost) VALUES (?,?,'running',?,0,0,0,0,0)
-        ON CONFLICT(runId) DO UPDATE SET state='running', details='', fingerprint='', humanChecks='', humanChecksTicked='', humanChecksRevision=humanChecksRevision+1, humanChecksGeneration=humanChecksGeneration+1, startedAt=excluded.startedAt, finishedAt=NULL, requeued=0 WHERE requeued=1`).run(cardId, runId, now());
+        ON CONFLICT(runId) DO UPDATE SET state='running', details='', fingerprint='', reviewedWork='', reusedFrom='', humanChecks='', humanChecksTicked='', humanChecksRevision=humanChecksRevision+1, humanChecksGeneration=humanChecksGeneration+1, startedAt=excluded.startedAt, finishedAt=NULL, requeued=0 WHERE requeued=1`).run(cardId, runId, now());
       this.db.exec("COMMIT");
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
   }
   finishAutoReview(runId: string, state: "needs_human" | "approved" | "merged" | "pull_request", details: string, fingerprint = "", changes?: { path: string; line?: number; comment: string }[], handoff = "",
-    { humanChecks, reviewed }: { humanChecks?: string[]; reviewed?: { base: string; tree: string } } = {}): void {
-    this.db.prepare("UPDATE auto_review_jobs SET state=?, details=?, fingerprint=?, finishedAt=?, changes=?, handoff=?, humanChecks=?, humanChecksTicked='', humanChecksRevision=humanChecksRevision+1, humanChecksGeneration=humanChecksGeneration+1, reviewedBase=?, reviewedTree=? WHERE runId=? AND state='running'")
-      .run(state, redact(details).slice(0, 4000), fingerprint, now(), changes ? JSON.stringify(redactValue(changes)) : "", redact(handoff), humanChecks?.length ? JSON.stringify(redactValue(humanChecks)) : "", reviewed?.base ?? "", reviewed?.tree ?? "", runId);
+    { humanChecks, reviewed, reviewedWork = "" }: { humanChecks?: string[]; reviewed?: { base: string; tree: string }; reviewedWork?: string } = {}): void {
+    this.db.prepare("UPDATE auto_review_jobs SET state=?, details=?, fingerprint=?, finishedAt=?, changes=?, handoff=?, humanChecks=?, humanChecksTicked='', humanChecksRevision=humanChecksRevision+1, humanChecksGeneration=humanChecksGeneration+1, reviewedBase=?, reviewedTree=?, reviewedWork=? WHERE runId=? AND state='running'")
+      .run(state, redact(details).slice(0, 4000), fingerprint, now(), changes ? JSON.stringify(redactValue(changes)) : "", redact(handoff), humanChecks?.length ? JSON.stringify(redactValue(humanChecks)) : "", reviewed?.base ?? "", reviewed?.tree ?? "", reviewedWork, runId);
+  }
+  /**
+   * Keeps the reviewer hand-off on `fromRunId` (this run's own, or the card's previous run's) for `runId` at `fingerprint`
+   * instead of starting an agent review, and says why in the card's history. False when the run is no longer a candidate.
+   */
+  keepAutoReview(cardId: string, runId: string, fromRunId: string, fingerprint: string): boolean {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const kept = this.listAutoReviewCandidates().some(item => item.card.id === cardId && item.run.id === runId) && (runId === fromRunId
+        // The same run keeps its row, so its spend and ticked checks stay.
+        ? this.db.prepare("UPDATE auto_review_jobs SET fingerprint=?, requeued=0 WHERE runId=? AND requeued=1 AND state='needs_human'").run(fingerprint, runId).changes === 1
+        // A new run gets a copy marked reused: it cost nothing, names no agent, asks for no rerun, and is not a review.
+        : this.db.prepare(`INSERT OR IGNORE INTO auto_review_jobs(cardId,runId,state,details,fingerprint,startedAt,finishedAt,handoff,humanChecks,reviewedWork,reusedFrom,inputTokens,outputTokens,cacheReadTokens,cacheWriteTokens,cost)
+          SELECT cardId, ?, 'needs_human', details, ?, ?, ?, handoff, humanChecks, reviewedWork, CASE WHEN reusedFrom<>'' THEN reusedFrom ELSE runId END, 0, 0, 0, 0, 0
+          FROM auto_review_jobs WHERE runId=? AND cardId=? AND state='needs_human'`)
+          .run(runId, fingerprint, now(), now(), fromRunId, cardId).changes === 1);
+      this.db.exec("COMMIT");
+      const source = this.getRun(this.getAutoReviewJob(runId)?.reusedFrom || runId);
+      if (kept) this.noteCard(cardId, `Kept the agent reviewer's hand-off${source && source.id !== runId ? ` on attempt ${source.attempt}` : ""} without reviewing again: the card is out of reviewer send-backs, and only main moved under its changes since that review.`);
+      return kept;
+    } catch (error) { this.db.exec("ROLLBACK"); throw error; }
   }
   /** Ticks or unticks one of the checks the agent reviewer left for a person on this run. Ticks belong to the run. */
   tickHumanCheck(cardId: string, runId: string, revision: number, index: number, ticked: boolean): AutoReviewJob {
@@ -1331,6 +1403,8 @@ export class Board {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       this.db.prepare("UPDATE cards SET repo=?, updatedAt=? WHERE repo=?").run(repo, now(), board.repo);
+      // Closed keys move with the cards, so a late create under one stays refused on the renamed board.
+      this.db.prepare("UPDATE closed_idempotency_keys SET repo=? WHERE repo=?").run(repo, board.repo);
       this.db.prepare("UPDATE boards SET repo=? WHERE id=?").run(repo, id);
       this.db.exec("COMMIT");
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
@@ -1446,6 +1520,8 @@ export class Board {
     if (key !== null && (!key.trim() || key.length > 200)) throw new Error("Idempotency key must be 1 to 200 characters");
     const existing = key === null ? undefined : this.getCardByIdempotencyKey(input.repo, key);
     if (existing) return existing;
+    if (key !== null && this.db.prepare("SELECT 1 FROM closed_idempotency_keys WHERE repo=? AND key=?").get(input.repo, key))
+      throw new CardChangedError("This create was replaced by an edited draft, so its key makes no card");
     const id = randomUUID(), time = now(), source = input.source ?? sourceFromKey(key) ?? (input.origin === "ui" ? "ui" : "api");
     const ready = !input.triage && !undecidedSources.has(source);
     this.addRepo(input.repo);
@@ -1460,9 +1536,22 @@ export class Board {
       // Created in its lane, so there is no status change to record; a note says why it skipped Triage.
       if (ready) this.noteCard(id, `Created in Ready: cards from ${source} skip Triage`);
       input.inTransaction?.(this.getCard(id)!);
+      // Read before COMMIT: a read that fails after it would report a failure for a card that exists.
+      const made = this.getCard(id)!;
       this.db.exec("COMMIT");
+      return made;
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
-    return this.getCard(id)!;
+  }
+  /**
+   * Settles a create whose reply never arrived: returns the card `key` made, or, when it made none, closes the key so a
+   * request under it that is still on its way makes no card either. A client asks this before it sends an edited draft
+   * under a new key, so the draft can't end up beside the card it replaced.
+   */
+  resolveIdempotencyKey(repo: string, key: string): Card | null {
+    const made = this.getCardByIdempotencyKey(repo, key);
+    if (made) return made;
+    this.db.prepare("INSERT OR IGNORE INTO closed_idempotency_keys(repo, key, closedAt) VALUES (?, ?, ?)").run(repo, key, now());
+    return null;
   }
   /**
    * Creates Ready cards from the plan in the card's latest run report and records their ids on the card. Each waits on
@@ -1861,10 +1950,7 @@ export class Board {
     const card = this.getCard(id);
     if (!card || card.status !== "interrupted") throw new Error("Card is not interrupted");
     const run = this.listRuns(id)[0];
-    if (run?.pid) {
-      try { process.kill(run.pid, 0); throw new Error(`Process ${run.pid} may still be running; stop and inspect it first`); }
-      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
-    }
+    if (runProcessAlive(run?.pid, run?.worktree)) throw new Error(`Process ${run!.pid} may still be running; stop and inspect it first`);
     this.db.prepare("UPDATE cards SET status='failed', updatedAt=? WHERE id=?").run(now(), id);
     this.explain(id, "Released after the interrupted run's process was confirmed gone");
     return this.getCard(id)!;
@@ -1905,6 +1991,9 @@ export class Board {
       this.db.prepare("INSERT INTO runs(id, cardId, attempt, status, sessionId, startedAt, startedBy, recoveryOf, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, cost) VALUES (?, ?, ?, 'running', ?, ?, ?, ?, 0, 0, 0, 0, 0)").run(id, cardId, attempt, sessionId, now(), startedBy, recoveryOf);
       // Any start, manual or automatic, uses up a waiting retry; the retry count stays until a run succeeds.
       this.db.prepare("UPDATE cards SET status='running', autoRetryAt=NULL, updatedAt=? WHERE id=?").run(now(), cardId);
+      // Running again after the branch's PR closed unmerged makes work for a new PR, which Approve opens, so the card sets the closed one aside.
+      if (card.prState === "CLOSED" && !card.prOverrideUrl)
+        this.db.prepare("UPDATE cards SET prClosedNumber=prNumber, prNumber=NULL, prUrl=NULL, prState=NULL, prChecks=NULL, prError=NULL, prCiPending=0 WHERE id=?").run(cardId);
       // Any run, however started, is the attempt a start waiting for a slot asked for; it must not start another later.
       this.db.prepare("DELETE FROM queued_starts WHERE cardId=? AND untilSlot=1").run(cardId);
       this.explain(cardId, `Attempt ${attempt} started${why ? ` ${why}` : startedBy === "auto" ? " by auto-pickup" : ""}`);

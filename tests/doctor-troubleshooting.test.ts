@@ -36,7 +36,7 @@ const sections = anchors(read("../docs/troubleshooting.md"));
 /** The name of every check row in doctor's source whose status can be "fail" or "warn". */
 function namesThatCanFail(): Set<string> {
   const names = new Set<string>();
-  for (const file of ["../scripts/doctor.mjs", "../scripts/service.mjs"]) {
+  for (const file of ["../scripts/doctor.mjs", "../scripts/service.mjs", "../server/doctor.ts"]) {
     for (const [, status, name] of read(file).matchAll(/\{\s*status: ([^,]+?), name(?:: "([^"]+)")?[,\s}]/g)) {
       // Board rows take their name from a variable, `board <repository>`.
       if (/"(fail|warn)"/.test(status)) names.add(name ?? "board /repo");
@@ -59,9 +59,9 @@ test("a heading inside a fenced example makes no anchor", () => {
 });
 
 test("doctor links each failure and warning to its troubleshooting section, and nothing else", async () => {
-  const down = await doctor({ env: {}, origin: new URL("http://mochi:4317"), local: false, fetchBoards: async () => { throw new Error("Cannot reach Topiary"); } });
+  const down = await doctor({ env: {}, origin: new URL("http://topiary.example:4317"), local: false, fetchBoards: async () => { throw new Error("Cannot reach Topiary"); } });
   const up = await doctor({
-    env: {}, origin: new URL("http://mochi:4317"), local: false,
+    env: {}, origin: new URL("http://topiary.example:4317"), local: false,
     fetchBoards: async () => [
       { repo: "/srv/app", integration: "github-pr", integrationError: "gh auth status failed", integrationWarning: "", autoPickupError: "Could not start a card" },
       { repo: "/srv/ok", integration: "local", integrationError: "", integrationWarning: "", autoPickupError: "" },
@@ -73,8 +73,8 @@ test("doctor links each failure and warning to its troubleshooting section, and 
   assert.deepEqual(flagged.map((check: { name: string; help: string }) => [check.name, check.help]), [
     ["server", `${page}#server`],
     ["topiary server", `${page}#topiary-server`],
-    ["board mochi:/srv/app", `${page}#board`],
-    ["board mochi:/srv/app", `${page}#board`],
+    ["board topiary.example:/srv/app", `${page}#board`],
+    ["board topiary.example:/srv/app", `${page}#board`],
   ]);
   for (const check of flagged) assert.ok(sections.has(check.help.split("#")[1]), check.help);
   assert.ok(checks.every((check: { status: string; help?: string }) => (check.status === "fail" || check.status === "warn") === Boolean(check.help)), "passing and INFO rows carry no link");
@@ -83,18 +83,18 @@ test("doctor links each failure and warning to its troubleshooting section, and 
   const piped: string[] = report(up);
   assert.equal(piped.length, up.length + 1, "one line per check plus the count");
   assert.ok(piped.slice(0, -1).every(line => /^(PASS|WARN|FAIL|INFO)\t[^\t]+\t[^\t]*$/.test(line)), piped.join("\n"));
-  assert.equal(piped.find(line => line.startsWith("FAIL\t")), `FAIL\tboard mochi:/srv/app\tintegration: gh auth status failed; help: ${page}#board`);
+  assert.equal(piped.find(line => line.startsWith("FAIL\t")), `FAIL\tboard topiary.example:/srv/app\tintegration: gh auth status failed; help: ${page}#board`);
   assert.equal(piped.at(-1), "2 passed, 2 warnings, 1 failed");
 
   // A multiline error, as GitHub and Git print them, stays one record with the link at its end.
-  const multiline = await doctor({ env: {}, origin: new URL("http://mochi:4317"), local: false, fetchBoards: async () => [{ repo: "/srv/app", integration: "github-pr", integrationError: "fetch failed:\nfatal: could not read\tUsername", integrationWarning: "", autoPickupError: "" }] });
-  assert.deepEqual(report(multiline).filter((line: string) => line.startsWith("FAIL")), [`FAIL\tboard mochi:/srv/app\tintegration: fetch failed:\\nfatal: could not read\\tUsername; help: ${page}#board`]);
+  const multiline = await doctor({ env: {}, origin: new URL("http://topiary.example:4317"), local: false, fetchBoards: async () => [{ repo: "/srv/app", integration: "github-pr", integrationError: "fetch failed:\nfatal: could not read\tUsername", integrationWarning: "", autoPickupError: "" }] });
+  assert.deepEqual(report(multiline).filter((line: string) => line.startsWith("FAIL")), [`FAIL\tboard topiary.example:/srv/app\tintegration: fetch failed:\\nfatal: could not read\\tUsername; help: ${page}#board`]);
   assert.equal(multiline.find((check: { status: string }) => check.status === "fail").detail, "integration: fetch failed:\nfatal: could not read\tUsername", "the JSON detail keeps the original text");
 
   // On a terminal the link goes on its own line under the row, which the layout indents under the detail.
   const terminal: string[] = report(up, { terminal: true });
-  const board = terminal.findIndex(line => line.startsWith("FAIL\tboard mochi:/srv/app\t"));
-  assert.equal(terminal[board], "FAIL\tboard mochi:/srv/app\tintegration: gh auth status failed");
+  const board = terminal.findIndex(line => line.startsWith("FAIL\tboard topiary.example:/srv/app\t"));
+  assert.equal(terminal[board], "FAIL\tboard topiary.example:/srv/app\tintegration: gh auth status failed");
   assert.equal(terminal[board + 1], `\t\thelp: ${page}#board`);
   assert.equal(terminal.at(-1), "2 passed, 2 warnings, 1 failed", "link lines stay out of the count");
 });

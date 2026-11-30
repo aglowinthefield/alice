@@ -22,6 +22,15 @@ const labels: Record<string, string> = {
   gh: "GitHub CLI",
   "data dir": "Data directory",
 };
+/** What each check is for, shown under its name so a passing row still says why it matters. */
+const purposes: Record<string, string> = {
+  "git identity": "Authors the commits on card branches.",
+  pi: "The coding agent that works on each card.",
+  "pi models": "Models Pi can use. Runs bill your model provider.",
+  worktrunk: "Optional. Runs your repository's worktree hooks.",
+  gh: "Needed only for GitHub pull request boards.",
+  "data dir": "Holds the board database, worktrees and logs.",
+};
 const badges: Record<DoctorCheck["status"], [Tone, string]> = {
   pass: ["success", "Pass"],
   warn: ["warning", "Optional"],
@@ -100,6 +109,11 @@ function Checks({ checks }: { checks: DoctorCheck[] }) {
                 {check.detail}
               </span>
             </div>
+            {purposes[check.name] && (
+              <p className="mt-0.5 text-xs text-ink-muted sm:pl-31">
+                {purposes[check.name]}
+              </p>
+            )}
             {check.fix && check.status !== "pass" && (
               <div className="sm:pl-31">
                 <Fix text={check.fix} />

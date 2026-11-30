@@ -823,6 +823,9 @@ export class Integration {
    * whether local main can be reset to origin/main. Works on a local board too, so switching to github-pr can list them.
    */
   async localMerges(repo: string): Promise<{ cards: LocalMerge[]; main: MainRecovery | null }> {
+    // Without an origin there is no origin/main to compare against, and a failed fetch would show as an error
+    // in every local-only repository's settings.
+    if (!hasOrigin(repo)) return { cards: [], main: null };
     await fetchOrigin(repo);
     const cards: LocalMerge[] = [];
     for (const { card, candidate } of this.board.listLocalMerges(repo)) {

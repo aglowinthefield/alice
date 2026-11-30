@@ -271,15 +271,59 @@ type Lane = {
   status: Status;
   label: string;
   icon: LucideIcon;
+  /** What the lane holds, for someone who hasn't used it yet. */
+  hint: string;
 };
 const columns: Lane[] = [
-  { id: "triage", status: "triage", label: "Triage", icon: Inbox },
-  { id: "ready", status: "ready", label: "Ready", icon: ListTodo },
-  { id: "running", status: "running", label: "Running", icon: LoaderCircle },
-  { id: "review", status: "review", label: "Review", icon: Eye },
-  { id: "failed", status: "failed", label: "Failed", icon: CircleX },
-  { id: "done", status: "done", label: "Done", icon: CircleCheck },
-  { id: "archived", status: "archived", label: "Archive", icon: Archive },
+  {
+    id: "triage",
+    status: "triage",
+    label: "Triage",
+    icon: Inbox,
+    hint: "Cards on hold. Nothing starts until you move them to Ready.",
+  },
+  {
+    id: "ready",
+    status: "ready",
+    label: "Ready",
+    icon: ListTodo,
+    hint: "Cards waiting to start. Start one yourself, or turn on auto pickup.",
+  },
+  {
+    id: "running",
+    status: "running",
+    label: "Running",
+    icon: LoaderCircle,
+    hint: "Pi is working on these in their own worktrees.",
+  },
+  {
+    id: "review",
+    status: "review",
+    label: "Review",
+    icon: Eye,
+    hint: "Finished runs. Read the diff, then approve or request changes.",
+  },
+  {
+    id: "failed",
+    status: "failed",
+    label: "Failed",
+    icon: CircleX,
+    hint: "Runs that failed or were interrupted. Open one to see why and retry.",
+  },
+  {
+    id: "done",
+    status: "done",
+    label: "Done",
+    icon: CircleCheck,
+    hint: "Merged, or closed without merging.",
+  },
+  {
+    id: "archived",
+    status: "archived",
+    label: "Archive",
+    icon: Archive,
+    hint: "Done cards moved out of the way. Restore one to bring it back.",
+  },
 ];
 /**
  * On a pull request board the Review lane holds only cards that need you. Cards an agent still has (a review, a CI
@@ -289,12 +333,19 @@ const pullRequestLanes: Lane[] = columns.flatMap((lane) =>
   lane.id === "review"
     ? [
         lane,
-        { id: "agent", status: "review", label: "Agent reviewing", icon: Bot },
+        {
+          id: "agent",
+          status: "review",
+          label: "Agent reviewing",
+          icon: Bot,
+          hint: "An agent reviewer or a CI fix still has these.",
+        },
         {
           id: "waiting",
           status: "review",
           label: "Waiting on GitHub",
           icon: GitPullRequest,
+          hint: "Pull requests waiting on CI or a merge on GitHub.",
         },
       ]
     : [lane],
@@ -2648,7 +2699,12 @@ export function App() {
                   </span>
                 )}
                 <span
-                  title="Model cost of attempts and agent reviews running or finished in the last 24 hours"
+                  title={`Model cost of card runs and agent reviews on this board, running or finished in the last 24 hours. ${
+                    currentBoard.limitsEnabled &&
+                    typeof currentBoard.pickupCostBudget === "number"
+                      ? "When it reaches the daily budget, auto pickup waits. Manual starts still work."
+                      : "No daily budget is set. To cap what auto pickup spends, turn on Limits in this repository's settings (the pencil next to its name)."
+                  }`}
                   className={
                     currentBoard.autoPickupBudgetReached
                       ? "text-status-warning"
@@ -2660,7 +2716,10 @@ export function App() {
                     typeof currentBoard.pickupCostBudget === "number" &&
                     ` of ${formatCost(currentBoard.pickupCostBudget)} budget`}
                 </span>
-                <span className="hidden items-center gap-1.5 lg:flex">
+                <span
+                  title="Each run calls your Pi model provider, which may bill you. A card shows its cost once its run ends."
+                  className="hidden items-center gap-1.5 lg:flex"
+                >
                   <CircleHelp size={12} aria-hidden="true" /> Runs may use paid
                   model tokens
                 </span>
@@ -2918,6 +2977,19 @@ export function App() {
             Loading cards…
           </p>
         )}
+        {boardId && loadedBoard === boardId && cards.length === 0 && (
+          <p className="px-6 text-sm text-ink-muted lg:px-10">
+            No cards yet. Click <strong>New card</strong> or press{" "}
+            <kbd className="rounded border bg-muted px-1 font-mono text-[11px]">
+              n
+            </kbd>
+            .{" "}
+            {currentBoard?.autoPickupEnabled
+              ? "Auto pickup is on, so a Ready card may start a paid run soon."
+              : "A card waits in Ready until you start it."}{" "}
+            Hover a lane to see what it holds.
+          </p>
+        )}
         <div
           className={`overflow-x-auto px-6 pt-2 pb-6 lg:px-10 lg:pb-10 ${boardId && loadedBoard !== boardId ? "hidden" : ""}`}
         >
@@ -3013,7 +3085,10 @@ export function App() {
                   className={`${collapsed ? "flex w-12" : "w-[280px]"} lane-drop shrink-0 rounded-house transition-opacity`}
                 >
                   {folded ? (
-                    <div className="flex min-h-48 w-full flex-col items-center gap-3 rounded-house border border-dashed border-hairline px-2 py-3 text-ink-muted">
+                    <div
+                      title={column.hint}
+                      className="flex min-h-48 w-full flex-col items-center gap-3 rounded-house border border-dashed border-hairline px-2 py-3 text-ink-muted"
+                    >
                       <h2 className="mt-7">
                         <Badge
                           tone={statusTone[column.status]}
@@ -3028,6 +3103,7 @@ export function App() {
                     <button
                       type="button"
                       aria-label={`Expand ${column.label} lane`}
+                      title={column.hint}
                       aria-expanded={false}
                       onClick={() => toggleLane(column.id, true)}
                       className="flex min-h-48 w-full cursor-pointer flex-col items-center gap-3 rounded-house border border-dashed border-hairline px-2 py-3 hover:border-ink"
@@ -3055,7 +3131,7 @@ export function App() {
                             toggleLane(column.id, false);
                         }}
                       >
-                        <h2>
+                        <h2 title={column.hint}>
                           <Badge tone={statusTone[column.status]}>
                             {column.label}
                           </Badge>
@@ -4579,7 +4655,7 @@ export function App() {
                 <Fragment key={keys}>
                   <dt>
                     <kbd className="rounded border bg-muted px-1 font-mono text-[11px]">
-                      {keys.slice(2)}
+                      {keys.split(" ").at(-1)}
                     </kbd>
                   </dt>
                   <dd>{label.replace(/^Go to /, "")}</dd>
@@ -4618,14 +4694,23 @@ export function App() {
             {shortcutList.map(([keys, label]) => (
               <Fragment key={label}>
                 <dt className="flex gap-1">
-                  {keys.split(" ").map((part, index) => (
-                    <kbd
-                      key={index}
-                      className="rounded border border-border bg-background/70 px-1.5 py-0.5 font-mono text-xs"
-                    >
-                      {part}
-                    </kbd>
-                  ))}
+                  {keys.split(" ").map((part, index) =>
+                    shortcutJoiners.has(part) ? (
+                      <span
+                        key={index}
+                        className="self-center text-xs text-muted-foreground"
+                      >
+                        {part}
+                      </span>
+                    ) : (
+                      <kbd
+                        key={index}
+                        className="rounded border border-border bg-background/70 px-1.5 py-0.5 font-mono text-xs"
+                      >
+                        {part}
+                      </kbd>
+                    ),
+                  )}
                 </dt>
                 <dd>{label}</dd>
               </Fragment>
@@ -4868,19 +4953,21 @@ function PriorityNumber({ priority }: { priority: Priority }) {
     </span>
   );
 }
+/** Keys are space-separated; "or", "then" and "+" between them read as words, so a sequence, a choice and a chord look different. */
+const shortcutJoiners = new Set(["or", "then", "+"]);
 const shortcutList: [string, string][] = [
   ["n", "New card"],
-  ["j k", "Next / previous card"],
-  ["h l", "Card in previous / next lane"],
+  ["j or k", "Next / previous card"],
+  ["h or l", "Card in previous / next lane"],
   ["Enter", "Open focused card"],
   ["/", "Search cards"],
-  ["g t", "Go to Today"],
-  ["g b", "Go to Board"],
-  ["g p", "Go to Pull requests"],
-  ["g s", "Go to Statistics"],
-  ["g l", "Go to Logs"],
-  [`${modKey} K`, "Command palette"],
-  [`${modKey} Enter`, "Create or save card in the form"],
+  ["g then t", "Go to Today"],
+  ["g then b", "Go to Board"],
+  ["g then p", "Go to Pull requests"],
+  ["g then s", "Go to Statistics"],
+  ["g then l", "Go to Logs"],
+  [`${modKey} + K`, "Command palette"],
+  [`${modKey} + Enter`, "Create or save card in the form"],
   ["?", "Show or hide keyboard shortcuts"],
 ];
 /**
@@ -5053,6 +5140,10 @@ function CardForm({
             }}
             className={`mt-2 ${input}`}
           />
+          <span className="mt-1 block font-normal text-muted-foreground">
+            From {PRIORITY_MIN} to {PRIORITY_MAX}. Higher cards sort first, and
+            auto pickup starts them first.
+          </span>
         </label>
         {!initial && (
           <div className="text-xs font-medium">

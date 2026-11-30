@@ -819,9 +819,11 @@ server.on("error", (error) => { board.close(); closeSync(lock); unlinkSync(lockP
 server.listen(port, bindHost, () => { console.log(`Topiary listening on http://${bindHost}:${(server.address() as { port: number }).port}`); process.send?.({ type: "listening" }); autoReview.start(); autoPickup.start(); telemetry.start(); push.start();
   autoPullRequest.start(); githubSync.start(); pullFeed.start();
   if (updates) {
-    void updates.poll();
-    // UI-only updates install on their own; ones that restart the server wait for the button.
-    updateTimer = setInterval(() => void updates.poll(), 30_000);
+    // UI-only updates install on their own. Ones that restart the server do too while no agent, review, draft or
+    // chat turn is running; otherwise they wait for the button. Work started during the install is drained as usual.
+    const idle = () => !draining.on && worker.activeCount + autoReview.activeCount + autoPullRequest.activeCount + readiness.activeWork.length + chats.active === 0;
+    void updates.poll(idle());
+    updateTimer = setInterval(() => void updates.poll(idle()), 30_000);
   }
   // Starts queued while the previous server drained for a restart.
   for (const cardId of board.takeQueuedStarts()) {

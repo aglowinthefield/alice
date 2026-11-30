@@ -340,7 +340,7 @@ function statusBody(cardId: string, lines: string[], summary: string | undefined
   return [statusStart(cardId), "Topiary's progress on this pull request. Routine steps are added here; anything that needs a person gets its own comment.", "",
     ...lines.slice(-maxStatusLines), statusEnd,
     ...(summary ? [`${summaryStart}\n<details><summary>Latest run summary</summary>\n\n${summary}\n\n</details>\n${summaryEnd}`] : []),
-    "", `<img src="${topiaryIconUrl()}" width="16" height="16" alt="" /> Posted by Topiary`].join("\n");
+    "", "Posted by Topiary"].join("\n");
 }
 /** Where Topiary keeps each card's status comment id. `Board` is one. */
 export type StatusCommentStore = { getCard(cardId: string): Pick<Card, "prStatusComment"> | undefined; setPrStatusComment(cardId: string, value: string): void };

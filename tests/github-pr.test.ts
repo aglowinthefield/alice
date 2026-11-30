@@ -718,6 +718,42 @@ test("github-pr: running a card again after its PR closed waits for Approve, whi
   } finally { f.cleanup(); }
 });
 
+test("github-pr: a sync that read the Failed card before it ran again does not link the closed PR back", async () => {
+  const f = fixture();
+  try {
+    const card = await reviewedCard(f);
+    await approve(f, card.id);
+    const [pr] = f.prs();
+    f.setPrs([{ ...pr, state: "CLOSED" }]);
+    await f.sync.syncBoard(f.repoBoard.id);
+    assert.equal(f.board.getCard(card.id)?.status, "failed");
+
+    // Hold the next sync at its PR list, by which point it has read the Failed card still linked to #100.
+    const list = f.github.listPullRequests.bind(f.github);
+    let listed!: () => void, release!: () => void;
+    const reached = new Promise<void>(resolve => { listed = resolve; }), held = new Promise<void>(resolve => { release = resolve; });
+    f.github.listPullRequests = async repo => { listed(); await held; return list(repo); };
+    const stale = f.sync.syncBoard(f.repoBoard.id);
+    await reached;
+    const run = new Worker(f.board, f.data, f.fakePi).start(f.board.getCard(card.id)!);
+    release();
+    await stale;
+    f.github.listPullRequests = list;
+    assert.equal(f.board.getCard(card.id)?.prNumber, null, "the held sync left #100 unlinked");
+
+    await waitFor(() => f.board.getRun(run.id)?.status !== "running");
+    assert.equal(f.board.getRun(run.id)?.status, "review", f.board.getRun(run.id)?.error ?? "");
+    new Integration(f.board, f.data).recordChangedFiles(f.board.getCard(card.id)!);
+    await f.sync.syncBoard(f.repoBoard.id);
+    const rerun = f.board.getCard(card.id)!;
+    assert.equal(rerun.status, "review", rerun.prError ?? "");
+    assert.equal(rerun.prNumber, null);
+    assert.equal(rerun.prClosedNumber, 100);
+    assert.equal(rerun.reviewWait, null, "the person's turn");
+    assert.equal(rerun.reviewAction, "pr_ready");
+  } finally { f.cleanup(); }
+});
+
 test("github-pr: a closed PR reopened after the card ran again is its PR again, and closing it again sends the card to Needs you", async () => {
   const f = fixture();
   try {
@@ -746,7 +782,7 @@ test("github-pr: a closed PR reopened after the card ran again is its PR again, 
   } finally { f.cleanup(); }
 });
 
-test("github-pr: a PR opened outside Bakery and closed before the first sync still sends the card to Needs you", async () => {
+test("github-pr: a PR opened outside Alice and closed before the first sync still sends the card to Needs you", async () => {
   const f = fixture();
   try {
     const card = await reviewedCard(f);

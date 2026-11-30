@@ -42,7 +42,7 @@ Besides Pi, the server runs these as your user:
 - **`wt`** ([Worktrunk](https://worktrunk.dev)), when installed: `wt hook pre-start` and `post-start` in each new worktree, `wt step rebase`, and `wt remove`. Those hooks run commands from the repository's `.config/wt.toml`. Set `TOPIARY_WT_BIN=` (empty) to skip them.
 - **`gh`**, for boards with a GitHub remote: reads (`gh api` for branch rules and protection, `gh pr list`, `gh pr view`, `gh run view --log-failed`, PR comments over GraphQL) and writes (`gh pr create`, `gh pr comment`, `gh pr ready`, and a reaction on `/topiary` comments it acts on).
 - **`pi --list-models`**, to fill the model pickers.
-- **`scripts/update.sh`**, under `topiary service`: a `git fetch` of Topiary's own checkout every 2 minutes. Installing (fast-forward, `npm install`, and a UI build) runs on its own when every pending change is UI-only, and waits for **Update and restart** when the update needs a restart.
+- **`scripts/update.sh`**, under `topiary service`: a `git fetch` of Topiary's own checkout every 2 minutes. Installing (fast-forward, `npm install`, and a UI build) runs on its own when every pending change is UI-only or nothing is running, and otherwise waits for **Update and restart** when the update needs a restart.
 
 Topiary no longer runs a separate verification command. The agent reviewer runs the checks the repository's `AGENTS.md` and `CLAUDE.md` ask for, with all of its tools.
 
@@ -69,7 +69,7 @@ flowchart LR
 - **Your webhook**, when you set one in Settings (or, until the next release, `TOPIARY_DISCORD_WEBHOOK_URL` or `ALICE_DISCORD_WEBHOOK_URL`): the card title, the run summary or the error for a failed run, the attempt number and the run's model cost. The JSON format also sends the card and run ids and the repository path. It goes to whatever `http` or `https` URL is set, and anyone who can reach the server can change that URL.
 - **Web Push**, when you turn on notifications in a browser: the card title, repository name, and a short status, encrypted for that browser and delivered through the browser vendor's push service.
 - **Telemetry**, only with both `TOPIARY_TELEMETRY_ENDPOINT` set and the Settings toggle on. [docs/telemetry.md](telemetry.md) lists every field.
-- **Topiary's own updates**, under `topiary service`: a fetch from Topiary's repository every 2 minutes, and npm packages whenever an update installs, which UI-only updates do without asking.
+- **Topiary's own updates**, under `topiary service`: a fetch from Topiary's repository every 2 minutes, and npm packages whenever an update installs, which UI-only updates, and any update while nothing is running, do without asking.
 
 The server listens on `127.0.0.1` with no login. If you bind it elsewhere, anyone who can reach the port controls every board. See [Hosting on another machine](reference.md#hosting-on-another-machine).
 
@@ -97,7 +97,8 @@ Outside that directory:
 
 | When | What Topiary pushes | Who decided |
 | --- | --- | --- |
-| Local board, Approve | Nothing, unless **Push main to origin after merging** is on. Then `git push origin main`. | You. The agent reviewer never merges on a local board. |
+| Local board, Approve | Nothing, unless **Push main to origin after merging** is on. Then `git push origin main`. | You |
+| Unattended review approves an automatic conflict repair (local board) | The repaired card merges into local `main`; nothing is pushed unless **Push main to origin after merging** is on. Only when the repair changed nothing but the files that conflicted; see [Conflict repair on local boards](reference.md#conflict-repair-on-local-boards). | The agent reviewer. Otherwise the agent reviewer never merges on a local board. |
 | Pull request board, Approve | `topiary/<card>`, then `gh pr create` or an update to the open PR | You |
 | Unattended review approves (pull request board) | `topiary/<card>` and the PR | The agent reviewer |
 | **Open pull requests automatically** is on | `topiary/<card>` and its first PR, as soon as a run reaches Review | Nobody reviewed it; the PR comment says so |
@@ -107,7 +108,7 @@ Outside that directory:
 | **Publish as PR** | The approved commit to `topiary/<card>` | You |
 | `/topiary` comment on the card's PR | Nothing on its own. The new attempt goes through review like any run. | You, or the agent reviewer if unattended review is on |
 
-Unattended review starts on for every board you add, so on a pull-request board an agent's approval pushes unless you turn it off. Turning it off doesn't stop CI fixes and conflict repairs from pushing to an open PR.
+Unattended review starts on for every board you add, so on a pull-request board an agent's approval pushes unless you turn it off, and on a local board an agent-approved conflict repair merges into `main`. Turning it off doesn't stop CI fixes and conflict repairs from pushing to an open PR.
 
 CI fixes and conflict repairs share one automatic push. It waits for you when the run has draft review comments or requested changes, or when an approval is already in progress.
 

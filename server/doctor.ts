@@ -8,7 +8,7 @@ import { parseModelList } from "../shared/agent-models.ts";
 import { PI_INSTALL_URL, PI_MIN_VERSION, PI_PROVIDERS_URL } from "../shared/pi.ts";
 import type { DoctorCheck } from "../shared/wire.ts";
 import { dataDir } from "./data-dir.ts";
-import { windowsTerminalAlias } from "./platform.ts";
+import { nodeTooOld, windowsTerminalAlias } from "./platform.ts";
 import { addEnvSecrets, redact } from "./secrets.ts";
 
 /** `output` is stdout then stderr; both have known secrets redacted, since checks show them in the browser and in bug reports. */
@@ -31,10 +31,10 @@ export function run(bin: string, args: string[], { timeout = 20_000, env = proce
 
 const firstLine = (text: string) => text.split("\n").find(line => line.trim())?.trim() ?? "";
 
-function nodeCheck(): DoctorCheck {
-  const major = Number(process.versions.node.split(".")[0]);
-  return major >= 24 ? { status: "pass", name: "node", detail: `v${process.versions.node}` }
-    : { status: "fail", name: "node", detail: `v${process.versions.node}; Topiary needs Node 24 or newer`, fix: "Install Node 24 or newer from https://nodejs.org" };
+export function nodeCheck(version = process.versions.node): DoctorCheck {
+  const tooOld = nodeTooOld(version);
+  return tooOld ? { status: "fail", name: "node", detail: tooOld, fix: "Install Node 24.10 or newer from https://nodejs.org" }
+    : { status: "pass", name: "node", detail: `v${version}` };
 }
 
 /**

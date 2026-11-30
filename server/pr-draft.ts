@@ -1,5 +1,4 @@
-import { spawn } from "node:child_process";
-import { command, killTree } from "./platform.js";
+import { killTree, spawnTree } from "./platform.js";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { Card, Run } from "./board.js";
@@ -151,27 +150,37 @@ function progressLine(line: string): string {
   return "";
 }
 
-function runPi(piBin: string, prompt: string, cwd: string, models: string[], onProgress: (step: string) => void): Promise<string> {
+function runPi(piBin: string, prompt: string, cwd: string, models: string[], onProgress: (step: string) => void, signal?: AbortSignal): Promise<string> {
   // One turn, no tools: the prompt already carries the diff and the writing style, so skills, MCP and
   // AGENTS.md would only add startup time. Extensions stay on: the Anthropic OAuth and multi-pass plugins are extensions.
   const args = ["--print", "--mode", "json", "--no-session", "--no-tools", "--no-mcp", "--no-skills", "--no-context-files", "--thinking", "low", ...models, "--", prompt];
   return new Promise((resolve, reject) => {
-    const child = spawn(...command(piBin, args), { cwd, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, IMPRESSION_SESSION: "off" } });
-    let stdout = "", stderr = "", exceeded = false;
-    const timer = setTimeout(() => { exceeded = true; killTree(child); }, 3 * 60_000);
+    const child = spawnTree(piBin, args, { cwd, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, IMPRESSION_SESSION: "off" } });
+    let stdout = "", stderr = "", exceeded = false, replaced = false, stopped = false;
+    // Stops Pi and what it started; killTree forces them if they outlast SIGTERM. The promise settles on `close`, once Pi is gone.
+    const stop = () => {
+      if (stopped) return;
+      stopped = true;
+      killTree(child);
+    };
+    const timer = setTimeout(() => { exceeded = true; stop(); }, 3 * 60_000);
+    const abort = () => { replaced = true; stop(); };
+    if (signal?.aborted) abort(); else signal?.addEventListener("abort", abort, { once: true });
+    const settle = () => { clearTimeout(timer); signal?.removeEventListener("abort", abort); };
     let pending = "";
     child.stdout?.on("data", (chunk: Buffer) => {
       stdout += chunk.toString();
       const lines = (pending + chunk.toString()).split("\n");
       pending = lines.pop() ?? "";
       for (const line of lines) { const step = progressLine(line); if (step) onProgress(step); }
-      if (stdout.length > 1_000_000) { exceeded = true; killTree(child); }
+      if (stdout.length > 1_000_000) { exceeded = true; stop(); }
     });
     child.stderr?.on("data", (chunk: Buffer) => { stderr = redactedTail(stderr + chunk.toString(), 4000); });
-    child.once("error", error => { clearTimeout(timer); reject(error); });
+    child.once("error", error => { settle(); reject(error); });
     child.once("close", code => {
-      clearTimeout(timer);
-      if (exceeded) reject(new Error("The drafting agent timed out or exceeded its output limit"));
+      settle();
+      if (replaced) reject(new Error("A newer attempt replaced this run, so its draft was stopped"));
+      else if (exceeded) reject(new Error("The drafting agent timed out or exceeded its output limit"));
       else if (code !== 0) reject(new Error(`The drafting agent failed (${code}): ${stderr.slice(-1000)}`));
       else resolve(stdout);
     });
@@ -183,7 +192,7 @@ function runPi(piBin: string, prompt: string, cwd: string, models: string[], onP
  * the card title and body, as before, without spending tokens. Otherwise Pi drafts from the rules; if that fails,
  * the operator gets the card title and the bare template, with the reason, to edit by hand.
  */
-export async function draftPullRequest(input: { card: Card; run: Run; worktree: string; patch: string; piBin: string; models: string[]; onProgress?: (step: string) => void }): Promise<PullRequestDraft> {
+export async function draftPullRequest(input: { card: Card; run: Run; worktree: string; patch: string; piBin: string; models: string[]; onProgress?: (step: string) => void; signal?: AbortSignal }): Promise<PullRequestDraft> {
   const { card, run, worktree, patch, piBin, models } = input;
   const onProgress = input.onProgress ?? (() => {});
   onProgress("Reading the repository's pull request template and title rules");
@@ -197,7 +206,7 @@ export async function draftPullRequest(input: { card: Card; run: Run; worktree: 
   try {
     const prompt = draftPrompt(card, run, rules, patch);
     onProgress(`Asking Pi to draft (prompt ${Math.round(prompt.length / 1000)}k characters, diff ${Math.round(patch.length / 1000)}k, up to 3 minutes)`);
-    const draft = parseDraftReply(await runPi(piBin, prompt, worktree, models, onProgress));
+    const draft = parseDraftReply(await runPi(piBin, prompt, worktree, models, onProgress, input.signal));
     return { ...base, ...draft, source: "agent", problem: titleProblem(draft.title) };
   } catch (error) {
     const title = cardTitle(card);

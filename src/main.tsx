@@ -137,10 +137,14 @@ import {
   needsYourReview,
   needsYouStatuses,
   agentApproved,
+  approveAllOrder,
+  approveInOrder,
+  mergesLocally,
   reviewActionText,
   reviewOrder,
   reviewWaitText,
   type TopiarySettings,
+  type ApproveAllResult,
   type Board,
   statusTone,
   type Card,
@@ -161,6 +165,7 @@ import { Logs } from "./logs.js";
 import { applyTheme } from "./apply-theme.js";
 import { UpdateNotice } from "./update-notice.js";
 import { ConfirmHost, confirmAction, confirmRun } from "./confirm.js";
+import { ApproveAllReport } from "./approve-all.js";
 import {
   CommandPalette,
   modKey,
@@ -1123,6 +1128,8 @@ export function App() {
   const [editing, setEditing] = useState<Card | null>(null);
   const [error, setError] = useState("");
   const [mergeConflicts, setMergeConflicts] = useState<MergeConflict[]>([]);
+  const [approveAllReport, setApproveAllReport] =
+    useState<ApproveAllResult | null>(null);
   const [busy, setBusy] = useState(false);
   // The card being dragged and the lanes it may drop on; see dropTargets.
   const [dragging, setDragging] = useState<{
@@ -1458,6 +1465,10 @@ export function App() {
   // An error belongs to the board it happened on, so switching board or view dismisses it.
   useEffect(() => setError(""), [view, boardId]);
   const currentBoard = boards.find((item) => item.id === boardId);
+  // A board-level action, so it counts every agent-approved card, not only those a search shows.
+  const approvedOnBoard = cards.filter(
+    (card) => card.repo === currentBoard?.repo && agentApproved(card),
+  );
   function editBoard(item: Board) {
     setError("");
     setRepoPath(item.repo);
@@ -1567,6 +1578,48 @@ export function App() {
       return false;
     } finally {
       setBusy(false);
+    }
+  };
+  // Approve all: merges the agent-approved cards you confirmed, oldest first, and stops at the first that cannot merge.
+  const approveAgentApproved = async (target: Board, cards: Card[]) => {
+    const approved = approveAllOrder(cards);
+    const count = `${approved.length} agent-approved card${approved.length === 1 ? "" : "s"}`;
+    if (
+      !(await confirmAction(
+        `Merge ${count} into local main, oldest first: ${approved.map((card) => `"${card.title}"`).join(", ")}? Topiary stops at the first card that conflicts, fails or changed since the agent reviewed it, and leaves it and the rest in Review.`,
+        {
+          title: `Approve ${count}?`,
+          confirmLabel: `Approve ${approved.length}`,
+        },
+      ))
+    )
+      return;
+    setBusy(true);
+    setError("");
+    try {
+      // Each card goes through the single-card Approve; the server checks it is still the work the agent approved.
+      const result = await approveInOrder(approved, async (card) => {
+        try {
+          await api<Card>(`/boards/${target.id}/cards/${card.id}/approve`, {
+            method: "POST",
+            body: JSON.stringify({ agentApproved: true }),
+          });
+        } catch (err) {
+          const conflict = (err as { conflict?: MergeConflict }).conflict;
+          if (!conflict) throw err;
+          setMergeConflicts((previous) => [
+            ...previous.filter((item) => item.cardId !== conflict.cardId),
+            conflict,
+          ]);
+          throw new Error(
+            `${(err as Error).message}: ${conflict.files.join(", ")}`,
+          );
+        }
+      });
+      setApproveAllReport(result);
+    } finally {
+      setBusy(false);
+      refresh();
     }
   };
   const resetPickupLimit = async (target: Board) => {
@@ -2081,6 +2134,10 @@ export function App() {
       <WindowControls />
       <div ref={pageFadeVeil} aria-hidden="true" className="page-fade-veil" />
       <ConfirmHost />
+      <ApproveAllReport
+        result={approveAllReport}
+        onClose={() => setApproveAllReport(null)}
+      />
       <ReadyCheckHost />
       {sidebarHidden && (
         <button
@@ -3141,6 +3198,25 @@ export function App() {
                           className="flex-1 border-t border-ink"
                         />
                         <span className="small-print">{laneCards.length}</span>
+                        {column.id === "review" &&
+                          currentBoard &&
+                          mergesLocally(currentBoard) &&
+                          approvedOnBoard.length > 0 && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              title="Merge every agent-approved card, oldest first"
+                              onClick={() =>
+                                void approveAgentApproved(
+                                  currentBoard,
+                                  approvedOnBoard,
+                                )
+                              }
+                              className="cursor-pointer rounded-house text-xs text-ink-muted underline decoration-ink-faint underline-offset-3 hover:text-ink disabled:cursor-default disabled:opacity-50"
+                            >
+                              Approve {approvedOnBoard.length}
+                            </button>
+                          )}
                         {canSelect && !selecting && (
                           <button
                             type="button"

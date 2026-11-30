@@ -3,7 +3,7 @@ import Foundation
 /// Talks to a Topiary server's JSON API (`/api/...`), the same endpoints the web board uses.
 ///
 /// The server only answers requests whose Host is loopback or listed in `TOPIARY_ALLOWED_HOSTS`,
-/// so the base URL must use one of those names (for example `http://mochi:4317`).
+/// so the base URL must use one of those names (for example `http://topiary.example.ts.net:4317`).
 /// URLSession sends no Origin header, which the server's mutation check accepts.
 struct APIError: LocalizedError {
     let status: Int

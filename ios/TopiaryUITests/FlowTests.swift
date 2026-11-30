@@ -1,9 +1,10 @@
 import XCTest
 
 /// Drives the app against a live server. Launch environment:
-///   TOPIARY_URL    server address (default http://mochi:4317)
-///   TOPIARY_BOARD  board id to open (use a scratch board; these tests create and move cards)
-///   TOPIARY_CARD   a card in Review, for the review flows
+///   TOPIARY_URL         server address (default http://localhost:4317)
+///   TOPIARY_HTTPS_HOST  host:port of the same server behind HTTPS only, such as Tailscale Serve (skips that test when unset)
+///   TOPIARY_BOARD       board id to open (use a scratch board; these tests create and move cards)
+///   TOPIARY_CARD        a card in Review, for the review flows
 /// testRunConfirmationCancel turns the server's run confirmation setting on for its run and restores it after.
 /// Screenshots are written to /tmp/topiary-uitest-<name>.png.
 final class FlowTests: XCTestCase {
@@ -15,12 +16,13 @@ final class FlowTests: XCTestCase {
         return env["TOPIARY_\(key)"] ?? env["SIMCTL_CHILD_TOPIARY_\(key)"]
     }
 
+    static var serverURL: String { setting("URL") ?? "http://localhost:4317" }
+
     override func setUp() {
         continueAfterFailure = false
         app = XCUIApplication()
         let board = Self.setting("BOARD") ?? ""
-        let url = Self.setting("URL") ?? "http://mochi:4317"
-        app.launchArguments = ["-serverURL", url, "-startRoute", name.contains("Capture") ? "today" : "board:\(board)"]
+        app.launchArguments = ["-serverURL", Self.serverURL, "-startRoute", name.contains("Capture") ? "today" : "board:\(board)"]
         if name.contains("Review"), let card = Self.setting("CARD"), !card.isEmpty { app.launchArguments += ["-startCard", card] }
         app.launch()
     }
@@ -87,8 +89,10 @@ final class FlowTests: XCTestCase {
 
     /// Server JSON at `/api\(path)`, read straight from the server under test.
     func serverJSON(_ path: String, method: String = "GET", body: [String: Any]? = nil) async throws -> Any {
-        let base = Self.setting("URL") ?? "http://mochi:4317"
-        var request = URLRequest(url: try XCTUnwrap(URL(string: "\(base)/api\(path)")))
+        // The app assumes port 4317 when the address has none; URLSession would use 80 or 443.
+        var url = try XCTUnwrap(URLComponents(string: "\(Self.serverURL)/api\(path)"))
+        if url.port == nil { url.port = 4317 }
+        var request = URLRequest(url: try XCTUnwrap(url.url))
         request.httpMethod = method
         if let body {
             request.httpBody = try JSONSerialization.data(withJSONObject: body)
@@ -265,7 +269,11 @@ final class FlowTests: XCTestCase {
     }
 
     /// A bad address must keep the typed text and show an error; a good one must connect.
-    func testConnectScreen() {
+    func testConnectScreen() throws {
+        let server = try XCTUnwrap(URL(string: Self.serverURL), "TOPIARY_URL is a URL")
+        let host = try XCTUnwrap(server.host, "TOPIARY_URL has a host")
+        // A bare host checks that 4317 is the default port; a server on another port needs its full address.
+        let address = server.port == nil || server.port == 4317 ? host : Self.serverURL
         app.terminate()
         app = XCUIApplication()
         app.launchArguments = ["-serverURL", ""]
@@ -277,20 +285,21 @@ final class FlowTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Can't connect"].waitForExistence(timeout: 40), "error shown")
         XCTAssertEqual(field.value as? String, "nowhere.invalid:4317", "input kept")
         shot("13-connect-error")
-        field.clearAndType("mochi")  // no port: defaults to 4317
+        field.clearAndType(address)
         app.buttons["Connect"].tap()
         XCTAssertTrue(app.staticTexts["Today"].waitForExistence(timeout: 20), "connected")
     }
 
-    /// An address without a scheme must reach an HTTPS-only server (Tailscale Serve on mochi:4318).
-    func testConnectHTTPSWithoutScheme() {
+    /// An address without a scheme must reach an HTTPS-only server (TOPIARY_HTTPS_HOST, such as Tailscale Serve on port 4318).
+    func testConnectHTTPSWithoutScheme() throws {
+        guard let httpsHost = Self.setting("HTTPS_HOST"), !httpsHost.isEmpty else { throw XCTSkip("set TOPIARY_HTTPS_HOST") }
         app.terminate()
         app = XCUIApplication()
         app.launchArguments = ["-serverURL", ""]
         app.launch()
         let field = app.textFields["host:4317"]
         XCTAssertTrue(field.waitForExistence(timeout: 10))
-        sleep(1); field.tap(); sleep(1); field.typeText("mochi.tail72fb46.ts.net:4318")
+        sleep(1); field.tap(); sleep(1); field.typeText(httpsHost)
         app.buttons["Connect"].tap()
         XCTAssertTrue(app.staticTexts["Today"].waitForExistence(timeout: 20), "connected over HTTPS")
     }

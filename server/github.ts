@@ -1,4 +1,3 @@
-import { repoIcons } from "../src/repo-appearance.js";
 import { execFile } from "node:child_process";
 import { command, worktrunkVersion } from "./platform.js";
 import { existsSync } from "node:fs";
@@ -318,9 +317,6 @@ export class GitHub {
   }
 }
 
-// Topiary's repo is public, so GitHub can render the icons from main. Each comment gets a random one.
-const topiaryIconUrl = () => `https://raw.githubusercontent.com/aglowinthefield/topiary/main/public/icons/${repoIcons[Math.floor(Math.random() * repoIcons.length)]}.png`;
-
 /**
  * Topiary posts a new comment on its PRs when a person is needed (a loop cap reached, a request blocked, a fix run
  * that changed nothing), since a new comment notifies and an edit does not. Routine progress goes on the status comment
@@ -344,7 +340,7 @@ function statusBody(cardId: string, lines: string[], summary: string | undefined
   return [statusStart(cardId), "Topiary's progress on this pull request. Routine steps are added here; anything that needs a person gets its own comment.", "",
     ...lines.slice(-maxStatusLines), statusEnd,
     ...(summary ? [`${summaryStart}\n<details><summary>Latest run summary</summary>\n\n${summary}\n\n</details>\n${summaryEnd}`] : []),
-    "", `<img src="${topiaryIconUrl()}" width="16" height="16" alt="" /> Posted by Topiary`].join("\n");
+    "", "Posted by Topiary"].join("\n");
 }
 /** Where Topiary keeps each card's status comment id. `Board` is one. */
 export type StatusCommentStore = { getCard(cardId: string): Pick<Card, "prStatusComment"> | undefined; setPrStatusComment(cardId: string, value: string): void };
@@ -385,7 +381,8 @@ async function appendStatus(github: GitHub, store: StatusCommentStore, cardId: s
 }
 /** Like `commentOnPullRequest`, but a failure to post is thrown, for comments that must not be lost. */
 export function postPullRequestComment(github: GitHub, repo: string, number: number, body: string): Promise<void> {
-  return github.comment(repo, number, `${githubMarkdown(body)}\n\n<img src="${topiaryIconUrl()}" width="16" height="16" alt="" /> Posted by Topiary`);
+  // Text only: GitHub's image proxy can't reach a Topiary server, so it can't show the packaged icons.
+  return github.comment(repo, number, `${githubMarkdown(body)}\n\nPosted by Topiary`);
 }
 
 /** Runs a reaction; one that fails is logged, never blocking the work it acknowledges. */
@@ -560,6 +557,10 @@ export class GitHubSync {
       return;
     }
     if (pr.state === "CLOSED") {
+      // The closed PR a card ran again past (`prClosedNumber`) stays unlinked, so Approve opens a new one; reopened and
+      // linked again, it counts. Read the card now, not from the start of the sync: a rerun may have begun since.
+      const fresh = this.board.getCard(card.id);
+      if (fresh?.prClosedNumber === pr.number && fresh.prNumber !== pr.number) return;
       console.log(`[sync ${repo}] card ${card.id.slice(0, 8)} PR #${pr.number} was closed without merging`);
       this.board.recordPullRequest(card.id, { ...pr, checks });
       this.board.closePullRequestUnmerged(card.id, `Pull request #${pr.number} was closed without merging. Reopen it on GitHub, or run the card again and approve to open a new one.`);

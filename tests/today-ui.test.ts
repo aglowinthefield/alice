@@ -33,7 +33,9 @@ async function open(options: { cards: TestCard[]; settings?: Record<string, unkn
   const requests: { method: string; path: string; input: unknown }[] = [];
   // `createdStatus` overrides the lane a create answers with; otherwise it follows the server: Ready unless `triage`.
   // `made` holds each created card by its idempotency key, and `dropReply` loses the next create's reply after the card is made.
-  const state: { cards: TestCard[]; createdStatus?: string; made: Map<string, unknown>; dropReply?: boolean } = { cards: options.cards, made: new Map() };
+  // `failCreate` fails the next create before it makes a card. `resolve-create` answers a key's card or adds the key to
+  // `closed`, and a create under a closed key is refused.
+  const state: { cards: TestCard[]; createdStatus?: string; made: Map<string, unknown>; closed: Set<string>; dropReply?: boolean; failCreate?: boolean } = { cards: options.cards, made: new Map(), closed: new Set() };
   await page.addInitScript(visit => { if (!sessionStorage.getItem("seeded")) { localStorage.setItem("topiary-last-visit", visit); sessionStorage.setItem("seeded", "1"); } }, lastVisit);
   await page.route("**/api/**", async route => {
     const request = route.request(), path = new URL(request.url()).pathname;
@@ -43,11 +45,19 @@ async function open(options: { cards: TestCard[]; settings?: Record<string, unkn
     if (path === "/api/cards") return route.fulfill({ json: state.cards });
     if (/^\/api\/boards\/board-[ab]\/cards$/.test(path) && request.method() === "POST") {
       await options.holdCreate;
+      if (state.failCreate) { state.failCreate = false; return route.fulfill({ status: 500, json: { error: "Database is locked" } }); }
       const input = request.postDataJSON() as { title: string; triage?: boolean; idempotencyKey: string };
+      if (state.closed.has(input.idempotencyKey)) return route.fulfill({ status: 409, json: { code: "card_changed", error: "Replaced by an edited draft" } });
       const existing = state.made.get(input.idempotencyKey);
-      if (!existing) state.made.set(input.idempotencyKey, { ...card(`new${state.made.size + 1}`, "/code/beta", state.createdStatus ?? (input.triage ? "triage" : "ready"), "2026-03-02T00:00:00.000Z"), title: input.title });
+      const repo = path.includes("board-a") ? "/code/alpha" : "/code/beta";
+      if (!existing) state.made.set(input.idempotencyKey, { ...card(`new${state.made.size + 1}`, repo, state.createdStatus ?? (input.triage ? "triage" : "ready"), "2026-03-02T00:00:00.000Z"), title: input.title });
       if (state.dropReply) { state.dropReply = false; return route.abort("connectionreset"); }
       return route.fulfill({ status: existing ? 200 : 201, json: state.made.get(input.idempotencyKey) });
+    }
+    if (/^\/api\/boards\/board-[ab]\/resolve-create$/.test(path)) {
+      const { idempotencyKey } = request.postDataJSON() as { idempotencyKey: string };
+      if (!state.made.has(idempotencyKey)) state.closed.add(idempotencyKey);
+      return route.fulfill({ json: { card: state.made.get(idempotencyKey) ?? null } });
     }
     if (/^\/api\/boards\/board-[ab]\/cards$/.test(path)) return route.fulfill({ json: state.cards.filter(item => path.includes("board-a") === (item.repo === "/code/alpha")) });
     if (path.endsWith("/approval")) return route.fulfill({ json: { pending: false } });
@@ -177,6 +187,48 @@ test("quick capture tried again after a lost reply sends the same key, so the se
     await input.fill("Pay the invoice");
     await input.press("Enter");
     await eventually(() => Promise.resolve(state.made.size), 2);
+  } finally { await page.close(); }
+});
+
+test("quick capture edited after a lost reply names the card the first try made and keeps the edits for another Add", async () => {
+  const { page, requests, state } = await open({ cards: [] });
+  const posts = () => requests.filter(item => item.method === "POST" && item.path.endsWith("/cards")).map(item => [item.path, item.input as { title: string; triage: boolean; idempotencyKey: string }] as const);
+  const settles = () => requests.filter(item => item.path.endsWith("/resolve-create")).map(item => [item.path, (item.input as { idempotencyKey: string }).idempotencyKey]);
+  try {
+    await page.getByText("Nothing needs you.").waitFor();
+    const input = page.getByRole("textbox", { name: "Capture a card" }), triage = page.getByRole("checkbox", { name: "Triage" });
+    await input.fill("Renew the domain");
+    state.dropReply = true;
+    await input.press("Enter");
+    await page.locator('[role="alert"]').waitFor();
+    // A new title, another repository and Triage, then Add again.
+    await input.fill("Renew both domains");
+    await page.getByRole("combobox", { name: "Repository" }).selectOption({ label: "beta" });
+    await triage.check();
+    await input.press("Enter");
+    await page.getByText('"Renew the domain" was added to alpha before your edits and is in Ready now. Add again to add this one too.').waitFor();
+    assert.equal(await input.inputValue(), "Renew both domains", "the edits stay");
+    assert.equal(await triage.isChecked(), true);
+    assert.equal(posts().length, 1, "nothing new was sent");
+    assert.deepEqual(settles(), [["/api/boards/board-a/resolve-create", posts()[0][1].idempotencyKey]], "the first try was settled on its own board");
+    await input.press("Enter");
+    await page.getByText("Added to beta Triage").waitFor();
+    const [[, first], [path, second]] = posts();
+    assert.deepEqual([path, second.title, second.triage], ["/api/boards/board-b/cards", "Renew both domains", true]);
+    assert.notEqual(second.idempotencyKey, first.idempotencyKey, "the edited capture is its own card");
+
+    // When the try before the edits made no card, the edited capture goes straight out under a new key.
+    state.failCreate = true;
+    await input.fill("Pay the invoice");
+    await input.press("Enter");
+    await page.locator('[role="alert"]').waitFor();
+    await input.fill("Pay both invoices");
+    await input.press("Enter");
+    await page.getByText("Added to beta Ready").waitFor();
+    const [, , [, failed], [, edited]] = posts();
+    assert.notEqual(edited.idempotencyKey, failed.idempotencyKey);
+    assert.deepEqual(settles()[1], ["/api/boards/board-b/resolve-create", failed.idempotencyKey], "the failed try's key was closed first");
+    assert.deepEqual([...state.made.values()].map(item => (item as { title: string }).title), ["Renew the domain", "Renew both domains", "Pay both invoices"]);
   } finally { await page.close(); }
 });
 
@@ -411,14 +463,13 @@ test("an agent-approved card reads as approved, apart from a hand-off that needs
 });
 const expectText = (read: () => Promise<string>, expected: string) => eventually(() => read().then(text => text.trim()), expected);
 
-test("With no repositories, Today says to add one and links the trust model", async () => {
+test("With no repositories, setup replaces Today and links the trust model beside the repository field", async () => {
   const { page } = await open({ cards: [], boards: [] });
   try {
-    const needs = section(page, "Needs you");
-    await needs.getByText("Add a repository from the sidebar to start.").waitFor();
-    const link = needs.getByRole("link", { name: "What a run can do on this machine" });
+    await page.getByRole("heading", { name: "Set up" }).waitFor();
+    const link = page.getByRole("region", { name: "Repository" }).getByRole("link", { name: "What a run can do on this machine" });
     assert.equal(await link.getAttribute("href"), "https://github.com/aglowinthefield/topiary/blob/main/docs/security.md");
-    assert.equal(await needs.getByText("Nothing needs you.").count(), 0);
+    assert.equal(await page.getByText("Nothing needs you.").count(), 0);
   } finally { await page.close(); }
 });
 

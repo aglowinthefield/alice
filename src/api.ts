@@ -1,4 +1,4 @@
-import type { MergeConflict } from "./model.js";
+import type { Card, MergeConflict } from "./model.js";
 
 /**
  * A key for one card the web app creates. Sending it again after a lost reply returns the card the first request made.
@@ -48,3 +48,101 @@ export const date = (value: string) =>
     hour: "numeric",
     minute: "2-digit",
   });
+
+/** What a new card's create sends besides its key. `files` are uploaded to the board first and compared by identity. */
+export type DraftFields = {
+  title: string;
+  body: string;
+  priority?: number;
+  triage: boolean;
+  files?: File[];
+};
+
+/** A create's card. `earlier` says a try from before the draft's edits made it, so the edited draft was not sent. */
+export type Created = { card: Card; earlier?: true };
+
+const sameDraft = (a: DraftFields, b: DraftFields) =>
+  a.title === b.title &&
+  a.body === b.body &&
+  a.priority === b.priority &&
+  a.triage === b.triage &&
+  (a.files ?? []).length === (b.files ?? []).length &&
+  (a.files ?? []).every((file, index) => file === b.files![index]);
+
+/**
+ * Creates one card however often it is tried. A try repeats an unconfirmed earlier try's key only when it sends the
+ * same fields to the same board, so a retry after a lost reply gets back the card the first try made instead of a
+ * second card (and, with pickup on, a second paid run). When the draft was edited in between, the earlier try is
+ * settled first, before any file goes up: the server returns the card it made, or closes its key so a request still
+ * on its way makes none. If it made a card, `create` returns that card as `earlier` and sends nothing, so the caller
+ * can name it and keep the edited draft; otherwise the edited draft goes out under a new key. Once settling starts,
+ * later tries settle again until a reply arrives, even with the original fields back, since the key may be closed.
+ * Each file uploads once per board, and again after an earlier card took the uploads.
+ */
+export class CardDraft {
+  private unconfirmed: {
+    key: string;
+    board: string;
+    fields: DraftFields;
+    settling?: true;
+  } | null = null;
+  private staged = new Map<string, WeakMap<File, string>>();
+  constructor(
+    private stage?: (
+      board: string,
+      file: File,
+      signal?: AbortSignal,
+    ) => Promise<{ id: string }>,
+  ) {}
+
+  async create(
+    board: string,
+    fields: DraftFields,
+    signal?: AbortSignal,
+  ): Promise<Created> {
+    const sent = this.unconfirmed;
+    if (
+      sent &&
+      (sent.settling || sent.board !== board || !sameDraft(sent.fields, fields))
+    ) {
+      // Set before the request: if its reply is lost, the server may have closed the key already.
+      sent.settling = true;
+      const { card } = await api<{ card: Card | null }>(
+        `/boards/${sent.board}/resolve-create`,
+        {
+          method: "POST",
+          signal,
+          body: JSON.stringify({ idempotencyKey: sent.key }),
+        },
+      );
+      this.unconfirmed = null;
+      if (card) {
+        this.staged.clear();
+        return { card, earlier: true };
+      }
+    }
+    const key = this.unconfirmed?.key ?? newIdempotencyKey();
+    const { files, ...rest } = fields;
+    const staged = this.staged.get(board) ?? new WeakMap<File, string>();
+    this.staged.set(board, staged);
+    const uploads: string[] = [];
+    for (const file of files ?? []) {
+      if (!staged.has(file))
+        staged.set(file, (await this.stage!(board, file, signal)).id);
+      uploads.push(staged.get(file)!);
+    }
+    this.unconfirmed = { key, board, fields };
+    const card = await api<Card>(`/boards/${board}/cards`, {
+      method: "POST",
+      signal,
+      body: JSON.stringify({
+        ...rest,
+        ...(files && { uploads }),
+        origin: "ui",
+        idempotencyKey: key,
+      }),
+    });
+    this.unconfirmed = null;
+    return { card };
+  }
+}

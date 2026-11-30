@@ -53,13 +53,15 @@ if (args[0] === "pr" && args[1] === "ready") {
 }
 // pr merge refuses with merge-error's text while it exists, and when --match-head-commit is not the PR's head, as GitHub does.
 // Otherwise it squash-merges as the signed-in "topiary-bot", unless merge-outcome says "queue" (exit 0, queued instead),
-// "noop" (exit 0, nothing happens) or "other" (exit 0, someone else had already merged it).
+// "noop" (exit 0, nothing happens), "other" (exit 0, someone else had already merged it) or "already" (the same account
+// squash-merged it first: gh only warns that it was already merged, and exits 0).
 if (args[0] === "pr" && args[1] === "merge") {
   if (fs.existsSync(path.join(dir, "merge-error"))) { process.stderr.write(fs.readFileSync(path.join(dir, "merge-error"), "utf8")); process.exit(1); }
   const pr = prs.find(item => item.number === Number(args[2]));
   if (!pr || flag("--match-head-commit") !== pr.headRefOid) { console.error("GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)"); process.exit(1); }
   const outcome = fs.existsSync(path.join(dir, "merge-outcome")) ? fs.readFileSync(path.join(dir, "merge-outcome"), "utf8").trim() : "";
   if (outcome === "queue") pr.isInMergeQueue = true;
+  else if (outcome === "already") { Object.assign(pr, { state: "MERGED", mergedAt: new Date().toISOString(), mergedBy: { login: "topiary-bot" }, mergeCommit: { oid: "e".repeat(40) } }); console.error("! Pull request acme/widgets#" + pr.number + " was already merged"); }
   else if (outcome !== "noop") Object.assign(pr, { state: "MERGED", mergedAt: new Date().toISOString(), mergedBy: { login: outcome === "other" ? "someone-else" : "topiary-bot" }, mergeCommit: { oid: "f".repeat(40) } });
   fs.writeFileSync(file, JSON.stringify(prs)); process.exit(0);
 }

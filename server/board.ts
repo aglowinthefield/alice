@@ -247,6 +247,8 @@ export class Board {
   private db: DatabaseSync;
   /** Per running run, the end of its streamed output that could still grow into a secret. Kept out of SQLite until it resolves. */
   private pendingOutput = new Map<string, string>();
+  /** Cards whose pull request GitHub sync is merging right now. No run starts on one meanwhile (runs/I1). */
+  private merging = new Set<string>();
   constructor(path: string) {
     this.db = new DatabaseSync(path);
     this.db.exec("PRAGMA journal_mode = WAL");
@@ -694,6 +696,13 @@ export class Board {
     this.db.prepare("UPDATE boards SET autoMergeEnabled=? WHERE id=?").run(enabled ? 1 : 0, id);
     return this.getBoard(id)!;
   }
+  /** Marks the card's pull request as being merged, until `endAutoMerge`, so no run starts on it. False when it already is. */
+  beginAutoMerge(cardId: string): boolean {
+    if (this.merging.has(cardId)) return false;
+    this.merging.add(cardId);
+    return true;
+  }
+  endAutoMerge(cardId: string): void { this.merging.delete(cardId); }
   /** Pauses automatic merging on the main commit `sha` whose checks fail, or resumes it with ''. */
   setAutoMergePaused(id: string, sha: string): void {
     this.db.prepare("UPDATE boards SET autoMergePausedSha=? WHERE id=?").run(sha, id);
@@ -1803,6 +1812,7 @@ export class Board {
       // Manual and automatic starts both claim here, so neither can skip the dependency gate.
       if (waitsOnDependencies(card)) throw this.blockedError(cardId);
       if (this.getApproval(cardId)) throw new Error("Approval is in progress; retry Approve and merge into local main");
+      if (this.merging.has(cardId)) throw new Error("Topiary is merging this card's pull request; wait for the merge to finish");
       if (this.db.prepare("SELECT 1 FROM auto_review_jobs WHERE cardId=? AND state='running' LIMIT 1").get(cardId))
         throw new Error("Agent review is in progress; wait for its result before running Pi again");
       const repoBoard = this.listBoards().find(item => item.repo === card.repo);

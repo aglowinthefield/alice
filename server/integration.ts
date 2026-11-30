@@ -879,6 +879,9 @@ export class Integration {
       await fetchOrigin(repo);
       if (!git("integration.openPullRequest.rev-list", repo, "rev-list", "refs/remotes/origin/main.." + candidate)) throw new Error("This card has no commits that are not already on origin/main");
       const state = remoteBranchState(repo, branch, candidate, null);
+      // Where origin's branch stood after the fetch: a push that leaves it where it was updated nothing.
+      const remoteRef = `refs/remotes/origin/${branch}`;
+      const before = hasCommit("integration.openPullRequest.remote-exists", repo, remoteRef) ? git("integration.openPullRequest.remote-tip", repo, "rev-parse", remoteRef) : null;
       if (state === "diverged") {
         step(`Merging origin/${branch} into the card worktree`);
         const { merged, head } = mergeRemoteBranch(worktree, branch);
@@ -913,8 +916,11 @@ export class Integration {
         this.board.resolveHandoff(run.id);
       }
       this.board.recordPullRequest(card.id, { number: pr.number, url: pr.url, state: "OPEN" });
-      // Only a commit Topiary pushed itself counts: when origin's branch was ahead, its head is someone else's.
-      this.board.recordPullRequestPush(card.id, run.id, pushed?.sha ?? null);
+      // Only a commit Topiary's push put on origin counts (delivery/I5): when origin was ahead, or already held this exact
+      // commit, its head may be someone else's. An up-to-date push keeps a push Topiary made earlier for this same attempt.
+      const earlier = this.board.getCard(card.id);
+      const verified = state === "push" && (before !== candidate || (earlier?.prPushedRunId === run.id && earlier.prPushedSha === candidate));
+      this.board.recordPullRequestPush(card.id, run.id, verified ? candidate : null);
       return this.board.getCard(card.id)!;
     });
   }

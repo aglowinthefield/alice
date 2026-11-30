@@ -2919,8 +2919,8 @@ export function App() {
               role="status"
               className="mx-6 mb-4 text-sm lg:mx-10"
             >
-              Automatic merging is paused: main&apos;s latest commit{" "}
-              {currentBoard.autoMergePausedSha.slice(0, 12)} fails its checks.
+              Automatic merging is paused because main&apos;s commit{" "}
+              {currentBoard.autoMergePausedSha.slice(0, 12)} failed its checks.
               It resumes when a newer commit on main passes.
             </HouseCard>
           )}

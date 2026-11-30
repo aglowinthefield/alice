@@ -159,6 +159,7 @@ test("every route accepts and rejects request bodies as main did", async () => {
       ["GET", "/repository-root?path=", undefined, 400],
       ["GET", "/boards", undefined, 200],
       ["GET", "/cards", undefined, 200],
+      ["GET", "/running", undefined, 200],
       ["GET", "/stats?days=x", undefined, 400],
       ["GET", "/stats", undefined, 200],
       ["POST", "/boards", { repo: repos.added }, 201],

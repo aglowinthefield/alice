@@ -53,7 +53,7 @@ test("approval commits reviewed work, reconciles with newer main, and only then 
     git(item.repo, "add", "main.txt");
     git(item.repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "other work");
     const mainBefore = git(item.repo, "rev-parse", "HEAD");
-    assert.throws(() => item.board.setStatus(item.card.id, "done"), /without approval/);
+    assert.throws(() => item.board.setStatus(item.card.id, "done"), /Done needs Approve/);
     const done = item.approve(item.card);
     assert.equal(done.status, "done");
     assert.equal(item.board.wasIntegrated(item.card.id), true);

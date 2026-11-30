@@ -7,6 +7,9 @@
   "bin": {
     "topiary": "./scripts/topiary.mjs"
   },
+  "engines": {
+    "node": ">=24.10"
+  },
   "scripts": {
     "dev": "concurrently -k \"node scripts/dev-server.mjs\" \"TOPIARY_VITE_PORT=15173 vite --host 127.0.0.1\"",
     "build": "npm run format:check && npm run lint && knip && tsrs -b && vite build",

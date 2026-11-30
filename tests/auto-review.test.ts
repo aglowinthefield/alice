@@ -2,6 +2,7 @@ import { test } from "node:test";
 import { blockingStats } from "../server/blocking.js";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
+import { insertCard, preMigrationDatabase } from "./pre-migration.js";
 import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -650,8 +651,7 @@ test("an older auto-review table is rebuilt to accept the pull_request state wit
   const dir = mkdtempSync(join(tmpdir(), "topiary-auto-review-schema-"));
   try {
     const path = join(dir, "board.sqlite");
-    new Board(path).close();
-    const db = new DatabaseSync(path);
+    const db = preMigrationDatabase(path);
     try {
       const sql = (db.prepare("SELECT sql FROM sqlite_master WHERE name='auto_review_jobs'").get() as { sql: string }).sql;
       db.exec(`DROP TABLE auto_review_jobs; ${sql.replace("'needs_human','approved','merged','pull_request'", "'needs_human','merged'")}`);
@@ -670,12 +670,14 @@ test("an older auto-review table is rebuilt to accept the pull_request state wit
 });
 
 test("old agent approvals stored as needs_human read as approved after the migration; real hand-offs stay", () => {
-  const item = fixture();
+  const dir = mkdtempSync(join(tmpdir(), "topiary-auto-review-schema-"));
   try {
-    const approved = item.reviewedCard(), handedOff = item.reviewedCard(), unpushed = item.reviewedCard();
-    const path = join(item.dir, "board.sqlite");
-    item.board.close();
-    const db = new DatabaseSync(path);
+    const path = join(dir, "board.sqlite"), db = preMigrationDatabase(path);
+    const [approved, handedOff, unpushed] = ["approved", "handed-off", "unpushed"].map(id => {
+      insertCard(db, { id, repo: join(dir, "repo"), status: "review" });
+      db.prepare("INSERT INTO runs(id, cardId, attempt, status, sessionId, startedAt, finishedAt, changedFiles) VALUES (?, ?, 1, 'review', 's', '2026-10-01', '2026-10-01', 1)").run(`run-${id}`, id);
+      return { card: { id }, run: { id: `run-${id}` } };
+    });
     try {
       // The table as it was before the approved state existed.
       const sql = (db.prepare("SELECT sql FROM sqlite_master WHERE name='auto_review_jobs'").get() as { sql: string }).sql;
@@ -695,7 +697,7 @@ test("old agent approvals stored as needs_human read as approved after the migra
       assert.equal(board.getCard(handedOff.card.id)?.reviewAction, "needs_you");
       assert.equal(board.getAutoReviewJob(unpushed.run.id)?.state, "needs_human", "an approval that still needs a person stays a hand-off");
     } finally { board.close(); }
-  } finally { rmSync(item.dir, { recursive: true, force: true }); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("queued agent reviews show their place, and a board runs as many at once as its concurrency allows", async () => {

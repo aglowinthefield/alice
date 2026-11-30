@@ -724,6 +724,14 @@ test("doctor ends with INFO rows for the CLI's TOPIARY_* variables and the serve
   assert.ok(!(await doctor({ env: {}, origin: new URL("http://127.0.0.1:1"), local: false, fetchBoards: async () => { throw new Error("down"); } })).some((check: { name: string }) => check.name.startsWith("server ")), "no server rows when it is unreachable");
 });
 
+test("doctor fails Node before 24.10, whose node:sqlite lacks the setAuthorizer migrations need, and passes 24.10 on", async () => {
+  const { nodeCheck } = await import("../server/doctor.ts");
+  assert.deepEqual(nodeCheck("24.9.0"), { status: "fail", name: "node", detail: "Topiary needs Node 24.10 or newer, not v24.9.0", fix: "Install Node 24.10 or newer from https://nodejs.org" });
+  assert.deepEqual(nodeCheck("24.10.0"), { status: "pass", name: "node", detail: "v24.10.0" });
+  assert.equal(nodeCheck("25.0.0").status, "pass");
+  assert.equal(nodeCheck("23.11.0").status, "fail");
+});
+
 test("doctor fails the server check when Topiary is not running", async t => {
   // An unreadable PATH directory makes a missing binary fail with EACCES, not ENOENT; it must still read as not found.
   const locked = mkdtempSync(join(tmpdir(), "topiary-locked-path-"));

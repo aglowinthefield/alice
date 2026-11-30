@@ -1,14 +1,15 @@
 #!/usr/bin/env node
 import { createReadStream } from "node:fs";
-import { stat } from "node:fs/promises";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, extname, resolve, sep } from "node:path";
+import { basename, dirname, extname, join, resolve, sep } from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { doctor, report } from "./doctor.mjs";
 import { commandHelp, overview, suggest, usageLine } from "./cli-help.mjs";
 import { c, columns, layout, paint, plain, pretty, watch } from "./cli-style.mjs";
 import { renderBoard, renderRunning, runningLines, runningScreen, runningView } from "./cli-board.mjs";
+import { agentApproved, approveAllOrder, approveInOrder, mergesLocally } from "../shared/card-state.ts";
 import { ACTIONS as SERVICE_ACTIONS, service } from "./service.mjs";
 import { openUrl, runTui } from "./cli-tui.mjs";
 import { formatVersion, readVersion } from "./version.mjs";
@@ -80,6 +81,18 @@ async function request(origin, path, method = "GET", input, timeoutMs = 10000) {
   // The server's text goes to a terminal, so it loses escape sequences and line breaks on the way.
   if (!response.ok) throw new Error(`Topiary ${response.status}: ${plain(data?.error ?? response.statusText)}`);
   return data;
+}
+
+// What `topiary approve-approved` last listed, per server and board: `--yes` approves exactly those cards.
+const previewFile = () => join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "topiary", "approve-approved.json");
+async function readPreviews() {
+  try { return JSON.parse(await readFile(previewFile(), "utf8")); } catch { return {}; }
+}
+async function savePreview(key, cards) {
+  const previews = await readPreviews();
+  if (cards) previews[key] = cards; else delete previews[key];
+  await mkdir(dirname(previewFile()), { recursive: true });
+  await writeFile(previewFile(), JSON.stringify(previews));
 }
 
 function selectBoard(boards, selector) {
@@ -205,7 +218,7 @@ async function main() {
     return;
   }
   const variadic = ["start", "recover", "archive", "add", "purge-attachments", "attach"];
-  const expected = { service: 1, doctor: 0, open: 0, limits: 0, agents: 0, board: 0, "board-add": 0, pr: 1, boards: 0, cards: 0, running: 0, tui: 0, create: 0, ready: 1, triage: 1, runs: 1, conflicts: 0, show: 1, edit: 1, restore: 1, close: 1, stats: 0, depend: 1, undepend: 1 };
+  const expected = { "approve-approved": 0, service: 1, doctor: 0, open: 0, limits: 0, agents: 0, board: 0, "board-add": 0, pr: 1, boards: 0, cards: 0, running: 0, tui: 0, create: 0, ready: 1, triage: 1, runs: 1, conflicts: 0, show: 1, edit: 1, restore: 1, close: 1, stats: 0, depend: 1, undepend: 1 };
   if (!(command in expected) && command !== "pickup" && !variadic.includes(command)) throw unknown(command);
   if ((command === "board" || command === "board-add" || command === "open") && args.length > 1 || command === "pr" && args.length > 2) throw new Error(`Invalid arguments for ${command}\n${usageLine(command)}`);
   if (command === "attach" && args.length < 2) throw new Error(`attach needs a card ID and at least one file\n${usageLine(command)}`);
@@ -237,7 +250,7 @@ async function main() {
   if ((command === "depend" || command === "undepend") && !opts.on.length) throw new Error(`${command} requires --on CARD_ID`);
   [...opts.after, ...opts.on].forEach(cardId);
   if (command !== "pickup" && (opts.concurrency !== undefined || opts.limit !== undefined || opts.budget !== undefined)) throw new Error("--concurrency, --limit and --budget are only valid with pickup");
-  if (opts.yes && !(command === "ready" || command === "pickup" || command === "start" || command === "recover" || command === "purge-attachments" || command === "service")) throw new Error("--yes is only valid with ready, start, recover, pickup, purge-attachments or service");
+  if (opts.yes && !(command === "ready" || command === "pickup" || command === "start" || command === "recover" || command === "approve-approved" || command === "purge-attachments" || command === "service")) throw new Error("--yes is only valid with ready, start, recover, pickup, approve-approved, purge-attachments or service");
   if (opts.host !== undefined && !(command === "service" && args[0] === "install")) throw new Error("--host is only valid with service install");
   if (command === "service") {
     if (!SERVICE_ACTIONS.includes(args[0])) throw new Error(`Unknown service action: ${args[0]}. Use one of ${SERVICE_ACTIONS.join(", ")}.\n${usageLine(command)}`);
@@ -405,6 +418,43 @@ async function main() {
   } else if (command === "close") {
     const card = await request(origin, `${path}/cards/${args[0]}/close`, "POST", closeReason ? { reason: closeReason, ...(opts.note ? { note: opts.note } : {}) } : {});
     print(card, opts.json, [cardLine(card)]);
+  } else if (command === "approve-approved") {
+    // A loop over the single-card Approve, the same as the web app's button: no batch state on the server, so a run
+    // that dies part-way leaves normal approvals behind and the rest waiting in Review.
+    if (!mergesLocally(board)) throw new Error("Approve all merges into local main, and this board's cards go through GitHub pull requests");
+    const cards = approveAllOrder((await request(origin, `${path}/cards`)).filter(agentApproved)).map(item => ({ id: item.id, title: item.title, updatedAt: item.updatedAt }));
+    const none = () => print({ merged: [], stopped: null, notMerged: [] }, opts.json, ["No agent-approved cards are waiting for Approve"]);
+    // --yes approves exactly what the preview listed, so the preview is kept on this machine, per server and board.
+    const key = `${origin.origin} ${board.id}`;
+    if (!opts.yes) {
+      await savePreview(key, cards.length ? cards.map(item => ({ id: item.id, title: item.title })) : null);
+      if (!cards.length) return none();
+      throw new Error(`Approve all merges ${cards.length} agent-approved card${cards.length === 1 ? "" : "s"} into local main, oldest first:\n${cards.map(item => `  ${item.id}\t${item.title}`).join("\n")}\nTo approve exactly these, run:\n  topiary approve-approved --board ${board.id} --yes`);
+    }
+    const listed = (await readPreviews())[key];
+    if (!listed && !cards.length) return none();
+    if (!listed) throw new Error(`Run topiary approve-approved --board ${board.id} first: --yes approves exactly the cards it lists`);
+    const added = cards.filter(item => !listed.some(seen => seen.id === item.id)), gone = listed.filter(seen => !cards.some(item => item.id === seen.id));
+    if (added.length || gone.length) throw new Error([
+      "The agent-approved cards changed since the list, so nothing merged:",
+      ...added.map(item => `  + ${item.id}\t${item.title}\tapproved since`),
+      ...gone.map(item => `  - ${item.id}\t${item.title}\tno longer waiting for Approve`),
+      `Run topiary approve-approved --board ${board.id} to list them again.`,
+    ].join("\n"));
+    // One confirmation per preview: a second --yes needs a new list.
+    await savePreview(key, null);
+    const result = await approveInOrder(cards, async card => {
+      // Merges can take minutes.
+      const reply = await request(origin, `${path}/cards/${card.id}/approve`, "POST", { agentApproved: true }, 10 * 60_000);
+      // Anything but this card, now Done, means the approval did not land as expected: stop rather than carry on.
+      if (reply?.id !== card.id || reply.status !== "done") throw new Error("Topiary's reply did not show this card approved and Done; check it before approving the rest");
+    });
+    print(result, opts.json, [
+      ...result.merged.map(item => `${item.id}\tmerged\t${item.title}`),
+      ...(result.stopped ? [`${result.stopped.id}\tstopped\t${result.stopped.title}\t${result.stopped.reason}`] : []),
+      ...result.notMerged.filter(item => item.id !== result.stopped?.id).map(item => `${item.id}\tnot merged\t${item.title}`),
+    ]);
+    if (result.stopped) process.exitCode = 1;
   } else if (command === "archive" || command === "restore") {
     const cards = await request(origin, `${path}/cards/${command === "archive" ? "archive" : "unarchive"}`, "POST", { cardIds: args });
     print(cards, opts.json, cards.map(cardLine));

@@ -95,9 +95,9 @@ const integration = new Integration(board, dataDir);
 integration.startConflictRepair = (card, why) => worker.start(card, "manual", why);
 // github-pr boards: the PR draft and the repository's hooks run when a run reaches Review, so Approve only pushes.
 const readiness = new Readiness(board, integration, {
-  draft: (card, run, onProgress) => {
+  draft: (card, run, onProgress, signal) => {
     const patch = integration.review(card).files.map(file => `File: ${file.path}\n${file.patch}`).join("\n");
-    return draftPullRequest({ card, run, worktree: run.worktree!, patch, piBin, models: piModelArgs(board.agentModelFor(card.repo, "draft")), onProgress });
+    return draftPullRequest({ card, run, worktree: run.worktree!, patch, piBin, models: piModelArgs(board.agentModelFor(card.repo, "draft")), onProgress, signal });
   },
   sendBack: (card, error) => sendBackHookFailure(card, error),
 });
@@ -302,7 +302,8 @@ const routes = routeTable([
   // Prometheus metrics for the operator's own monitoring; off unless TOPIARY_METRICS=1. See docs/metrics.md.
   route("GET", "/metrics", { disabled: () => process.env.TOPIARY_METRICS === "1" ? undefined : "Metrics are off. Set TOPIARY_METRICS=1 to serve them." }, ({ res }) => {
     res.writeHead(200, { "Content-Type": "text/plain; version=0.0.4; charset=utf-8", "Cache-Control": "no-store" });
-    res.end(renderMetrics(board.statsInput(), { runs: worker.activeCount, reviews: autoReview.activeCount, pullRequests: autoPullRequest.activeCount }, version.version, blockingStats()));
+    const work = [...board.runsGoingNow(worker.activeRunIds), ...autoReview.activeWork, ...readiness.activeWork];
+    res.end(renderMetrics(board.statsInput(), { runs: worker.activeCount, reviews: autoReview.activeCount, pullRequests: autoPullRequest.activeCount, work }, version.version, blockingStats()));
   }),
   route("GET", "/api/status", {}, ({ res }) => {
     // The cards behind the runs still going, so the update notice can say what it is waiting for.
@@ -710,8 +711,15 @@ const routes = routeTable([
     const draft = await readiness.draft(item);
     send(res, 200, { ...draft, hooks: readiness.status(item.id).hooks });
   }),
-  route("POST", "/api/boards/:board/cards/:card/approve", { body: z.object({ fingerprint: fingerprint("Open the review diff before approving"), title: z.unknown().optional(), body: z.unknown().optional() }), checks: { pullRequest: pullRequestDraft } }, async ({ res, params, body, check }) => {
-    const { repoBoard, item } = cardOf(params), { fingerprint, title, body: prBody } = await body();
+  route("POST", "/api/boards/:board/cards/:card/approve", { body: z.object({ fingerprint: z.unknown().optional(), title: z.unknown().optional(), body: z.unknown().optional(), agentApproved: z.unknown().optional() }), checks: { pullRequest: pullRequestDraft, review: z.object({ fingerprint: fingerprint("Open the review diff before approving") }) } }, async ({ res, params, body, check }) => {
+    const { repoBoard, item } = cardOf(params), input = await body();
+    // Approve all (the UI and `topiary approve-approved`) approves each card on what the agent reviewer saw, not a diff
+    // the person opened. The board and card are read again after the body: either can change while it arrives.
+    if (input.agentApproved === true) {
+      if (!board.getBoard(repoBoard.id) || board.getCard(item.id)?.repo !== repoBoard.repo) { send(res, 404, { error: "Card not found on this board" }); return; }
+      send(res, 200, integration.approveAgentApproved(item.id)); return;
+    }
+    const { fingerprint } = check("review", input), { title, body: prBody } = input;
     if (repoBoard.integration === "github-pr") {
       // The Approve dialog sends its draft as both fields; with neither, the PR uses the draft Topiary prepared.
       const draft = title === undefined && prBody === undefined ? undefined : check("pullRequest", { title, body: prBody });

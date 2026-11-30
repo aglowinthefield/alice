@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Board, RunLimitError, type Card } from "./board.js";
 import { loopGuards } from "./repo-limits.js";
+import { mergesLocally } from "../shared/card-state.js";
 import { boardGithubRepo, fetchOrigin, type GitHub, postPullRequestComment, updatePullRequestStatus } from "./github.js";
 import { cardTitle, pullRequestBody, readPullRequestRules } from "./pr-draft.js";
 import { semanticTitleProblem } from "../src/pr-title.js";
@@ -413,7 +414,9 @@ export class Integration {
       gitCommand("integration.snapshot.add", worktree, ["add", "-A"], index);
       const tree = gitCommand("integration.snapshot.write-tree", worktree, ["write-tree"], index);
       const fingerprint = createHash("sha256").update(JSON.stringify({ run: run.id, base, tree })).digest("hex");
-      const work = `${run.id}:${tree}`;
+      // The run, the tree and the base the diff is taken from. Main moving on keeps the base; a branch moved onto another
+      // base does not, since the same tree on a new base is a different diff (it can delete what the new base added).
+      const work = `${run.id}:${tree}:${base}`;
       if (!includeFiles && !summary) return { fingerprint, work, tree, main, files: [] as ReviewDiff["files"], paths: [] as string[], patchChars: null as number | null, unsupported: false };
       const paths = gitCommand("integration.snapshot.diff-names", worktree, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", base, tree], undefined, true).split("\0").filter(Boolean);
       if (summary) {
@@ -462,7 +465,7 @@ export class Integration {
   // Cheap staleness check: the fingerprint alone, without building any patches.
   reviewFingerprint(card: Card): string { return this.snapshot(card, false).fingerprint; }
 
-  /** The fingerprint and the work it covers (run and tree), from one snapshot. */
+  /** The fingerprint and the work it covers (run, tree and diff base), from one snapshot. */
   reviewState(card: Card): { fingerprint: string; work: string } {
     const { fingerprint, work } = this.snapshot(card, false);
     return { fingerprint, work };
@@ -1159,7 +1162,7 @@ export class Integration {
   approve(card: Card, reviewedFingerprint: string, checkMerge?: (mergedTree: string, main: string) => string): Card {
     if (this.board.integrationFor(card.repo) === "github-pr") throw new Error("This board integrates through GitHub pull requests; Approve opens a pull request instead of merging locally");
     const repoBoard = this.board.boardForRepo(card.repo);
-    if (repoBoard?.githubMainProtected && !repoBoard.integrationChosen)
+    if (repoBoard && !mergesLocally(repoBoard))
       throw new Error(`main on ${githubRepo(repoBoard.remoteUrl) ?? repoBoard.remoteUrl} only accepts pull requests, so merging into local main would leave it ahead of GitHub. Switch Integration to GitHub pull requests in the board's settings, or choose Local merge there to merge locally anyway`);
     const { repo, worktree, run } = this.location(card);
     const job = this.board.getAutoReviewJob(run.id);
@@ -1228,5 +1231,36 @@ export class Integration {
       // Only remove Topiary's temporary integration checkout. Keep the card worktree on every failure.
       try { git("integration.approve.worktree-remove", repo, "worktree", "remove", "--force", scratch); } catch { /* Keep the original error; the scratch path is recoverable. */ }
     }
+  }
+
+  /**
+   * Approve for a card the agent reviewer approved, without a diff the person opened. It reads the card and its latest
+   * review afresh, so an approval that turned into a hand-off meanwhile is refused, and the card's work (run, tree and
+   * diff base) must be what the reviewer saw. Main moving on (an earlier card in Approve all merging) keeps the work, so
+   * the cards approve one after another.
+   */
+  approveAgentApproved(cardId: string): Card {
+    const card = this.board.getCard(cardId);
+    if (!card || card.reviewAction !== "agent_approved") throw new Error("This card is not agent-approved; review the diff and approve it yourself");
+    const { repo, run } = this.reviewedRun(card, false), job = this.board.getAutoReviewJob(run.id);
+    if (job?.state !== "approved") throw new Error("This card is not agent-approved; review the diff and approve it yourself");
+    const now = this.reviewState(card);
+    if (job.work ? job.work !== now.work : !this.reviewedOnEarlierMain(repo, job.fingerprint, now.work))
+      throw new Error(job.work ? "The work or its diff base changed since the agent reviewed it; review the diff and approve it yourself"
+        : "The agent review is from an older version of Topiary and its work cannot be matched any more. Run the agent review again, or review the diff and approve it yourself");
+    return this.approve(card, now.fingerprint);
+  }
+
+  /**
+   * Reviews from before the work was recorded kept only the fingerprint. Since conflict repair (#163) it covers the run,
+   * tree and diff base; before that it also covered main's tip at review time. Either still describes this work if it
+   * matches today's run, tree and diff base, the older kind with some recent tip of main: the same test the recorded
+   * work makes, without needing to know when Approve all started.
+   */
+  private reviewedOnEarlierMain(repo: string, fingerprint: string, work: string): boolean {
+    const [run, tree, base] = work.split(":");
+    if (createHash("sha256").update(JSON.stringify({ run, base, tree })).digest("hex") === fingerprint) return true;
+    return git("integration.reviewedOnEarlierMain.rev-list", repo, "rev-list", "--first-parent", "--max-count=1000", "main").split("\n")
+      .some(main => createHash("sha256").update(JSON.stringify({ run, main, base, tree })).digest("hex") === fingerprint);
   }
 }

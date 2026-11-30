@@ -28,6 +28,8 @@ export function cardHistory(card: Card, events: CardEvent[], runs: Run[], review
   }
   const attempts = new Map(runs.map(run => [run.id, run.attempt]));
   for (const review of reviews) {
+    // A hand-off repeated for a later attempt was no review; the card's note says it was kept.
+    if (review.reusedFrom) continue;
     const attempt = attempts.get(review.runId), of = attempt ? ` of attempt ${attempt}` : "";
     if (review.state === "running") { entries.push({ at: review.startedAt, from: null, to: null, text: `Agent review${of} started`, detail: review.details || undefined }); continue; }
     const at = review.finishedAt ?? review.startedAt;

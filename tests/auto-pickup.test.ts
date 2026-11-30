@@ -10,6 +10,9 @@ import { Integration } from "../server/integration.js";
 import { Worker } from "../server/worker.js";
 import { AutoPickup } from "../server/auto-pickup.js";
 import { AutoReview, sendBackReason } from "../server/auto-review.js";
+import { AutoPullRequest } from "../server/auto-pull-request.js";
+import { Readiness } from "../server/readiness.js";
+import type { PullRequestDraft } from "../server/pr-draft.js";
 
 function fixture() {
   const dir = mkdtempSync(join(tmpdir(), "topiary-pickup-")), repo = join(dir, "repo"), data = join(dir, "data"), fakePi = join(dir, "fake-pi");
@@ -20,9 +23,34 @@ function fixture() {
   // Each run appends its prompt (the last argument) to `prompts`, then waits for `release`.
   writeFileSync(fakePi, `#!/bin/sh\nfor prompt; do :; done\nprintf '%s\\n' "$prompt" >> '${join(dir, "prompts")}'\nwhile [ ! -f '${join(dir, "release")}' ]; do sleep 0.05; done\nprintf '%s\\n' '{"type":"agent_settled","aborted":false}'\n`); chmodSync(fakePi, 0o755);
   const board = new Board(join(dir, "board.sqlite")), repoBoard = board.addRepo(repo);
+  // No reviewer runs unless a test starts one, and a finished card waiting for review holds an agent slot against pickup.
+  board.setAutoReview(repoBoard.id, false);
   const worker = new Worker(board, data, fakePi), pickup = new AutoPickup(board, worker);
   const card = (title: string) => board.setStatus(board.createCard({ title, body: "Small change", repo }).id, "ready");
   return { dir, repo, data, board, repoBoard, worker, pickup, card, release: () => writeFileSync(join(dir, "release"), "ok"), close: async () => { await worker.shutdown(); board.close(); rmSync(dir, { recursive: true, force: true }); } };
+}
+/**
+ * Turns the fixture's board into a pull-request board, and puts Ready cards with pickup on on a second, local board.
+ * The agent limit covers every board, and a run on the pull-request board would need a real GitHub remote.
+ */
+function pullRequestBoardBesidePickup(item: ReturnType<typeof fixture>, titles: string[]) {
+  item.board.setRemoteUrl(item.repoBoard.id, "https://github.com/example/repo");
+  item.board.setIntegration(item.repoBoard.id, "github-pr");
+  const other = join(item.dir, "other");
+  mkdirSync(other); execFileSync("git", ["init", "-q", "-b", "main", other]); writeFileSync(join(other, "README.md"), "other\n");
+  execFileSync("git", ["-C", other, "add", "."]);
+  execFileSync("git", ["-C", other, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "initial"]);
+  const otherBoard = item.board.addRepo(other);
+  item.board.setAutoReview(otherBoard.id, false);
+  const ready = titles.map(title => item.board.setStatus(item.board.createCard({ title, body: "Small change", repo: other }).id, "ready"));
+  return { ready, startPickup: () => item.board.setAutoPickup(otherBoard.id, true, 2) };
+}
+/** A card on the fixture's board whose run reached Review without a worker, as on a server that just restarted. */
+function finishedCard(item: ReturnType<typeof fixture>, title: string) {
+  const card = item.card(title), run = item.board.claim(card.id);
+  item.board.attach(run.id, process.pid, item.repo);
+  item.board.finish(run.id, "review");
+  return { card: item.board.getCard(card.id)!, run: item.board.getRun(run.id)! };
 }
 async function waitFor(predicate: () => boolean) {
   const end = Date.now() + 5000;
@@ -207,6 +235,192 @@ test("the machine-wide agent limit holds pickup and automatic starts on every bo
   } finally { await item.close(); }
 });
 
+test("a freed agent slot goes to a waiting review before pickup starts another card", async () => {
+  const item = fixture();
+  try {
+    // The reviewer holds its slot until `review-release`, then hands the card to a person.
+    const reviewerPi = join(item.dir, "fake-reviewer"), reviewRelease = join(item.dir, "review-release");
+    const verdict = '{"verdict":"needs_human","reason":"A person should look"}';
+    writeFileSync(reviewerPi, `#!/bin/sh\nwhile [ ! -f '${reviewRelease}' ]; do sleep 0.05; done\ncat <<'EVENTS'\n${JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: verdict }] } })}\n{"type":"agent_settled","aborted":false}\nEVENTS\n`); chmodSync(reviewerPi, 0o755);
+    const review = new AutoReview(item.board, new Integration(item.board, item.data), reviewerPi);
+    item.board.updateSettings({ maxActiveAgents: 2 });
+    item.board.setAutoReview(item.repoBoard.id, true);
+    item.board.setAutoReviewConcurrency(item.repoBoard.id, 2);
+    const enabledAt = item.board.getBoard(item.repoBoard.id)!.autoReviewEnabledAt!;
+    await waitFor(() => new Date().toISOString() > enabledAt);
+    // Runs within the limit of 2 (started by Topiary, not a person), each leaving work to review.
+    const runTwo = (cards: ReturnType<typeof item.card>[]) => {
+      for (const card of cards) writeFileSync(join(item.worker.start(card).worktree!, "README.md"), `${card.title}\n`);
+      assert.equal(item.board.machineCapacity().active, 2);
+    };
+    const inReview = (cards: { id: string }[]) => waitFor(() => cards.every(card => item.board.getCard(card.id)?.status === "review"));
+    const seeded = Array.from({ length: 6 }, (_, i) => item.card(`Reviewed later ${i}`));
+    for (let i = 0; i < 6; i += 2) { runTwo(seeded.slice(i, i + 2)); item.release(); await inReview(seeded.slice(i, i + 2)); rmSync(join(item.dir, "release")); }
+    assert.equal(item.board.listAutoReviewCandidates().length, 6, "six completed runs wait for review");
+    // Two runs hold both slots with pickup on and Ready cards behind them.
+    item.board.setAutoPickup(item.repoBoard.id, true, 2);
+    const holding = [item.card("Holding 1"), item.card("Holding 2")];
+    runTwo(holding);
+    const ready = [item.card("Next 1"), item.card("Next 2")];
+    const reads = mock.method(item.board as unknown as { awaitsAutoReview: () => boolean }, "awaitsAutoReview");
+    item.pickup.tick();
+    assert.equal(reads.mock.callCount(), 0, "a full machine reads no Review cards");
+    assert.deepEqual(item.board.machineCapacity(), { setting: 2, limit: 2, active: 2 }, "both machine slots are taken");
+    item.release();
+    await inReview(holding);
+    assert.equal(item.board.listAutoReviewCandidates().length, 8);
+    assert.equal(item.board.machineCapacity().active, 0);
+    // The pickup tick comes round first, as it does every 2 seconds against the review tick's 5.
+    reads.mock.resetCalls();
+    item.pickup.tick();
+    assert.deepEqual(ready.map(card => item.board.listRuns(card.id).length), [0, 0], "pickup leaves the free slots to the waiting reviews");
+    assert.ok(reads.mock.callCount() <= 2, `counting stops at the 2 free slots (read ${reads.mock.callCount()})`);
+    reads.mock.restore();
+    assert.match(item.board.autoStartRefusal(item.board.getBoard(item.repoBoard.id)!)?.reason ?? "", /2 finished cards wait for an agent slot/);
+    const reviewing = review.tick();
+    assert.equal(item.board.machineCapacity().active, 2, "both slots went to reviews");
+    item.pickup.tick();
+    assert.deepEqual(ready.map(card => item.board.listRuns(card.id).length), [0, 0]);
+    writeFileSync(reviewRelease, "ok");
+    await reviewing;
+    // Two reviews finished and six still wait, so their slots go to the next two reviews rather than a new card.
+    item.pickup.tick();
+    assert.deepEqual(ready.map(card => item.board.listRuns(card.id).length), [0, 0], "the slots two reviews freed are not taken by pickup");
+    const next = review.tick();
+    assert.equal(item.board.machineCapacity().active, 2, "the next two reviews took the slots");
+    assert.equal(item.board.listAutoReviewCandidates().length, 4);
+    await next;
+    while (item.board.listAutoReviewCandidates().length) await review.tick();
+    item.pickup.tick();
+    assert.deepEqual(ready.map(card => item.board.getCard(card.id)?.status), ["running", "running"], "pickup carries on once no review waits");
+  } finally { await item.close(); }
+});
+
+test("an automatic pull request draft waits for an agent slot, holds one while it drafts, and goes before pickup", async () => {
+  const item = fixture();
+  let finishDraft = () => {};
+  try {
+    item.board.updateSettings({ maxActiveAgents: 2 });
+    const { ready, startPickup } = pullRequestBoardBesidePickup(item, ["Next 1", "Next 2"]);
+    item.board.setAutoPullRequest(item.repoBoard.id, true);
+    const enabledAt = item.board.getBoard(item.repoBoard.id)!.autoPullRequestEnabledAt!;
+    await waitFor(() => new Date().toISOString() > enabledAt);
+    const finished = item.card("Finished"), run = item.board.claim(finished.id);
+    item.board.finish(run.id, "review");
+    let drafts = 0;
+    const drafted = new Promise<void>(resolve => { finishDraft = resolve; });
+    const auto = new AutoPullRequest(item.board, () => "f".repeat(64), async () => { drafts++; await drafted; return { title: "t", body: "b" }; }, async card => {
+      item.board.recordPullRequest(card.id, { number: 7, url: "https://github.com/example/repo/pull/7", state: "OPEN" });
+      item.board.recordPullRequestPush(card.id, run.id);
+      return item.board.getCard(card.id)!;
+    });
+    // Two runs Topiary started hold both slots, so the draft waits for one.
+    const held = [item.board.claim(item.card("Held 1").id), item.board.claim(item.card("Held 2").id)];
+    const idle = auto.tick();
+    assert.equal(drafts, 0, "a draft waits while the machine is full");
+    await idle;
+    for (const heldRun of held) item.board.finish(heldRun.id, "failed");
+    startPickup();
+    item.pickup.tick();
+    assert.deepEqual(ready.map(card => item.board.getCard(card.id)?.status), ["running", "ready"], "one slot is left for the waiting draft");
+    const opening = auto.tick();
+    assert.equal(drafts, 1);
+    assert.equal(item.board.machineCapacity().active, 2, "the draft holds an agent slot");
+    item.pickup.tick();
+    assert.equal(item.board.getCard(ready[1].id)?.status, "ready");
+    finishDraft();
+    await opening;
+    assert.equal(item.board.getCard(finished.id)?.prState, "OPEN");
+    assert.equal(item.board.machineCapacity().active, 1, "the slot frees once the pull request opens");
+    item.pickup.tick();
+    assert.equal(item.board.getCard(ready[1].id)?.status, "running", "pickup takes the freed slot once nothing waits");
+  } finally { finishDraft(); await item.close(); }
+});
+
+test("a pull request draft written at Review waits for an agent slot, holds one while it drafts, and goes before pickup", async () => {
+  const item = fixture();
+  let finishDraft = () => {};
+  try {
+    item.board.updateSettings({ maxActiveAgents: 2 });
+    // Neither auto-review nor automatic pull requests: the draft is written in the background for Approve.
+    const { ready: [next], startPickup } = pullRequestBoardBesidePickup(item, ["Next"]);
+    const { card } = finishedCard(item, "At Review");
+    let drafts = 0;
+    const drafted = new Promise<void>(resolve => { finishDraft = resolve; });
+    const checks = { checkHooks: async () => ({ state: "unchecked" as const, candidate: null, detail: "" }) } as unknown as Integration;
+    const readiness = new Readiness(item.board, checks, {
+      draft: async () => { drafts++; await drafted; return { title: "t", body: "b", source: "agent", problem: "", templatePath: null, semantic: null } satisfies PullRequestDraft; },
+      sendBack: () => true,
+    });
+    // Two runs Topiary started hold both slots, so the draft queues.
+    const held = [item.board.claim(item.card("Held 1").id), item.board.claim(item.card("Held 2").id)];
+    readiness.prepare(card);
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.equal(drafts, 0, "the draft waits while the machine is full");
+    item.board.finish(held[0].id, "failed");
+    startPickup();
+    item.pickup.tick();
+    assert.equal(item.board.getCard(next.id)?.status, "ready", "the freed slot is left to the waiting draft");
+    await waitFor(() => drafts === 1);
+    assert.equal(item.board.machineCapacity().active, 2, "the draft holds the slot while it drafts");
+    item.pickup.tick();
+    assert.equal(item.board.getCard(next.id)?.status, "ready");
+    finishDraft();
+    await waitFor(() => item.board.machineCapacity().active === 1);
+    assert.equal(JSON.parse(item.board.getReadiness(item.board.listRuns(card.id)[0].id) ?? "{}").draft?.title, "t");
+    item.pickup.tick();
+    assert.equal(item.board.getCard(next.id)?.status, "running", "pickup takes the slot once the draft settles");
+    item.board.finish(held[1].id, "failed");
+  } finally { finishDraft(); await item.close(); }
+});
+
+test("a waiting Review draft starts at once when someone asks for it, and a new attempt drops it from the queue", async () => {
+  const item = fixture();
+  try {
+    item.board.updateSettings({ maxActiveAgents: 1 });
+    pullRequestBoardBesidePickup(item, []);
+    const asked = finishedCard(item, "Asked for"), dropped = finishedCard(item, "Rerun");
+    const drafts: string[] = [];
+    const checks = { checkHooks: async () => ({ state: "unchecked" as const, candidate: null, detail: "" }) } as unknown as Integration;
+    const readiness = new Readiness(item.board, checks, {
+      draft: async card => { drafts.push(card.title); return { title: "t", body: "b", source: "agent", problem: "", templatePath: null, semantic: null } satisfies PullRequestDraft; },
+      sendBack: () => true,
+    });
+    const held = item.board.claim(item.card("Held").id);
+    readiness.prepare(asked.card); readiness.prepare(dropped.card);
+    assert.equal(item.board.waitingForAgentSlot(), 0, "a full machine has no slot to hold");
+    readiness.cancel(dropped.card.id);
+    assert.equal((await readiness.draft(asked.card)).title, "t", "Approve's dialog gets its draft without waiting for a slot");
+    assert.deepEqual(drafts, ["Asked for"]);
+    item.board.finish(held.id, "failed");
+    assert.equal(item.board.waitingForAgentSlot(), 0, "nothing is left waiting");
+    assert.equal(item.board.machineCapacity().active, 0, "every slot came back");
+  } finally { await item.close(); }
+});
+
+test("with auto-review and automatic pull requests on, eight queued reviews hold only the board's one review slot, counted without loading cards", async () => {
+  const item = fixture();
+  try {
+    item.board.updateSettings({ maxActiveAgents: 2 });
+    const { ready, startPickup } = pullRequestBoardBesidePickup(item, ["Next 1", "Next 2"]);
+    item.board.setAutoReview(item.repoBoard.id, true);
+    item.board.setAutoPullRequest(item.repoBoard.id, true);
+    assert.equal(item.board.getBoard(item.repoBoard.id)!.autoReviewConcurrency, 1);
+    const enabledAt = [item.board.getBoard(item.repoBoard.id)!.autoReviewEnabledAt!, item.board.getBoard(item.repoBoard.id)!.autoPullRequestEnabledAt!].sort().at(-1)!;
+    await waitFor(() => new Date().toISOString() > enabledAt);
+    for (let i = 0; i < 8; i++) finishedCard(item, `Finished ${i}`);
+    assert.equal(item.board.listAutoReviewCandidates().length, 8);
+    assert.equal(item.board.listAutoPullRequestCandidates().length, 0, "the reviewer goes first, so no pull request waits as well");
+    const loads = mock.method(item.board, "getCard");
+    assert.equal(item.board.waitingForAgentSlot(), 1, "one review can start on this board, so one slot is held for it");
+    assert.equal(loads.mock.callCount(), 0, "counting reads no full cards");
+    loads.mock.restore();
+    startPickup();
+    item.pickup.tick();
+    assert.deepEqual(ready.map(card => item.board.getCard(card.id)?.status), ["running", "ready"], "the second slot goes to pickup");
+  } finally { await item.close(); }
+});
+
 test("a rolling six-start limit prevents unbounded model spend and persists after reopening", async () => {
   const item = fixture();
   try {
@@ -293,8 +507,10 @@ test("a second Board connection does not interrupt live runs; explicit server re
     await waitFor(() => item.board.getCard(card.id)?.status === "review");
     second.close();
     const afterRestart = new Board(join(item.dir, "board.sqlite"));
+    rmSync(join(item.dir, "release")); // so the next fake Pi keeps running: recovery interrupts only a run whose Pi is alive
     const another = item.card("Interrupted");
     item.worker.start(another);
+    await waitFor(() => !!item.board.listRuns(another.id)[0]?.pid);
     afterRestart.recoverInterruptedRuns(); // Only the exclusive-lock server calls this after startup.
     assert.equal(afterRestart.getCard(another.id)?.status, "interrupted");
     afterRestart.setAutoPickup(item.repoBoard.id, true, 1);
@@ -396,6 +612,34 @@ test("a reviewer send-back at the run limit is queued and starts with the reques
     await waitFor(() => item.board.getRun(second.id)?.status === "review");
     const prompts = readFileSync(join(item.dir, "prompts"), "utf8");
     assert.match(prompts.slice(prompts.lastIndexOf(`Task from Topiary card ${sent.id}`)), /agent reviewer.*Cover the empty case/);
+  } finally { await item.close(); }
+});
+
+test("a restart retry waiting for a slot is dropped when its board is removed, and never starts once the slot frees", async () => {
+  const item = fixture();
+  try {
+    item.board.updateSettings({ maxActiveAgents: 1 });
+    const cutOff = item.card("Cut off");
+    item.board.claim(cutOff.id);
+    item.board.recoverInterruptedRuns(); // no PID was recorded, so its Pi is gone and the retry waits for a slot
+    assert.equal(item.board.getCard(cutOff.id)?.startQueuedForSlot, true);
+    // Another board's run holds the machine's only slot.
+    const other = join(item.dir, "other");
+    mkdirSync(other); execFileSync("git", ["init", "-q", "-b", "main", other]);
+    writeFileSync(join(other, "README.md"), "other\n");
+    execFileSync("git", ["-C", other, "add", "."]);
+    execFileSync("git", ["-C", other, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "initial"]);
+    item.board.addRepo(other, false);
+    const busy = item.board.setStatus(item.board.createCard({ title: "Busy", body: "Small change", repo: other }).id, "ready");
+    item.worker.start(busy);
+    item.pickup.tick();
+    assert.equal(item.board.listRuns(cutOff.id).length, 1, "the retry waits while the slot is taken");
+    item.board.archiveBoard(item.repoBoard.id);
+    item.release();
+    await waitFor(() => item.board.getCard(busy.id)?.status === "review");
+    item.pickup.tick();
+    assert.equal(item.board.listRuns(cutOff.id).length, 1, "no attempt starts on a removed board");
+    assert.equal(item.board.isStartQueued(cutOff.id), false);
   } finally { await item.close(); }
 });
 

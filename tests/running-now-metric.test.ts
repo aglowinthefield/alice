@@ -9,6 +9,7 @@ import { Board } from "../server/board.js";
 import { renderMetrics, type ActiveWork, type Live } from "../server/metrics.js";
 import { parseTime } from "../server/stats.js";
 import { Worker } from "../server/worker.js";
+import { blockingStats } from "../server/blocking.js";
 
 // topiary_active_run_started_seconds: one series per run, agent review and pull request draft going now, for
 // Grafana's Running now table.
@@ -90,7 +91,7 @@ async function reviewCard(home: string, repo: string, pi: string, setUp: (board:
 
 test("a title is cut to 80 code points, keeping an emoji at the limit whole", () => {
   const title = `${"a".repeat(79)}🐈 and the rest is left out`;
-  const text = renderMetrics({ runs: [], reviews: [], cards: [], closes: [] }, live({ work: [going({ title })] }), "1");
+  const text = renderMetrics({ runs: [], reviews: [], cards: [], closes: [] }, live({ work: [going({ title })] }), "1", blockingStats());
   assert.deepEqual(runningNow(text), [{ labels: `repo="/code/app",card="c1",title="${"a".repeat(79)}🐈",kind="run"`, value: 1_767_261_600 }]);
 });
 
@@ -106,7 +107,7 @@ test("a run going now has one Running now series, gone once the run finishes", a
     const card = board.createCard({ title, body: "", repo });
     board.setStatus(card.id, "ready");
     const run = worker.start(board.getCard(card.id)!);
-    const series = () => runningNow(renderMetrics(board.statsInput(), live({ runs: worker.activeCount, work: board.runsGoingNow(worker.activeRunIds) }), "1"));
+    const series = () => runningNow(renderMetrics(board.statsInput(), live({ runs: worker.activeCount, work: board.runsGoingNow(worker.activeRunIds) }), "1", blockingStats()));
 
     assert.deepEqual(series(), [{ labels: `repo="${repoLabel(repo)}",card="${card.id}",title="${title.slice(0, 80)}",kind="run"`, value: parseTime(run.startedAt)! / 1000 }]);
     writeFileSync(gate, "");

@@ -25,6 +25,12 @@ Each scrape reads the runs, agent reviews and cards in Topiary's database, so th
 
 Deleting a card removes its runs from the totals, which Prometheus reads as a counter reset.
 
+The blocking-call and event-loop metrics come from the server process instead, and start empty on every restart. They show whether synchronous Git calls stall the server:
+
+- `topiary_blocking_call_duration_seconds` times every synchronous child process the server runs, mostly Git, while it holds the event loop. `site` names one call in the source as `<file>.<function>.<step>`, for example `integration.approve.fast-forward` or `worker.worktreeFingerprint.hash-object`. Each call has its own label, so two Git commands in one function are two series.
+- `topiary_event_loop_delay_seconds` is how late a 10 ms timer fired, over the time since the previous scrape. A stall that ends as a scrape arrives counts in that scrape. Two scrapers split the window between them. An idle server reads under 1 ms.
+- A single synchronous call that blocks for more than 250 ms also logs a warning, such as `Blocking call at integration.approve.fast-forward took 412 ms`, in the Logs view and the journal.
+
 ## Every metric
 
 Labels: `repo` is the board's repository path. `agent` is the run's models as Topiary records them, comma-separated when a run used more than one, or `unknown`.
@@ -48,6 +54,8 @@ Labels: `repo` is the board's repository path. `agent` is the run's models as To
 | `topiary_active_agent_reviews` | gauge | none | Agent reviews going now |
 | `topiary_active_pull_request_drafts` | gauge | none | Automatic pull requests being drafted or pushed now |
 | `topiary_active_run_started_seconds` | gauge | `repo`, `card`, `title`, `kind` | Start time in Unix seconds, one series per run, agent review or pull request draft going now. `card` is the card id, `title` its first 80 characters, `kind` is `run`, `agent_review` or `pr_draft`. A `pr_draft` series lasts while Pi writes the title and body, for any card, and not while a draft waits for a slot or is pushed |
+| `topiary_event_loop_delay_seconds` | gauge | `quantile` | Event-loop delay since the last scrape. `quantile` is `0.5`, `0.99`, or `1` for the maximum |
+| `topiary_blocking_call_duration_seconds` | histogram | `site` | Time one synchronous child process blocked the server. Buckets from 5 ms to 2 minutes |
 
 ## Example queries
 
@@ -63,4 +71,10 @@ time() - topiary_active_run_started_seconds
 
 # p95 run time per repository
 histogram_quantile(0.95, sum by (repo, le) (rate(topiary_run_duration_seconds_bucket[1d])))
+
+# Seconds per minute each call site held the event loop
+sum by (site) (rate(topiary_blocking_call_duration_seconds_sum[5m])) * 60
+
+# Worst event-loop stall in the last hour
+max_over_time(topiary_event_loop_delay_seconds{quantile="1"}[1h])
 ```

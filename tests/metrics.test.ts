@@ -1,11 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
+import { blockingStats } from "../server/blocking.js";
 import { renderMetrics } from "../server/metrics.js";
+import { compareWithOriginMain } from "../server/origin.js";
 import type { StatsRun } from "../server/stats.js";
 
 const run = (overrides: Partial<StatsRun>): StatsRun => ({
@@ -26,7 +28,7 @@ test("finished runs become counters and a duration histogram; running ones wait 
     reviews: [{ repo: "/code/app", state: "merged", agent: "x", startedAt: "2026-01-01 11:00:00", finishedAt: "2026-01-01 11:01:00", cost: 0.25 }, { repo: "/code/app", state: "running", agent: "x", startedAt: "2026-01-01 11:00:00", finishedAt: null, cost: 7 }],
     cards: [{ repo: "/code/app", status: "ready", createdAt: "", updatedAt: "", attempts: 1, reviewRounds: 2, ciReworks: 1 }, { repo: "/code/app", status: "ready", createdAt: "", updatedAt: "", attempts: 0, reviewRounds: 0, ciReworks: 0 }],
     closes: [],
-  }, { runs: 1, reviews: 0, pullRequests: 2, work: [] }, "1.2.3");
+  }, { runs: 1, reviews: 0, pullRequests: 2, work: [] }, "1.2.3", blockingStats());
 
   assert.equal(sample(text, 'topiary_info{version="1.2.3"}'), 1);
   assert.equal(sample(text, 'topiary_runs_total{repo="/code/app",agent="anthropic/opus",status="review",started_by="operator"}'), 2);
@@ -50,8 +52,57 @@ test("finished runs become counters and a duration histogram; running ones wait 
 });
 
 test("label values are escaped", () => {
-  const text = renderMetrics({ runs: [], reviews: [], cards: [{ repo: 'C:\\code\\"odd"\nrepo', status: "ready", createdAt: "", updatedAt: "", attempts: 0, reviewRounds: 0, ciReworks: 0 }], closes: [] }, { runs: 0, reviews: 0, pullRequests: 0, work: [] }, "1");
+  const text = renderMetrics({ runs: [], reviews: [], cards: [{ repo: 'C:\\code\\"odd"\nrepo', status: "ready", createdAt: "", updatedAt: "", attempts: 0, reviewRounds: 0, ciReworks: 0 }], closes: [] }, { runs: 0, reviews: 0, pullRequests: 0, work: [] }, "1", blockingStats());
   assert.equal(sample(text, 'topiary_cards{repo="C:\\\\code\\\\\\"odd\\"\\nrepo",status="ready"}'), 1);
+});
+
+test("each slow Git call is timed under its own call site and logs a one-line warning", { skip: process.platform === "win32" && "a bare execFileSync(\"git\") cannot run a fake script on Windows" }, () => {
+  const dir = mkdtempSync(join(tmpdir(), "topiary-blocking-"));
+  const previousPath = process.env.PATH, warn = console.warn, warnings: string[] = [];
+  writeFileSync(join(dir, "git"), "#!/bin/sh\nsleep 0.3\n");
+  chmodSync(join(dir, "git"), 0o755);
+  process.env.PATH = `${dir}${delimiter}${previousPath}`;
+  console.warn = (message: string) => { warnings.push(message); };
+  // Two calls in one function, a rev-parse and a rev-list, on a path whose newline must not reach the log.
+  try { compareWithOriginMain(join(dir, "odd\nrepo")); }
+  finally { console.warn = warn; process.env.PATH = previousPath; rmSync(dir, { recursive: true, force: true }); }
+
+  const text = renderMetrics({ runs: [], reviews: [], cards: [], closes: [] }, { runs: 0, reviews: 0, pullRequests: 0, work: [] }, "1", blockingStats());
+  for (const site of ["origin.compareWithOriginMain.rev-parse", "origin.compareWithOriginMain.rev-list"]) {
+    const series = (suffix: string, le?: string) => `topiary_blocking_call_duration_seconds_${suffix}{site="${site}"${le ? `,le="${le}"` : ""}}`;
+    assert.equal(sample(text, series("count")), 1, site);
+    assert.equal(sample(text, series("bucket", "0.25")), 0, site);
+    assert.equal(sample(text, series("bucket", "+Inf")), 1, site);
+    assert.ok(sample(text, series("sum"))! >= 0.3, site);
+  }
+  assert.equal(warnings.length, 2);
+  assert.match(warnings[0], /^Blocking call at origin\.compareWithOriginMain\.rev-parse took \d+ ms$/);
+  assert.match(warnings[1], /^Blocking call at origin\.compareWithOriginMain\.rev-list took \d+ ms$/);
+});
+
+test("every blocking call site label is used once, and starts with its file's name", () => {
+  const seen = new Map<string, string>();
+  for (const file of readdirSync("server").filter(name => name.endsWith(".ts"))) {
+    for (const [, site] of readFileSync(join("server", file), "utf8").matchAll(/(?:execFileSync|spawnSync|gitCommand|git|gitOut|isAncestor|hasCommit|clean|revParse)\("([^"]+)"/g)) {
+      assert.ok(site.startsWith(`${file.replace(/\.ts$/, "")}.`), `${site} in ${file}`);
+      assert.equal(seen.get(site), undefined, `${site} is used twice`);
+      seen.set(site, file);
+    }
+  }
+  assert.ok(seen.size > 100, `found only ${seen.size} sites`);
+});
+
+test("a stall that ends in a scrape is counted in that scrape's window only", async () => {
+  blockingStats();
+  const end = performance.now() + 300;
+  while (performance.now() < end) { /* Block the event loop. */ }
+  // No timer has run since the stall: the scrape itself must count it.
+  const stalled = blockingStats().eventLoop;
+  assert.ok(stalled.max >= 0.25, `max was ${stalled.max}`);
+  // Wait until the sampler has run again, which is when a double count would show.
+  let next = blockingStats().eventLoop;
+  while (next.max === 0) { await new Promise(resolve => setTimeout(resolve, 5)); next = blockingStats().eventLoop; }
+  assert.ok(next.max < 0.25, `the stall was counted again: max ${next.max}`);
 });
 
 async function freePort() {
@@ -83,6 +134,9 @@ test("the server serves /metrics only with TOPIARY_METRICS=1", async () => {
     const text = await response.text();
     assert.match(text, /^topiary_info\{version="[^"]+"\} 1$/m);
     assert.equal(sample(text, "topiary_active_runs"), 0);
+    // Startup reads the commit it runs with a blocking Git call, and the event loop has been sampled since.
+    assert.match(text, /^topiary_blocking_call_duration_seconds_count\{site="index\.version\.log"\} 1$/m);
+    assert.ok(sample(text, 'topiary_event_loop_delay_seconds{quantile="1"}')! > 0);
     await stop(child);
   } finally { rmSync(home, { recursive: true, force: true }); }
 });

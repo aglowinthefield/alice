@@ -49,8 +49,8 @@ jobs:
       - run: git config --global core.autocrlf false
       # Tests create temporary Git repositories and commit in them.
       - run: |
-          git config --global user.name "Alice CI"
-          git config --global user.email "ci@alice.invalid"
+          git config --global user.name "Topiary CI"
+          git config --global user.email "ci@topiary.invalid"
           git config --global init.defaultBranch main
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

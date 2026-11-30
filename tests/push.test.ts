@@ -9,7 +9,7 @@ import { PushNotifications, type Notice, type Send } from "../server/push.js";
 import { preMigrationDatabase } from "./pre-migration.js";
 
 function fixture() {
-  const dir = mkdtempSync(join(tmpdir(), "alice-push-")), repo = join(dir, "repo");
+  const dir = mkdtempSync(join(tmpdir(), "topiary-push-")), repo = join(dir, "repo");
   mkdirSync(repo);
   execFileSync("git", ["-C", repo, "init", "-q", "-b", "main"]);
   writeFileSync(join(repo, "README.md"), "hi\n");
@@ -217,7 +217,7 @@ test("a running card that may be stuck notifies once, naming why", async () => {
 });
 
 test("an older push_seen table that rejects 'stuck' is rebuilt and keeps what it had seen", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "alice-push-"));
+  const dir = mkdtempSync(join(tmpdir(), "topiary-push-"));
   try {
     const path = join(dir, "board.sqlite"), old = preMigrationDatabase(path);
     old.exec("DROP TABLE push_seen; CREATE TABLE push_seen (cardId TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('turn','failed')), PRIMARY KEY (cardId, kind)); INSERT INTO push_seen VALUES ('old', 'turn');");

@@ -24,9 +24,9 @@ import { SvgGraph } from "./svg-graph.js";
 const refreshMs = 15_000;
 /** While an agent's live tool is shown, its elapsed time ticks every second. */
 const liveRefreshMs = 1_000;
-const glowKey = "alice-visualizer-glow";
-const doneKey = "alice-visualizer-done";
-const triageKey = "alice-visualizer-triage";
+const glowKey = "topiary-visualizer-glow";
+const doneKey = "topiary-visualizer-done";
+const triageKey = "topiary-visualizer-triage";
 const doneFilters: DoneFilter[] = ["all", "relevant", "hide"];
 const readDone = (): DoneFilter => {
   const saved = localStorage.getItem(doneKey);
@@ -177,7 +177,7 @@ export function Visualizer({
       {layout.failed ? (
         <div>
           {notice(
-            "Alice could not draw the graph, so it shows the cards as a list.",
+            "Topiary could not draw the graph, so it shows the cards as a list.",
           )}
           <CardList cards={cards} onOpenCard={onOpenCard} />
         </div>

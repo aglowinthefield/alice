@@ -7,8 +7,8 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { networkInterfaces, tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 
-const cli = fileURLToPath(new URL("../scripts/alice.mjs", import.meta.url));
-const board = { id: "board-one", repo: resolve("/tmp/alice-project"), limitsEnabled: true, autoPickupEnabled: true, pickupConcurrency: 2, pickupDailyLimit: 6, autoPickupStarts: 6, autoPickupNextAt: "2026-10-26T07:04:01.000Z", autoReviewEnabled: false, autoPickupError: "" };
+const cli = fileURLToPath(new URL("../scripts/topiary.mjs", import.meta.url));
+const board = { id: "board-one", repo: resolve("/tmp/topiary-project"), limitsEnabled: true, autoPickupEnabled: true, pickupConcurrency: 2, pickupDailyLimit: 6, autoPickupStarts: 6, autoPickupNextAt: "2026-10-26T07:04:01.000Z", autoReviewEnabled: false, autoPickupError: "" };
 
 const cards = [
   { id: "card-one", title: "Make an improvement", body: "Line one\nLine two", repo: board.repo, status: "triage", priority: 50, attempts: 3, reviewRounds: 2 },
@@ -16,6 +16,8 @@ const cards = [
   { id: "card-old", title: "Old work", body: "", repo: board.repo, status: "archived", attempts: 0, reviewRounds: 0 },
 ];
 
+/** Reviewer checks on card-one's latest review, one holding a line break, a tab and a terminal escape. */
+const humanChecksShown = ["Open it on a phone", "Line one\nline two\twith \u001b[31mcolour"];
 async function fixture(boards: object[] = [board]) {
   const requests: { method: string; path: string; input: unknown }[] = [];
   const server = createServer(async (req, res) => {
@@ -44,7 +46,7 @@ async function fixture(boards: object[] = [board]) {
       data = ids.map(id => ({ ...cards.find(item => item.id === id), status: archive ? "archived" : "done" }));
     }
     else if (path === `/api/boards/${board.id}/cards/purge-attachments` && req.method === "POST") data = (input as { cardIds: string[] }).cardIds.map(cardId => ({ cardId, files: 2, bytes: 10 }));
-    else if (path === `/api/boards/${board.id}/cards` && req.method === "POST") data = { id: "new-card", ...(input as object), status: "triage" };
+    else if (path === `/api/boards/${board.id}/cards` && req.method === "POST") data = { id: "new-card", ...(input as object), status: (input as { triage?: boolean }).triage ? "triage" : "ready" };
     else if (/^\/api\/boards\/board-one\/cards\/card-(one|flagged)\/status$/.test(path) && req.method === "POST") data = { id: path.split("/")[5], status: (input as { status: string }).status };
     else if (path === `/api/boards/${board.id}/cards/card-one/close` && req.method === "POST") data = { ...cards[0], status: "done" };
     // card-one stands in for an older server without the check, which answers 404.
@@ -58,7 +60,7 @@ async function fixture(boards: object[] = [board]) {
       { id: "run-two", attempt: 2, status: "review", agent: "pi/claude", error: null, startedBy: "manual", inputTokens: 1200, outputTokens: 300, cacheReadTokens: 5000, cacheWriteTokens: 100, cost: 0.42 },
       { id: "run-one", attempt: 1, status: "failed", agent: "", error: "Pi exited with code 1", startedBy: "auto", inputTokens: null, outputTokens: null, cacheReadTokens: null, cacheWriteTokens: null, cost: null },
     ];
-    else if (path === `/api/boards/${board.id}/cards/card-one/auto-review`) data = [{ runId: "run-two", state: "needs_human", details: "Verification failed", agent: "", inputTokens: 800, outputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0, cost: 0.08 }];
+    else if (path === `/api/boards/${board.id}/cards/card-one/auto-review`) data = [{ runId: "run-two", state: "needs_human", details: "Verification failed", humanChecks: JSON.stringify(humanChecksShown), humanChecksTicked: "[0]", agent: "", inputTokens: 800, outputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0, cost: 0.08 }];
     else if (/^\/api\/boards\/board-one\/cards\/card-done\/(runs|auto-review)$/.test(path)) data = [];
     else if (path === `/api/boards/${board.id}/cards/card-one/dependencies` && req.method === "GET") data = {
       dependsOn: [{ id: "card-done", title: "Finished", status: "done" }, { id: "card-ready", title: "Not yet", status: "ready" }],
@@ -80,7 +82,7 @@ async function fixture(boards: object[] = [board]) {
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const port = (server.address() as { port: number }).port;
   const runAt = async (url: string, cwd: string | undefined, ...args: string[]) => {
-    const child = spawn(process.execPath, [cli, ...args], { cwd, env: { ...process.env, ALICE_URL: url, FORCE_COLOR: "", NO_COLOR: "" } });
+    const child = spawn(process.execPath, [cli, ...args], { cwd, env: { ...process.env, TOPIARY_URL: url, FORCE_COLOR: "", NO_COLOR: "" } });
     let stdout = "", stderr = "";
     for await (const chunk of child.stdout) stdout += chunk;
     for await (const chunk of child.stderr) stderr += chunk;
@@ -92,19 +94,19 @@ async function fixture(boards: object[] = [board]) {
   return { requests, run, runIn, runAt, port, close: () => new Promise<void>(resolve => server.close(() => resolve())) };
 }
 
-test("ALICE_URL without a scheme falls back to HTTP when HTTPS does not answer", async () => {
+test("TOPIARY_URL without a scheme falls back to HTTP when HTTPS does not answer", async () => {
   const f = await fixture();
   try {
     const result = await f.runAt(`127.0.0.1:${f.port}`, undefined, "boards");
     assert.equal(result.code, 0, result.stderr);
-    assert.match(result.stdout, /alice-project/);
+    assert.match(result.stdout, /topiary-project/);
   } finally { await f.close(); }
 });
 
 test("lists boards, cards, runs and conflicts through the HTTP API", async () => {
   const f = await fixture();
   try {
-    assert.match((await f.run("boards")).stdout, /alice-project/);
+    assert.match((await f.run("boards")).stdout, /topiary-project/);
     assert.match((await f.run("cards")).stdout, /card-one\ttriage\tpriority:high\tattempts:3\treview-rounds:2\tMake an improvement/);
     const runs = JSON.parse((await f.run("runs", "card-one", "--json")).stdout);
     assert.equal(runs.cardId, "card-one");
@@ -143,12 +145,15 @@ test("card creation and status changes go through the API; Ready needs consent w
     assert.match((await f.run("cards", "--priority", "high")).stderr, /only valid with create/);
     const keyed = await f.run("create", "--title", "Scripted", "--key", "nightly-1");
     assert.equal(keyed.code, 0, keyed.stderr);
-    assert.equal(keyed.stdout, "new-card\ttriage\tpriority:normal\tScripted\n");
+    assert.equal(keyed.stdout, "new-card\tready\tpriority:normal\tScripted\n");
     assert.match((await f.run("cards", "--key", "nightly-1")).stderr, /only valid with create/);
     assert.match((await f.run("create", "--title", "Long", "--key", "k".repeat(201))).stderr, /1 to 200/);
     assert.equal((await f.run("create", "--title", "From Hermes", "--source", "hermes")).code, 0);
+    const unsure = await f.run("create", "--title", "Unsure", "--triage");
+    assert.equal(unsure.stdout, "new-card\ttriage\tpriority:normal\tUnsure\n");
     assert.match((await f.run("cards", "--source", "hermes")).stderr, /only valid with create or add/);
-    assert.deepEqual(f.requests.filter(r => r.method === "POST").map(r => r.input), [{ status: "ready" }, { title: "New task", body: "Do it safely", source: "cli" }, { status: "triage" }, { title: "Hotfix", body: "", source: "cli", priority: "urgent" }, { title: "Scripted", body: "", source: "cli", idempotencyKey: "nightly-1" }, { title: "From Hermes", body: "", source: "hermes" }]);
+    assert.match((await f.run("cards", "--triage")).stderr, /only valid with create or add/);
+    assert.deepEqual(f.requests.filter(r => r.method === "POST").map(r => r.input), [{ status: "ready" }, { title: "New task", body: "Do it safely", source: "cli" }, { status: "triage" }, { title: "Hotfix", body: "", source: "cli", priority: "urgent" }, { title: "Scripted", body: "", source: "cli", idempotencyKey: "nightly-1" }, { title: "From Hermes", body: "", source: "hermes" }, { title: "Unsure", body: "", source: "cli", triage: true }]);
   } finally { await f.close(); }
 });
 
@@ -179,7 +184,7 @@ test("ready lists a Triage card's flags and moves it only with --yes", async () 
     assert.match(flagged.stderr, /may need another pass/);
     assert.match(flagged.stderr, /Needs a physical device.*"Verify on a physical iPhone\."/);
     assert.match(flagged.stderr, /No acceptance criteria/);
-    assert.match(flagged.stderr, /alice edit card-flagged .*--yes to move it to Ready anyway/s);
+    assert.match(flagged.stderr, /topiary edit card-flagged .*--yes to move it to Ready anyway/s);
     assert.equal(f.requests.filter(r => r.method === "POST").length, 0, "a flagged card stays in Triage");
     const anyway = await f.run("ready", "card-flagged", "--yes");
     assert.equal(anyway.code, 0, anyway.stderr);
@@ -191,26 +196,27 @@ test("ready lists a Triage card's flags and moves it only with --yes", async () 
   } finally { await f.close(); }
 });
 
-test("add captures a Triage card on the board for the current directory", async () => {
-  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "alice-add-")));
+test("add captures a card on the board for the current directory", async () => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "topiary-add-")));
   const alpha = join(root, "alpha"), beta = join(root, "beta"), elsewhere = join(root, "elsewhere");
   for (const dir of [join(alpha, "src"), beta, elsewhere]) mkdirSync(dir, { recursive: true });
   const f = await fixture([{ ...board, repo: alpha }, { ...board, id: "board-two", repo: beta }]);
   try {
     const added = await f.runIn(join(alpha, "src"), "add", "Fix", "the flaky test", "--priority", "high");
     assert.equal(added.code, 0, added.stderr);
-    assert.equal(added.stdout, "new-card\ttriage\tpriority:high\tFix the flaky test\n");
+    assert.equal(added.stdout, "new-card\tready\tpriority:high\tFix the flaky test\n");
     await f.runIn(beta, "add", "Beta idea");
     const ambiguous = await f.runIn(elsewhere, "add", "Lost idea");
     assert.notEqual(ambiguous.code, 0);
     assert.match(ambiguous.stderr, /More than one board/);
     assert.match((await f.runIn(alpha, "add")).stderr, /add requires a title/);
-    const chosen = await f.runIn(elsewhere, "add", "Chosen", "--board", alpha);
+    const chosen = await f.runIn(elsewhere, "add", "Chosen", "--board", alpha, "--triage");
     assert.equal(chosen.code, 0, chosen.stderr);
+    assert.equal(chosen.stdout, "new-card\ttriage\tpriority:normal\tChosen\n");
     assert.deepEqual(f.requests.filter(r => r.method === "POST").map(r => [r.path, r.input]), [
       ["/api/boards/board-one/cards", { title: "Fix the flaky test", body: "", source: "cli", priority: "high" }],
       ["/api/boards/board-two/cards", { title: "Beta idea", body: "", source: "cli" }],
-      ["/api/boards/board-one/cards", { title: "Chosen", body: "", source: "cli" }],
+      ["/api/boards/board-one/cards", { title: "Chosen", body: "", source: "cli", triage: true }],
     ]);
   } finally { await f.close(); rmSync(root, { recursive: true, force: true }); }
 });
@@ -233,7 +239,7 @@ test("pickup enable needs consent; disable and concurrency changes use settings 
 
 test("open prints and opens the board or a card by its short ID, through $BROWSER", async () => {
   const f = await fixture();
-  const dir = mkdtempSync(join(tmpdir(), "alice-open-")), log = join(dir, "opened.txt"), browser = join(dir, "browser");
+  const dir = mkdtempSync(join(tmpdir(), "topiary-open-")), log = join(dir, "opened.txt"), browser = join(dir, "browser");
   writeFileSync(browser, `#!/bin/sh\nprintf '%s\\n' "$1" >> '${log}'\n`); chmodSync(browser, 0o755);
   const saved = process.env.BROWSER;
   process.env.BROWSER = browser;
@@ -279,7 +285,7 @@ test("limits shows the spend limits and turns them on or off for one board", asy
   try {
     const shown = await f.run("limits");
     assert.equal(shown.code, 0, shown.stderr);
-    assert.match(shown.stdout, /^Limits on: 6 starts per 24h; no budget; .*loop guards always apply\.\nAll boards: 3 of 4 agents running \(alice agents\)\.\n$/);
+    assert.match(shown.stdout, /^Limits on: 6 starts per 24h; no budget; .*loop guards always apply\.\nAll boards: 3 of 4 agents running \(topiary agents\)\.\n$/);
     const off = await f.run("limits", "off");
     assert.equal(off.code, 0, off.stderr);
     assert.match(off.stdout, /^Limits off \(stored, not applied\)/);
@@ -364,7 +370,7 @@ test("start needs consent, starts each card independently, and reports refusals"
     const started = await f.run("start", "card-one", "card-three", "card-two", "--yes");
     assert.equal(started.code, 1);
     assert.match(started.stdout, /card-one\tattempt #2\trunning/);
-    assert.match(started.stdout, /card-three\terror\tAlice 400: Move this card to Ready/);
+    assert.match(started.stdout, /card-three\terror\tTopiary 400: Move this card to Ready/);
     assert.match(started.stdout, /card-two\tattempt #2\trunning/);
     assert.deepEqual(f.requests.filter(r => r.method === "POST").map(r => r.path), ["card-one", "card-three", "card-two"].map(id => `/api/boards/${board.id}/cards/${id}/start`));
   } finally { await f.close(); }
@@ -394,8 +400,11 @@ test("show prints the card, its attempts and the latest auto-review verdict", as
     assert.match(shown.stdout, /^#2\treview\tpi\/claude$/m);
     assert.match(shown.stdout, /^depends on\tcard-done\tdone\tFinished\ndepends on\tcard-ready\tready\tNot yet\ndependent\tcard-later\ttriage\tFollow-up$/m);
     assert.match(shown.stdout, /^#1\tfailed\t-\tPi exited with code 1$/m);
-    assert.match(shown.stdout, /^auto-review\tneeds_human\tVerification failed$/m);
+    assert.match(shown.stdout, /^auto-review\tneeds_human\tVerification failed\ncheck\t\[x\] Open it on a phone\ncheck\t\[ \] Line one\\nline two\\twith \\u001b\[31mcolour$/m,
+      "each check stays on one row, with breaks, tabs and escape codes shown escaped");
+    assert.doesNotMatch(shown.stdout, /\u001b/);
     const json = JSON.parse((await f.run("show", "card-one", "--json")).stdout);
+    assert.equal(json.review.humanChecks, JSON.stringify(humanChecksShown), "--json keeps the raw text");
     assert.equal(json.card.id, "card-one");
     assert.equal(json.runs.length, 2);
     assert.equal(json.review.runId, "run-two");
@@ -508,12 +517,12 @@ test("create --after and depend/undepend manage card dependencies through the HT
 });
 
 test("doctor reports PASS, WARN and FAIL per check and exits 1 on a failure", async () => {
-  const f = await fixture([{ ...board, repo: "/nonexistent/alice-doctor", autoPickupError: "" }]);
+  const f = await fixture([{ ...board, repo: "/nonexistent/topiary-doctor", autoPickupError: "" }]);
   try {
     const result = await f.run("doctor");
     assert.equal(result.code, 1, "a board whose repository is missing fails the run");
     assert.match(result.stdout, /^PASS\tserver\thttp:\/\/127\.0\.0\.1:\d+ \(local, 1 board\)/m);
-    assert.match(result.stdout, /^FAIL\tboard \/nonexistent\/alice-doctor\trepository path does not exist/m);
+    assert.match(result.stdout, /^FAIL\tboard \/nonexistent\/topiary-doctor\trepository path does not exist/m);
     // pi, gh and Worktrunk may be missing on the machine running the tests, so count the failures instead of fixing them at 1.
     const failed = result.stdout.split("\n").filter(line => line.startsWith("FAIL\t")).length;
     assert.match(result.stdout, new RegExp(`\\d+ passed, \\d+ warnings, ${failed} failed$`, "m"));
@@ -535,12 +544,12 @@ test("doctor exits promptly with its own status when the telemetry route stalls"
       return;
     }
     res.setHeader("content-type", "application/json");
-    res.end(JSON.stringify(req.url === "/api/status" ? { version: "9.8.7", commit: "abc1234" } : [{ ...board, repo: "/nonexistent/alice-doctor", autoPickupError: "" }]));
+    res.end(JSON.stringify(req.url === "/api/status" ? { version: "9.8.7", commit: "abc1234" } : [{ ...board, repo: "/nonexistent/topiary-doctor", autoPickupError: "" }]));
   });
   await new Promise<void>(resolve => stub.listen(0, "127.0.0.1", resolve));
   try {
     const port = (stub.address() as { port: number }).port;
-    const child = spawn(process.execPath, [cli, "doctor"], { env: { ...process.env, ALICE_URL: `http://127.0.0.1:${port}` } });
+    const child = spawn(process.execPath, [cli, "doctor"], { env: { ...process.env, TOPIARY_URL: `http://127.0.0.1:${port}` } });
     let stdout = "";
     child.stdout.on("data", chunk => { stdout += chunk; });
     const code = await new Promise<number | null>(resolve => child.once("close", resolve));
@@ -552,22 +561,22 @@ test("doctor exits promptly with its own status when the telemetry route stalls"
   } finally { for (const res of stalled) res.destroy(); await new Promise<void>(resolve => stub.close(() => resolve())); }
 });
 
-test("doctor ends with INFO rows for the CLI's ALICE_* variables and the server's settings, hiding secrets", async () => {
+test("doctor ends with INFO rows for the CLI's TOPIARY_* variables and the server's settings, hiding secrets", async () => {
   const { doctor, report } = await import(new URL("../scripts/doctor.mjs", import.meta.url).href);
   const checks = await doctor({
-    env: { ALICE_URL: "mochi", ALICE_DISCORD_WEBHOOK_URL: "https://discord.example/hook/secret", PATH: "/usr/bin" },
+    env: { TOPIARY_URL: "mochi", TOPIARY_DISCORD_WEBHOOK_URL: "https://discord.example/hook/secret", PATH: "/usr/bin" },
     origin: new URL("http://mochi:4317"), local: false,
     fetchBoards: async () => [],
     fetchStatus: async () => ({ version: "1.2.3", hostname: "mochi", activeRuns: 2, draining: true }),
     fetchSettings: async () => ({ agentModels: { work: { model: "claude", thinking: "high" }, review: { model: "", thinking: "" } }, telemetryAvailable: true, telemetryEnabled: false, discordWebhookUrl: "https://discord.example/hook/secret" }),
-    cliPath: "/opt/alice/scripts/alice.mjs",
+    cliPath: "/opt/topiary/scripts/topiary.mjs",
   });
   const lines = report(checks);
   const info = lines.filter((line: string) => line.startsWith("INFO\t"));
   assert.deepEqual(info, [
-    "INFO\tcli path\t/opt/alice/scripts/alice.mjs",
-    "INFO\tenv ALICE_DISCORD_WEBHOOK_URL\tset (hidden)",
-    "INFO\tenv ALICE_URL\tmochi",
+    "INFO\tcli path\t/opt/topiary/scripts/topiary.mjs",
+    "INFO\tenv TOPIARY_DISCORD_WEBHOOK_URL\tset (hidden)",
+    "INFO\tenv TOPIARY_URL\tmochi",
     "INFO\tserver host\tmochi",
     "INFO\tserver runs\t2 active, draining for an update",
     "INFO\tserver models\twork claude (high), review default",
@@ -579,18 +588,26 @@ test("doctor ends with INFO rows for the CLI's ALICE_* variables and the server'
   assert.ok(!(await doctor({ env: {}, origin: new URL("http://127.0.0.1:1"), local: false, fetchBoards: async () => { throw new Error("down"); } })).some((check: { name: string }) => check.name.startsWith("server ")), "no server rows when it is unreachable");
 });
 
-test("doctor fails the server check when Alice is not running", async t => {
+test("doctor fails Node before 24.10, whose node:sqlite lacks the setAuthorizer migrations need, and passes 24.10 on", async () => {
+  const { nodeCheck } = await import(new URL("../scripts/doctor.mjs", import.meta.url).href);
+  assert.deepEqual(nodeCheck("24.9.0"), { status: "fail", name: "node", detail: "Topiary needs Node 24.10 or newer, not v24.9.0" });
+  assert.deepEqual(nodeCheck("24.10.0"), { status: "pass", name: "node", detail: "v24.10.0" });
+  assert.equal(nodeCheck("25.0.0").status, "pass");
+  assert.equal(nodeCheck("23.11.0").status, "fail");
+});
+
+test("doctor fails the server check when Topiary is not running", async t => {
   // An unreadable PATH directory makes a missing binary fail with EACCES, not ENOENT; it must still read as not found.
-  const locked = mkdtempSync(join(tmpdir(), "alice-locked-path-"));
+  const locked = mkdtempSync(join(tmpdir(), "topiary-locked-path-"));
   chmodSync(locked, 0o000);
   t.after(() => { chmodSync(locked, 0o700); rmSync(locked, { recursive: true, force: true }); });
-  const child = spawn(process.execPath, [cli, "doctor"], { env: { ...process.env, PATH: `${locked}${delimiter}${process.env.PATH}`, ALICE_URL: "http://127.0.0.1:1", ALICE_PI_BIN: "alice-no-such-pi" } });
+  const child = spawn(process.execPath, [cli, "doctor"], { env: { ...process.env, PATH: `${locked}${delimiter}${process.env.PATH}`, TOPIARY_URL: "http://127.0.0.1:1", TOPIARY_PI_BIN: "topiary-no-such-pi" } });
   let stdout = "";
   for await (const chunk of child.stdout) stdout += chunk;
   const code = await new Promise<number | null>(resolve => child.once("close", resolve));
   assert.equal(code, 1);
-  assert.match(stdout, /^FAIL\tserver\tCannot reach Alice/m);
-  assert.match(stdout, /^FAIL\tpi\talice-no-such-pi not found/m);
+  assert.match(stdout, /^FAIL\tserver\tCannot reach Topiary/m);
+  assert.match(stdout, /^FAIL\tpi\ttopiary-no-such-pi not found/m);
 });
 
 test("board-add posts the repository path to the HTTP API", async () => {
@@ -608,17 +625,17 @@ test("--version prints the CLI's package.json version and Git commit", async () 
   const f = await fixture();
   try {
     const out = (await f.run("--version")).stdout.trim();
-    assert.match(out, new RegExp(`^alice ${pkg.version.replace(/\./g, "\\.")}( \\([0-9a-f]{7,}\\))?$`));
+    assert.match(out, new RegExp(`^topiary ${pkg.version.replace(/\./g, "\\.")}( \\([0-9a-f]{7,}\\))?$`));
     assert.equal(f.requests.length, 0, "--version does not need the server");
   } finally { await f.close(); }
 });
 
-test("doctor starts with the CLI version, and adds the server's against a remote ALICE_URL", async () => {
+test("doctor starts with the CLI version, and adds the server's against a remote TOPIARY_URL", async () => {
   const f = await fixture();
   try {
     const local = (await f.run("doctor")).stdout.split("\n");
-    assert.match(local[0], /^PASS\talice\t\d+\.\d+\.\d+/);
-    assert.ok(!local.some(line => line.includes("alice server")), "a local server is this checkout, so one line");
+    assert.match(local[0], /^PASS\ttopiary\t\d+\.\d+\.\d+/);
+    assert.ok(!local.some(line => line.includes("topiary server")), "a local server is this checkout, so one line");
   } finally { await f.close(); }
   // A remote server is any address the CLI does not treat as loopback, so reach a stub through this machine's LAN address.
   const lan = Object.values(networkInterfaces()).flat().find(item => item && item.family === "IPv4" && !item.internal)?.address;
@@ -630,12 +647,12 @@ test("doctor starts with the CLI version, and adds the server's against a remote
   await new Promise<void>(resolve => stub.listen(0, "0.0.0.0", resolve));
   try {
     const port = (stub.address() as { port: number }).port;
-    const child = spawn(process.execPath, [cli, "doctor"], { env: { ...process.env, ALICE_URL: `http://${lan}:${port}`, ALICE_ALLOW_REMOTE: "1" } });
+    const child = spawn(process.execPath, [cli, "doctor"], { env: { ...process.env, TOPIARY_URL: `http://${lan}:${port}`, TOPIARY_ALLOW_REMOTE: "1" } });
     let stdout = "";
     for await (const chunk of child.stdout) stdout += chunk;
     const lines = stdout.split("\n");
-    assert.match(lines[0], /^PASS\talice\t\d+\.\d+\.\d+/);
-    assert.equal(lines[1], "PASS\talice server\t9.8.7 (abc1234)");
+    assert.match(lines[0], /^PASS\ttopiary\t\d+\.\d+\.\d+/);
+    assert.equal(lines[1], "PASS\ttopiary server\t9.8.7 (abc1234)");
     assert.equal(lines[2], `PASS\tserver\thttp://${lan}:${port} (remote, 1 board)`, "the instance comes right after the versions");
     assert.ok(lines.some(line => line.startsWith(`PASS\tboard ${lan}:/srv/remote-only\t`)), "a remote board's path names its host");
   } finally { await new Promise<void>(resolve => stub.close(() => resolve())); }
@@ -649,7 +666,7 @@ test("help lists every command the CLI runs, and renders plain off a terminal", 
   const handled = new Set([...expected.matchAll(/"?([a-z][a-z-]*)"?:/g), ...variadic.matchAll(/"([a-z-]+)"/g)].map(m => m[1]).concat("pickup", "help"));
   assert.deepEqual([...handled].sort(), COMMANDS.map((item: { name: string }) => item.name).sort());
   assert.doesNotMatch(overview("1.0.0"), /\x1b\[|⣿|a l i c e/, "no banner or colour when piped");
-  for (const item of COMMANDS) assert.match(commandHelp(item.name)!, new RegExp(`alice ${item.name}`));
+  for (const item of COMMANDS) assert.match(commandHelp(item.name)!, new RegExp(`topiary ${item.name}`));
   assert.equal(suggest("crate"), "create");
   assert.equal(suggest("zzzzzzzz"), undefined);
 });

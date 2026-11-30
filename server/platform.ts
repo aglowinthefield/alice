@@ -3,6 +3,15 @@ import { existsSync, readFileSync } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
 
 /**
+ * Why Node `version` (as in `process.versions.node`) can't run Topiary, or null when it can. Migrations need
+ * `DatabaseSync.setAuthorizer`, which Node added in 24.10.
+ */
+export function nodeTooOld(version: string): string | null {
+  const [major, minor] = version.split(".").map(Number);
+  return major > 24 || (major === 24 && minor >= 10) ? null : `Topiary needs Node 24.10 or newer, not v${version}`;
+}
+
+/**
  * Finds `bin` the way Windows would: each PATH entry, trying every PATHEXT extension.
  * Node can't spawn a bare name like `pi` there, because npm installs `pi.cmd`.
  */

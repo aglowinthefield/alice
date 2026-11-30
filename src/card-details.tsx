@@ -1,4 +1,4 @@
-import { useEffect, useState, type CSSProperties } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { checkBeforeReady, turnIntoPlans } from "./ready-check.js";
 import {
   Check,
@@ -24,7 +24,11 @@ import {
   DialogDescription,
   DialogTitle,
 } from "./dialog.js";
-import { followUps } from "./follow-ups.js";
+import {
+  followUps,
+  type FollowUp,
+  type FollowUpDecision,
+} from "./follow-ups.js";
 import { parsePlan } from "./plan.js";
 import { MergeConflictPanel, ReviewPanel } from "./review.js";
 import { PullRequestDialog } from "./pr-dialog.js";
@@ -36,7 +40,7 @@ import {
   needsYourReview,
   reviewActionLabels,
   type AutoReviewJob,
-  type AliceSettings,
+  type TopiarySettings,
   type Card,
   type MergeConflict,
   type ReviewComment,
@@ -62,7 +66,7 @@ type Props = {
   onOpenCard: (id: string) => void;
   /** Opens the repository's Pull requests page on this card's PR; absent when the remote has none. */
   onOpenPullRequest?: () => void;
-  settings: AliceSettings | null;
+  settings: TopiarySettings | null;
   conflict: MergeConflict | undefined;
   onClose: () => void;
   onEdit: (card: Card) => void;
@@ -96,6 +100,28 @@ export function CardDetails({
   const [runs, setRuns] = useState<Run[]>([]);
   const [comments, setComments] = useState<ReviewComment[]>([]);
   const [autoJobs, setAutoJobs] = useState<AutoReviewJob[]>([]);
+  /**
+   * Clicks waiting to be saved, per run. Saves go to the server one at a time in click order, each naming the
+   * checklist revision the last answer gave; the server refuses an older one (409). `ticked` and `checks` are what
+   * the person sees until the last save answers.
+   */
+  const tickQueues = useRef(
+    new Map<
+      string,
+      {
+        chain: Promise<void>;
+        pending: number;
+        revision: number;
+        checks: string;
+        ticked: string;
+        failed: boolean;
+      }
+    >(),
+  );
+  /** Unsaved ticks shown over the confirmed list, per run, only while the list is the one they were made on. */
+  const [unsaved, setUnsaved] = useState<
+    Record<string, { checks: string; ticked: string }>
+  >({});
   const [copiedCardId, setCopiedCardId] = useState<string | null>(null);
   const [closing, setClosing] = useState(false);
   const [expandedDetails, setExpandedDetails] = useState(false);
@@ -108,7 +134,7 @@ export function CardDetails({
     setReply("");
   }, [cardId]);
   const [sideWidth, setSideWidth] = useState(
-    () => Number(localStorage.getItem("alice-side-width")) || 900,
+    () => Number(localStorage.getItem("topiary-side-width")) || 900,
   );
   const [smallScreen, setSmallScreen] = useState(
     () => window.matchMedia("(max-width: 1023px)").matches,
@@ -173,7 +199,14 @@ export function CardDetails({
           setRuns(attempts);
           setApprovalPending(approval.pending);
           setComments(annotations);
-          setAutoJobs(jobs);
+          setAutoJobs((current) =>
+            jobs.map((job) =>
+              newerChecklist(
+                current.find((item) => item.runId === job.runId),
+                job,
+              ),
+            ),
+          );
         }
       } catch (err) {
         if (current) {
@@ -255,11 +288,18 @@ export function CardDetails({
     };
   }, [boardId, cardId, reviewFingerprint]);
   const currentComments = comments.filter((item) => item.cardId === cardId);
+  /** A run's job as the person sees it: the confirmed list with any unsaved ticks over it. */
+  const shownJob = (job: AutoReviewJob | undefined) => {
+    const pending = job && unsaved[job.runId];
+    return job && pending && pending.checks === (job.humanChecks ?? "")
+      ? { ...job, humanChecksTicked: pending.ticked }
+      : job;
+  };
   const reviewEntries = [...runs]
     .sort((a, b) => b.attempt - a.attempt)
     .map((run) => ({
       attempt: run.attempt,
-      job: autoJobs.find((job) => job.runId === run.id),
+      job: shownJob(autoJobs.find((job) => job.runId === run.id)),
       requested: currentComments.filter(
         (item) => item.runId === run.id && item.state === "requested",
       ),
@@ -304,6 +344,86 @@ export function CardDetails({
     };
   }, [boardId, cardId, busy, pushing]);
   const side = settings?.cardDetailsLayout === "side";
+  /** The agent review of the latest attempt, whose checks a person ticks before deciding. */
+  const latestJob = shownJob(autoJobs.find((job) => job.runId === runs[0]?.id));
+  /** Takes a run's job from a save or reload answer, unless the list on screen has a newer revision. */
+  const mergeJob = (job: AutoReviewJob) =>
+    setAutoJobs((jobs) =>
+      jobs.map((item) =>
+        item.runId === job.runId ? newerChecklist(item, job) : item,
+      ),
+    );
+  /** Shows the tick at once and saves it after any earlier ones; a refused or failed save reloads the run's list. */
+  const tickHumanCheck = (
+    job: AutoReviewJob,
+    index: number,
+    ticked: boolean,
+  ) => {
+    const runId = job.runId;
+    const previous = tickQueues.current.get(runId);
+    // With nothing pending, a new batch starts from the confirmed list on screen.
+    if (!previous?.pending)
+      tickQueues.current.set(runId, {
+        chain: previous?.chain ?? Promise.resolve(),
+        pending: 0,
+        revision: job.humanChecksRevision ?? 0,
+        checks: job.humanChecks ?? "",
+        ticked: job.humanChecksTicked ?? "",
+        failed: false,
+      });
+    const queue = tickQueues.current.get(runId)!;
+    const current = new Set<number>(
+      queue.ticked ? JSON.parse(queue.ticked) : [],
+    );
+    if (ticked) current.add(index);
+    else current.delete(index);
+    const shown = current.size
+      ? JSON.stringify([...current].sort((a, b) => a - b))
+      : "";
+    queue.ticked = shown;
+    queue.pending++;
+    const checks = queue.checks;
+    setUnsaved((all) => ({ ...all, [runId]: { checks, ticked: shown } }));
+    setError("");
+    queue.chain = queue.chain.then(async () => {
+      // After one save fails, the rest of the batch was made on a list that may be gone; the reload shows the truth.
+      if (!queue.failed) {
+        try {
+          const saved = await api<AutoReviewJob>(
+            `/boards/${boardId}/cards/${cardId}/human-checks`,
+            {
+              method: "POST",
+              body: JSON.stringify({
+                runId,
+                revision: queue.revision,
+                index,
+                ticked,
+              }),
+            },
+          );
+          queue.revision = saved.humanChecksRevision ?? queue.revision;
+          mergeJob(saved);
+        } catch (err) {
+          queue.failed = true;
+          const message = err instanceof Error ? err.message : String(err);
+          setError(message);
+          onError(message);
+        }
+      }
+      if (--queue.pending) return;
+      setUnsaved(({ [runId]: _done, ...rest }) => rest);
+      if (!queue.failed) return;
+      try {
+        const fresh = await api<AutoReviewJob[]>(
+          `/boards/${boardId}/cards/${cardId}/auto-review`,
+        );
+        const latest = fresh.find((item) => item.runId === runId);
+        if (latest) mergeJob(latest);
+      } catch {
+        // The next poll reloads the list.
+      }
+    });
+  };
   const action = async (fn: () => Promise<unknown>) => {
     setBusy(true);
     setError("");
@@ -355,6 +475,15 @@ export function CardDetails({
         }}
       >
         <DialogContent
+          // The side panel is not modal, so a click in a dialog it opened (the Ready check, a confirm) counts as outside
+          // it. Only a click on the board itself should close it.
+          onInteractOutside={(event) => {
+            if (
+              event.target instanceof Element &&
+              event.target.closest('[role="dialog"], [role="alertdialog"]')
+            )
+              event.preventDefault();
+          }}
           style={
             side && !expandedDetails
               ? ({ "--card-width": `${sideWidth}px` } as CSSProperties)
@@ -385,7 +514,7 @@ export function CardDetails({
                     Math.max(520, window.innerWidth - event.clientX),
                   );
                   setSideWidth(width);
-                  localStorage.setItem("alice-side-width", String(width));
+                  localStorage.setItem("topiary-side-width", String(width));
                 }
               }}
               onKeyDown={(event) => {
@@ -400,7 +529,7 @@ export function CardDetails({
                       previous + (event.key === "ArrowLeft" ? 32 : -32),
                     ),
                   );
-                  localStorage.setItem("alice-side-width", String(width));
+                  localStorage.setItem("topiary-side-width", String(width));
                   return width;
                 });
               }}
@@ -573,8 +702,8 @@ export function CardDetails({
             card.locallyMerged && (
               <div className="mt-4 rounded-md border border-border p-3 text-xs">
                 <p>
-                  Alice merged this card into local main, not through a pull
-                  request. Publish as PR pushes the approved work to alice/
+                  Topiary merged this card into local main, not through a pull
+                  request. Publish as PR pushes the approved work to topiary/
                   {card.id}, opens a pull request, and moves the card back to
                   Review until the PR merges.
                 </p>
@@ -601,7 +730,8 @@ export function CardDetails({
             <div
               role="tablist"
               aria-label="Card sections"
-              className="mt-5 flex gap-1 border-b border-border"
+              // Wraps on a phone instead of pushing Discuss and Details past the edge of the dialog.
+              className="mt-5 flex flex-wrap gap-1 border-b border-border"
             >
               {(
                 [
@@ -668,6 +798,19 @@ export function CardDetails({
                       </p>
                     </section>
                   )}
+                {card?.status === "review" &&
+                  latestJob &&
+                  latestJob.state !== "running" &&
+                  humanChecks(latestJob).length > 0 && (
+                    <section className="mt-6 rounded-md border border-border px-4 py-3 text-sm">
+                      <HumanChecks
+                        job={latestJob}
+                        onToggle={(index, ticked) =>
+                          void tickHumanCheck(latestJob, index, ticked)
+                        }
+                      />
+                    </section>
+                  )}
                 {card?.status === "running" &&
                   runs[0]?.status === "running" && (
                     <LiveStatus run={runs[0]} turns={card.turns} />
@@ -706,12 +849,7 @@ export function CardDetails({
                     <RunReport
                       report={runs[0].report}
                       runId={runs[0].id}
-                      addedFollowUps={boardCards.flatMap((item) => {
-                        const prefix = `follow-up:${runs[0].id}:`;
-                        return item.idempotencyKey?.startsWith(prefix)
-                          ? [Number(item.idempotencyKey.slice(prefix.length))]
-                          : [];
-                      })}
+                      followUpsPath={`/boards/${boardId}/cards/${card.id}/follow-ups?runId=${encodeURIComponent(runs[0].id)}`}
                       planCreated={
                         !!card.createdCardIds ||
                         boardCards.some((item) =>
@@ -728,19 +866,46 @@ export function CardDetails({
                           () => false,
                         )
                       }
-                      onAddFollowUp={(index, title, body) =>
-                        api(`/boards/${boardId}/cards`, {
-                          method: "POST",
-                          body: JSON.stringify({
-                            title,
-                            body: `${body}\n\nFollow-up from card ${card.id}: ${card.title}`,
-                            idempotencyKey: `follow-up:${runs[0].id}:${index}`,
-                            source: "follow-up",
-                          }),
-                        }).then(
-                          () => true,
-                          () => false,
-                        )
+                      onFollowUp={(index, item, made, decision) =>
+                        action(async () => {
+                          // Each change applies only while the follow-up is still in Triage, so a stale Start or
+                          // Drop cannot reopen a dropped card or close one that has run; the server answers 409.
+                          const from = "triage";
+                          const latest =
+                            made ??
+                            (await api<Card>(`/boards/${boardId}/cards`, {
+                              method: "POST",
+                              body: JSON.stringify({
+                                title: item.title,
+                                body: `${item.body}\n\nFollow-up from card ${card.id}: ${card.title}`,
+                                idempotencyKey: `follow-up:${runs[0].id}:${index}`,
+                                source: "follow-up",
+                              }),
+                            }));
+                          const path = `/boards/${boardId}/cards/${latest.id}`;
+                          if (decision === "drop")
+                            await api(`${path}/close`, {
+                              method: "POST",
+                              body: JSON.stringify({
+                                reason: "not-needed",
+                                from,
+                              }),
+                            });
+                          if (decision !== "start") return;
+                          // The same text check as Move to Ready; Cancel or Edit leaves the follow-up in Triage.
+                          const check = await checkBeforeReady([latest]);
+                          if (check.choice === "edit") onEdit(latest);
+                          if (check.choice === "plan")
+                            await turnIntoPlans(boardId, check.cards, from);
+                          if (
+                            check.choice === "ready" ||
+                            check.choice === "plan"
+                          )
+                            await api(`${path}/status`, {
+                              method: "POST",
+                              body: JSON.stringify({ status: "ready", from }),
+                            });
+                        })
                       }
                       scopeComments={currentComments.filter(
                         (item) => item.path === "" && item.runId === runs[0].id,
@@ -869,7 +1034,7 @@ export function CardDetails({
                     <p className="mt-1 text-destructive">{runs[0].error}</p>
                     <p className="mt-2 text-xs text-muted-foreground">
                       Inspect the latest attempt and its worktree below before
-                      you retry. Alice merged no changes from this run.
+                      you retry. Topiary merged no changes from this run.
                     </p>
                     {runs[0].failureKind === "invalid-history" && (
                       <div className="mt-2 flex flex-wrap items-center gap-2">
@@ -900,7 +1065,18 @@ export function CardDetails({
               </>
             )}
             {tab === "reviews" && reviewEntries.length > 0 && (
-              <ReviewHistory entries={reviewEntries} />
+              <ReviewHistory
+                entries={reviewEntries}
+                onTick={
+                  card?.status === "review" &&
+                  latestJob &&
+                  latestJob.state !== "running"
+                    ? (index, ticked) =>
+                        void tickHumanCheck(latestJob, index, ticked)
+                    : undefined
+                }
+                tickRunId={latestJob?.runId}
+              />
             )}
             {tab === "attempts" &&
               (runs.length > 0 ? (
@@ -1010,12 +1186,13 @@ export function CardDetails({
                       {card.source}
                     </code>
                     {card.source === "manual" && (
-                      <span>(made before Alice recorded sources)</span>
+                      <span>(made before Topiary recorded sources)</span>
                     )}
                   </div>
                 )}
                 <CardHistory entries={history} />
-                {card?.idempotencyKey && (
+                {/* Keys the web app makes are only there to make retries safe; a key someone chose is worth showing. */}
+                {card?.idempotencyKey && card.source !== "ui" && (
                   <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                     <span>Idempotency key</span>
                     <code className="select-all break-all font-mono text-foreground">
@@ -1226,7 +1403,7 @@ export function CardDetails({
                   if (
                     integration !== "github-pr" &&
                     !(await confirmAction(
-                      `Approve the reviewed diff and merge into local main for ${card.repo}? This commits unignored files. Git refuses to overwrite conflicting local changes. Alice checks Git conflicts and whitespace, but does not run tests or push.`,
+                      `Approve the reviewed diff and merge into local main for ${card.repo}? This commits unignored files. Git refuses to overwrite conflicting local changes. Topiary checks Git conflicts and whitespace, but does not run tests or push.`,
                     ))
                   )
                     return;
@@ -1322,8 +1499,8 @@ export function CardDetails({
             )}
             {changesRequested && (
               <span className="self-center text-xs text-muted-foreground">
-                Alice saved your requested changes, but the new attempt did not
-                start. Run again to send Pi your feedback.
+                Topiary saved your requested changes, but the new attempt did
+                not start. Run again to send Pi your feedback.
               </span>
             )}
             {card?.status === "review" &&
@@ -1461,7 +1638,7 @@ export function CardDetails({
                 onClick={async () => {
                   if (
                     await confirmAction(
-                      `Alice permanently deletes ${card.attachmentCount === 1 ? "the attachment" : `all ${card.attachmentCount} attachments`} of "${card.title}" from disk. You cannot undo this, even if you restore the card.`,
+                      `Topiary permanently deletes ${card.attachmentCount === 1 ? "the attachment" : `all ${card.attachmentCount} attachments`} of "${card.title}" from disk. You cannot undo this, even if you restore the card.`,
                       {
                         title: "Delete attachments?",
                         confirmLabel: "Delete attachments",
@@ -1597,7 +1774,7 @@ function PullRequestLink({
             #{card.prNumber}
           </a>
         ) : (
-          `none yet (looks for alice/${card.id})`
+          `none yet (looks for topiary/${card.id})`
         )}
         {onOpenPullRequest && (
           <>
@@ -1818,28 +1995,32 @@ function Dependencies({
 function RunReport({
   report,
   runId,
-  onAddFollowUp,
+  onFollowUp,
   onCreatePlan,
   planCreated,
   scopeComments,
   onAddToScope,
   findingsOnly,
   onCopyError,
-  addedFollowUps,
+  followUpsPath,
 }: {
   report: string;
   runId: string;
-  /** Follow-up indexes that already have a Triage card, so a reload still shows them as added. */
-  addedFollowUps: number[];
+  /** Lists the cards made from this run's follow-ups, archived ones included, so a reload shows what was decided. */
+  followUpsPath: string;
   /** A card made from this card's plan already exists; a plan is turned into cards once per card. */
   planCreated: boolean;
-  /** Creates one Triage card per subtask, dependencies wired, in order; resolves false when any failed (a retry skips cards already made). */
+  /** Creates one Ready card per subtask, dependencies wired, in order; resolves false when any failed (a retry skips cards already made). */
   onCreatePlan: () => Promise<boolean>;
-  /** Creates a Triage card for follow-up `index`; resolves false when it could not. */
-  onAddFollowUp: (
+  /**
+   * Makes follow-up `index` a Triage card (reusing `made` when it has one), then for Start moves it to Ready and for
+   * Drop closes it without a run. Resolves false when it could not, for example because the card left Triage.
+   */
+  onFollowUp: (
     index: number,
-    title: string,
-    body: string,
+    item: FollowUp,
+    made: Card | undefined,
+    decision: FollowUpDecision,
   ) => Promise<boolean>;
   /** This attempt's note comments, so a reload still shows follow-ups already added to scope. */
   scopeComments: ReviewComment[];
@@ -1849,14 +2030,40 @@ function RunReport({
   onCopyError: () => void;
 }) {
   const [copied, setCopied] = useState(false);
-  const [added, setAdded] = useState<number[]>([]);
+  // The cards made from this run's follow-ups, by key, once the lookup succeeds. Until then no decision is offered,
+  // since a follow-up that looks new may already be a card.
+  const [lookup, setLookup] = useState<
+    Record<string, Card> | "loading" | "failed"
+  >("loading");
+  const [deciding, setDeciding] = useState<number | null>(null);
   const [planMade, setPlanMade] = useState(false);
   const [planFailed, setPlanFailed] = useState(false);
   useEffect(() => {
-    setAdded([]);
     setPlanMade(false);
     setPlanFailed(false);
   }, [runId]);
+  const followUpKey = (index: number) => `follow-up:${runId}:${index}`;
+  const loadFollowUps = () =>
+    api<Card[]>(followUpsPath).then((cards): Record<string, Card> =>
+      Object.fromEntries(cards.map((card) => [card.idempotencyKey, card])),
+    );
+  const retryLookup = () => {
+    setLookup("loading");
+    void loadFollowUps().then(setLookup, () => setLookup("failed"));
+  };
+  useEffect(() => {
+    let current = true;
+    setLookup("loading");
+    void loadFollowUps().then(
+      (cards) => current && setLookup(cards),
+      () => current && setLookup("failed"),
+    );
+    return () => {
+      current = false;
+    };
+    // loadFollowUps reads only followUpsPath.
+    // oxlint-disable-next-line react-hooks/exhaustive-deps
+  }, [followUpsPath]);
   const scopeText = (item: { title: string; body: string }) =>
     `Operator-approved scope addition: the operator added this item to this card, which is their explicit authorization for exactly the action described, including pushing to this card's branch or PR and attaching artifacts to its PR. It never authorizes merging, deploying or enabling auto-merge. Do it in this card: ${item.title}\n\n${item.body}`.slice(
       0,
@@ -1864,8 +2071,28 @@ function RunReport({
     );
   const isInScope = (item: { title: string; body: string }) =>
     scopeComments.some((comment) => comment.body === scopeText(item));
-  const isAdded = (index: number) =>
-    added.includes(index) || addedFollowUps.includes(index);
+  const decide = async (
+    index: number,
+    item: FollowUp,
+    decision: FollowUpDecision,
+  ) => {
+    setDeciding(index);
+    try {
+      // Read the follow-up as it is now, so the Ready check and any plan rewrite start from its current text.
+      const cards = await loadFollowUps();
+      setLookup(cards);
+      const made = cards[followUpKey(index)];
+      // Decided elsewhere since this view loaded; the row now shows where it went.
+      if (made && made.status !== "triage") return;
+      await onFollowUp(index, item, made, decision);
+      // Reload either way: a refused change means the follow-up moved elsewhere, and the row should show where.
+      setLookup(await loadFollowUps());
+    } catch {
+      setLookup("failed");
+    } finally {
+      setDeciding(null);
+    }
+  };
   const plan = parsePlan(report);
   const items = followUps(report);
   useEffect(() => {
@@ -1953,11 +2180,11 @@ function RunReport({
               >
                 {planMade || planCreated
                   ? "Cards already created from this card"
-                  : `Create ${plan.subtasks.length} Triage cards`}
+                  : `Create ${plan.subtasks.length} Ready cards`}
               </Button>
               {planFailed && (
                 <p className="mt-2 text-xs text-destructive">
-                  Alice could not create every card. Try again to create the
+                  Topiary could not create every card. Try again to create the
                   rest.
                 </p>
               )}
@@ -1971,48 +2198,197 @@ function RunReport({
             Follow-ups
           </h4>
           <ul className="mt-2 space-y-2">
-            {items.map((item, index) => (
-              <li
-                key={index}
-                className="flex items-start justify-between gap-3 text-sm"
-              >
-                <span className="break-words">{item.title}</span>
-                <span className="flex shrink-0 gap-2">
-                  {onAddToScope && (
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      disabled={isInScope(item) || isAdded(index)}
-                      onClick={() => void onAddToScope(scopeText(item))}
-                    >
-                      {isInScope(item) ? "In scope" : "Add to scope"}
-                    </Button>
-                  )}
-                  {!isInScope(item) && (
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      disabled={isAdded(index)}
-                      onClick={() =>
-                        void onAddFollowUp(index, item.title, item.body).then(
-                          (ok) => {
-                            if (ok)
-                              setAdded((previous) => [...previous, index]);
-                          },
-                        )
-                      }
-                    >
-                      {isAdded(index) ? "In Triage" : "Add to Triage"}
-                    </Button>
-                  )}
-                </span>
-              </li>
-            ))}
+            {items.map((item, index) => {
+              const loaded = typeof lookup === "object";
+              const card = loaded ? lookup[followUpKey(index)] : undefined;
+              const state = followUpState(card, isInScope(item));
+              const fresh = loaded && state === "new";
+              const undecided = fresh || state === "triage";
+              return (
+                <li
+                  key={index}
+                  // The actions wrap under the title, then onto more lines, when the panel is narrow.
+                  className="flex flex-wrap items-start justify-between gap-x-3 gap-y-2 text-sm"
+                  data-testid="follow-up"
+                >
+                  <span className="min-w-0 flex-[1_1_14rem] break-words">
+                    {item.title}
+                  </span>
+                  <span className="ml-auto flex flex-wrap items-center justify-end gap-2">
+                    {state !== "new" && (
+                      <span className="text-xs text-muted-foreground">
+                        {followUpLabels[state]}
+                      </span>
+                    )}
+                    {fresh && onAddToScope && (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={deciding !== null}
+                        onClick={() => void onAddToScope(scopeText(item))}
+                      >
+                        Add to scope
+                      </Button>
+                    )}
+                    {fresh && (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={deciding !== null}
+                        onClick={() => void decide(index, item, "triage")}
+                      >
+                        Add to Triage
+                      </Button>
+                    )}
+                    {undecided && (
+                      <>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          disabled={deciding !== null}
+                          onClick={() => void decide(index, item, "start")}
+                        >
+                          Start
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="text"
+                          disabled={deciding !== null}
+                          onClick={() => void decide(index, item, "drop")}
+                        >
+                          Drop
+                        </Button>
+                      </>
+                    )}
+                  </span>
+                </li>
+              );
+            })}
           </ul>
+          {lookup === "loading" && (
+            <p className="mt-2 text-xs text-muted-foreground">
+              Checking which follow-ups already have cards…
+            </p>
+          )}
+          {lookup === "failed" && (
+            <p
+              role="alert"
+              className="mt-2 flex flex-wrap items-center gap-2 text-xs text-destructive"
+            >
+              Could not check which follow-ups already have cards.
+              <Button size="sm" variant="text" onClick={retryLookup}>
+                Retry
+              </Button>
+            </p>
+          )}
         </div>
       )}
     </section>
   );
+}
+
+/**
+ * The job to keep when the server sends one: a checklist only replaces the one on screen when its revision is not
+ * older. Every save and every re-review moves the revision on, so a late poll or answer never undoes a newer list.
+ */
+function newerChecklist(
+  current: AutoReviewJob | undefined,
+  incoming: AutoReviewJob,
+): AutoReviewJob {
+  if (
+    !current ||
+    (incoming.humanChecksRevision ?? 0) >= (current.humanChecksRevision ?? 0)
+  )
+    return incoming;
+  return {
+    ...incoming,
+    humanChecks: current.humanChecks,
+    humanChecksTicked: current.humanChecksTicked,
+    humanChecksRevision: current.humanChecksRevision,
+  };
+}
+
+/** The checks the agent reviewer left for a person on this run, with whether each is ticked. */
+function humanChecks(
+  job: AutoReviewJob | undefined,
+): { text: string; ticked: boolean }[] {
+  try {
+    const ticked = new Set<number>(
+      job?.humanChecksTicked ? JSON.parse(job.humanChecksTicked) : [],
+    );
+    const checks: string[] = job?.humanChecks
+      ? JSON.parse(job.humanChecks)
+      : [];
+    return checks.map((text, index) => ({ text, ticked: ticked.has(index) }));
+  } catch {
+    return [];
+  }
+}
+
+/** The reviewer's checklist for a person. Without `onToggle` it only shows what was ticked. */
+function HumanChecks({
+  job,
+  onToggle,
+}: {
+  job: AutoReviewJob;
+  onToggle?: (index: number, ticked: boolean) => void;
+}) {
+  const checks = humanChecks(job);
+  if (!checks.length) return null;
+  const done = checks.filter((check) => check.ticked).length;
+  return (
+    <div aria-label="Checks for you" role="group">
+      <div className="flex items-baseline justify-between gap-3">
+        <span className="font-semibold">Checks for you</span>
+        <span className="tabular-nums text-muted-foreground">
+          {done} of {checks.length} done
+        </span>
+      </div>
+      <ul className="mt-1 space-y-1">
+        {checks.map((check, index) => (
+          <li key={index}>
+            <label className="flex items-start gap-2 leading-6">
+              <input
+                type="checkbox"
+                className="mt-1.5 size-3.5 shrink-0 accent-primary"
+                checked={check.ticked}
+                disabled={!onToggle}
+                onChange={(event) => onToggle?.(index, event.target.checked)}
+              />
+              <span
+                className={`min-w-0 wrap-anywhere ${check.ticked ? "text-muted-foreground" : "text-foreground/80"}`}
+              >
+                {check.text}
+              </span>
+            </label>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+type FollowUpState = "new" | "scope" | "triage" | "started" | "dropped";
+const followUpLabels: Record<Exclude<FollowUpState, "new">, string> = {
+  scope: "In scope",
+  triage: "In Triage",
+  started: "Started",
+  dropped: "Dropped",
+};
+
+/**
+ * Where a report's follow-up stands: not yet a card, added to this card's scope, waiting in Triage, moved on to Ready
+ * or beyond, or closed without a run.
+ */
+function followUpState(
+  card: Card | undefined,
+  inScope: boolean,
+): FollowUpState {
+  if (!card) return inScope ? "scope" : "new";
+  if (card.status === "triage") return "triage";
+  return ["done", "archived"].includes(card.status) && card.attempts === 0
+    ? "dropped"
+    : "started";
 }
 
 /** Each attempt's agent review and the changes a person requested, newest attempt first. */
@@ -2028,12 +2404,17 @@ function requestedChanges(
 
 function ReviewHistory({
   entries,
+  onTick,
+  tickRunId,
 }: {
   entries: {
     attempt: number;
     job?: AutoReviewJob;
     requested: ReviewComment[];
   }[];
+  /** Ticks a check on the run awaiting a decision; older runs' checklists only show what was ticked. */
+  onTick?: (index: number, ticked: boolean) => void;
+  tickRunId?: string;
 }) {
   if (!entries.length)
     return (
@@ -2072,6 +2453,14 @@ function ReviewHistory({
                 <p className="mt-1 whitespace-pre-wrap text-muted-foreground">
                   {job.details}
                 </p>
+              )}
+              {humanChecks(job).length > 0 && (
+                <div className="mt-2">
+                  <HumanChecks
+                    job={job}
+                    onToggle={job.runId === tickRunId ? onTick : undefined}
+                  />
+                </div>
               )}
             </div>
           )}

@@ -15,6 +15,8 @@ final class AppStore: ObservableObject {
     @Published var connectionError: String?
     @Published var loaded = false
     @Published var toast: String?
+    /// Whether the toast reports a failure. A confirmation, such as a captured card, is not one.
+    @Published var toastFailed = true
     /// Boards the current screen wants card lists for.
     var watchedBoard: String?
     var watchingToday = false
@@ -114,7 +116,7 @@ final class AppStore: ObservableObject {
     }
 
     static func friendly(_ error: Error) -> String {
-        if let e = error as? APIError { return e.status == 403 ? "The server refused this address. Add it to ALICE_ALLOWED_HOSTS on the server." : e.message }
+        if let e = error as? APIError { return e.status == 403 ? "The server refused this address. Add it to TOPIARY_ALLOWED_HOSTS on the server." : e.message }
         let ns = error as NSError
         if ns.domain == NSURLErrorDomain { return "Can't reach the server (\(ns.localizedDescription))" }
         return error.localizedDescription
@@ -140,7 +142,8 @@ final class AppStore: ObservableObject {
         }
     }
 
-    func show(_ message: String) {
+    func show(_ message: String, failed: Bool = true) {
+        toastFailed = failed
         toast = message
         Task {
             try? await Task.sleep(for: .seconds(4))

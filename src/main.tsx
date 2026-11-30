@@ -60,8 +60,8 @@ import {
 } from "./dialog.js";
 import "highlight.js/styles/github-dark.css";
 import "./style.css";
-import { FilePicker, formatSize, uploadAttachment } from "./attachments.js";
-import { ago, api, date, listModels } from "./api.js";
+import { FilePicker, formatSize, stageUpload } from "./attachments.js";
+import { ago, api, date, listModels, newIdempotencyKey } from "./api.js";
 import { applyOrder, moveId } from "./model.js";
 import {
   agentPhases,
@@ -126,7 +126,7 @@ import {
   reviewActionText,
   reviewOrder,
   reviewWaitText,
-  type AliceSettings,
+  type TopiarySettings,
   type Board,
   type Card,
   type CountKey,
@@ -212,7 +212,7 @@ function filterCards(cards: Card[], query: string) {
 }
 
 // Per-tab state in sessionStorage survives a page reload, such as Vite reloading
-// after Alice merges a card into its own checkout, without leaking into other tabs.
+// after Topiary merges a card into its own checkout, without leaking into other tabs.
 function readTab(key: string) {
   try {
     return sessionStorage.getItem(key);
@@ -231,21 +231,21 @@ function writeTab(key: string, value: string | null) {
 }
 
 // Older servers send no density; anything unknown renders as Default.
-function applyDensity(value: AliceSettings["density"] | undefined) {
+function applyDensity(value: TopiarySettings["density"] | undefined) {
   const density = value === "compact" || value === "cozy" ? value : "default";
   const root = document.documentElement;
   if (density === "default") delete root.dataset.density;
   else root.dataset.density = density;
   try {
-    localStorage.setItem("alice-density", density);
+    localStorage.setItem("topiary-density", density);
   } catch {
     // Private or full storage must not prevent settings from loading or saving.
   }
 }
 
-function cacheTheme(theme: AliceSettings["theme"]) {
+function cacheTheme(theme: TopiarySettings["theme"]) {
   try {
-    localStorage.setItem("alice-theme", theme);
+    localStorage.setItem("topiary-theme", theme);
   } catch {
     // Private or full storage must not prevent settings from loading or saving.
   }
@@ -670,7 +670,7 @@ export function App() {
   const [initialRoute] = useState(() => parseRoute(location.pathname));
   const [boards, setBoards] = useState<Board[]>([]);
   const [boardId, setBoardId] = useState<string | null>(null);
-  const [settings, setSettings] = useState<AliceSettings | null>(null);
+  const [settings, setSettings] = useState<TopiarySettings | null>(null);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>(
     () => initialRoute?.section ?? "general",
   );
@@ -689,7 +689,7 @@ export function App() {
     }, 150);
   };
   const [repoPath, setRepoPath] = useState("");
-  const [iconDraft, setIconDraft] = useState<RepoIcon>("alice_smile");
+  const [iconDraft, setIconDraft] = useState<RepoIcon>("topiary_smile");
   const [colorDraft, setColorDraft] = useState<RepoColor>("violet");
   const [repoCheck, setRepoCheck] = useState<{
     path: string;
@@ -720,7 +720,8 @@ export function App() {
   // Today is the landing page until you pick a board; the last choice persists.
   const [view, setView] = useState<RouteView>(() => {
     if (initialRoute) return initialRoute.view;
-    const saved = readTab("alice-view") ?? localStorage.getItem("alice-view");
+    const saved =
+      readTab("topiary-view") ?? localStorage.getItem("topiary-view");
     return saved === "board" ||
       saved === "pulls" ||
       saved === "visualizer" ||
@@ -734,7 +735,7 @@ export function App() {
   // Repos start collapsed except the open one; the user's toggles persist. Opening one closes the rest.
   const [repoOpen, setRepoOpen] = useState<Record<string, boolean>>(() => {
     try {
-      return JSON.parse(localStorage.getItem("alice-repo-open") ?? "{}");
+      return JSON.parse(localStorage.getItem("topiary-repo-open") ?? "{}");
     } catch {
       return {};
     }
@@ -747,12 +748,12 @@ export function App() {
             ...Object.fromEntries(boards.map((board) => [board.id, false])),
             [id]: true,
           };
-      localStorage.setItem("alice-repo-open", JSON.stringify(next));
+      localStorage.setItem("topiary-repo-open", JSON.stringify(next));
       return next;
     });
   const [repoOrder, setRepoOrder] = useState<string[]>(() => {
     try {
-      return JSON.parse(localStorage.getItem("alice-repo-order") ?? "[]");
+      return JSON.parse(localStorage.getItem("topiary-repo-order") ?? "[]");
     } catch {
       return [];
     }
@@ -764,7 +765,7 @@ export function App() {
     if (dragRepo && dragRepo !== before) {
       const next = moveId(sortedBoards, dragRepo, before);
       setRepoOrder(next);
-      localStorage.setItem("alice-repo-order", JSON.stringify(next));
+      localStorage.setItem("topiary-repo-order", JSON.stringify(next));
     }
     setDragRepo(null);
     setDropRepo(null);
@@ -772,16 +773,19 @@ export function App() {
   const [sidebarWidth, setSidebarWidth] = useState(() =>
     Math.min(
       480,
-      Math.max(180, Number(localStorage.getItem("alice-sidebar-width")) || 228),
+      Math.max(
+        180,
+        Number(localStorage.getItem("topiary-sidebar-width")) || 228,
+      ),
     ),
   );
   const [sidebarHidden, setSidebarHidden] = useState(
-    () => localStorage.getItem("alice-sidebar-hidden") === "true",
+    () => localStorage.getItem("topiary-sidebar-hidden") === "true",
   );
   const toggleSidebar = () => {
     const next = !sidebarHidden;
     setSidebarHidden(next);
-    localStorage.setItem("alice-sidebar-hidden", String(next));
+    localStorage.setItem("topiary-sidebar-hidden", String(next));
   };
   const startSidebarResize = (event: React.PointerEvent) => {
     event.preventDefault();
@@ -795,7 +799,7 @@ export function App() {
     const up = () => {
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
-      localStorage.setItem("alice-sidebar-width", String(width));
+      localStorage.setItem("topiary-sidebar-width", String(width));
     };
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
@@ -803,12 +807,12 @@ export function App() {
   const [allCards, setAllCards] = useState<Card[]>([]);
   const [since] = useState(
     () =>
-      localStorage.getItem("alice-last-visit") ??
+      localStorage.getItem("topiary-last-visit") ??
       new Date(Date.now() - 86_400_000).toISOString(),
   );
   useEffect(() => {
     try {
-      localStorage.setItem("alice-last-visit", new Date().toISOString());
+      localStorage.setItem("topiary-last-visit", new Date().toISOString());
     } catch {
       // Without storage, "since your last visit" falls back to the last 24 hours.
     }
@@ -818,7 +822,7 @@ export function App() {
   const [query, setQuery] = useState("");
   const [cardSort, setCardSort] = useState<CardSort>(() => {
     try {
-      const saved = localStorage.getItem("alice-card-sort");
+      const saved = localStorage.getItem("topiary-card-sort");
       return isCardSort(saved) ? saved : "priority";
     } catch {
       return "priority";
@@ -826,7 +830,7 @@ export function App() {
   });
   useEffect(() => {
     try {
-      localStorage.setItem("alice-card-sort", cardSort);
+      localStorage.setItem("topiary-card-sort", cardSort);
     } catch {
       // Private or full storage must not break the board.
     }
@@ -1007,7 +1011,7 @@ export function App() {
   const [selected, setSelected] = useState<string | null>(null);
   // The card this tab had open before a reload; reopened once the first poll finds it.
   const restoreCard = useRef(
-    initialRoute ? initialRoute.cardId : readTab("alice-card"),
+    initialRoute ? initialRoute.cardId : readTab("topiary-card"),
   );
   const routeReady = useRef(false);
   const firstSync = useRef(true);
@@ -1015,14 +1019,14 @@ export function App() {
   const [routeTick, setRouteTick] = useState(0);
   useEffect(() => {
     if (selected === null && restoreCard.current) return;
-    writeTab("alice-card", selected);
+    writeTab("topiary-card", selected);
   }, [selected]);
   const reopenCard = (scope: Card[]) => {
     const id = restoreCard.current;
     if (!id) return;
     restoreCard.current = null;
     if (scope.some((item) => item.id === id)) setSelected(id);
-    else writeTab("alice-card", null);
+    else writeTab("topiary-card", null);
   };
   const [remoteUrlDraft, setRemoteUrlDraft] = useState("");
   const [budgetDraft, setBudgetDraft] = useState("");
@@ -1060,9 +1064,9 @@ export function App() {
         setBoards(items);
         setBoardId(
           items.find((item) => item.id === initialRoute?.boardId)?.id ??
-            items.find((item) => item.id === readTab("alice-board"))?.id ??
+            items.find((item) => item.id === readTab("topiary-board"))?.id ??
             items.find(
-              (item) => item.id === localStorage.getItem("alice-board"),
+              (item) => item.id === localStorage.getItem("topiary-board"),
             )?.id ??
             items[0]?.id ??
             null,
@@ -1071,7 +1075,7 @@ export function App() {
         setRouteTick((n) => n + 1);
       })
       .catch((err) => setError(String(err)));
-    void api<AliceSettings>("/settings")
+    void api<TopiarySettings>("/settings")
       .then((next) => {
         applyTheme(next.theme);
         cacheTheme(next.theme);
@@ -1085,8 +1089,8 @@ export function App() {
     const remember = () => {
       if (document.visibilityState !== "visible") return;
       try {
-        localStorage.setItem("alice-view", view);
-        if (boardId) localStorage.setItem("alice-board", boardId);
+        localStorage.setItem("topiary-view", view);
+        if (boardId) localStorage.setItem("topiary-board", boardId);
       } catch {
         // Without storage, a new tab opens Today and the first repo.
       }
@@ -1100,8 +1104,8 @@ export function App() {
     };
   }, [view, boardId]);
   useEffect(() => {
-    writeTab("alice-view", view);
-    if (boardId) writeTab("alice-board", boardId);
+    writeTab("topiary-view", view);
+    if (boardId) writeTab("topiary-board", boardId);
   }, [view, boardId]);
   // Keep the URL in step with the screen so the browser's back/forward buttons walk between screens.
   useEffect(() => {
@@ -1156,11 +1160,11 @@ export function App() {
   const refresh = () => setRefreshKey((value) => value + 1);
   const openBoard = (id: string) => {
     setView("board");
-    localStorage.setItem("alice-view", "board");
+    localStorage.setItem("topiary-view", "board");
     restoreCard.current = null;
     if (boardId === id) return;
     setBoardId(id);
-    localStorage.setItem("alice-board", id);
+    localStorage.setItem("topiary-board", id);
     setSelected(null);
     setCards([]);
     setMergeConflicts([]);
@@ -1180,27 +1184,27 @@ export function App() {
     setPullHighlight(highlight);
     openBoard(id);
     setView("pulls");
-    localStorage.setItem("alice-view", "pulls");
+    localStorage.setItem("topiary-view", "pulls");
   };
   const openVisualizer = (id: string) => {
     openBoard(id);
     setView("visualizer");
-    localStorage.setItem("alice-view", "visualizer");
+    localStorage.setItem("topiary-view", "visualizer");
   };
   const openChat = (id: string) => {
     openBoard(id);
     setView("chat");
-    localStorage.setItem("alice-view", "chat");
+    localStorage.setItem("topiary-view", "chat");
   };
   const openPage = (page: "stats" | "logs" | "settings") => {
     setView(page);
-    localStorage.setItem("alice-view", page);
+    localStorage.setItem("topiary-view", page);
     restoreCard.current = null;
     setSelected(null);
   };
   const openToday = () => {
     setView("today");
-    localStorage.setItem("alice-view", "today");
+    localStorage.setItem("topiary-view", "today");
     restoreCard.current = null;
     setSelected(null);
   };
@@ -1416,7 +1420,7 @@ export function App() {
       editing?.id === updated.id ? updated : editing,
     );
   };
-  const saveSettings = (patch: Partial<AliceSettings>) => {
+  const saveSettings = (patch: Partial<TopiarySettings>) => {
     if (!settings) return;
     const previous = settings;
     setSettings({ ...settings, ...patch });
@@ -1424,7 +1428,7 @@ export function App() {
     if (patch.density) applyDensity(patch.density);
     void action(async () => {
       try {
-        const saved = await api<AliceSettings>("/settings", {
+        const saved = await api<TopiarySettings>("/settings", {
           method: "PATCH",
           body: JSON.stringify(patch),
         });
@@ -1528,8 +1532,8 @@ export function App() {
       if (boardId === item.id) {
         const next = remaining[0]?.id ?? null;
         setBoardId(next);
-        if (next) localStorage.setItem("alice-board", next);
-        else localStorage.removeItem("alice-board");
+        if (next) localStorage.setItem("topiary-board", next);
+        else localStorage.removeItem("topiary-board");
         setSelected(null);
         setCards([]);
         setMergeConflicts([]);
@@ -1923,7 +1927,7 @@ export function App() {
           onPointerDown={startSidebarResize}
           onDoubleClick={() => {
             setSidebarWidth(228);
-            localStorage.setItem("alice-sidebar-width", "228");
+            localStorage.setItem("topiary-sidebar-width", "228");
           }}
           className="absolute -right-1 top-0 z-20 hidden h-full w-2 cursor-col-resize hover:bg-primary/30 lg:block"
         />
@@ -1931,7 +1935,7 @@ export function App() {
           <BrandIcon />
           <span className="flex min-w-0 flex-col leading-tight">
             <span className="text-[length:var(--text-sidebar)] font-medium">
-              Alice
+              Topiary
             </span>
             <ServerHost />
           </span>
@@ -2240,14 +2244,22 @@ export function App() {
                 }),
               );
             }}
-            onCapture={(board, title) =>
-              action(() =>
-                api(`/boards/${board.id}/cards`, {
+            onCapture={async (board, title, triage, idempotencyKey) => {
+              let created = null as Card | null;
+              const ok = await action(async () => {
+                created = await api<Card>(`/boards/${board.id}/cards`, {
                   method: "POST",
-                  body: JSON.stringify({ title, body: "", origin: "ui" }),
-                }),
-              )
-            }
+                  body: JSON.stringify({
+                    title,
+                    body: "",
+                    origin: "ui",
+                    triage,
+                    idempotencyKey,
+                  }),
+                });
+              });
+              return ok ? created : null;
+            }}
           />
         </main>
       )}
@@ -2356,6 +2368,27 @@ export function App() {
           />
         </main>
       )}
+      {/* Outside the board's main, which is hidden on Today and other pages, so a failed action shows on them too.
+          Settings shows the error in its own form instead. */}
+      {error && view !== "settings" && (
+        <div
+          role="alert"
+          className="fixed bottom-6 right-6 z-50 flex max-w-md items-start gap-3 rounded-md border border-destructive/30 bg-background px-4 py-3 text-sm text-destructive shadow-lg"
+        >
+          <XCircle size={16} className="mt-0.5 shrink-0" />
+          <div className="min-w-0 break-words">
+            <strong className="block">Action failed</strong>
+            {error}
+          </div>
+          <button
+            className="ml-auto"
+            onClick={() => setError("")}
+            aria-label="Dismiss error"
+          >
+            ×
+          </button>
+        </div>
+      )}
       <main
         className="page-fade min-w-0 flex-1"
         hidden={
@@ -2410,7 +2443,7 @@ export function App() {
                 >
                   {currentBoard.integration === "github-pr"
                     ? "Approve opens a GitHub pull request. The card is Done once the PR merges."
-                    : "Approve merges into local main. Alice does not push to the remote."}
+                    : "Approve merges into local main. Topiary does not push to the remote."}
                 </span>
                 {currentBoard.integration === "github-pr" ? (
                   <GitPullRequest size={13} aria-hidden="true" />
@@ -2637,7 +2670,7 @@ export function App() {
                 <strong>
                   {currentBoard.integrationError
                     ? "GitHub sync stopped and auto pickup is waiting:"
-                    : "Alice cannot reach GitHub and tries again every minute:"}
+                    : "Topiary cannot reach GitHub and tries again every minute:"}
                 </strong>{" "}
                 {currentBoard.integrationError ||
                   currentBoard.integrationWarning}
@@ -2664,25 +2697,6 @@ export function App() {
               </Button>
             </div>
           )}
-        {error && (
-          <div
-            role="alert"
-            className="fixed bottom-6 right-6 z-50 flex max-w-md items-start gap-3 rounded-md border border-destructive/30 bg-background px-4 py-3 text-sm text-destructive shadow-lg"
-          >
-            <XCircle size={16} className="mt-0.5 shrink-0" />
-            <div className="min-w-0 break-words">
-              <strong className="block">Action failed</strong>
-              {error}
-            </div>
-            <button
-              className="ml-auto"
-              onClick={() => setError("")}
-              aria-label="Dismiss error"
-            >
-              ×
-            </button>
-          </div>
-        )}
         {!selected && mergeConflicts.length > 0 && (
           <div
             role="alert"
@@ -3154,7 +3168,7 @@ export function App() {
                                   className="flex items-center gap-1"
                                   title={
                                     item.turnsIncomplete
-                                      ? "Estimated from older transcripts, so it can be wrong. Alice counts new turns exactly."
+                                      ? "Estimated from older transcripts, so it can be wrong. Topiary counts new turns exactly."
                                       : "Completed Pi turns across all attempts"
                                   }
                                 >
@@ -3526,7 +3540,7 @@ export function App() {
               <div className="text-sm font-medium">Remote repository</div>
               <p className="mt-1 text-xs text-muted-foreground">
                 Optional link to the remote this repository tracks, such as its
-                GitHub page. It appears below the board heading. Alice never
+                GitHub page. It appears below the board heading. Topiary never
                 pushes to it.
               </p>
               <div className="mt-4 flex gap-2">
@@ -3559,12 +3573,12 @@ export function App() {
               <div className="font-medium">Integration</div>
               <p className="mt-2 text-xs text-muted-foreground">
                 Local merge: Approve merges the card into local main. GitHub
-                pull requests: Approve pushes alice/&lt;card&gt; and opens a
+                pull requests: Approve pushes topiary/&lt;card&gt; and opens a
                 pull request with gh. The card is Done when the pull request
-                merges and the merge is on origin/main. Alice then only
+                merges and the merge is on origin/main. Topiary then only
                 fast-forwards local main to origin/main. This mode needs gh
                 signed in and a GitHub remote link. If a GitHub remote is set
-                and main accepts only pull requests, Alice selects GitHub pull
+                and main accepts only pull requests, Topiary selects GitHub pull
                 requests.
               </p>
 
@@ -3724,8 +3738,8 @@ export function App() {
                 <span>
                   Days in Review before a card is stale
                   <span className="block text-muted-foreground">
-                    Alice marks stale cards on the board and sends a daily push
-                    digest. Enter 0 to turn this off.
+                    Topiary marks stale cards on the board and sends a daily
+                    push digest. Enter 0 to turn this off.
                   </span>
                 </span>
               </label>
@@ -3802,7 +3816,7 @@ export function App() {
                   <span>
                     Open pull requests automatically
                     <span className="block text-muted-foreground">
-                      When a run reaches Review, Alice pushes the card branch
+                      When a run reaches Review, Topiary pushes the card branch
                       and opens its pull request without waiting for Approve.
                       This applies only to runs that finish after you turn it
                       on. If unattended review is on, the agent reviewer goes
@@ -4055,12 +4069,12 @@ export function App() {
             <div className="mt-8 border-t border-border pt-5 text-sm">
               <div className="font-medium">Auto pickup</div>
               <p className="mt-2 text-xs text-muted-foreground">
-                Alice starts Ready cards in priority order, up to the concurrent
-                run limit. Manual runs count toward that limit. A failed card
-                waits in Failed, and an interrupted run pauses auto pickup. Each
-                run can spend model tokens. To cap daily starts and spend, turn
-                on Limits above. To stop new starts, turn off auto pickup. Runs
-                in progress continue.
+                Topiary starts Ready cards in priority order, up to the
+                concurrent run limit. Manual runs count toward that limit. A
+                failed card waits in Failed, and an interrupted run pauses auto
+                pickup. Each run can spend model tokens. To cap daily starts and
+                spend, turn on Limits above. To stop new starts, turn off auto
+                pickup. Runs in progress continue.
               </p>
               <label className="mt-4 flex items-center gap-2 text-xs">
                 Concurrent runs{" "}
@@ -4262,7 +4276,7 @@ export function App() {
                 disabled={busy}
                 onClick={() => removeBoard(editingBoard)}
               >
-                Remove repository from Alice
+                Remove repository from Topiary
               </Button>
             </div>
           )}
@@ -4287,28 +4301,60 @@ export function App() {
           <CardForm
             key={editing?.id ?? "new"}
             initial={editing ?? undefined}
-            onSubmit={({ files, ...value }) =>
-              action(async () => {
-                const owner = editing
-                  ? boards.find((item) => item.repo === editing.repo)?.id
-                  : boardId;
-                const saved = await api<Card>(
-                  `/boards/${owner}/cards${editing ? `/${editing.id}` : ""}`,
-                  {
-                    method: editing ? "PATCH" : "POST",
-                    body: JSON.stringify(
-                      editing ? value : { ...value, origin: "ui" },
-                    ),
-                  },
-                );
-                // The card exists first; its files stream up one by one after.
-                for (const file of files)
-                  await uploadAttachment(owner!, saved.id, file);
-                setCreating(false);
-                setEditing(null);
-                setSelected(saved.id);
-              })
-            }
+            autoPickup={!!currentBoard?.autoPickupEnabled}
+            onSubmit={async ({ files, triage, draft, ...value }) => {
+              // A failure goes back to the form, which shows it inside the dialog: the page's alert is hidden from
+              // screen readers while the dialog is open.
+              setBusy(true);
+              try {
+                if (editing) {
+                  const owner = boards.find(
+                    (item) => item.repo === editing.repo,
+                  )?.id;
+                  const saved = await api<Card>(
+                    `/boards/${owner}/cards/${editing.id}`,
+                    { method: "PATCH", body: JSON.stringify(value) },
+                  );
+                  setEditing(null);
+                  setSelected(saved.id);
+                  refresh();
+                  return;
+                }
+                // Files go up first and one keyed create makes the card with them, in its lane. No half-made card
+                // exists while uploads run, and a retry after a lost reply gets back the card the first try made.
+                const { key, uploaded, signal } = draft;
+                try {
+                  const uploads: string[] = [];
+                  for (const file of files) {
+                    if (!uploaded.has(file))
+                      uploaded.set(
+                        file,
+                        (await stageUpload(boardId!, file, signal)).id,
+                      );
+                    uploads.push(uploaded.get(file)!);
+                  }
+                  const created = await api<Card>(`/boards/${boardId}/cards`, {
+                    method: "POST",
+                    signal,
+                    body: JSON.stringify({
+                      ...value,
+                      origin: "ui",
+                      triage,
+                      idempotencyKey: key,
+                      uploads,
+                    }),
+                  });
+                  setCreating(false);
+                  setSelected(created.id);
+                  refresh();
+                } catch (error) {
+                  // Closing the dialog cancelled this create; its late result must not touch the next dialog.
+                  if (!signal.aborted) throw error;
+                }
+              } finally {
+                setBusy(false);
+              }
+            }}
             busy={busy}
           />
         </DialogContent>
@@ -4576,7 +4622,7 @@ function ActivityBadge({
     return (
       <span
         data-testid="activity-badge"
-        title={`The run ${card.stuck}. Alice told the agent to try a different approach. Check the attempt log, and stop the run if it repeats the same steps.`}
+        title={`The run ${card.stuck}. Topiary told the agent to try a different approach. Check the attempt log, and stop the run if it repeats the same steps.`}
         className="flex items-center gap-1 rounded border border-status-interrupted/40 bg-status-interrupted/10 px-1.5 py-px text-[11px] leading-4 font-medium text-status-interrupted"
       >
         <Repeat size={10} aria-hidden />
@@ -4651,27 +4697,126 @@ const shortcutList: [string, string][] = [
   [`${modKey} Enter`, "Create or save card in the form"],
   ["?", "Show or hide keyboard shortcuts"],
 ];
+/**
+ * The images on a paste. Office apps put a rendered image next to copied text; when the paste has text, the text
+ * wins and nothing is attached.
+ */
+function pastedImages(data: DataTransfer): File[] {
+  if (data.getData("text/plain")) return [];
+  return [...data.files].filter((file) => file.type.startsWith("image/"));
+}
+/**
+ * `pasted` with each generic clipboard name ("image.png") replaced by `pasted-image-N`, taking the lowest N that no
+ * file in `pending` or earlier in this paste uses, so removing one and pasting again never repeats a name.
+ */
+function namePastedImages(pasted: File[], pending: File[]): File[] {
+  const taken = new Set(pending.map((file) => file.name));
+  return pasted.map((file) => {
+    if (file.name && !/^image\.\w+$/i.test(file.name)) return file;
+    const extension = file.type.split("/")[1]?.split("+")[0] || "png";
+    let number = 1;
+    while (taken.has(`pasted-image-${number}.${extension}`)) number++;
+    const name = `pasted-image-${number}.${extension}`;
+    taken.add(name);
+    return new File([file], name, {
+      type: file.type,
+      lastModified: file.lastModified,
+    });
+  });
+}
+// A pending file's list key. An index key would hand a removed file's focused Remove button to the next file.
+const fileKeys = new WeakMap<File, number>();
+let nextFileKey = 0;
+const fileKey = (file: File) => {
+  if (!fileKeys.has(file)) fileKeys.set(file, ++nextFileKey);
+  return fileKeys.get(file)!;
+};
+/** What one opening of the new-card dialog keeps across retries of Create. */
+type Draft = {
+  key: string;
+  /** The staged upload ID of each file already sent. */
+  uploaded: WeakMap<File, string>;
+  /** Aborted when the dialog closes. */
+  signal: AbortSignal;
+};
+
 function CardForm({
   onSubmit,
   busy,
   initial,
+  autoPickup,
 }: {
   onSubmit: (value: {
     title: string;
     body: string;
     priority: Priority;
     files: File[];
-  }) => void;
+    /** Start the new card in Triage instead of Ready. */
+    triage: boolean;
+    draft: Draft;
+  }) => Promise<unknown>;
   busy: boolean;
   initial?: Card;
+  autoPickup: boolean;
 }) {
   const [title, setTitle] = useState(initial?.title ?? "");
   const [body, setBody] = useState(initial?.body ?? "");
   const [priority, setPriority] = useState<Priority>(initial?.priority ?? 0);
   const [files, setFiles] = useState<File[]>([]);
+  const [triage, setTriage] = useState(false);
+  // One key and one upload per file for each time the dialog opens, however often Create is retried. Closing the
+  // dialog aborts what it still has in flight.
+  const [key] = useState(newIdempotencyKey);
+  const uploaded = useRef(new WeakMap<File, string>());
+  const open = useRef<AbortController | null>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    open.current = controller;
+    return () => controller.abort();
+  }, []);
+  // Cmd/Ctrl+Enter submits even while the button is disabled, so a ref refuses a second submit until the first settles:
+  // a duplicate create is a duplicate card, and with pickup on a duplicate paid run.
+  const pending = useRef(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [failure, setFailure] = useState("");
+  // A new card takes a pasted image wherever focus is while its modal dialog is open, not only inside the form:
+  // after Remove, focus is on the dialog, or on the page body in Safari, which doesn't focus a clicked button.
+  useEffect(() => {
+    if (initial) return;
+    const paste = (event: ClipboardEvent) => {
+      const pasted = event.clipboardData
+        ? pastedImages(event.clipboardData)
+        : [];
+      // The form is locked while it submits, and the request already holds the files.
+      if (!pasted.length || pending.current) return;
+      event.preventDefault();
+      setFiles((previous) => [
+        ...previous,
+        ...namePastedImages(pasted, previous),
+      ]);
+    };
+    document.addEventListener("paste", paste);
+    return () => document.removeEventListener("paste", paste);
+  }, [initial]);
   function submit(event: FormEvent) {
     event.preventDefault();
-    onSubmit({ title, body, priority, files });
+    if (pending.current) return;
+    pending.current = true;
+    setSubmitting(true);
+    setFailure("");
+    const draft = {
+      key,
+      uploaded: uploaded.current,
+      signal: open.current!.signal,
+    };
+    void onSubmit({ title, body, priority, files, triage, draft })
+      .catch((error: unknown) =>
+        setFailure(error instanceof Error ? error.message : String(error)),
+      )
+      .finally(() => {
+        pending.current = false;
+        setSubmitting(false);
+      });
   }
   const input =
     "w-full rounded-md border border-border bg-background px-3 py-2.5 text-sm text-foreground outline-none placeholder:text-muted-foreground focus:border-primary";
@@ -4686,81 +4831,107 @@ function CardForm({
       }}
       className="mt-6 space-y-5"
     >
-      <label className="block text-xs font-medium">
-        Title
-        <input
-          required
-          maxLength={200}
-          value={title}
-          onChange={(e) => setTitle(e.target.value)}
-          placeholder="What needs doing?"
-          className={`mt-2 ${input}`}
-        />
-      </label>
-      <label className="block text-xs font-medium">
-        Description
-        <textarea
-          value={body}
-          maxLength={16000}
-          onChange={(e) => setBody(e.target.value)}
-          placeholder="Context, acceptance criteria, and anything the agent should know…"
-          rows={5}
-          className={`mt-2 resize-y ${input}`}
-        />
-      </label>
-      <label className="block text-xs font-medium">
-        Priority
-        <input
-          type="number"
-          min={PRIORITY_MIN}
-          max={PRIORITY_MAX}
-          step={1}
-          value={priority}
-          onChange={(e) => {
-            const next = parsePriorityInput(e.target.value);
-            if (next !== null) setPriority(next);
-          }}
-          className={`mt-2 ${input}`}
-        />
-      </label>
-      {!initial && (
-        <div className="text-xs font-medium">
-          Attachments
-          <div className="mt-2 flex flex-wrap items-center gap-2">
-            <FilePicker
-              onPick={(picked) =>
-                setFiles((previous) => [...previous, ...picked])
-              }
-            />
-            {files.map((file, index) => (
-              <span
-                key={index}
-                className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-1 font-normal"
-              >
-                {file.name} ({formatSize(file.size)})
-                <button
-                  type="button"
-                  aria-label={`Remove ${file.name}`}
-                  onClick={() =>
-                    setFiles((previous) =>
-                      previous.filter((_, i) => i !== index),
-                    )
-                  }
+      {/* Locked while submitting: the request already holds these values, so a change now would not be saved. */}
+      <fieldset disabled={submitting} className="min-w-0 space-y-5">
+        <label className="block text-xs font-medium">
+          Title
+          <input
+            required
+            maxLength={200}
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            placeholder="What needs doing?"
+            className={`mt-2 ${input}`}
+          />
+        </label>
+        <label className="block text-xs font-medium">
+          Description
+          <textarea
+            value={body}
+            maxLength={16000}
+            onChange={(e) => setBody(e.target.value)}
+            placeholder="Context, acceptance criteria, and anything the agent should know…"
+            rows={5}
+            className={`mt-2 resize-y ${input}`}
+          />
+        </label>
+        <label className="block text-xs font-medium">
+          Priority
+          <input
+            type="number"
+            min={PRIORITY_MIN}
+            max={PRIORITY_MAX}
+            step={1}
+            value={priority}
+            onChange={(e) => {
+              const next = parsePriorityInput(e.target.value);
+              if (next !== null) setPriority(next);
+            }}
+            className={`mt-2 ${input}`}
+          />
+        </label>
+        {!initial && (
+          <div className="text-xs font-medium">
+            Attachments
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <FilePicker
+                onPick={(picked) =>
+                  setFiles((previous) => [...previous, ...picked])
+                }
+              />
+              {files.map((file, index) => (
+                <span
+                  key={fileKey(file)}
+                  className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-1 font-normal"
                 >
-                  ×
-                </button>
-              </span>
-            ))}
+                  {file.name} ({formatSize(file.size)})
+                  <button
+                    type="button"
+                    aria-label={`Remove ${file.name}`}
+                    onClick={() =>
+                      setFiles((previous) =>
+                        previous.filter((_, i) => i !== index),
+                      )
+                    }
+                  >
+                    ×
+                  </button>
+                </span>
+              ))}
+            </div>
+            <p className="mt-1.5 font-normal text-muted-foreground">
+              Or paste an image into the form.
+            </p>
           </div>
-        </div>
+        )}
+        {!initial && (
+          <>
+            <label className="flex items-center gap-2 text-xs font-medium">
+              <input
+                type="checkbox"
+                className="accent-primary"
+                checked={triage}
+                onChange={(e) => setTriage(e.target.checked)}
+              />
+              Start in Triage
+            </label>
+            <p className="text-xs leading-5 text-muted-foreground">
+              {triage
+                ? "The card waits in Triage until you move it to Ready."
+                : autoPickup
+                  ? "The card starts in Ready, and auto pickup may start a run on it soon."
+                  : "The card starts in Ready. Creating a card does not start an agent."}
+            </p>
+          </>
+        )}
+      </fieldset>
+      {failure && (
+        <p role="alert" className="text-sm text-destructive">
+          {failure}
+        </p>
       )}
-      <p className="text-xs leading-5 text-muted-foreground">
-        This card uses the selected repository. New cards start in Triage. Move
-        one to Ready before starting a run. Creating or moving a card does not
-        start an agent.
-      </p>
       <div className="flex justify-end">
-        <Button variant="main" disabled={busy} type="submit">
+        <Button variant="main" disabled={busy || submitting} type="submit">
           {initial ? "Save changes" : "Create card"} <Plus size={15} />
         </Button>
       </div>

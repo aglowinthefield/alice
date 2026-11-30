@@ -5,12 +5,12 @@ import type { DatabaseSync } from "node:sqlite";
 // later migrations know exactly what came before and don't. PRAGMA user_version 1 to 4 marked the one-off backfills
 // below before migrations were recorded by name.
 //
-// Every default and backfill rule below is a copy of the app's value at commit 68ee9af, not an import, so changing
+// Every default and backfill rule below is a copy of the app's value at commit 5817cfd, not an import, so changing
 // the app later never changes what this migration writes. A new default needs a new migration.
 const now = () => new Date().toISOString();
 const defaultStaleReviewDays = 3;
 const defaultChatModel = { model: "openai/gpt-6.1-sol", thinking: "low" };
-const repoIcons = ["alice_smile", "alice_calm", "alice_surprised", "alice_stern", "alice_smirk", "alice_huh", "alice_worried", "alice_wry", "alice_gasp"];
+const repoIcons = ["topiary_smile", "topiary_calm", "topiary_surprised", "topiary_stern", "topiary_smirk", "topiary_huh", "topiary_worried", "topiary_wry", "topiary_gasp"];
 const retiredRepoIcons = ["sprinkle_donut", "baguette", "bread_loaf", "cake_slice", "cherry_pie", "choc_cookie", "cinnamon_roll", "croissant", "cupcake", "fried_egg", "green_teapot", "hot_coffee", "iced_latte", "jam_jar", "milk_bottle", "wheat_bundle"];
 
 /** The source an idempotency key's prefix implies, as server/board.ts `sourceFromKey` read it. */
@@ -46,7 +46,7 @@ function classifyProviderFailure(text: string): string {
 const usageDefinitions = "inputTokens INTEGER, outputTokens INTEGER, cacheReadTokens INTEGER, cacheWriteTokens INTEGER, cost REAL";
 
 /**
- * Older runs kept only the transcript. Their final message is the text after the last turn summary, since Alice
+ * Older runs kept only the transcript. Their final message is the text after the last turn summary, since Topiary
  * writes a "Turn N:" line only for turns that used tools and the final reply uses none.
  */
 export function reportFromOutput(output: string): string | null {
@@ -60,7 +60,7 @@ export default function baseline(db: DatabaseSync): void {
   db.exec(`CREATE TABLE migrations (name TEXT PRIMARY KEY, appliedAt TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS cards (id TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL, repo TEXT NOT NULL, status TEXT NOT NULL, source TEXT NOT NULL, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0, unseen INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, cardId TEXT NOT NULL REFERENCES cards(id), attempt INTEGER NOT NULL, status TEXT NOT NULL, pid INTEGER, worktree TEXT, sessionId TEXT NOT NULL, output TEXT NOT NULL DEFAULT '', error TEXT, startedAt TEXT, finishedAt TEXT, turns INTEGER NOT NULL DEFAULT 0, turnsIncomplete INTEGER NOT NULL DEFAULT 0, startedBy TEXT NOT NULL DEFAULT 'manual', ${usageDefinitions}, UNIQUE(cardId, attempt));
-    CREATE TABLE IF NOT EXISTS boards (id TEXT PRIMARY KEY, repo TEXT NOT NULL UNIQUE, archived INTEGER NOT NULL DEFAULT 0, icon TEXT NOT NULL DEFAULT 'alice_smile', color TEXT NOT NULL DEFAULT 'violet', remoteUrl TEXT NOT NULL DEFAULT '', autoReviewEnabled INTEGER NOT NULL DEFAULT 0, autoReviewEnabledAt TEXT, autoPickupEnabled INTEGER NOT NULL DEFAULT 0, pickupConcurrency INTEGER NOT NULL DEFAULT 2, pickupDailyLimit INTEGER NOT NULL DEFAULT 6, autoPickupResetRunRowid INTEGER NOT NULL DEFAULT 0, autoPickupEnabledAt TEXT, autoPickupError TEXT NOT NULL DEFAULT '', agentModels TEXT NOT NULL DEFAULT '{}', pickupCostBudget REAL);
+    CREATE TABLE IF NOT EXISTS boards (id TEXT PRIMARY KEY, repo TEXT NOT NULL UNIQUE, archived INTEGER NOT NULL DEFAULT 0, icon TEXT NOT NULL DEFAULT 'topiary_smile', color TEXT NOT NULL DEFAULT 'violet', remoteUrl TEXT NOT NULL DEFAULT '', autoReviewEnabled INTEGER NOT NULL DEFAULT 0, autoReviewEnabledAt TEXT, autoPickupEnabled INTEGER NOT NULL DEFAULT 0, pickupConcurrency INTEGER NOT NULL DEFAULT 2, pickupDailyLimit INTEGER NOT NULL DEFAULT 6, autoPickupResetRunRowid INTEGER NOT NULL DEFAULT 0, autoPickupEnabledAt TEXT, autoPickupError TEXT NOT NULL DEFAULT '', agentModels TEXT NOT NULL DEFAULT '{}', pickupCostBudget REAL);
     CREATE TABLE IF NOT EXISTS approvals (cardId TEXT PRIMARY KEY, runId TEXT NOT NULL, candidate TEXT NOT NULL, preparedHead TEXT, merged INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE IF NOT EXISTS external_integrations (cardId TEXT PRIMARY KEY REFERENCES cards(id), runId TEXT NOT NULL REFERENCES runs(id), candidate TEXT NOT NULL, mergeCommit TEXT NOT NULL, integratedAt TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS queued_starts (cardId TEXT PRIMARY KEY REFERENCES cards(id), queuedAt TEXT NOT NULL);
@@ -180,8 +180,8 @@ export default function baseline(db: DatabaseSync): void {
   if (!boardColumns.has("autoPullRequestEnabled")) db.exec("ALTER TABLE boards ADD COLUMN autoPullRequestEnabled INTEGER NOT NULL DEFAULT 0");
   if (!boardColumns.has("autoPullRequestEnabledAt")) db.exec("ALTER TABLE boards ADD COLUMN autoPullRequestEnabledAt TEXT");
   if (!boardColumns.has("archived")) db.exec("ALTER TABLE boards ADD COLUMN archived INTEGER NOT NULL DEFAULT 0");
-  if (!boardColumns.has("icon")) db.exec("ALTER TABLE boards ADD COLUMN icon TEXT NOT NULL DEFAULT 'alice_smile'");
-  // The bakery icons are retired: each board moves to an Alice expression once, spread so boards keep telling apart.
+  if (!boardColumns.has("icon")) db.exec("ALTER TABLE boards ADD COLUMN icon TEXT NOT NULL DEFAULT 'topiary_smile'");
+  // The pastry icons are retired: each board moves to a Topiary expression once, spread so boards keep telling apart.
   if (version() < 4) {
     const cases = retiredRepoIcons.map((icon, index) => `WHEN '${icon}' THEN '${repoIcons[index % repoIcons.length]}'`).join(" ");
     db.exec(`UPDATE boards SET icon = CASE icon ${cases} ELSE '${repoIcons[0]}' END WHERE icon NOT IN (${repoIcons.map(icon => `'${icon}'`).join(", ")}); PRAGMA user_version = 4`);
@@ -212,7 +212,7 @@ export default function baseline(db: DatabaseSync): void {
   if (!boardColumns.has("agentModels")) db.exec("ALTER TABLE boards ADD COLUMN agentModels TEXT NOT NULL DEFAULT '{}'");
   if (!boardColumns.has("integration")) db.exec("ALTER TABLE boards ADD COLUMN integration TEXT NOT NULL DEFAULT 'local' CHECK(integration IN ('local', 'github-pr'))");
   if (!boardColumns.has("integrationError")) db.exec("ALTER TABLE boards ADD COLUMN integrationError TEXT NOT NULL DEFAULT ''");
-  // integrationWarning: a sync problem Alice is riding out (a failed fetch it retries). integrationSyncedAt: last full sync.
+  // integrationWarning: a sync problem Topiary is riding out (a failed fetch it retries). integrationSyncedAt: last full sync.
   if (!boardColumns.has("integrationWarning")) db.exec("ALTER TABLE boards ADD COLUMN integrationWarning TEXT NOT NULL DEFAULT ''");
   if (!boardColumns.has("integrationSyncedAt")) db.exec("ALTER TABLE boards ADD COLUMN integrationSyncedAt TEXT");
   // integrationChosen: the operator picked the mode, so detection never changes it. githubMainProtected: NULL until checked.
@@ -278,6 +278,9 @@ export default function baseline(db: DatabaseSync): void {
   if (!jobColumns.has("interruptions")) db.exec("ALTER TABLE auto_review_jobs ADD COLUMN interruptions INTEGER NOT NULL DEFAULT 0");
   if (!jobColumns.has("changes")) db.exec("ALTER TABLE auto_review_jobs ADD COLUMN changes TEXT NOT NULL DEFAULT ''");
   if (!jobColumns.has("requeued")) db.exec("ALTER TABLE auto_review_jobs ADD COLUMN requeued INTEGER NOT NULL DEFAULT 0");
+  if (!jobColumns.has("humanChecks")) db.exec("ALTER TABLE auto_review_jobs ADD COLUMN humanChecks TEXT NOT NULL DEFAULT ''");
+  if (!jobColumns.has("humanChecksTicked")) db.exec("ALTER TABLE auto_review_jobs ADD COLUMN humanChecksTicked TEXT NOT NULL DEFAULT ''");
+  if (!jobColumns.has("humanChecksRevision")) db.exec("ALTER TABLE auto_review_jobs ADD COLUMN humanChecksRevision INTEGER NOT NULL DEFAULT 0");
   if (!jobColumns.has("handoff")) db.exec("ALTER TABLE auto_review_jobs ADD COLUMN handoff TEXT NOT NULL DEFAULT ''");
   if (!jobColumns.has("handoffPending")) db.exec("ALTER TABLE auto_review_jobs ADD COLUMN handoffPending INTEGER NOT NULL DEFAULT 0");
   // Older attempts and reviews keep NULL usage so the UI shows "—" rather than an invented 0.

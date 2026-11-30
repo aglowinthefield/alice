@@ -7,7 +7,7 @@ struct RepoBadge: View {
     var size: CGFloat = 32
 
     var body: some View {
-        let name = icon ?? "alice_smile"
+        let name = icon ?? "topiary_smile"
         ZStack {
             RoundedRectangle(cornerRadius: size * 0.31).fill(T.repoColor(color).opacity(0.16))
             if let image = Self.image(name) {
@@ -18,7 +18,7 @@ struct RepoBadge: View {
     }
 
     static func image(_ name: String) -> UIImage? {
-        for n in [name, "alice_smile"] {
+        for n in [name, "topiary_smile"] {
             if let path = Bundle.main.path(forResource: n, ofType: "png", inDirectory: "Icons") { return UIImage(contentsOfFile: path) }
         }
         return nil
@@ -31,7 +31,7 @@ struct BrandIcon: View {
         ZStack {
             RoundedRectangle(cornerRadius: size * 0.28).fill(T.card)
             RoundedRectangle(cornerRadius: size * 0.28).stroke(T.border)
-            if let image = RepoBadge.image("alice") {
+            if let image = RepoBadge.image("topiary") {
                 Image(uiImage: image).resizable().scaledToFit().padding(size * 0.1)
             }
         }
@@ -67,12 +67,17 @@ struct BoardCounts: View {
 
 struct Toast: View {
     let message: String
+    var failed = true
     var body: some View {
         HStack(alignment: .top, spacing: 8) {
-            Image(systemName: "xmark.circle").foregroundStyle(T.destructive)
+            Image(systemName: failed ? "xmark.circle" : "checkmark.circle").foregroundStyle(failed ? T.destructive : T.status(.done))
             VStack(alignment: .leading, spacing: 2) {
-                Text("Action failed").font(.ui(14, .semibold))
-                Text(message).font(.ui(13)).foregroundStyle(T.mutedFg)
+                if failed {
+                    Text("Action failed").font(.ui(14, .semibold))
+                    Text(message).font(.ui(13)).foregroundStyle(T.mutedFg)
+                } else {
+                    Text(message).font(.ui(14))
+                }
             }
             Spacer(minLength: 0)
         }

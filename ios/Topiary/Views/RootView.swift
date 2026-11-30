@@ -41,7 +41,7 @@ struct RootView: View {
         }
         .screenBackground()
         .overlay(alignment: .bottom) {
-            if let message = store.toast { Toast(message: message).transition(.move(edge: .bottom).combined(with: .opacity)) }
+            if let message = store.toast { Toast(message: message, failed: store.toastFailed).transition(.move(edge: .bottom).combined(with: .opacity)) }
         }
         .animation(.easeOut(duration: 0.2), value: store.toast)
     }
@@ -56,8 +56,8 @@ struct ConnectView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
             HStack(spacing: 12) { BrandIcon(size: 44); Wordmark(size: 26) }
-            Text("Connect to your Alice server").font(.ui(22, .semibold))
-            Text("Enter the address the server is reachable at, for example mochi (port 4317 is assumed unless you add one). The server must list that hostname in ALICE_ALLOWED_HOSTS.")
+            Text("Connect to your Topiary server").font(.ui(22, .semibold))
+            Text("Enter the address the server is reachable at, for example mochi (port 4317 is assumed unless you add one). The server must list that hostname in TOPIARY_ALLOWED_HOSTS.")
                 .font(.ui(14)).foregroundStyle(T.mutedFg)
             TextField("host:4317", text: $address)
                 .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)

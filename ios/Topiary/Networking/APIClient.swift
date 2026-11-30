@@ -1,8 +1,8 @@
 import Foundation
 
-/// Talks to an Alice server's JSON API (`/api/...`), the same endpoints the web board uses.
+/// Talks to a Topiary server's JSON API (`/api/...`), the same endpoints the web board uses.
 ///
-/// The server only answers requests whose Host is loopback or listed in `ALICE_ALLOWED_HOSTS`,
+/// The server only answers requests whose Host is loopback or listed in `TOPIARY_ALLOWED_HOSTS`,
 /// so the base URL must use one of those names (for example `http://mochi:4317`).
 /// URLSession sends no Origin header, which the server's mutation check accepts.
 struct APIError: LocalizedError {
@@ -17,9 +17,9 @@ final class APIClient: @unchecked Sendable {
     private let decoder: JSONDecoder
     private let encoder = JSONEncoder()
 
-    init(baseURL: URL) {
+    /// Tests pass a configuration whose protocol classes answer in place of a server.
+    init(baseURL: URL, configuration config: URLSessionConfiguration = .default) {
         self.baseURL = baseURL
-        let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 30
         config.waitsForConnectivity = false
         session = URLSession(configuration: config)

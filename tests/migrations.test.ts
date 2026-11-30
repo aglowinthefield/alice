@@ -13,7 +13,7 @@ const names = (db: DatabaseSync) => (db.prepare("SELECT name FROM migrations ORD
 const notes = (db: DatabaseSync) => (db.prepare("SELECT body FROM notes").all() as { body: string }[]).map(row => row.body);
 /** A database file removed when the test ends. Migrations run on their own connection, so they need a file, not :memory:. */
 function scratch(t: TestContext): DatabaseSync {
-  const dir = mkdtempSync(join(tmpdir(), "alice-migrations-")), db = new DatabaseSync(join(dir, "test.sqlite"));
+  const dir = mkdtempSync(join(tmpdir(), "topiary-migrations-")), db = new DatabaseSync(join(dir, "test.sqlite"));
   t.after(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
   return db;
 }
@@ -27,7 +27,7 @@ function schema(db: DatabaseSync) {
 }
 
 test("a database made by the first release upgrades to the current schema and keeps its cards, runs and boards", () => {
-  const dir = mkdtempSync(join(tmpdir(), "alice-migrations-"));
+  const dir = mkdtempSync(join(tmpdir(), "topiary-migrations-"));
   try {
     // The whole schema of the first commit (0b55665), with one board, a failed card and its run.
     const path = join(dir, "old.sqlite"), old = new DatabaseSync(path);
@@ -64,7 +64,7 @@ test("a database made by the first release upgrades to the current schema and ke
 });
 
 test("a run started on a database whose turnsIncomplete column defaults to 1 still counts every turn", () => {
-  const dir = mkdtempSync(join(tmpdir(), "alice-migrations-"));
+  const dir = mkdtempSync(join(tmpdir(), "topiary-migrations-"));
   try {
     // Databases from before turn counts gained the column with DEFAULT 1, which used to mark every later run as an estimate.
     const board = new Board(join(dir, "board.sqlite")), db = board.sqlite;
@@ -79,7 +79,7 @@ test("a run started on a database whose turnsIncomplete column defaults to 1 sti
 });
 
 test("a database from the last release before migrations upgrades to the same schema as a fresh one", () => {
-  const dir = mkdtempSync(join(tmpdir(), "alice-migrations-"));
+  const dir = mkdtempSync(join(tmpdir(), "topiary-migrations-"));
   try {
     preMigrationDatabase(join(dir, "old.sqlite")).close();
     const upgraded = new Board(join(dir, "old.sqlite")), fresh = new Board(join(dir, "fresh.sqlite"));

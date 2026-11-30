@@ -2,6 +2,7 @@ import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { constants, DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
+import { nodeTooOld } from "./platform.js";
 
 /**
  * A schema change: one file in server/migrations named `<UTC yyyymmddThhmm>-<what>.ts` whose default export changes
@@ -9,7 +10,8 @@ import { pathToFileURL } from "node:url";
  * branches that each add one never pick the same name, and each runs once, recorded by name in the `migrations`
  * table the baseline creates, so one merged after a later-named one still runs. A migration imports only node: modules
  * and copies any app value it needs, so a later change to the app never changes what it writes (and never forms an
- * import cycle with board.ts, which waits on the top-level await below).
+ * import cycle with board.ts, which waits on the top-level await below). A migration must not use conflict clauses
+ * that end the transaction (OR ROLLBACK), because writes after an implicit rollback would commit outside it.
  */
 export type Migration = { name: string; up: (db: DatabaseSync) => void };
 
@@ -36,6 +38,9 @@ export const migrations: Migration[] = await Promise.all(migrationOrder(readdirS
 
 /** Runs each migration the database hasn't recorded, each in its own transaction. A failure rolls that one back and stops. */
 export function migrate(db: DatabaseSync, list: Migration[] = migrations): void {
+  // The runner's transaction guard is setAuthorizer, so on older Node every start would fail inside the first migration.
+  const tooOld = nodeTooOld(process.versions.node);
+  if (tooOld) throw new Error(tooOld);
   // An await or a yield would let the transaction commit before the rest of the body ran, so only plain functions run.
   for (const { name, up } of list) if (typeof up !== "function" || Object.getPrototypeOf(up) !== Function.prototype)
     throw new Error(`Migration ${name} must export a plain synchronous function, not an async function or a generator`);

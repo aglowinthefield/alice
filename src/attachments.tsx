@@ -23,23 +23,31 @@ const attachmentsUrl = (boardId: string, cardId: string) =>
   `/api/boards/${boardId}/cards/${cardId}/attachments`;
 
 /** Streams the file as the raw request body, so a large file never goes through JSON or memory. */
-export async function uploadAttachment(
+export const uploadAttachment = (
   boardId: string,
   cardId: string,
   file: File,
-): Promise<Attachment> {
-  const response = await fetch(
-    `${attachmentsUrl(boardId, cardId)}?name=${encodeURIComponent(file.name)}`,
-    {
-      method: "POST",
-      headers: { "Content-Type": file.type || "application/octet-stream" },
-      body: file,
-    },
-  );
+): Promise<Attachment> => upload(attachmentsUrl(boardId, cardId), file);
+
+/** Uploads a file for a card not made yet; the create that lists the returned ID in `uploads` attaches it. */
+export const stageUpload = (
+  boardId: string,
+  file: File,
+  signal?: AbortSignal,
+): Promise<{ id: string }> =>
+  upload(`/api/boards/${boardId}/uploads`, file, signal);
+
+async function upload<T>(url: string, file: File, signal?: AbortSignal) {
+  const response = await fetch(`${url}?name=${encodeURIComponent(file.name)}`, {
+    method: "POST",
+    headers: { "Content-Type": file.type || "application/octet-stream" },
+    body: file,
+    signal,
+  });
   const data = await response.json();
   if (!response.ok)
     throw new Error(data.error ?? `Upload failed (${response.status})`);
-  return data as Attachment;
+  return data as T;
 }
 
 export function formatSize(bytes: number): string {
@@ -57,7 +65,7 @@ export function formatSize(bytes: number): string {
 /** Asks before an attachment is deleted; resolves true only when the user picks Delete. */
 export function confirmDeleteAttachment(item: Attachment): Promise<boolean> {
   return confirmAction(
-    `Alice permanently deletes "${item.name}". You cannot undo this.`,
+    `Topiary permanently deletes "${item.name}". You cannot undo this.`,
     {
       title: "Delete attachment?",
       confirmLabel: "Delete attachment",

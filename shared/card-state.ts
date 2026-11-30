@@ -153,6 +153,10 @@ export function cardActivity(
 const isFinished = (status: CardStatus) =>
   status === "done" || status === "archived";
 
+/** Whether pickup leaves a blocked card waiting: an unstarted one does, but one with attempts has its worktree and may retry. */
+export const waitsOnDependencies = (card: Pick<Card, "blocked" | "attempts">) =>
+  card.blocked && card.attempts === 0;
+
 /**
  * The cards this card still waits on, from the cards the caller already has. Only Today's list
  * leaves cards out, and only archived (finished) ones, so a missing dependency is skipped.

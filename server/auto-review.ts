@@ -1,7 +1,7 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { execFileSync } from "./blocking.js";
-import { command, killTree } from "./platform.js";
+import { killTree, spawnTree } from "./platform.js";
 import { Board, RunLimitError, type Attachment, type Card, type RepoBoard, type Run } from "./board.js";
 import { agentsInStream, settledReply, usageInStream } from "./agent.js";
 import { piModelArgs } from "../shared/agent-models.js";
@@ -50,15 +50,15 @@ const replayTimeoutMs = 60_000;
 
 /**
  * `then`'s card changes replayed onto `now`'s base, as a tree, or null when they conflict, Git fails, or it takes longer
- * than `timeoutMs`. Git runs in its own process group so a timeout stops any merge driver it started too.
+ * than `timeoutMs`. Git runs through `spawnTree` so a timeout stops any merge driver it started too.
  */
 function replay(cwd: string, then: ReviewedWork, now: ReviewedWork, timeoutMs: number): Promise<string | null> {
   return new Promise(resolve => {
-    const child = spawn("git", ["-C", cwd, "merge-tree", "--write-tree", `--merge-base=${then.base}`, now.base, then.tree], { stdio: ["ignore", "pipe", "ignore"], detached: process.platform !== "win32" });
+    const child = spawnTree("git", ["-C", cwd, "merge-tree", "--write-tree", `--merge-base=${then.base}`, now.base, then.tree], { stdio: ["ignore", "pipe", "ignore"] });
     let out = "";
     const done = (tree: string | null) => { clearTimeout(timer); resolve(tree); };
     const timer = setTimeout(() => {
-      try { if (process.platform === "win32") killTree(child, "SIGKILL"); else process.kill(-child.pid!, "SIGKILL"); } catch { /* Already gone. */ }
+      try { killTree(child, "SIGKILL"); } catch { /* Already gone. */ }
       // A driver that survived would hold the pipe open, so answer without waiting for `close`.
       child.stdout?.destroy();
       done(null);
@@ -138,13 +138,17 @@ export class ReviewProgress {
   private turns = 0;
   private tools = new Map<string, number>();
   private narration = "";
+  /** The latest tool the reviewer called, or "" before its first. */
+  tool = "";
   constructor(private readonly startedAt: number) {}
   feed(line: string): void {
     let event: { type?: string; toolName?: unknown; message?: { role?: string; content?: unknown } };
     try { event = JSON.parse(line); } catch { return; }
     if (event.type === "turn_start") this.turns++;
-    if (event.type === "tool_execution_start" && typeof event.toolName === "string" && /^[a-z][a-z0-9_-]{0,40}$/i.test(event.toolName))
+    if (event.type === "tool_execution_start" && typeof event.toolName === "string" && /^[a-z][a-z0-9_-]{0,40}$/i.test(event.toolName)) {
+      this.tool = event.toolName;
       this.tools.set(event.toolName, (this.tools.get(event.toolName) ?? 0) + 1);
+    }
     if (event.type === "message_end" && event.message?.role === "assistant" && Array.isArray(event.message.content)) {
       // Redacted first: stripping Markdown or shortening the sentence would break an exact match on a secret.
       const text = redact(event.message.content.map((part: { type?: string; text?: unknown }) => part?.type === "text" && typeof part.text === "string" ? part.text : "").join("")).trim();
@@ -212,7 +216,7 @@ export function reviewerVerdict(stream: string): ReviewerVerdict {
 
 export class AutoReview {
   /** Reviews in progress, by run id. A board runs at most `autoReviewConcurrency` at once; boards do not share a limit. */
-  private activeReviews = new Map<string, { cardId: string; repo: string }>();
+  private activeReviews = new Map<string, { cardId: string; repo: string; tool: string }>();
   private reviewers = new Map<string, ChildProcess>();
   private draining = false;
   private timer: ReturnType<typeof setInterval> | undefined;
@@ -243,6 +247,16 @@ export class AutoReview {
   /** The cards being reviewed right now. */
   get activeCardIds(): string[] { return [...this.activeReviews.values()].map(item => item.cardId); }
   /**
+   * The reviewer agents running now, each with its latest tool ("" before its first). A review is listed only while
+   * its reviewer runs, not while the job drafts or pushes the pull request afterwards; its slot is held all along.
+   */
+  get inProgress(): { runId: string; cardId: string; tool: string }[] {
+    return [...this.reviewers.keys()].flatMap(runId => {
+      const item = this.activeReviews.get(runId);
+      return item ? [{ runId, cardId: item.cardId, tool: item.tool }] : [];
+    });
+  }
+  /**
    * Starts the oldest waiting reviews of each board that has a free slot, and resolves once those it started have
    * finished. Reviews started by an earlier tick keep running and keep their slots.
    */
@@ -250,7 +264,7 @@ export class AutoReview {
     if (this.draining) return;
     // A card whose parent merged during its review is brought up to date first, so the review it gets next sees
     // current main. Rare, and only checked when something waits.
-    if (this.board.listDeferredDependentUpdates().length) {
+    if (this.board.listDeferredDependentUpdates().length || this.board.listDeferredConflictChecks().length) {
       try { await this.integration.retryDeferredDependents(); }
       catch (error) { console.error(`Could not retry dependent updates: ${String(error)}`); }
     }
@@ -264,7 +278,7 @@ export class AutoReview {
       // A review runs the repository's checks like a card run, so it takes a machine-wide agent slot. The rest wait for
       // a later tick. `process` claims the job before its first await, so the count below includes it next time round.
       if (this.board.atMachineCapacity()) break;
-      this.activeReviews.set(candidate.run.id, { cardId: candidate.card.id, repo: candidate.card.repo });
+      this.activeReviews.set(candidate.run.id, { cardId: candidate.card.id, repo: candidate.card.repo, tool: "" });
       started.push(this.process(candidate.card, candidate.run, candidate.board).finally(() => this.activeReviews.delete(candidate.run.id)));
     }
     await Promise.all(started);
@@ -295,11 +309,14 @@ export class AutoReview {
     let fingerprint = "", work = "", reviewedWork = "";
     /** Whether the hand-off below comes from the work alone, so `keepHandoff` may reuse it; never a reviewer failure. */
     let fromWorkAlone = false;
+    /** Why the approval may no longer act on its own: unattended review was turned off, or back on, during the review. */
+    const settingsChanged = () => {
+      const current = this.board.getBoard(repoBoard.id);
+      return !current?.autoReviewEnabled || current.autoReviewEnabledAt !== repoBoard.autoReviewEnabledAt ? "Auto-review was disabled or its settings changed" : "";
+    };
     /** The checks of an approval whose work was verified unchanged; kept if opening the pull request fails. */
     let approvedChecks: string[] | undefined;
-    // Local main moves while a review runs (another card merges, an update fast-forwards it), which changes the
-    // fingerprint but not this card's work. Only a new run or a new tree stops the review; when only main moved,
-    // carry on with the fingerprint for the current main.
+    // Only a new run or a new tree stops the review. The fingerprint is read again, so what follows acts on the current one.
     const stillSameWork = (latest: Card, during: string) => {
       const now = this.integration.reviewState(latest);
       if (now.work !== work) {
@@ -344,7 +361,9 @@ export class AutoReview {
       const latest = this.board.getCard(card.id);
       if (!latest || latest.title !== card.title || latest.body !== card.body) throw new PublicReviewError("Card changed during agent review");
       stillSameWork(latest, "agent review");
-      if (verdict.verdict === "request_changes" && this.sendBack && this.board.reviewerSendBacks(card.id) < maxReviewerSendBacks) {
+      // Topiary's own conflict repair on a local board is never sent back for another run: its findings go to a person.
+      const repair = !pullRequests && this.board.repairMergeRun(card.id) === run.id;
+      if (verdict.verdict === "request_changes" && this.sendBack && !repair && this.board.reviewerSendBacks(card.id) < maxReviewerSendBacks) {
         this.board.finishAutoReview(run.id, "needs_human", `Sent back to the implementer: ${verdict.reason}`, fingerprint, verdict.changes, "", { reviewed });
         try { this.sendBack(latest); console.log(`Auto-review sent card ${card.id} back to its implementer`); }
         catch (error) {
@@ -368,17 +387,23 @@ export class AutoReview {
         // On a pull-request board with automatic pull requests this hand-off opens a draft PR carrying these findings.
         const findings = findingsText(verdict);
         const checks = { humanChecks: verdict.humanChecks };
-        this.board.finishAutoReview(run.id, "needs_human", `Agent requested ${verdict.verdict === "request_changes" ? "changes" : "human review"}: ${verdict.reason}${verdict.changes ? ` ${JSON.stringify(verdict.changes)}` : ""}`, fingerprint, undefined, verdict.verdict === "request_changes" ? `The agent reviewer asked for changes, and the card is out of reruns:\n\n${findings}` : `The agent reviewer left this for a person:\n\n${findings}`, { ...checks, reviewedWork });
+        if (repair) this.board.takeRepairMerge(card.id);
+        const handoff = verdict.verdict !== "request_changes" ? `The agent reviewer left this for a person:\n\n${findings}`
+          : repair ? `The agent reviewer asked for changes to Topiary's automatic conflict repair, which goes to a person instead of another run:\n\n${findings}`
+            : `The agent reviewer asked for changes, and the card is out of reruns:\n\n${findings}`;
+        this.board.finishAutoReview(run.id, "needs_human", `Agent requested ${verdict.verdict === "request_changes" ? "changes" : "human review"}: ${verdict.reason}${verdict.changes ? ` ${JSON.stringify(verdict.changes)}` : ""}`, fingerprint, undefined, handoff, { ...checks, reviewedWork });
         console.error(`Auto-review left card ${card.id} for a human: ${verdict.verdict}`);
         return;
       }
       const checks = { humanChecks: verdict.humanChecks };
       // The work is verified unchanged, so a failed draft or push below still leaves this list for the person.
       approvedChecks = verdict.humanChecks;
-      // Nothing merges into local main without a person: on a local board, and on a pull-request board where Topiary
-      // cannot push, the agent's approval is advice and the card waits in Review for Approve.
+      // On a local board, and on a pull-request board where Topiary cannot push, the agent's approval is advice and the
+      // card waits in Review for Approve. The exception is the automatic repair of a local card's conflict with main,
+      // which merges without a second Approve when it changed only the conflicting files.
       if (!pullRequests || !this.openPullRequest) {
         this.board.finishAutoReview(run.id, "approved", verdict.reason, fingerprint, undefined, "", { ...checks, work });
+        if (!pullRequests && this.integration.mergeRepairedConflict(latest, fingerprint, verdict.humanChecks ?? [], () => settingsChanged().toLowerCase())) this.board.markAutoReviewMerged(run.id);
         return;
       }
       // A card it depends on merged during this review, so the approved tree is on an old main. The next tick brings
@@ -387,8 +412,7 @@ export class AutoReview {
         this.board.finishAutoReview(run.id, "approved", `${verdict.reason}\n\nA card this one depends on merged during the review, so Topiary brings it up to date with main and reviews it again before opening the pull request.`, fingerprint, undefined, "", checks);
         return;
       }
-      const current = this.board.getBoard(repoBoard.id);
-      if (!current?.autoReviewEnabled || current.autoReviewEnabledAt !== repoBoard.autoReviewEnabledAt) throw new PublicReviewError("Auto-review was disabled or its settings changed");
+      if (settingsChanged()) throw new PublicReviewError(settingsChanged());
       // The PR is where the work waits now: GitHub's checks and reviews decide the merge, and the card goes Done
       // when the PR merges. Pushing runs the repository's pre-push hook; a refusal goes back to the implementer.
       this.board.setAutoReviewProgress(run.id, "Agent approved; pushing the branch and opening the pull request…");
@@ -427,7 +451,7 @@ export class AutoReview {
     // The prompt goes on stdin, which Pi reads as the first message: Windows refuses a command line over 32,767
     // characters, and a re-review carrying ten earlier findings can pass that.
     const args = ["--print", "--mode", "json", "--no-session", ...models];
-    const child = spawn(...command(this.piBin, args), { cwd, stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, ...this.board.sharedCacheEnvFor(repo), IMPRESSION_SESSION: "off" } });
+    const child = spawnTree(this.piBin, args, { cwd, stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, ...this.board.sharedCacheEnvFor(repo), IMPRESSION_SESSION: "off" } });
     // A reviewer that exits without reading it fails on its exit code below, not on a broken pipe.
     child.stdin?.on("error", () => {});
     child.stdin?.end(prompt);
@@ -444,6 +468,8 @@ export class AutoReview {
         pending += text;
         const lines = pending.split("\n"); pending = lines.pop() ?? "";
         for (const line of lines) progress.feed(line);
+        const active = this.activeReviews.get(runId);
+        if (active) active.tool = progress.tool;
         // A status line every few seconds is enough for the card to show the reviewer is alive and what it is doing.
         if (Date.now() - reportedAt >= 3000) { reportedAt = Date.now(); this.board.setAutoReviewProgress(runId, progress.text(Date.now())); }
       });

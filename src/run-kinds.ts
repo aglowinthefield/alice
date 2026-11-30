@@ -10,7 +10,7 @@ export const runKindLabels: Record<RunKind, string> = {
   rerun: "Manual rerun",
 };
 
-const runKindOrder: RunKind[] = [
+export const runKindOrder: RunKind[] = [
   "first",
   "send_back",
   "ci_fix",

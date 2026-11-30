@@ -1,16 +1,15 @@
 # Topiary
 
+![Clipped box hedges in rows and blocks on a hillside](docs/images/hedges.jpg)
+
 <img src="docs/images/topiary.png" alt="Topiary" width="96" align="right" />
 
 A local kanban board that hands coding tasks to [Pi](https://pi.dev) agents, one Git worktree per card. Topiary merges nothing into your `main` branch until you approve it, apart from a card the agent reviewer approves after Pi repairs its conflict with `main`.
-
-![The Topiary board: cards in Triage and Ready lanes](docs/images/board.png)
 
 - [Why Topiary](#why-topiary)
 - [Problems it solves](#problems-it-solves)
 - [How to use](#how-to-use)
 - [Platforms](#platforms)
-- [A tour](#a-tour)
 - [What's next](#whats-next)
 - [Contributing](#contributing)
 - [Documentation](#documentation)
@@ -79,22 +78,6 @@ Everything else (the card lifecycle, dependencies, the visualizer, GitHub pull r
 | [iOS client](ios/README.md) | iOS | Preview. Build it from Xcode. Release signing and App Store distribution are out of scope for v1. |
 
 Both clients connect to a Topiary server you already run. The Tauri desktop client has no Electron or bundled backend: run `npm run desktop:dev` after installing the Tauri platform prerequisites, and see the desktop guide for server access, builds, tests and platform limits.
-
-## A tour
-
-These screenshots come from a demo board with real runs. Pi finished one card and you merged it. Another waits in Review, and two cards wait on it.
-
-**Review.** The diff shows what the agent changed against `main`. Comment on lines, send the card back with **Request changes**, or approve.
-
-![The Review tab: approve, request changes, and a unified diff of src/fetch.js](docs/images/review-diff.png)
-
-**Attempts.** Each run keeps its worktree path, a transcript grouped by turn, and its token cost. A retry continues the same Pi session.
-
-![The Attempts tab: one attempt with its transcript and cost](docs/images/card-attempt.png)
-
-**Visualizer.** Dependencies drawn as a graph. Dashed cards are blocked until the card they depend on is Done.
-
-![The Visualizer: one card in Review with two blocked cards depending on it](docs/images/visualizer.png)
 
 ## What's next
 

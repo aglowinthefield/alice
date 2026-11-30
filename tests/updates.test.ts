@@ -218,14 +218,18 @@ test("the server's module graph includes the src files it imports and nothing el
   assert.ok(!files.has("src/style.css"));
 });
 
-test("the timer installs UI-only updates on its own and leaves restarts for the button", async () => {
-  for (const [path, expected] of [["src/style.css", { swapped: 1, restarted: 0, pending: 0 }], ["server/worker.ts", { swapped: 0, restarted: 0, pending: 1 }]] as const) {
+test("the timer installs UI-only updates on its own and restarts only while nothing runs", async () => {
+  for (const [path, idle, expected] of [
+    ["src/style.css", false, { swapped: 1, restarted: 0, pending: 0 }],
+    ["server/worker.ts", false, { swapped: 0, restarted: 0, pending: 1 }],
+    ["server/worker.ts", true, { swapped: 0, restarted: 1, pending: 1 }],
+  ] as const) {
     const { repo, close } = changeFixture(path);
     try {
       let restarted = 0, swapped = 0;
       const updates = new Updates(repo, fastForward(repo), () => restarted++, () => swapped++);
-      await updates.poll();
-      assert.deepEqual({ swapped, restarted, pending: updates.state.commits.length }, expected, path);
+      await updates.poll(idle);
+      assert.deepEqual({ swapped, restarted, pending: updates.state.commits.length }, expected, `${path}, idle: ${idle}`);
     } finally { close(); }
   }
 });

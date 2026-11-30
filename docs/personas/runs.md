@@ -44,4 +44,4 @@ Agent runs cost money; nothing else here does. On the topiary board a card's run
 
 - `npm ci`, then `npm test` (Node 24) and `npm run build` (format, lint, typecheck, Vite).
 - Focused: `node --import tsx --import ./tests/setup.ts --test tests/worker.test.ts tests/auto-pickup.test.ts`.
-- The live board runs on mochi (`http://mochi:4317`); `topiary pickup` and `topiary agents` show the limits in force.
+- On a running server, `topiary pickup` and `topiary agents` show the limits in force.

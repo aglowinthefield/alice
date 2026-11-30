@@ -46,13 +46,13 @@ async function withServer(env: Record<string, string>, run: (port: number) => Pr
 
 test("remote hostnames are rejected unless listed in TOPIARY_ALLOWED_HOSTS", async () => {
   await withServer({}, async port => {
-    assert.equal(await call(port, "mochi:4317"), 403);
+    assert.equal(await call(port, "topiary:4317"), 403);
   });
-  await withServer({ TOPIARY_ALLOWED_HOSTS: "mochi, mochi.tail1234.ts.net" }, async port => {
-    assert.equal(await call(port, "mochi:4317"), 200);
-    assert.equal(await call(port, "MOCHI.tail1234.ts.net"), 200);
+  await withServer({ TOPIARY_ALLOWED_HOSTS: "topiary, topiary.example.ts.net" }, async port => {
+    assert.equal(await call(port, "topiary:4317"), 200);
+    assert.equal(await call(port, "TOPIARY.example.ts.net"), 200);
     assert.equal(await call(port, "evil.example"), 403);
-    assert.notEqual(await call(port, "mochi", "POST", "https://mochi.tail1234.ts.net"), 403);
-    assert.equal(await call(port, "mochi", "POST", "https://evil.example"), 403);
+    assert.notEqual(await call(port, "topiary", "POST", "https://topiary.example.ts.net"), 403);
+    assert.equal(await call(port, "topiary", "POST", "https://evil.example"), 403);
   });
 });

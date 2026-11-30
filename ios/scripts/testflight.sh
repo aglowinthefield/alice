@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Archive the app on the Mac (visitingstar) and upload it to TestFlight.
+# Archive the app on the Mac (MAC_HOST) and upload it to TestFlight.
 # Needs an App Store Connect API key at ~/.appstoreconnect/private_keys/AuthKey_<ASC_KEY_ID>.p8 on the Mac.
 # Usage: ASC_KEY_ID=... ASC_ISSUER_ID=... ios/scripts/testflight.sh [build-number]
 set -euo pipefail
-HOST=${MAC_HOST:-visitingstar}
+HOST=${MAC_HOST:?set MAC_HOST to the Mac that builds the app}
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 BUILD=${1:-$(date +%y%m%d%H%M)}
 rsync -az --delete --exclude build --exclude '*.xcodeproj' "$HERE/" "$HOST:code/topiary-ios/"

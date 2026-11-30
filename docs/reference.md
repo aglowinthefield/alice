@@ -411,9 +411,9 @@ By default the server binds to 127.0.0.1 and only accepts local `Host` and `Orig
 topiary service install --host <tailnet IP>
 ```
 
-Then add `TOPIARY_ALLOWED_HOSTS=mochi,mochi.tailnet.ts.net` to `~/.config/topiary/topiary.env` and run `topiary service restart`.
+Then add `TOPIARY_ALLOWED_HOSTS=topiary,topiary.example.ts.net` to `~/.config/topiary/topiary.env` and run `topiary service restart`.
 
-`TOPIARY_HOST` is the bind address (prefer the tailnet IP). `TOPIARY_ALLOWED_HOSTS` lists extra hostnames, without ports, accepted in `Host` and `Origin`. From another machine, `TOPIARY_URL=mochi TOPIARY_ALLOW_REMOTE=1 topiary ...` reaches it. Like the desktop and iOS apps, an address without a scheme tries HTTPS, then HTTP, and one without a port uses 4317. Repository paths and merges are on the server's disk.
+`TOPIARY_HOST` is the bind address (prefer the tailnet IP). `TOPIARY_ALLOWED_HOSTS` lists extra hostnames, without ports, accepted in `Host` and `Origin`. From another machine, `TOPIARY_URL=topiary.example.ts.net TOPIARY_ALLOW_REMOTE=1 topiary ...` reaches it. Like the desktop and iOS apps, an address without a scheme tries HTTPS, then HTTP, and one without a port uses 4317. Repository paths and merges are on the server's disk.
 
 ### HTTPS on a tailnet
 
@@ -450,8 +450,8 @@ When the fetch brings new commits, a notice in the bottom-left corner says how m
 Pi runs with the Topiary server account's files and credentials, and Topiary doesn't sandbox it. The [trust model](security.md) lists what a run can read and write, the commands Topiary runs, what leaves the machine, what Topiary stores, and when it pushes.
 
 - Pi is told not to commit, push, or publish during a run. **That instruction isn't a sandbox.** Only run agents on repositories you trust.
-- Topiary sets `IMPRESSION_SESSION` on every Pi process it starts. Card runs get `read`: [Impression](https://github.com/aglowinthefield/impression), if installed, gives them memories but never uploads their transcripts. Reviewers, PR drafts and chat topics get `off`, so a reviewer judges from the card, the diff and the repository alone. Chats and card discussions run Pi as you would.
-- Every run, retry, pickup, and review can spend model tokens. Topiary records the tokens and cost Pi reports, A daily cost budget stops automatic pickup, and a per-run cost limit stops a run that spends more than it. Both apply only while the board's Limits switch is on; the run time limit always does.
+- Topiary sets `IMPRESSION_SESSION` on every Pi process it starts. Card runs get `read`: Impression, if installed, gives them memories but never uploads their transcripts. Reviewers, PR drafts and chat topics get `off`, so a reviewer judges from the card, the diff and the repository alone. Chats and card discussions run Pi as you would.
+- Every run, retry, pickup, and review can spend model tokens. Topiary records the tokens and cost Pi reports. A daily cost budget stops automatic pickup, and a per-run cost limit stops a run that spends more than it. Both apply only while the board's Limits switch is on; the run time limit always does.
 
 ## Development
 

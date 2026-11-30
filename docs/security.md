@@ -30,7 +30,7 @@ Every Pi process Topiary starts runs with the server account's permissions. Its 
 - Board chat works in your main checkout. It is told to edit files there only when you ask.
 - The prompt for a CI fix run authorizes `gh pr edit`, `gh pr comment`, and `gh run rerun --failed` on that card's own pull request. It is still told not to push.
 - Every process can reach Topiary's API, which has no authentication. Card runs get `TOPIARY_URL` so `topiary attach` can save evidence, and board chat drives the board through the CLI. An agent could start, approve, or archive cards the same way you can.
-- `IMPRESSION_SESSION` is `read` for card runs and `off` for reviewers, drafts, and chat topics, so [Impression](https://github.com/aglowinthefield/impression) never uploads their transcripts. Chats and discussions run with your own setting.
+- `IMPRESSION_SESSION` is `read` for card runs and `off` for reviewers, drafts, and chat topics, so Impression never uploads their transcripts. Chats and discussions run with your own setting.
 
 ## Commands Topiary runs
 

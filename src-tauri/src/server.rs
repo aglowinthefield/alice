@@ -229,15 +229,15 @@ mod tests {
                 .collect()
         };
         assert_eq!(
-            urls(" mochi.example.ts.net ", true),
+            urls(" topiary.example.ts.net ", true),
             [
-                "https://mochi.example.ts.net:4317/",
-                "http://mochi.example.ts.net:4317/"
+                "https://topiary.example.ts.net:4317/",
+                "http://topiary.example.ts.net:4317/"
             ]
         );
         assert_eq!(
-            urls("mochi.example.ts.net:4318", false),
-            ["https://mochi.example.ts.net:4318/"]
+            urls("topiary.example.ts.net:4318", false),
+            ["https://topiary.example.ts.net:4318/"]
         );
         assert_eq!(urls("topiary.example:443", false), ["https://topiary.example/"]);
         assert_eq!(

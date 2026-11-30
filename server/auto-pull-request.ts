@@ -32,9 +32,12 @@ export class AutoPullRequest {
     if (this.draining) return;
     const started: Promise<void>[] = [];
     for (const { card, run } of this.board.listAutoPullRequestCandidates()) {
-      if (this.active.has(card.id) || !this.board.claimAutoPullRequest(card.id, run.id)) continue;
+      if (this.active.has(card.id)) continue;
+      // Drafting runs Pi and the push runs the repository's hooks, so each takes an agent slot; the rest wait for a later tick.
+      if (this.board.atMachineCapacity()) break;
+      if (!this.board.claimAutoPullRequest(card.id, run.id)) continue;
       this.active.add(card.id);
-      started.push(this.process(card, run.id).finally(() => this.active.delete(card.id)));
+      started.push(this.process(card, run.id).finally(() => { this.board.finishAutoPullRequest(run.id); this.active.delete(card.id); }));
     }
     await Promise.all(started);
   }

@@ -1,4 +1,5 @@
 import { test } from "node:test";
+import { blockingStats } from "../server/blocking.js";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { execFileSync } from "node:child_process";
@@ -7,9 +8,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Board } from "../server/board.js";
 import { Integration } from "../server/integration.js";
-import { AutoReview, personaPaths, promptDiff, reviewerPrompt, reviewerVerdict } from "../server/auto-review.js";
+import { AutoReview, personaPaths, promptDiff, reviewerPrompt, reviewerVerdict, sinceInstruction } from "../server/auto-review.js";
 import { RunLimitError, StaleChecklistError } from "../server/board.js";
 import { AutoPickup } from "../server/auto-pickup.js";
+import { cardHistory } from "../server/card-history.js";
+import { renderMetrics } from "../server/metrics.js";
 import { Worker } from "../server/worker.js";
 
 function git(repo: string, ...args: string[]) { return execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" }).trim(); }
@@ -413,11 +416,11 @@ test("an archived board's cards are not reconciled, so a deleted scratch reposit
   } finally { item.close(); }
 });
 
-test("the agent reviewer uses the repository's review model before the prompt", async () => {
+test("the agent reviewer uses the repository's review model and reads its prompt on stdin", async () => {
   const item = fixture();
   try {
     const argsFile = join(item.dir, "args.txt");
-    writeFileSync(join(item.dir, "fake-pi"), `#!/bin/sh\nprintf '%s\\n' "$@" > '${argsFile}'\ncat <<'EVENTS'\n${settle('{"verdict":"needs_human","reason":"Check manually"}')}EVENTS\n`);
+    writeFileSync(join(item.dir, "fake-pi"), `#!/bin/sh\nprintf '%s\\n' "$@" > '${argsFile}'\ncat > '${argsFile}.prompt'\ncat <<'EVENTS'\n${settle('{"verdict":"needs_human","reason":"Check manually"}')}EVENTS\n`);
     item.board.updateSettings({ agentModels: { work: { model: "anthropic/claude-sonnet-4-5", thinking: "" }, conflict: { model: "", thinking: "" }, review: { model: "anthropic/claude-haiku-4-5", thinking: "low" }, draft: { model: "", thinking: "" } } });
     item.board.setAgentModels(item.repoBoard.id, { review: { model: "openai-codex/gpt-5.5" } });
     item.board.setAutoReview(item.repoBoard.id, true);
@@ -425,13 +428,14 @@ test("the agent reviewer uses the repository's review model before the prompt", 
     const { run } = item.reviewedCard();
     await item.auto.tick();
     assert.equal(item.board.getAutoReviewJob(run.id)?.state, "needs_human");
-    const args = readFileSync(argsFile, "utf8").split("\n");
-    const separator = args.indexOf("--");
-    assert.deepEqual(args.slice(separator - 4, separator), ["--model", "openai-codex/gpt-5.5", "--thinking", "low"]);
+    const args = readFileSync(argsFile, "utf8").trim().split("\n");
+    assert.deepEqual(args.slice(-4), ["--model", "openai-codex/gpt-5.5", "--thinking", "low"]);
     // The reviewer is fully capable: it keeps tools, extensions, MCP, skills, and context files like card runs do.
     for (const flag of ["--no-tools", "--no-extensions", "--no-mcp", "--no-skills", "--no-context-files"]) assert.ok(!args.includes(flag), flag);
-    assert.match(args[separator + 1], /independent reviewer/);
-    assert.match(args.slice(separator + 1).join("\n"), /Verification is yours to do/);
+    // The prompt goes on stdin, so its length never meets Windows' command-line limit.
+    const prompt = readFileSync(`${argsFile}.prompt`, "utf8");
+    assert.match(prompt, /^Review the following Topiary card as an independent reviewer/);
+    assert.match(prompt, /Verification is yours to do/);
   } finally { item.close(); }
 });
 
@@ -806,7 +810,7 @@ test("the reviewer sees the implementer's report and the card's attachments, so 
   const item = fixture('{"verdict":"needs_human","reason":"Check manually"}');
   try {
     const argsFile = join(item.dir, "args.txt");
-    writeFileSync(join(item.dir, "fake-pi"), `#!/bin/sh\nprintf '%s\\n' "$@" > '${argsFile}'\ncat <<'EVENTS'\n${settle('{"verdict":"needs_human","reason":"Check manually"}')}EVENTS\n`);
+    writeFileSync(join(item.dir, "fake-pi"), `#!/bin/sh\nprintf '%s\\n' "$@" > '${argsFile}'\ncat > '${argsFile}.prompt'\ncat <<'EVENTS'\n${settle('{"verdict":"needs_human","reason":"Check manually"}')}EVENTS\n`);
     item.board.setAutoReview(item.repoBoard.id, true);
     await new Promise(resolve => setTimeout(resolve, 5));
     const card = item.board.createCard({ repo: item.repo, title: "Restyle the palette", body: "Attach dark and light screenshots" });
@@ -819,7 +823,7 @@ test("the reviewer sees the implementer's report and the card's attachments, so 
     item.board.addAttachment({ id: "shot", cardId: card.id, name: "palette-dark.png", type: "image/png", size: 10 });
     item.board.finish(run.id, "review");
     await item.auto.tick();
-    const prompt = readFileSync(argsFile, "utf8");
+    const prompt = readFileSync(`${argsFile}.prompt`, "utf8");
     assert.match(prompt, /implementer's report for this run[^\n]*\nRestyled the palette\. Screenshots attached for both themes\./);
     // The server joins the path with the platform's separator, so the expectation does too (and is not a RegExp: a
     // Windows path's backslashes would read as escapes).
@@ -976,10 +980,331 @@ test("on a pull-request board the reviewer is told that no pull request exists y
   try {
     pullRequestBoard(item);
     const prompt = join(item.dir, "prompt.txt");
-    writeFileSync(join(item.dir, "fake-pi"), `#!/bin/sh\nfor last; do :; done\nprintf '%s' "$last" > ${prompt}\ncat <<'EVENTS'\n${settle('{"verdict":"approve","reason":"ok"}')}EVENTS\n`);
+    writeFileSync(join(item.dir, "fake-pi"), `#!/bin/sh\ncat > ${prompt}\ncat <<'EVENTS'\n${settle('{"verdict":"approve","reason":"ok"}')}EVENTS\n`);
     await new Promise(resolve => setTimeout(resolve, 5));
     item.reviewedCard();
     await new AutoReview(item.board, new Integration(item.board, item.data), join(item.dir, "fake-pi"), undefined, async card => item.board.getCard(card.id)!).tick();
     assert.match(readFileSync(prompt, "utf8"), /none exists for this card yet[^.]*never a finding/);
+  } finally { item.close(); }
+});
+
+/**
+ * A pull-request card that already used both reviewer send-backs and whose run is in Review, with a 20-line README so
+ * main and the card can edit it far apart. `origin/main` follows local main, as after a fetch.
+ */
+async function outOfSendBacks(fakePi = (calls: string) => `#!/bin/sh\necho reviewed >> '${calls}'\ncat <<'EVENTS'\n${settle('{"verdict":"needs_human","reason":"Binary files need a person"}')}EVENTS\n`) {
+  const item = fixture();
+  const calls = join(item.dir, "reviews"), piBin = join(item.dir, "fake-pi");
+  writeFileSync(piBin, fakePi(calls));
+  const lines = (edit: (line: string, n: number) => string) => Array.from({ length: 20 }, (_, i) => edit(i ? `line ${i + 1}` : "original", i + 1)).join("\n") + "\n";
+  const commitMain = (file: string, content: string, message: string) => {
+    writeFileSync(join(item.repo, file), content); git(item.repo, "add", file);
+    git(item.repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", message);
+    git(item.repo, "update-ref", "refs/remotes/origin/main", "main");
+  };
+  commitMain("README.md", lines(line => line), "longer readme");
+  pullRequestBoard(item);
+  await new Promise(resolve => setTimeout(resolve, 5));
+  const current = item.reviewedCard(), cardId = current.card.id;
+  writeFileSync(join(current.worktree, "README.md"), lines((line, n) => n === 18 ? "line 18 from the card" : line));
+  for (const id of ["old-1", "old-2"]) item.board.sqlite.prepare("INSERT INTO auto_review_jobs(cardId,runId,state,startedAt,changes) VALUES (?,?,'needs_human','2020-01-01T00:00:00.000Z','[{}]')").run(cardId, id);
+  const integration = new Integration(item.board, item.data), pushed: string[] = [];
+  const auto = new AutoReview(item.board, integration, piBin, () => { throw new Error("must not rerun"); }, async card => { pushed.push(card.id); return card; });
+  return {
+    item, current, cardId, integration, auto, pushed, lines, commitMain,
+    /** Brings the worktree up to date with main, keeping the card's uncommitted work. */
+    upToDate: () => git(current.worktree, "merge", "-q", "--ff-only", "--autostash", "main"),
+    /** Another attempt on the card's worktree: a CI fix, a conflict repair, or a manual retry. */
+    attempt(source: "ci" | "conflict" | null, work: () => void) {
+      const run = item.board.claim(cardId);
+      item.board.attach(run.id, process.pid, current.worktree);
+      if (source) item.board.startCiFix(cardId, run.id, source);
+      work();
+      item.board.finish(run.id, "review");
+      return run;
+    },
+    reviews: () => existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n").length : 0,
+    reviewMetric: () => renderMetrics(item.board.statsInput(), { runs: 0, reviews: 0, pullRequests: 0 }, "test", blockingStats()).split("\n").filter(line => line.startsWith("topiary_agent_reviews_total")),
+    history: () => cardHistory(item.board.getCard(cardId)!, item.board.listCardEvents(cardId), item.board.listRuns(cardId), item.board.listAutoReviewJobs(cardId)).map(entry => entry.text),
+  };
+}
+
+test("out of reviewer send-backs, a card only main moved under keeps its hand-off and draft pull request; a CI fix is still reviewed", async () => {
+  const f = await outOfSendBacks(), { item, cardId, current } = f;
+  try {
+    await f.auto.tick();
+    assert.equal(f.reviews(), 1);
+    const handedOff = item.board.getAutoReviewJob(current.run.id)!;
+    assert.match(handedOff.handoff, /Binary files need a person/);
+    // Topiary opened the draft pull request for the hand-off.
+    assert.ok(item.board.claimAutoPullRequest(cardId, current.run.id));
+    item.board.recordPullRequest(cardId, { number: 7, url: "https://github.com/example/repo/pull/7", state: "OPEN" });
+    item.board.recordPullRequestPush(cardId, current.run.id);
+    const reviewsCounted = item.board.statsInput().reviews.length, metricBefore = f.reviewMetric();
+    assert.ok(metricBefore.length);
+
+    // Main edits the card's own file far from the card's change, and the card is brought up to date cleanly.
+    f.commitMain("README.md", f.lines((line, n) => n === 2 ? "line 2 from main" : line), "another card");
+    f.upToDate();
+    assert.match(readFileSync(join(current.worktree, "README.md"), "utf8"), /line 2 from main[\s\S]*line 18 from the card/);
+    assert.equal(item.board.requeueAutoReview(cardId, current.run.id), true);
+    await f.auto.tick();
+    assert.equal(f.reviews(), 1, "no new agent review");
+    const kept = item.board.getAutoReviewJob(current.run.id)!;
+    assert.deepEqual({ state: kept.state, handoff: kept.handoff, details: kept.details, cost: kept.cost, requeued: kept.requeued, reusedFrom: kept.reusedFrom }, { state: "needs_human", handoff: handedOff.handoff, details: handedOff.details, cost: handedOff.cost, requeued: 0, reusedFrom: "" });
+    assert.notEqual(kept.fingerprint, handedOff.fingerprint);
+    assert.equal(kept.fingerprint, f.integration.reviewFingerprint(item.board.getCard(cardId)!), "the hand-off now covers the current work");
+    assert.match(item.board.listCardEvents(cardId).at(-1)?.reason ?? "", /^Kept the agent reviewer's hand-off without reviewing again/);
+    const card = item.board.getCard(cardId)!;
+    assert.deepEqual({ wait: card.reviewWait, action: card.reviewAction, pushedRun: card.prPushedRunId }, { wait: null, action: "needs_you", pushedRun: current.run.id }, "the draft stays the person's");
+    assert.deepEqual({ pushed: f.pushed, candidates: item.board.listAutoPullRequestCandidates(), pending: item.board.listPendingHandoffs(item.repo) }, { pushed: [], candidates: [], pending: [] }, "the draft pull request is not touched");
+
+    // A conflict repair that only merges newer main in changes none of the card's own changes either.
+    f.commitMain("third.txt", "third\n", "a third card");
+    const repair = f.attempt("conflict", f.upToDate);
+    await f.auto.tick();
+    assert.equal(f.reviews(), 1, "the repair is not reviewed again");
+    const copied = item.board.getAutoReviewJob(repair.id)!;
+    assert.deepEqual({ state: copied.state, handoff: copied.handoff, cost: copied.cost, agent: copied.agent, changes: copied.changes, reusedFrom: copied.reusedFrom },
+      { state: "needs_human", handoff: handedOff.handoff, cost: 0, agent: "", changes: "", reusedFrom: current.run.id });
+    assert.equal(item.board.reviewerSendBacks(cardId), 2, "a kept hand-off is not another send-back");
+    assert.equal(item.board.statsInput().reviews.length, reviewsCounted, "statistics count no review for the copy");
+    assert.deepEqual(f.reviewMetric(), metricBefore, "neither do metrics");
+    assert.deepEqual(f.history().filter(text => text.startsWith("Agent review of attempt")), ["Agent review of attempt 1 left this for you"], "History reports only the review that ran");
+    assert.match(f.history().at(-1) ?? "", /^Kept the agent reviewer's hand-off on attempt 1 without reviewing again/);
+
+    // A CI fix that merges newer main and only changes whitespace in the card's file is still an edit, and is reviewed.
+    f.commitMain("fourth.txt", "fourth\n", "a fourth card");
+    const fix = f.attempt("ci", () => {
+      f.upToDate();
+      writeFileSync(join(current.worktree, "README.md"), readFileSync(join(current.worktree, "README.md"), "utf8").replace("line 18 from the card", "line 18 from the card  "));
+    });
+    await f.auto.tick();
+    assert.equal(f.reviews(), 2, "the CI fix is reviewed");
+    const reviewed = item.board.getAutoReviewJob(fix.id)!;
+    assert.deepEqual({ details: reviewed.details, cost: reviewed.cost, reusedFrom: reviewed.reusedFrom }, { details: "Agent requested human review: Binary files need a person", cost: 0.03, reusedFrom: "" });
+    assert.equal(item.board.statsInput().reviews.length, reviewsCounted + 1);
+  } finally { item.close(); }
+});
+
+test("a reused hand-off whose attempt then changes is reviewed for real, and History, Statistics and metrics count that review", async () => {
+  const f = await outOfSendBacks(), { item, cardId, current } = f;
+  try {
+    await f.auto.tick();
+    f.commitMain("other.txt", "other\n", "another card");
+    const repair = f.attempt("conflict", f.upToDate);
+    await f.auto.tick();
+    assert.equal(item.board.getAutoReviewJob(repair.id)?.reusedFrom, current.run.id);
+    const counted = item.board.statsInput().reviews.length, metric = f.reviewMetric();
+
+    // The repair's work changes, and main moves again: Topiary brings it up to date and requeues its review.
+    writeFileSync(join(current.worktree, "README.md"), readFileSync(join(current.worktree, "README.md"), "utf8").replace("line 18 from the card", "line 18 changed again"));
+    f.commitMain("third.txt", "third\n", "a third card");
+    f.upToDate();
+    assert.equal(item.board.requeueAutoReview(cardId, repair.id), true);
+    await f.auto.tick();
+    assert.equal(f.reviews(), 2, "the changed attempt is reviewed");
+    const job = item.board.getAutoReviewJob(repair.id)!;
+    assert.deepEqual({ reusedFrom: job.reusedFrom, cost: job.cost }, { reusedFrom: "", cost: 0.03 });
+    assert.ok(f.history().includes("Agent review of attempt 2 left this for you"), "History shows the real review");
+    assert.equal(item.board.statsInput().reviews.length, counted + 1, "Statistics count it");
+    assert.notDeepEqual(f.reviewMetric(), metric, "metrics count it");
+  } finally { item.close(); }
+});
+
+test("a manual retry is reviewed even with the same files, whether or not main moved", async () => {
+  const f = await outOfSendBacks(), { item } = f;
+  try {
+    await f.auto.tick();
+    assert.equal(f.reviews(), 1);
+    f.attempt(null, () => {});
+    await f.auto.tick();
+    assert.equal(f.reviews(), 2, "same files, same main");
+    f.commitMain("other.txt", "other\n", "another card");
+    const retry = f.attempt(null, f.upToDate);
+    await f.auto.tick();
+    assert.equal(f.reviews(), 3, "same files on newer main");
+    assert.equal(item.board.getAutoReviewJob(retry.id)?.reusedFrom, "");
+  } finally { item.close(); }
+});
+
+test("a binary-file hand-off is reused when only main moved, but a reviewer failure is not", async () => {
+  const f = await outOfSendBacks(), { item, cardId, current } = f;
+  try {
+    writeFileSync(join(current.worktree, "logo.bin"), Buffer.from([0, 1, 2, 255, 0, 3]));
+    await f.auto.tick();
+    assert.equal(f.reviews(), 0, "binary files go to a person without the agent");
+    const handedOff = item.board.getAutoReviewJob(current.run.id)!;
+    assert.match(handedOff.handoff, /Binary, symlink, or submodule changes require human review/);
+    f.commitMain("other.txt", "other\n", "another card");
+    f.upToDate();
+    assert.equal(item.board.requeueAutoReview(cardId, current.run.id), true);
+    await f.auto.tick();
+    const kept = item.board.getAutoReviewJob(current.run.id)!;
+    assert.deepEqual({ startedAt: kept.startedAt, handoff: kept.handoff, requeued: kept.requeued }, { startedAt: handedOff.startedAt, handoff: handedOff.handoff, requeued: 0 }, "no new review job");
+    assert.match(item.board.listCardEvents(cardId).at(-1)?.reason ?? "", /^Kept the agent reviewer's hand-off/);
+  } finally { item.close(); }
+
+  const failing = await outOfSendBacks(calls => `#!/bin/sh\necho reviewed >> '${calls}'\necho provider down >&2\nexit 1\n`);
+  try {
+    await failing.auto.tick();
+    assert.equal(failing.reviews(), 1);
+    assert.match(failing.item.board.getAutoReviewJob(failing.current.run.id)!.handoff, /the agent reviewer failed/);
+    failing.commitMain("other.txt", "other\n", "another card");
+    failing.upToDate();
+    assert.equal(failing.item.board.requeueAutoReview(failing.cardId, failing.current.run.id), true);
+    await failing.auto.tick();
+    assert.equal(failing.reviews(), 2, "a failed review is tried again, never reused");
+  } finally { failing.item.close(); }
+});
+
+test("the reviewer prompt asks for one change per kind of problem, and a re-review checks the earlier changes first", () => {
+  const fresh = reviewerPrompt({ title: "t", body: "b" }, "DIFF", { report: "Fixed it" });
+  assert.match(fresh, /make them one change: its comment names the kind and the rule every instance must follow/);
+  assert.doesNotMatch(fresh, /re-review/);
+  const changes = [{ path: "server/log.ts", line: 4, comment: "Every place a secret is written to a log: redact it" }];
+  const again = reviewerPrompt({ title: "t", body: "b" }, "DIFF", { report: "Fixed it", previous: { changes, since: "run `git diff aaa111 bbb222`" } });
+  assert.ok(again.includes(JSON.stringify(changes)), again);
+  assert.match(again, /an earlier reviewer's claims, not facts, so verify each one/);
+  assert.match(again, /First check each earlier change against the current work: fixed, partly fixed, not fixed, or not a real problem/);
+  assert.match(again, /Second, review what changed since that attempt: run `git diff aaa111 bbb222`\. If Git cannot find a tree/);
+  assert.match(again, /Last, review the rest of the diff\. Every real bug still counts/);
+  assert.match(again, /Start your reason with the status of each earlier change/);
+  assert.match(again, /Ask again in "changes" only for an earlier change that is not fully fixed and still describes a concrete bug/);
+  assert.match(again, /\n\nDIFF$/, "the diff instructions stay last");
+  assert.match(reviewerPrompt({ title: "t", body: "b" }, "DIFF", { previous: { changes } }), /start from the paths the earlier changes name/, "without the earlier tree");
+});
+
+/** Sends the fixture's card back once, then reaches Review again as the implementer's next attempt would. */
+async function sentBackOnce(item: ReturnType<typeof fixture>, verdict: string, between?: (worktree: string) => void, report = "1. Added regression.test.txt for the new line.") {
+  const argsFile = join(item.dir, "args.txt");
+  writeFileSync(join(item.dir, "fake-pi"), `#!/bin/sh\nprintf '%s\\n' "$@" > '${argsFile}'\ncat > '${argsFile}.prompt'\ncat <<'EVENTS'\n${settle(verdict)}EVENTS\n`);
+  item.board.setAutoReview(item.repoBoard.id, true);
+  await new Promise(resolve => setTimeout(resolve, 5));
+  const first = item.reviewedCard();
+  const sentBack: string[] = [];
+  const auto = new AutoReview(item.board, new Integration(item.board, item.data), join(item.dir, "fake-pi"), card => sentBack.push(card.id));
+  await auto.tick();
+  assert.deepEqual(sentBack, [first.card.id]);
+  assert.doesNotMatch(readFileSync(`${argsFile}.prompt`, "utf8"), /re-review/, "the first review has nothing earlier to check");
+  between?.(first.worktree);
+  const second = item.board.claim(first.card.id, "manual");
+  item.board.attach(second.id, process.pid, first.worktree);
+  writeFileSync(join(first.worktree, "regression.test.txt"), "covers the new line\n");
+  item.board.recordReport(second.id, report);
+  item.board.finish(second.id, "review");
+  await auto.tick();
+  assert.equal(sentBack.length, 2, "the 2-send-back limit is unchanged");
+  return { first, second, prompt: readFileSync(`${argsFile}.prompt`, "utf8"), before: item.board.getAutoReviewJob(first.run.id)!, after: item.board.getAutoReviewJob(second.id)! };
+}
+
+test("a second review gets the changes the first one sent back, the implementer's answer, and a diff of what changed since", async () => {
+  const item = fixture(requestChanges);
+  try {
+    const { first, prompt, before, after } = await sentBackOnce(item, requestChanges);
+    assert.equal(git(first.worktree, "cat-file", "-t", before.reviewedTree), "tree", "the send-back records the tree it reviewed");
+    assert.equal(before.reviewedBase, after.reviewedBase);
+    assert.ok(prompt.includes(`starts with its answers to them:\n${JSON.stringify(item.board.getReviewerChanges(first.run.id))}`), prompt);
+    assert.match(prompt, /fixed, partly fixed, not fixed, or not a real problem/);
+    assert.match(prompt, /implementer's report for this run[^\n]*\n1\. Added regression\.test\.txt/);
+    assert.ok(prompt.includes(`git diff ${before.reviewedTree} ${after.reviewedTree}`), prompt);
+    assert.equal(git(first.worktree, "diff", "--name-only", before.reviewedTree, after.reviewedTree), "regression.test.txt", "the diff covers the untracked fix");
+  } finally { item.close(); }
+});
+
+test("when main moved between reviews, the diff of what changed since leaves the upstream changes out", async () => {
+  const item = fixture(requestChanges);
+  try {
+    const { first, prompt, before, after } = await sentBackOnce(item, requestChanges, worktree => {
+      // Another card merges, and the retry brings this one up to date with main, keeping its uncommitted work.
+      writeFileSync(join(item.repo, "upstream.txt"), "from another card\n");
+      git(item.repo, "add", "upstream.txt");
+      git(item.repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "another card");
+      git(worktree, "merge", "-q", "--ff-only", "main");
+    });
+    assert.notEqual(before.reviewedBase, after.reviewedBase);
+    const since = /run `git diff ([0-9a-f]+) ([0-9a-f]+)` \(main moved since the previous review/.exec(prompt);
+    assert.ok(since, prompt);
+    assert.equal(since[2], after.reviewedTree);
+    assert.equal(git(first.worktree, "diff", "--name-only", since[1], since[2]), "regression.test.txt", "only the fix, not upstream.txt");
+  } finally { item.close(); }
+});
+
+/** A repository where a card's change to a.txt conflicts with main's later change to it. `driver` merges a.txt. */
+function conflictingReplay(driver?: string) {
+  const dir = mkdtempSync(join(tmpdir(), "topiary-since-"));
+  const commit = (message: string) => git(dir, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qam", message);
+  git(dir, "init", "-q", "-b", "main");
+  if (driver) { git(dir, "config", "merge.slow.driver", driver); writeFileSync(join(dir, ".gitattributes"), "a.txt merge=slow\n"); }
+  writeFileSync(join(dir, "a.txt"), "one\n"); git(dir, "add", "."); commit("initial");
+  const earlier = { base: git(dir, "rev-parse", "HEAD"), tree: "" };
+  writeFileSync(join(dir, "a.txt"), "card\n"); git(dir, "add", "a.txt");
+  earlier.tree = git(dir, "write-tree");
+  writeFileSync(join(dir, "a.txt"), "upstream\n"); commit("upstream");
+  const current = { base: git(dir, "rev-parse", "HEAD"), tree: git(dir, "write-tree") };
+  const fallback = `main moved since the previous review and its changes do not replay onto the current base, so compare the card's changes then, \`git diff ${earlier.base} ${earlier.tree}\`, with its changes now, \`git diff ${current.base} ${current.tree}\`, file by file`;
+  return { dir, earlier, current, fallback, close: () => rmSync(dir, { recursive: true, force: true }) };
+}
+
+test("when the earlier card changes do not replay onto the new main, the reviewer compares the two card diffs", async () => {
+  const repo = conflictingReplay();
+  try { assert.equal(await sinceInstruction(repo.dir, repo.earlier, repo.current), repo.fallback); }
+  finally { repo.close(); }
+});
+
+test("a merge driver that hangs while replaying the earlier changes times out to the two-diff comparison, without blocking the server", async () => {
+  const marker = join(tmpdir(), `topiary-driver-${process.pid}-${Date.now()}`);
+  const repo = conflictingReplay(`touch '${marker}'; sleep 30`);
+  try {
+    let ticks = 0;
+    const ticking = setInterval(() => ticks++, 20);
+    const started = Date.now();
+    const text = await sinceInstruction(repo.dir, repo.earlier, repo.current, 500).finally(() => clearInterval(ticking));
+    assert.ok(existsSync(marker), "the replay reached the merge driver");
+    assert.equal(text, repo.fallback);
+    assert.ok(Date.now() - started < 5000, `took ${Date.now() - started} ms`);
+    assert.ok(ticks >= 10, `the event loop kept running (${ticks} ticks)`);
+  } finally { repo.close(); rmSync(marker, { force: true }); }
+});
+
+test("on a pull-request board the diff of what changed since is measured from origin/main, which local main can lag", async () => {
+  const item = fixture(requestChanges);
+  try {
+    pullRequestBoard(item);
+    git(item.repo, "update-ref", "refs/remotes/origin/main", "HEAD");
+    const { first, prompt, before, after } = await sentBackOnce(item, requestChanges, worktree => {
+      // Another card's pull request merges on GitHub; the retry rebases onto the fetched origin/main, and local main stays put.
+      const main = git(item.repo, "rev-parse", "main");
+      writeFileSync(join(worktree, "upstream.txt"), "from another card\n");
+      const index = join(item.dir, "upstream-index");
+      const env = { ...process.env, GIT_INDEX_FILE: index, GIT_AUTHOR_NAME: "Test", GIT_AUTHOR_EMAIL: "test@example.invalid", GIT_COMMITTER_NAME: "Test", GIT_COMMITTER_EMAIL: "test@example.invalid" };
+      const run = (...args: string[]) => execFileSync("git", ["-C", item.repo, ...args], { encoding: "utf8", env }).trim();
+      run("read-tree", main);
+      const blob = execFileSync("git", ["-C", item.repo, "hash-object", "-w", join(worktree, "upstream.txt")], { encoding: "utf8" }).trim();
+      rmSync(join(worktree, "upstream.txt"));
+      run("update-index", "--add", "--cacheinfo", `100644,${blob},upstream.txt`);
+      git(item.repo, "update-ref", "refs/remotes/origin/main", run("commit-tree", run("write-tree"), "-p", main, "-m", "another card"));
+      git(worktree, "merge", "-q", "--ff-only", "origin/main");
+      assert.equal(git(item.repo, "rev-parse", "main"), main, "local main did not move");
+    });
+    assert.notEqual(before.reviewedBase, after.reviewedBase, "the replay base follows origin/main");
+    const since = /run `git diff ([0-9a-f]+) ([0-9a-f]+)` \(main moved since the previous review/.exec(prompt);
+    assert.ok(since, prompt);
+    assert.equal(git(first.worktree, "diff", "--name-only", since[1], since[2]), "regression.test.txt", "only the fix, not upstream.txt");
+  } finally { item.close(); }
+});
+
+test("the reviewer prompt reaches Pi whole on stdin, past Windows' command-line limit, with all ten earlier findings", async () => {
+  const changes = Array.from({ length: 10 }, (_, index) => ({ path: `file${index}.ts`, comment: `${"x".repeat(1900)} END${index}` }));
+  const item = fixture();
+  try {
+    // A long card and report, as the reviewer reads up to 8,000 and 6,000 characters of them.
+    const { prompt } = await sentBackOnce(item, JSON.stringify({ verdict: "request_changes", reason: "Many problems", changes }), worktree => {
+      const card = item.board.listCards(item.repo).find(entry => worktree.endsWith(entry.id))!;
+      item.board.updateCard(card.id, { title: card.title, body: "b".repeat(8000), repo: card.repo });
+    }, "r".repeat(6000));
+    assert.ok(prompt.length > 32_767, `prompt is ${prompt.length} characters`);
+    for (let index = 0; index < 10; index++) assert.match(prompt, new RegExp(`END${index}"`));
+    assert.match(prompt, /\nChanged files \(2\):\nREADME\.md\nregression\.test\.txt$/, "nothing is cut off the end");
   } finally { item.close(); }
 });

@@ -94,4 +94,7 @@ test("the machine limit defaults to a quarter of the cores, at least 2, and is c
   assert.equal(atMachineCapacity(3, 2), false);
   assert.equal(autoStartRefusal(off, { running: 0, starts: 0, cost24h: 0, machine: { setting: 2, active: 2 } })?.kind, "machine");
   assert.equal(autoStartRefusal(off, { running: 0, starts: 0, cost24h: 0, machine: { setting: 2, active: 1 } }), null);
+  assert.match(autoStartRefusal(off, { running: 0, starts: 0, cost24h: 0, machine: { setting: 2, active: 1, waiting: 1 } })?.reason ?? "", /1 finished card waits for an agent slot/,
+    "a review or draft waiting for a slot holds it against pickup");
+  assert.equal(autoStartRefusal(off, { running: 0, starts: 0, cost24h: 0, machine: { setting: 3, active: 1, waiting: 1 } }), null, "a slot beyond the waiting work is free");
 });

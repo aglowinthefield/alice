@@ -1,4 +1,6 @@
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
+import { execFileSync } from "./blocking.js";
 import { command, killTree } from "./platform.js";
 import { Board, RunLimitError, type Attachment, type Card, type RepoBoard, type Run } from "./board.js";
 import { agentsInStream, settledReply, usageInStream } from "./agent.js";
@@ -18,6 +20,8 @@ const maxHumanChecks = 8;
 const maxHumanCheckLength = 200;
 /** A card goes back to its implementer at most this many times; after that a person decides. */
 const maxReviewerSendBacks = loopGuards.reviewerSendBacks;
+/** The card's text, hashed, for telling whether a later review would judge the same card. */
+const cardText = (card: Pick<Card, "title" | "body">) => createHash("sha256").update(JSON.stringify({ title: card.title, body: card.body })).digest("hex");
 /** Finishes the history line "Attempt N started …" of the run a reviewer send-back starts. */
 export const sendBackReason = "to apply the agent reviewer's requested changes";
 
@@ -31,11 +35,63 @@ export function promptDiff(paths: string[], base: string): string {
 }
 
 /**
- * The reviewer's instructions. It runs any check it can itself instead of asking the implementer for proof, and hands
- * evidence only a person can produce to a person, so a card is never sent back for something no agent can supply.
+ * What the implementer left for review: its final report and the files attached to the card, by path. `previous` is the
+ * agent reviewer's send-back of the attempt before, and `since` how to diff what changed after it when that is known.
  */
-/** What the implementer left for review: its final report and the files attached to the card, by path. */
-export type ReviewEvidence = { report?: string | null; files?: { path: string; name: string; type: string }[] };
+export type ReviewEvidence = { report?: string | null; files?: { path: string; name: string; type: string }[]; previous?: PreviousReview };
+type PreviousReview = { changes: RequestedChange[]; since?: string };
+/**
+ * The card's work a review saw: the merge base with the main it is rebased onto (origin/main on a pull-request board)
+ * and the tree of the worktree.
+ */
+type ReviewedWork = { base: string; tree: string };
+/** `git merge-tree` runs the repository's merge drivers; one that hangs must not hold up the review. */
+const replayTimeoutMs = 60_000;
+
+/**
+ * `then`'s card changes replayed onto `now`'s base, as a tree, or null when they conflict, Git fails, or it takes longer
+ * than `timeoutMs`. Git runs in its own process group so a timeout stops any merge driver it started too.
+ */
+function replay(cwd: string, then: ReviewedWork, now: ReviewedWork, timeoutMs: number): Promise<string | null> {
+  return new Promise(resolve => {
+    const child = spawn("git", ["-C", cwd, "merge-tree", "--write-tree", `--merge-base=${then.base}`, now.base, then.tree], { stdio: ["ignore", "pipe", "ignore"], detached: process.platform !== "win32" });
+    let out = "";
+    const done = (tree: string | null) => { clearTimeout(timer); resolve(tree); };
+    const timer = setTimeout(() => {
+      try { if (process.platform === "win32") killTree(child, "SIGKILL"); else process.kill(-child.pid!, "SIGKILL"); } catch { /* Already gone. */ }
+      // A driver that survived would hold the pipe open, so answer without waiting for `close`.
+      child.stdout?.destroy();
+      done(null);
+    }, timeoutMs);
+    child.stdout?.on("data", (chunk: Buffer) => { out += chunk.toString(); });
+    child.once("error", () => done(null));
+    child.once("close", code => done(code === 0 ? out.split("\n")[0].trim() || null : null));
+  });
+}
+
+/**
+ * How the reviewer diffs what the implementer changed since the previous review. When main moved between the two (a
+ * retry rebases), a plain tree diff would carry upstream changes and bury the fixes, so the previous card changes are
+ * replayed onto the current base first. When they do not replay cleanly, the reviewer compares the two card diffs.
+ */
+export async function sinceInstruction(cwd: string, then: ReviewedWork, now: ReviewedWork, timeoutMs = replayTimeoutMs): Promise<string> {
+  if (then.base === now.base) return `run \`git diff ${then.tree} ${now.tree}\` (the work the previous review saw against the work you are reviewing, untracked files included)`;
+  const replayed = await replay(cwd, then, now, timeoutMs);
+  return replayed
+    ? `run \`git diff ${replayed} ${now.tree}\` (main moved since the previous review, so the first tree is that review's card changes replayed onto the current base, which keeps upstream changes out; untracked files included)`
+    : `main moved since the previous review and its changes do not replay onto the current base, so compare the card's changes then, \`git diff ${then.base} ${then.tree}\`, with its changes now, \`git diff ${now.base} ${now.tree}\`, file by file`;
+}
+
+/**
+ * A re-review checks the earlier send-back first, then what changed since, then the rest. A fresh review of the whole
+ * diff finds new edge cases each round while unfixed findings and bugs in the fixes go unremarked, so rounds never end.
+ */
+function previousReviewPrompt({ changes, since }: PreviousReview): string {
+  const sinceText = since
+    ? `${since}. If Git cannot find a tree named there, start from the paths the earlier changes name and the implementer's report`
+    : "start from the paths the earlier changes name and the implementer's report, since the previous review's tree was not recorded";
+  return `\n\nThis is a re-review. On the previous attempt of this card the agent reviewer sent the work back with these requested changes. They are an earlier reviewer's claims, not facts, so verify each one. The implementer's report, when there is one above, starts with its answers to them:\n${JSON.stringify(changes)}\n\nWork in this order. First check each earlier change against the current work: fixed, partly fixed, not fixed, or not a real problem (the change was wrong or no longer applies; say why). Where a change names a kind of problem, check every instance of that kind, not only the ones it listed. Second, review what changed since that attempt: ${sinceText}. Look hardest there for bugs the fixes introduced. Last, review the rest of the diff. Every real bug still counts wherever it is; the order is so that unfixed earlier changes and bugs in the fixes come out before new edge cases. Start your reason with the status of each earlier change, in order, for example "Earlier changes: 1 fixed; 2 partly fixed (the retry path still logs the token); 3 not fixed; 4 not a real problem (the caller already redacts it)." Ask again in "changes" only for an earlier change that is not fully fixed and still describes a concrete bug.`;
+}
 
 /**
  * Personas (docs/personas/*.md) list the invariants a repository refuses to break. When main has any, the reviewer
@@ -45,11 +101,15 @@ export type ReviewEvidence = { report?: string | null; files?: { path: string; n
 export function personaPaths(worktree: string): string[] {
   try {
     // -z keeps names unquoted; only blobs count, so a submodule or directory named *.md is skipped.
-    return execFileSync("git", ["-C", worktree, "ls-tree", "-r", "-z", "refs/heads/main", "--", "docs/personas"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })
+    return execFileSync("auto-review.personaPaths.ls-tree", "git", ["-C", worktree, "ls-tree", "-r", "-z", "refs/heads/main", "--", "docs/personas"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })
       .split("\0").map(entry => /^\d+ blob [0-9a-f]+\t(docs\/personas\/[^/]+\.md)$/.exec(entry)?.[1]).filter((path): path is string => !!path).sort();
   } catch { return []; }
 }
 
+/**
+ * The reviewer's instructions. It runs any check it can itself instead of asking the implementer for proof, and hands
+ * evidence only a person can produce to a person, so a card is never sent back for something no agent can supply.
+ */
 export function reviewerPrompt(card: Pick<Card, "title" | "body">, diff: string, evidence: ReviewEvidence = {}, pullRequests = false, personas: string[] = []): string {
   const report = evidence.report?.trim() ? `\n\nThe implementer's report for this run (its own claims; check them):\n${evidence.report.trim().slice(0, 6000)}` : "";
   const files = evidence.files?.length
@@ -62,10 +122,10 @@ Look for correctness regressions, security issues, missing tests, and changes un
 
 Verification is yours to do. When the card or the repository asks for a check you can run here (a test suite, a typecheck, a verify script, a database test), run it and judge the result. Never send the work back only because the implementer did not report running it. When a check needs something only a person can provide (a phone, emulator or browser session by hand, screenshots, staging or production access, a product decision), first look for it among the files attached to the card: a screenshot that shows what the card asks for is evidence, so open it and judge it. Only when no attachment covers the check, or the images do not settle it, answer needs_human and name the check; do not send it back. Write-ups that belong in a pull request body, such as parity tables or checklists, are not a reason to send the work back; mention them in your reason.
 
-Your final message must be exactly one JSON object, no markdown or other text: {"verdict":"approve"|"needs_human"|"request_changes","reason":"short specific explanation"}. Use request_changes for a concrete problem in the code that the implementing agent can fix without a human decision (a bug, a failing check, a missing test, an unrelated change to drop); then the object must also carry "changes":[{"path":"file path","line":optional line number in the new file,"comment":"the exact change to make"}], at most 10 items, and Topiary sends the card back to the implementer. Use needs_human for doubts that need a person, such as product direction, risk you cannot judge, or a check only a person can run. With needs_human or approve, add "humanChecks":["one concrete check",…] when a person still has to verify something you could not, such as "Open the card dialog on an iPhone in dark mode and confirm the checklist is readable"; at most ${maxHumanChecks} items, each under ${maxHumanCheckLength} characters, each a single check the person can tick off. Leave it out when there is nothing only a person can check.${noPullRequestYet}
+Your final message must be exactly one JSON object, no markdown or other text: {"verdict":"approve"|"needs_human"|"request_changes","reason":"short specific explanation"}. Use request_changes for a concrete problem in the code that the implementing agent can fix without a human decision (a bug, a failing check, a missing test, an unrelated change to drop); then the object must also carry "changes":[{"path":"file path","line":optional line number in the new file,"comment":"the exact change to make"}], at most 10 items, and Topiary sends the card back to the implementer. When several findings share one cause or are one kind of problem (every place a secret is written, every path that ends a run), make them one change: its comment names the kind and the rule every instance must follow, then lists the instances you found. The implementer is asked to fix the whole kind and say how it found every instance, so it needs the rule, not only your examples. Use needs_human for doubts that need a person, such as product direction, risk you cannot judge, or a check only a person can run. With needs_human or approve, add "humanChecks":["one concrete check",…] when a person still has to verify something you could not, such as "Open the card dialog on an iPhone in dark mode and confirm the checklist is readable"; at most ${maxHumanChecks} items, each under ${maxHumanCheckLength} characters, each a single check the person can tick off. Leave it out when there is nothing only a person can check.${noPullRequestYet}
 
 Card title: ${card.title}
-Card body: ${card.body.slice(0, 8000)}${report}${files}
+Card body: ${card.body.slice(0, 8000)}${report}${files}${evidence.previous?.changes.length ? previousReviewPrompt(evidence.previous) : ""}
 
 ${diff}`;
 }
@@ -223,10 +283,32 @@ export class AutoReview {
     }
     await Promise.all(started);
   }
+  /**
+   * A card out of reviewer send-backs whose text is unchanged and that differs from what the reviewer last handed to a
+   * person only by main moving under it would get the same hand-off again. That is this run's own hand-off requeued
+   * because Topiary brought it up to date with main, or the previous one under a CI fix or conflict repair that merged
+   * newer main in and changed none of the card's own changes. It keeps that hand-off for the new fingerprint instead.
+   * A manual retry is always reviewed, even with the same files. Returns whether it kept one.
+   */
+  private keepHandoff(card: Card, run: Run): boolean {
+    const previous = this.board.listAutoReviewJobs(card.id)[0];
+    if (previous?.state !== "needs_human" || !previous.reviewedWork || this.board.reviewerSendBacks(card.id) < maxReviewerSendBacks) return false;
+    // A run of this card's own is a candidate again only through `requeueAutoReview`.
+    if (previous.runId !== run.id && !run.ciFix) return false;
+    const reviewed = JSON.parse(previous.reviewedWork) as { base: string; tree: string; text: string };
+    if (reviewed.text !== cardText(card)) return false;
+    let now;
+    try { now = this.integration.onlyMainMoved(card, reviewed); }
+    catch { return false; } // The review that runs instead reports what is wrong.
+    return now.onlyMainMoved && this.board.keepAutoReview(card.id, run.id, previous.runId, now.fingerprint);
+  }
   private async process(card: Card, run: Run, repoBoard: RepoBoard): Promise<void> {
+    if (this.keepHandoff(card, run)) return;
     try { this.board.beginAutoReview(card.id, run.id); }
     catch { return; } // Another action changed the candidate before it could be claimed.
-    let fingerprint = "", work = "";
+    let fingerprint = "", work = "", reviewedWork = "";
+    /** Whether the hand-off below comes from the work alone, so `keepHandoff` may reuse it; never a reviewer failure. */
+    let fromWorkAlone = false;
     /** The checks of an approval whose work was verified unchanged; kept if opening the pull request fails. */
     let approvedChecks: string[] | undefined;
     // Local main moves while a review runs (another card merges, an update fast-forwards it), which changes the
@@ -246,16 +328,27 @@ export class AutoReview {
       const diff = this.integration.reviewSummary(card, needsPatchSize(repoBoard));
       fingerprint = diff.fingerprint;
       work = diff.work;
+      reviewedWork = diff.base ? JSON.stringify({ base: diff.base, tree: diff.tree, text: cardText(card) }) : "";
       if (!diff.paths.length) throw new PublicReviewError("Nothing changed on this card, so there is nothing to review");
       const tooBig = reviewDiffRefusal(repoBoard, { files: diff.paths.length, patchChars: diff.patchChars });
       if (tooBig) throw new PublicReviewError(tooBig);
-      if (diff.unsupported) throw new PublicReviewError("Binary, symlink, or submodule changes require human review");
+      if (diff.unsupported) {
+        fromWorkAlone = true;
+        throw new PublicReviewError("Binary, symlink, or submodule changes require human review");
+      }
       if (!run.worktree) throw new PublicReviewError("Card worktree is missing");
       // A pull-request board never merges locally; Topiary pushes the approved work and GitHub's checks gate the merge.
       const pullRequests = this.board.integrationFor(card.repo) === "github-pr";
       const attachments: Attachment[] = this.board.listAttachments(card.id);
-      const evidence: ReviewEvidence = { report: run.report, files: attachments.map(item => ({ path: attachmentPath(this.integration.dataDir, item), name: item.name, type: item.type })) };
-      const prompt = reviewerPrompt(card, promptDiff(diff.paths, execFileSync("git", ["-C", run.worktree, "merge-base", "main", "HEAD"], { encoding: "utf8" }).trim()), evidence, pullRequests, personaPaths(run.worktree));
+      const worktree = run.worktree;
+      const mergeBase = (ref: string) => execFileSync("auto-review.process.merge-base", "git", ["-C", worktree, "merge-base", ref, "HEAD"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+      const base = mergeBase("main");
+      // A pull-request card is rebased onto origin/main, which local main can lag, so its replay base comes from there.
+      let replayBase = base;
+      if (pullRequests) try { replayBase = mergeBase("origin/main"); } catch { /* Never fetched; local main is all there is. */ }
+      const reviewed: ReviewedWork = { base: replayBase, tree: work.split(":")[1] ?? "" };
+      const evidence: ReviewEvidence = { report: run.report, files: attachments.map(item => ({ path: attachmentPath(this.integration.dataDir, item), name: item.name, type: item.type })), previous: await this.previousReview(card.id, run, worktree, reviewed) };
+      const prompt = reviewerPrompt(card, promptDiff(diff.paths, base), evidence, pullRequests, personaPaths(worktree));
       this.board.setAutoReviewProgress(run.id, "The reviewer agent is reading the diff and running checks…");
       let verdict: ReviewerVerdict;
       try {
@@ -266,7 +359,7 @@ export class AutoReview {
       if (!latest || latest.title !== card.title || latest.body !== card.body) throw new PublicReviewError("Card changed during agent review");
       stillSameWork(latest, "agent review");
       if (verdict.verdict === "request_changes" && this.sendBack && this.board.reviewerSendBacks(card.id) < maxReviewerSendBacks) {
-        this.board.finishAutoReview(run.id, "needs_human", `Sent back to the implementer: ${verdict.reason}`, fingerprint, verdict.changes);
+        this.board.finishAutoReview(run.id, "needs_human", `Sent back to the implementer: ${verdict.reason}`, fingerprint, verdict.changes, "", { reviewed });
         try { this.sendBack(latest); console.log(`Auto-review sent card ${card.id} back to its implementer`); }
         catch (error) {
           const message = error instanceof Error ? error.message : String(error);
@@ -289,7 +382,7 @@ export class AutoReview {
         // On a pull-request board with automatic pull requests this hand-off opens a draft PR carrying these findings.
         const findings = findingsText(verdict);
         const checks = { humanChecks: verdict.humanChecks };
-        this.board.finishAutoReview(run.id, "needs_human", `Agent requested ${verdict.verdict === "request_changes" ? "changes" : "human review"}: ${verdict.reason}${verdict.changes ? ` ${JSON.stringify(verdict.changes)}` : ""}`, fingerprint, undefined, verdict.verdict === "request_changes" ? `The agent reviewer asked for changes, and the card is out of reruns:\n\n${findings}` : `The agent reviewer left this for a person:\n\n${findings}`, checks);
+        this.board.finishAutoReview(run.id, "needs_human", `Agent requested ${verdict.verdict === "request_changes" ? "changes" : "human review"}: ${verdict.reason}${verdict.changes ? ` ${JSON.stringify(verdict.changes)}` : ""}`, fingerprint, undefined, verdict.verdict === "request_changes" ? `The agent reviewer asked for changes, and the card is out of reruns:\n\n${findings}` : `The agent reviewer left this for a person:\n\n${findings}`, { ...checks, reviewedWork });
         console.error(`Auto-review left card ${card.id} for a human: ${verdict.verdict}`);
         return;
       }
@@ -325,15 +418,33 @@ export class AutoReview {
       // Reviewer stderr can hold secrets, so the public pull request note never carries it. Only errors Topiary wrote
       // for this purpose are published; push, hook, git and reviewer failures stay local.
       const publicReason = error instanceof PublicReviewError ? reason : error instanceof ReviewerError ? "the agent reviewer failed or gave no usable verdict" : "Topiary hit an error; see the card's auto-review details";
-      this.board.finishAutoReview(run.id, "needs_human", reason, fingerprint, undefined, `The agent review stopped before a verdict: ${publicReason}`, { humanChecks: approvedChecks });
+      this.board.finishAutoReview(run.id, "needs_human", reason, fingerprint, undefined, `The agent review stopped before a verdict: ${publicReason}`, { humanChecks: approvedChecks, reviewedWork: fromWorkAlone ? reviewedWork : "" });
       console.error(`Auto-review left card ${card.id} for a human: ${reason}`);
     }
+  }
+  /**
+   * The agent reviewer's send-back of the last attempt before `run` that reached review, as the worker handed it to the
+   * implementer: not when a person requested changes on that attempt, since those went instead. `now` is this review's work.
+   */
+  private async previousReview(cardId: string, run: Run, cwd: string, now: ReviewedWork): Promise<PreviousReview | undefined> {
+    const previous = this.board.listRuns(cardId).find(item => item.attempt < run.attempt && item.status === "review");
+    if (!previous || this.board.hasRequestedChanges(cardId, previous.id)) return undefined;
+    const changes = this.board.getReviewerChanges(previous.id);
+    if (!changes.length) return undefined;
+    const job = this.board.getAutoReviewJob(previous.id);
+    const then = job?.reviewedBase && job.reviewedTree ? { base: job.reviewedBase, tree: job.reviewedTree } : null;
+    return { changes, ...(then && now.tree ? { since: await sinceInstruction(cwd, then, now) } : {}) };
   }
   private async review(prompt: string, repo: string, cwd: string, runId: string, models: string[]): Promise<string> {
     // Same capabilities as a card run (tools, extensions, MCP, skills, context files), without a saved session.
     // IMPRESSION_SESSION=off: the reviewer judges from the card, the diff and the repository, not from saved memories.
-    const args = ["--print", "--mode", "json", "--no-session", ...models, "--", prompt];
-    const child = spawn(...command(this.piBin, args), { cwd, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...this.board.sharedCacheEnvFor(repo), IMPRESSION_SESSION: "off" } });
+    // The prompt goes on stdin, which Pi reads as the first message: Windows refuses a command line over 32,767
+    // characters, and a re-review carrying ten earlier findings can pass that.
+    const args = ["--print", "--mode", "json", "--no-session", ...models];
+    const child = spawn(...command(this.piBin, args), { cwd, stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, ...this.board.sharedCacheEnvFor(repo), IMPRESSION_SESSION: "off" } });
+    // A reviewer that exits without reading it fails on its exit code below, not on a broken pipe.
+    child.stdin?.on("error", () => {});
+    child.stdin?.end(prompt);
     this.reviewers.set(runId, child);
     try { return await new Promise<string>((resolve, reject) => {
       let stdout = "", stderr = "", exceeded = false, pending = "";

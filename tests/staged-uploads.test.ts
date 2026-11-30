@@ -7,7 +7,7 @@ import { StagedUploads, type StagedUpload } from "../server/staged-uploads.js";
 
 /** A holding area with a clock the test moves, and an upload helper that writes the bytes the route would stream. */
 function setup(ttlMs = 1000) {
-  const dir = mkdtempSync(join(tmpdir(), "alice-staged-")), clock = { now: 0 };
+  const dir = mkdtempSync(join(tmpdir(), "topiary-staged-")), clock = { now: 0 };
   const staged = new StagedUploads(join(dir, "uploads"), ttlMs, () => clock.now);
   const upload = (id: string, text: string, repo = "/repo") => {
     const path = staged.path(id, `${id}.txt`);

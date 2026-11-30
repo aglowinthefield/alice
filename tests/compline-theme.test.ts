@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { chromium } from "playwright";
 
 // The focus-ring check relies on Chromium's Tab order; Safari skips radios and buttons by default.
-process.env.ALICE_TEST_BROWSER = "chromium";
+process.env.TOPIARY_TEST_BROWSER = "chromium";
 import { createServer } from "vite";
 
 test("Settings switches between the preserved default and Compline after reload", async () => {
@@ -81,7 +81,7 @@ test("Settings switches between the preserved default and Compline after reload"
     await page.keyboard.press("Escape");
     await page.getByRole("button", { name: /Review card/ }).click();
     await page.getByRole("tab", { name: /^Reviews?\b/ }).click();
-    assert.equal(await page.locator('section[data-status="review"] .lane-status-dot').first().evaluate((el) => getComputedStyle(el).backgroundColor), "rgb(175, 194, 181)");
+    assert.equal(await page.locator('section[data-status="review"] h2 [data-slot="badge"] > span').first().evaluate((el) => getComputedStyle(el).backgroundColor), "rgb(175, 194, 181)");
     const added = page.locator('[data-line][data-line-type="change-addition"]');
     const removed = page.locator('[data-line][data-line-type="change-deletion"]');
     assert.equal(await added.evaluate((el) => getComputedStyle(el).backgroundColor), "rgb(36, 53, 43)");

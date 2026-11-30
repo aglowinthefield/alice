@@ -5,8 +5,6 @@ import { Fragment, useEffect, useRef, useState, type FormEvent } from "react";
 import {
   Archive,
   CircleCheck,
-  CirclePause,
-  Repeat,
   CircleX,
   Eye,
   Inbox,
@@ -20,11 +18,8 @@ import {
   Bot,
   GitMerge,
   GitPullRequest,
-  Hourglass,
-  CalendarClock,
   Pencil,
   Plus,
-  RotateCcw,
   Search,
   Settings2,
   Sun,
@@ -39,7 +34,6 @@ import {
   Kanban,
   Workflow,
   MessageSquare,
-  ShieldCheck,
   PanelLeftClose,
   PanelLeftOpen,
   Play,
@@ -50,7 +44,13 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { Button } from "./components/ui/button";
+import { Badge } from "./components/ui/badge";
+import { Card as HouseCard } from "./components/ui/card";
+import { Checkbox } from "./components/ui/checkbox";
+import { Input, Select } from "./components/ui/input";
 import { SidebarItem } from "./components/ui/navigation";
+import { PageHeader } from "./page-header.js";
+import { cn } from "./lib/utils";
 import { ConflictHotspots } from "./conflict-hotspots.js";
 import {
   Dialog,
@@ -73,7 +73,7 @@ import {
   type BoardAgentModels,
   type ThinkingLevel,
 } from "../shared/agent-models.js";
-import { AgentBadge, reworkSummary } from "./attempts.js";
+import { AgentBadge, reworkSummary, SendBackBadge } from "./attempts.js";
 import { reworkHeavy } from "./run-kinds.js";
 import { formatCost } from "./usage.js";
 import { CardDetails } from "./card-details.js";
@@ -91,6 +91,11 @@ import {
   reviewAgeDays,
 } from "./stale-review.js";
 import { markdownToPlainText } from "./markdown.js";
+import {
+  runTimeoutMinutes,
+  validateRunCostLimit,
+  validateRunTimeoutMinutes,
+} from "../shared/run-limits.js";
 import {
   repoColors,
   repoColorVar,
@@ -129,9 +134,10 @@ import {
   reviewActionText,
   reviewOrder,
   reviewWaitText,
-  type AliceSettings,
+  type TopiarySettings,
   type ApproveAllResult,
   type Board,
+  statusTone,
   type Card,
   type CountKey,
   type MergeConflict,
@@ -149,7 +155,7 @@ import { SettingsPage } from "./settings.js";
 import { Logs } from "./logs.js";
 import { applyTheme } from "./apply-theme.js";
 import { UpdateNotice } from "./update-notice.js";
-import { ConfirmHost, confirmAction } from "./confirm.js";
+import { ConfirmHost, confirmAction, confirmRun } from "./confirm.js";
 import { ApproveAllReport } from "./approve-all.js";
 import {
   CommandPalette,
@@ -217,7 +223,7 @@ function filterCards(cards: Card[], query: string) {
 }
 
 // Per-tab state in sessionStorage survives a page reload, such as Vite reloading
-// after Alice merges a card into its own checkout, without leaking into other tabs.
+// after Topiary merges a card into its own checkout, without leaking into other tabs.
 function readTab(key: string) {
   try {
     return sessionStorage.getItem(key);
@@ -236,21 +242,21 @@ function writeTab(key: string, value: string | null) {
 }
 
 // Older servers send no density; anything unknown renders as Default.
-function applyDensity(value: AliceSettings["density"] | undefined) {
+function applyDensity(value: TopiarySettings["density"] | undefined) {
   const density = value === "compact" || value === "cozy" ? value : "default";
   const root = document.documentElement;
   if (density === "default") delete root.dataset.density;
   else root.dataset.density = density;
   try {
-    localStorage.setItem("alice-density", density);
+    localStorage.setItem("topiary-density", density);
   } catch {
     // Private or full storage must not prevent settings from loading or saving.
   }
 }
 
-function cacheTheme(theme: AliceSettings["theme"]) {
+function cacheTheme(theme: TopiarySettings["theme"]) {
   try {
-    localStorage.setItem("alice-theme", theme);
+    localStorage.setItem("topiary-theme", theme);
   } catch {
     // Private or full storage must not prevent settings from loading or saving.
   }
@@ -401,10 +407,10 @@ function RemoteLink({ url }: { url: string }) {
       rel="noopener noreferrer"
       title={url}
       aria-label={`Remote repository: ${remote.label}`}
-      className="group inline-flex max-w-full items-center gap-2 rounded-sm border border-border bg-card px-3 py-1 text-xs text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      className="group inline-flex max-w-full items-center gap-1.5 text-ink-muted hover:text-ink"
     >
-      <Icon size={13} className="shrink-0" aria-hidden="true" />
-      <span className="truncate font-mono text-foreground">{remote.label}</span>
+      <Icon size={12} className="shrink-0" aria-hidden="true" />
+      <span className="truncate">{remote.label}</span>
       <ExternalLink
         size={12}
         className="shrink-0 opacity-60 group-hover:opacity-100"
@@ -615,7 +621,7 @@ function AgentModelFields({
           className="mt-3 grid grid-cols-[7rem_minmax(0,1fr)_auto] items-center gap-2 text-xs"
         >
           <span>{phaseLabels[row]}</span>
-          <input
+          <Input
             aria-label={`${phaseLabels[row]} model`}
             list={`${scope}-models`}
             value={field(row).model}
@@ -628,9 +634,10 @@ function AgentModelFields({
             }
             disabled={disabled}
             placeholder={placeholder(row)}
-            className="min-w-0 rounded-md border border-border bg-background px-3 py-2 font-mono text-xs"
+            className="font-mono text-xs"
           />
-          <select
+          <Select
+            className="w-auto"
             aria-label={`${phaseLabels[row]} thinking`}
             value={field(row).thinking}
             onChange={(event) =>
@@ -643,7 +650,6 @@ function AgentModelFields({
               })
             }
             disabled={disabled}
-            className="rounded-md border border-border bg-background px-2 py-1"
           >
             <option value="">{inheritOption(row)}</option>
             {thinkingLevels.map((level) => (
@@ -651,7 +657,7 @@ function AgentModelFields({
                 {level}
               </option>
             ))}
-          </select>
+          </Select>
         </div>
       ))}
       {modelError && (
@@ -674,8 +680,10 @@ function AgentModelFields({
 export function App() {
   const [initialRoute] = useState(() => parseRoute(location.pathname));
   const [boards, setBoards] = useState<Board[]>([]);
+  /** True once `/api/boards` has answered (first load or a poll), so an empty `boards` means no repositories rather than still loading. */
+  const [boardsLoaded, setBoardsLoaded] = useState(false);
   const [boardId, setBoardId] = useState<string | null>(null);
-  const [settings, setSettings] = useState<AliceSettings | null>(null);
+  const [settings, setSettings] = useState<TopiarySettings | null>(null);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>(
     () => initialRoute?.section ?? "general",
   );
@@ -694,7 +702,7 @@ export function App() {
     }, 150);
   };
   const [repoPath, setRepoPath] = useState("");
-  const [iconDraft, setIconDraft] = useState<RepoIcon>("alice_smile");
+  const [iconDraft, setIconDraft] = useState<RepoIcon>(repoIcons[0]);
   const [colorDraft, setColorDraft] = useState<RepoColor>("violet");
   const [repoCheck, setRepoCheck] = useState<{
     path: string;
@@ -725,7 +733,8 @@ export function App() {
   // Today is the landing page until you pick a board; the last choice persists.
   const [view, setView] = useState<RouteView>(() => {
     if (initialRoute) return initialRoute.view;
-    const saved = readTab("alice-view") ?? localStorage.getItem("alice-view");
+    const saved =
+      readTab("topiary-view") ?? localStorage.getItem("topiary-view");
     return saved === "board" ||
       saved === "pulls" ||
       saved === "visualizer" ||
@@ -739,7 +748,7 @@ export function App() {
   // Repos start collapsed except the open one; the user's toggles persist. Opening one closes the rest.
   const [repoOpen, setRepoOpen] = useState<Record<string, boolean>>(() => {
     try {
-      return JSON.parse(localStorage.getItem("alice-repo-open") ?? "{}");
+      return JSON.parse(localStorage.getItem("topiary-repo-open") ?? "{}");
     } catch {
       return {};
     }
@@ -752,12 +761,12 @@ export function App() {
             ...Object.fromEntries(boards.map((board) => [board.id, false])),
             [id]: true,
           };
-      localStorage.setItem("alice-repo-open", JSON.stringify(next));
+      localStorage.setItem("topiary-repo-open", JSON.stringify(next));
       return next;
     });
   const [repoOrder, setRepoOrder] = useState<string[]>(() => {
     try {
-      return JSON.parse(localStorage.getItem("alice-repo-order") ?? "[]");
+      return JSON.parse(localStorage.getItem("topiary-repo-order") ?? "[]");
     } catch {
       return [];
     }
@@ -769,7 +778,7 @@ export function App() {
     if (dragRepo && dragRepo !== before) {
       const next = moveId(sortedBoards, dragRepo, before);
       setRepoOrder(next);
-      localStorage.setItem("alice-repo-order", JSON.stringify(next));
+      localStorage.setItem("topiary-repo-order", JSON.stringify(next));
     }
     setDragRepo(null);
     setDropRepo(null);
@@ -777,16 +786,19 @@ export function App() {
   const [sidebarWidth, setSidebarWidth] = useState(() =>
     Math.min(
       480,
-      Math.max(180, Number(localStorage.getItem("alice-sidebar-width")) || 228),
+      Math.max(
+        180,
+        Number(localStorage.getItem("topiary-sidebar-width")) || 228,
+      ),
     ),
   );
   const [sidebarHidden, setSidebarHidden] = useState(
-    () => localStorage.getItem("alice-sidebar-hidden") === "true",
+    () => localStorage.getItem("topiary-sidebar-hidden") === "true",
   );
   const toggleSidebar = () => {
     const next = !sidebarHidden;
     setSidebarHidden(next);
-    localStorage.setItem("alice-sidebar-hidden", String(next));
+    localStorage.setItem("topiary-sidebar-hidden", String(next));
   };
   const startSidebarResize = (event: React.PointerEvent) => {
     event.preventDefault();
@@ -800,7 +812,7 @@ export function App() {
     const up = () => {
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
-      localStorage.setItem("alice-sidebar-width", String(width));
+      localStorage.setItem("topiary-sidebar-width", String(width));
     };
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
@@ -808,12 +820,12 @@ export function App() {
   const [allCards, setAllCards] = useState<Card[]>([]);
   const [since] = useState(
     () =>
-      localStorage.getItem("alice-last-visit") ??
+      localStorage.getItem("topiary-last-visit") ??
       new Date(Date.now() - 86_400_000).toISOString(),
   );
   useEffect(() => {
     try {
-      localStorage.setItem("alice-last-visit", new Date().toISOString());
+      localStorage.setItem("topiary-last-visit", new Date().toISOString());
     } catch {
       // Without storage, "since your last visit" falls back to the last 24 hours.
     }
@@ -823,7 +835,7 @@ export function App() {
   const [query, setQuery] = useState("");
   const [cardSort, setCardSort] = useState<CardSort>(() => {
     try {
-      const saved = localStorage.getItem("alice-card-sort");
+      const saved = localStorage.getItem("topiary-card-sort");
       return isCardSort(saved) ? saved : "priority";
     } catch {
       return "priority";
@@ -831,7 +843,7 @@ export function App() {
   });
   useEffect(() => {
     try {
-      localStorage.setItem("alice-card-sort", cardSort);
+      localStorage.setItem("topiary-card-sort", cardSort);
     } catch {
       // Private or full storage must not break the board.
     }
@@ -1012,7 +1024,7 @@ export function App() {
   const [selected, setSelected] = useState<string | null>(null);
   // The card this tab had open before a reload; reopened once the first poll finds it.
   const restoreCard = useRef(
-    initialRoute ? initialRoute.cardId : readTab("alice-card"),
+    initialRoute ? initialRoute.cardId : readTab("topiary-card"),
   );
   const routeReady = useRef(false);
   const firstSync = useRef(true);
@@ -1020,14 +1032,14 @@ export function App() {
   const [routeTick, setRouteTick] = useState(0);
   useEffect(() => {
     if (selected === null && restoreCard.current) return;
-    writeTab("alice-card", selected);
+    writeTab("topiary-card", selected);
   }, [selected]);
   const reopenCard = (scope: Card[]) => {
     const id = restoreCard.current;
     if (!id) return;
     restoreCard.current = null;
     if (scope.some((item) => item.id === id)) setSelected(id);
-    else writeTab("alice-card", null);
+    else writeTab("topiary-card", null);
   };
   const [remoteUrlDraft, setRemoteUrlDraft] = useState("");
   const [budgetDraft, setBudgetDraft] = useState("");
@@ -1065,11 +1077,12 @@ export function App() {
     void api<Board[]>("/boards")
       .then((items) => {
         setBoards(items);
+        setBoardsLoaded(true);
         setBoardId(
           items.find((item) => item.id === initialRoute?.boardId)?.id ??
-            items.find((item) => item.id === readTab("alice-board"))?.id ??
+            items.find((item) => item.id === readTab("topiary-board"))?.id ??
             items.find(
-              (item) => item.id === localStorage.getItem("alice-board"),
+              (item) => item.id === localStorage.getItem("topiary-board"),
             )?.id ??
             items[0]?.id ??
             null,
@@ -1078,7 +1091,7 @@ export function App() {
         setRouteTick((n) => n + 1);
       })
       .catch((err) => setError(String(err)));
-    void api<AliceSettings>("/settings")
+    void api<TopiarySettings>("/settings")
       .then((next) => {
         applyTheme(next.theme);
         cacheTheme(next.theme);
@@ -1092,8 +1105,8 @@ export function App() {
     const remember = () => {
       if (document.visibilityState !== "visible") return;
       try {
-        localStorage.setItem("alice-view", view);
-        if (boardId) localStorage.setItem("alice-board", boardId);
+        localStorage.setItem("topiary-view", view);
+        if (boardId) localStorage.setItem("topiary-board", boardId);
       } catch {
         // Without storage, a new tab opens Today and the first repo.
       }
@@ -1107,8 +1120,8 @@ export function App() {
     };
   }, [view, boardId]);
   useEffect(() => {
-    writeTab("alice-view", view);
-    if (boardId) writeTab("alice-board", boardId);
+    writeTab("topiary-view", view);
+    if (boardId) writeTab("topiary-board", boardId);
   }, [view, boardId]);
   // Keep the URL in step with the screen so the browser's back/forward buttons walk between screens.
   useEffect(() => {
@@ -1163,11 +1176,11 @@ export function App() {
   const refresh = () => setRefreshKey((value) => value + 1);
   const openBoard = (id: string) => {
     setView("board");
-    localStorage.setItem("alice-view", "board");
+    localStorage.setItem("topiary-view", "board");
     restoreCard.current = null;
     if (boardId === id) return;
     setBoardId(id);
-    localStorage.setItem("alice-board", id);
+    localStorage.setItem("topiary-board", id);
     setSelected(null);
     setCards([]);
     setMergeConflicts([]);
@@ -1187,27 +1200,27 @@ export function App() {
     setPullHighlight(highlight);
     openBoard(id);
     setView("pulls");
-    localStorage.setItem("alice-view", "pulls");
+    localStorage.setItem("topiary-view", "pulls");
   };
   const openVisualizer = (id: string) => {
     openBoard(id);
     setView("visualizer");
-    localStorage.setItem("alice-view", "visualizer");
+    localStorage.setItem("topiary-view", "visualizer");
   };
   const openChat = (id: string) => {
     openBoard(id);
     setView("chat");
-    localStorage.setItem("alice-view", "chat");
+    localStorage.setItem("topiary-view", "chat");
   };
   const openPage = (page: "stats" | "logs" | "settings") => {
     setView(page);
-    localStorage.setItem("alice-view", page);
+    localStorage.setItem("topiary-view", page);
     restoreCard.current = null;
     setSelected(null);
   };
   const openToday = () => {
     setView("today");
-    localStorage.setItem("alice-view", "today");
+    localStorage.setItem("topiary-view", "today");
     restoreCard.current = null;
     setSelected(null);
   };
@@ -1230,6 +1243,7 @@ export function App() {
             unlessSame((conflicts as MergeConflict[][]).flat()),
           );
           setBoards(unlessSame(nextBoards));
+          setBoardsLoaded(true);
           reopenCard(next as Card[]);
           return;
         }
@@ -1244,6 +1258,7 @@ export function App() {
         setLoadedBoard(boardId);
         setMergeConflicts(unlessSame(conflicts));
         setBoards(unlessSame(nextBoards));
+        setBoardsLoaded(true);
         reopenCard(next);
       } catch (err) {
         if (current) setError(String(err));
@@ -1427,7 +1442,7 @@ export function App() {
       editing?.id === updated.id ? updated : editing,
     );
   };
-  const saveSettings = (patch: Partial<AliceSettings>) => {
+  const saveSettings = (patch: Partial<TopiarySettings>) => {
     if (!settings) return;
     const previous = settings;
     setSettings({ ...settings, ...patch });
@@ -1435,7 +1450,7 @@ export function App() {
     if (patch.density) applyDensity(patch.density);
     void action(async () => {
       try {
-        const saved = await api<AliceSettings>("/settings", {
+        const saved = await api<TopiarySettings>("/settings", {
           method: "PATCH",
           body: JSON.stringify(patch),
         });
@@ -1480,7 +1495,7 @@ export function App() {
     const count = `${approved.length} agent-approved card${approved.length === 1 ? "" : "s"}`;
     if (
       !(await confirmAction(
-        `Merge ${count} into local main, oldest first: ${approved.map((card) => `"${card.title}"`).join(", ")}? Alice stops at the first card that conflicts, fails or changed since the agent reviewed it, and leaves it and the rest in Review.`,
+        `Merge ${count} into local main, oldest first: ${approved.map((card) => `"${card.title}"`).join(", ")}? Topiary stops at the first card that conflicts, fails or changed since the agent reviewed it, and leaves it and the rest in Review.`,
         {
           title: `Approve ${count}?`,
           confirmLabel: `Approve ${approved.length}`,
@@ -1558,11 +1573,7 @@ export function App() {
     void action(async () => {
       const updated = await api<Board>(`/boards/${target.id}/settings`, {
         method: "PATCH",
-        body: JSON.stringify({
-          autoPickupEnabled: target.autoPickupEnabled,
-          pickupConcurrency: target.pickupConcurrency,
-          pickupCostBudget: budget,
-        }),
+        body: JSON.stringify({ pickupCostBudget: budget }),
       });
       updateBoard(updated);
     });
@@ -1581,8 +1592,8 @@ export function App() {
       if (boardId === item.id) {
         const next = remaining[0]?.id ?? null;
         setBoardId(next);
-        if (next) localStorage.setItem("alice-board", next);
-        else localStorage.removeItem("alice-board");
+        if (next) localStorage.setItem("topiary-board", next);
+        else localStorage.removeItem("topiary-board");
         setSelected(null);
         setCards([]);
         setMergeConflicts([]);
@@ -1644,8 +1655,9 @@ export function App() {
     if (
       to === "running" &&
       settings?.confirmRunStart &&
-      !(await confirmAction(
-        `Start Pi on ${ids.length} ${ids.length === 1 ? "card" : "cards"}? These runs may use paid model tokens and can edit their Git worktrees.`,
+      !(await confirmRun(
+        `Start Pi on ${ids.length} ${ids.length === 1 ? "card" : "cards"}? These runs may use paid model tokens.`,
+        ids.length === 1 ? "Start run" : "Start runs",
       ))
     )
       return;
@@ -1681,8 +1693,9 @@ export function App() {
       if (
         boards.find((item) => item.id === board)?.autoPickupEnabled &&
         settings?.confirmRunStart &&
-        !(await confirmAction(
+        !(await confirmRun(
           `Move ${total} cards to Ready ("${card.title}" and the ${along.length} ${along.length === 1 ? "card" : "cards"} it waits on)? Auto pickup is on, so they may start and use paid model tokens. Cards that wait on others start after them.`,
+          "Move to Ready",
         ))
       )
         return;
@@ -1703,8 +1716,8 @@ export function App() {
     if (to === "running") {
       if (
         settings?.confirmRunStart &&
-        !(await confirmAction(
-          `Start Pi on "${card.title}"? This run may use paid model tokens and can edit its Git worktree.`,
+        !(await confirmRun(
+          `Start Pi on "${card.title}"? This run may use paid model tokens.`,
         ))
       )
         return;
@@ -1980,7 +1993,7 @@ export function App() {
           onPointerDown={startSidebarResize}
           onDoubleClick={() => {
             setSidebarWidth(228);
-            localStorage.setItem("alice-sidebar-width", "228");
+            localStorage.setItem("topiary-sidebar-width", "228");
           }}
           className="absolute -right-1 top-0 z-20 hidden h-full w-2 cursor-col-resize hover:bg-primary/30 lg:block"
         />
@@ -1988,7 +2001,7 @@ export function App() {
           <BrandIcon />
           <span className="flex min-w-0 flex-col leading-tight">
             <span className="text-[length:var(--text-sidebar)] font-medium">
-              Alice
+              Topiary
             </span>
             <ServerHost />
           </span>
@@ -2251,6 +2264,7 @@ export function App() {
         <main className="page-fade min-w-0 flex-1">
           <Today
             boards={boards}
+            firstRun={boardsLoaded && !boards.length}
             cards={allCards}
             since={since}
             onOpen={(item) => setSelected(item.id)}
@@ -2268,8 +2282,8 @@ export function App() {
               if (
                 !target ||
                 (settings?.confirmRunStart &&
-                  !(await confirmAction(
-                    `Start Pi on "${item.title}" on current main? This run may use paid model tokens and can edit its Git worktree.`,
+                  !(await confirmRun(
+                    `Start Pi on "${item.title}" on current main? This run may use paid model tokens.`,
                   )))
               )
                 return;
@@ -2456,68 +2470,127 @@ export function App() {
             supportsPullRequests(currentBoard))
         }
       >
-        <header className="flex flex-wrap items-center justify-between gap-4 border-b border-border px-6 py-4 lg:px-10">
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-            <h1 className="flex items-center gap-3 text-[27px] font-semibold tracking-[-.05em]">
+        <PageHeader
+          above={
+            currentBoard ? (
+              <>
+                <span
+                  data-testid="integration-mode"
+                  tabIndex={0}
+                  aria-describedby="integration-mode-tip"
+                  className="group relative inline-flex cursor-help items-center gap-1.5 hover:text-ink"
+                >
+                  <span
+                    id="integration-mode-tip"
+                    role="tooltip"
+                    className="pointer-events-none absolute top-full left-0 z-50 mt-2 w-64 rounded-house bg-ink px-2 py-1 font-sans text-xs tracking-normal normal-case text-paper opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-visible:opacity-100 motion-reduce:transition-none"
+                  >
+                    {currentBoard.integration === "github-pr"
+                      ? "Approve opens a GitHub pull request. The card is Done once the PR merges."
+                      : "Approve merges into local main. Topiary does not push to the remote."}
+                  </span>
+                  {currentBoard.integration === "github-pr" ? (
+                    <GitPullRequest size={12} aria-hidden="true" />
+                  ) : (
+                    <GitMerge size={12} aria-hidden="true" />
+                  )}
+                  {currentBoard.integration === "github-pr"
+                    ? "GitHub pull requests"
+                    : "Local main"}
+                </span>
+                {currentBoard.remoteUrl && (
+                  <RemoteLink url={currentBoard.remoteUrl} />
+                )}
+              </>
+            ) : undefined
+          }
+          title={
+            <>
               {currentBoard && <RepoBadge board={currentBoard} />}
               {currentBoard
                 ? repoName(currentBoard.repo)
                 : "Choose a repository"}
               {currentBoard && (
-                <button
+                <Button
+                  variant="text"
                   aria-label={`Edit ${currentBoard.repo}`}
                   title="Edit repository"
-                  className="p-1 text-muted-foreground hover:text-foreground"
+                  className="self-center"
                   onClick={() => editBoard(currentBoard)}
                 >
-                  <Pencil size={15} />
-                </button>
+                  <Pencil />
+                </Button>
               )}
-            </h1>
-            {!currentBoard && (
-              <p className="mt-1 text-sm text-muted-foreground">
-                Add a Git repository to create its board.
-              </p>
-            )}
-            {currentBoard?.remoteUrl && (
-              <RemoteLink url={currentBoard.remoteUrl} />
-            )}
-            {currentBoard && (
-              <span
-                data-testid="integration-mode"
-                tabIndex={0}
-                aria-describedby="integration-mode-tip"
-                className="group relative inline-flex cursor-help items-center gap-1.5 rounded text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              >
-                <span
-                  id="integration-mode-tip"
-                  role="tooltip"
-                  className="pointer-events-none absolute left-0 top-full z-50 mt-2 w-64 translate-y-1 rounded-md border border-border bg-popover px-3 py-2 text-xs leading-relaxed text-popover-foreground opacity-0 shadow-lg transition duration-150 group-hover:translate-y-0 group-hover:opacity-100 group-focus-visible:translate-y-0 group-focus-visible:opacity-100"
-                >
-                  {currentBoard.integration === "github-pr"
-                    ? "Approve opens a GitHub pull request. The card is Done once the PR merges."
-                    : "Approve merges into local main. Alice does not push to the remote."}
+            </>
+          }
+          below={
+            !currentBoard ? (
+              <span>Add a Git repository to create its board.</span>
+            ) : (
+              <>
+                <span>
+                  <strong className="text-ink">
+                    {loadedBoard === boardId
+                      ? cards.filter((c) => c.status !== "archived").length
+                      : "…"}
+                  </strong>{" "}
+                  cards
                 </span>
-                {currentBoard.integration === "github-pr" ? (
-                  <GitPullRequest size={13} aria-hidden="true" />
-                ) : (
-                  <GitMerge size={13} aria-hidden="true" />
+                <span>
+                  <strong className="text-ink">
+                    {cards.filter((c) => c.status === "triage").length}
+                  </strong>{" "}
+                  in triage
+                </span>
+                <span>
+                  <strong className="text-ink">
+                    {cards.filter((c) => c.status === "ready").length}
+                  </strong>{" "}
+                  ready
+                </span>
+                <span>
+                  <strong className="text-ink">{active}</strong> running
+                </span>
+                <span>
+                  <strong className="text-ink">
+                    {cards.filter(needsYourReview).length}
+                  </strong>{" "}
+                  awaiting review
+                </span>
+                {currentBoard.autoPickupEnabled && (
+                  <span className="text-pen">
+                    Auto pickup · {currentBoard.pickupConcurrency} at a time
+                  </span>
                 )}
-                {currentBoard.integration === "github-pr"
-                  ? "GitHub pull requests"
-                  : "Local main"}
-              </span>
-            )}
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="relative">
+                <span
+                  title="Model cost of attempts and agent reviews running or finished in the last 24 hours"
+                  className={
+                    currentBoard.autoPickupBudgetReached
+                      ? "text-status-warning"
+                      : ""
+                  }
+                >
+                  Last 24 hours: {formatCost(currentBoard.cost24h ?? 0)}
+                  {currentBoard.limitsEnabled &&
+                    typeof currentBoard.pickupCostBudget === "number" &&
+                    ` of ${formatCost(currentBoard.pickupCostBudget)} budget`}
+                </span>
+                <span className="hidden items-center gap-1.5 lg:flex">
+                  <CircleHelp size={12} aria-hidden="true" /> Runs may use paid
+                  model tokens
+                </span>
+              </>
+            )
+          }
+          actions={
+            <>
               <div className="relative">
                 <Search
                   size={14}
                   aria-hidden="true"
-                  className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground"
+                  className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-ink-muted"
                 />
-                <input
+                <Input
                   ref={searchRef}
                   type="search"
                   aria-label="Search cards"
@@ -2531,7 +2604,7 @@ export function App() {
                     if (query) setQuery("");
                     else event.currentTarget.blur();
                   }}
-                  className="h-9 w-56 rounded-md border border-input bg-background pl-8 pr-8 text-sm placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-search-cancel-button]:hidden"
+                  className="w-56 pr-8 pl-8 [&::-webkit-search-cancel-button]:hidden"
                 />
                 {query && (
                   <button
@@ -2541,111 +2614,55 @@ export function App() {
                       setQuery("");
                       searchRef.current?.focus();
                     }}
-                    className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-1 text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    className="absolute top-1/2 right-1.5 -translate-y-1/2 cursor-pointer rounded-house p-1 text-ink-muted hover:text-ink"
                   >
                     <X size={14} />
                   </button>
                 )}
+                {query.trim() && (
+                  <span
+                    role="status"
+                    aria-label="Search results"
+                    className="absolute top-full right-0 mt-1 text-xs whitespace-nowrap text-ink-muted"
+                  >
+                    {visibleCards.length} of {cards.length} cards
+                  </span>
+                )}
               </div>
-              {query.trim() && (
-                <span
-                  role="status"
-                  aria-label="Search results"
-                  className="absolute right-0 top-full mt-1 whitespace-nowrap text-xs text-muted-foreground"
-                >
-                  {visibleCards.length} of {cards.length} cards
-                </span>
-              )}
-            </div>
-            <Button
-              variant="main"
-              disabled={!boardId}
-              onClick={() => setCreating(true)}
-            >
-              <Plus size={16} /> New card
-            </Button>
-          </div>
-        </header>
-        <div className="flex flex-wrap gap-x-7 gap-y-2 border-b border-border px-6 py-2.5 text-xs text-muted-foreground lg:px-10">
-          <span>
-            <strong className="mr-1 font-mono text-foreground">
-              {loadedBoard === boardId
-                ? cards.filter((c) => c.status !== "archived").length
-                : "…"}
-            </strong>{" "}
-            cards
-          </span>
-          <span>
-            <strong className="mr-1 font-mono text-foreground">
-              {cards.filter((c) => c.status === "triage").length}
-            </strong>{" "}
-            in triage
-          </span>
-          <span>
-            <strong className="mr-1 font-mono text-foreground">
-              {cards.filter((c) => c.status === "ready").length}
-            </strong>{" "}
-            ready
-          </span>
-          <span>
-            <strong className="mr-1 font-mono text-foreground">{active}</strong>{" "}
-            running
-          </span>
-          <span>
-            <strong className="mr-1 font-mono text-foreground">
-              {cards.filter(needsYourReview).length}
-            </strong>{" "}
-            awaiting review
-          </span>
-          <div className="ml-auto flex items-center gap-4">
-            <select
-              aria-label="Sort cards"
-              disabled={!boardId}
-              value={cardSort}
-              onChange={(event) => {
-                if (isCardSort(event.target.value))
-                  setCardSort(event.target.value);
-              }}
-              className="rounded-md border border-input bg-background px-2 py-0.5 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              {Object.entries(cardSorts).map(([value, label]) => (
-                <option key={value} value={value}>
-                  Sort: {label}
-                </option>
-              ))}
-            </select>
-          </div>
-          {currentBoard?.autoPickupEnabled && (
-            <span className="text-primary">
-              Auto pickup · {currentBoard.pickupConcurrency} at a time
-            </span>
-          )}
-          {currentBoard && (
-            <span
-              title="Model cost of attempts and agent reviews running or finished in the last 24 hours"
-              className={
-                currentBoard.autoPickupBudgetReached
-                  ? "text-status-interrupted"
-                  : ""
-              }
-            >
-              Last 24 hours: {formatCost(currentBoard.cost24h ?? 0)}
-              {currentBoard.limitsEnabled &&
-                typeof currentBoard.pickupCostBudget === "number" &&
-                ` of ${formatCost(currentBoard.pickupCostBudget)} budget`}
-            </span>
-          )}
-          <span className="hidden items-center gap-1.5 lg:flex">
-            <CircleHelp size={13} /> Starting a run may use paid model tokens
-          </span>
-        </div>
+              <Select
+                aria-label="Sort cards"
+                disabled={!boardId}
+                value={cardSort}
+                onChange={(event) => {
+                  if (isCardSort(event.target.value))
+                    setCardSort(event.target.value);
+                }}
+                className="w-44"
+              >
+                {Object.entries(cardSorts).map(([value, label]) => (
+                  <option key={value} value={value}>
+                    Sort: {label}
+                  </option>
+                ))}
+              </Select>
+              <Button
+                variant="main"
+                disabled={!boardId}
+                onClick={() => setCreating(true)}
+              >
+                <Plus /> New card
+              </Button>
+            </>
+          }
+        />
         {currentBoard?.autoPickupEnabled &&
           currentBoard.limitsEnabled &&
           currentBoard.pickupDailyLimit > 0 &&
           currentBoard.autoPickupStarts >= currentBoard.pickupDailyLimit && (
-            <div
+            <HouseCard
+              tone="warning"
               role="alert"
-              className="mx-6 mt-5 rounded-md border border-status-interrupted/40 bg-status-interrupted/10 px-4 py-3 text-sm lg:mx-10"
+              className="mx-6 mb-4 text-sm lg:mx-10"
             >
               <strong>
                 Auto pickup waiting: {currentBoard.autoPickupStarts} /{" "}
@@ -2655,20 +2672,23 @@ export function App() {
               {currentBoard.autoPickupNextAt && (
                 <>Next slot around {date(currentBoard.autoPickupNextAt)}.</>
               )}
-              <button
-                className="ml-3 underline underline-offset-2"
+              <Button
+                variant="text"
+                size="sm"
+                className="ml-2"
                 disabled={busy}
                 onClick={() => currentBoard && resetPickupLimit(currentBoard)}
               >
                 Reset start limit
-              </button>
-            </div>
+              </Button>
+            </HouseCard>
           )}
         {currentBoard?.autoPickupEnabled &&
           currentBoard.autoPickupBudgetReached && (
-            <div
+            <HouseCard
+              tone="warning"
               role="alert"
-              className="mx-6 mt-5 rounded-md border border-status-interrupted/40 bg-status-interrupted/10 px-4 py-3 text-sm lg:mx-10"
+              className="mx-6 mb-4 text-sm lg:mx-10"
             >
               <strong>
                 Auto pickup waiting: daily cost budget reached (
@@ -2679,12 +2699,13 @@ export function App() {
               Auto pickup starts again when older spend leaves the 24-hour
               window. To start sooner, raise the budget in this repository's
               settings. Manual starts still work.
-            </div>
+            </HouseCard>
           )}
         {currentBoard?.autoPickupError && (
-          <div
+          <HouseCard
+            tone="danger"
             role="alert"
-            className="mx-6 mt-5 flex items-center justify-between gap-4 rounded-md border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive lg:mx-10"
+            className="mx-6 mb-4 flex items-center justify-between gap-4 text-sm lg:mx-10"
           >
             <span>Auto pickup paused: {currentBoard.autoPickupError}.</span>
             <Button
@@ -2698,10 +2719,7 @@ export function App() {
                     `/boards/${target.id}/settings`,
                     {
                       method: "PATCH",
-                      body: JSON.stringify({
-                        autoPickupEnabled: true,
-                        pickupConcurrency: target.pickupConcurrency,
-                      }),
+                      body: JSON.stringify({ autoPickupEnabled: true }),
                     },
                   );
                   updateBoard(updated);
@@ -2710,20 +2728,21 @@ export function App() {
             >
               Resume auto pickup
             </Button>
-          </div>
+          </HouseCard>
         )}
         {currentBoard?.integration === "github-pr" &&
           (currentBoard.integrationError ||
             currentBoard.integrationWarning) && (
-            <div
+            <HouseCard
+              tone={currentBoard.integrationError ? "danger" : "warning"}
               role="alert"
-              className={`mx-6 mt-5 flex items-center justify-between gap-4 rounded-md border px-4 py-3 text-sm lg:mx-10 ${currentBoard.integrationError ? "border-destructive/30 bg-destructive/10 text-destructive" : "border-status-interrupted/40 bg-status-interrupted/10"}`}
+              className="mx-6 mb-4 flex items-center justify-between gap-4 text-sm lg:mx-10"
             >
               <span className="min-w-0 break-words">
                 <strong>
                   {currentBoard.integrationError
                     ? "GitHub sync stopped and auto pickup is waiting:"
-                    : "Alice cannot reach GitHub and tries again every minute:"}
+                    : "Topiary cannot reach GitHub and tries again every minute:"}
                 </strong>{" "}
                 {currentBoard.integrationError ||
                   currentBoard.integrationWarning}
@@ -2748,14 +2767,14 @@ export function App() {
               >
                 Retry now
               </Button>
-            </div>
+            </HouseCard>
           )}
         {!selected && mergeConflicts.length > 0 && (
-          <div
+          <HouseCard
+            tone="danger"
             role="alert"
-            className="mx-6 mt-5 flex flex-wrap items-center gap-3 rounded-md border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm lg:mx-10"
+            className="mx-6 mb-4 flex flex-wrap items-center gap-3 text-sm lg:mx-10"
           >
-            <XCircle size={16} className="text-destructive" />
             <span>
               {mergeConflicts.length}{" "}
               {mergeConflicts.length === 1 ? "card has" : "cards have"} merge
@@ -2768,7 +2787,7 @@ export function App() {
             >
               View conflicts
             </Button>
-          </div>
+          </HouseCard>
         )}
         {!selected && currentBoard && view === "board" && (
           <ConflictHotspots
@@ -2793,32 +2812,29 @@ export function App() {
           />
         )}
         {moveNotice && (
-          <div
+          <HouseCard
             role="status"
             aria-label="Move notice"
-            className="mx-6 mt-4 flex items-center gap-2 rounded-md border border-border bg-card px-3 py-2 text-sm lg:mx-10"
+            className="mx-6 mb-4 flex items-center gap-2 text-sm lg:mx-10"
           >
             <span>{moveNotice}</span>
             <button
               type="button"
               aria-label="Dismiss move notice"
               onClick={() => setMoveNotice("")}
-              className="ml-auto rounded p-1 text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="ml-auto cursor-pointer rounded-house p-1 text-ink-muted hover:text-ink"
             >
               <X size={14} />
             </button>
-          </div>
+          </HouseCard>
         )}
         {boardId && loadedBoard !== boardId && (
-          <p
-            role="status"
-            className="px-6 pt-6 text-sm text-muted-foreground lg:px-10"
-          >
+          <p role="status" className="px-6 text-sm text-ink-muted lg:px-10">
             Loading cards…
           </p>
         )}
         <div
-          className={`overflow-x-auto p-6 lg:px-10 lg:pb-10 lg:pt-5 ${boardId && loadedBoard !== boardId ? "hidden" : ""}`}
+          className={`overflow-x-auto px-6 pt-2 pb-6 lg:px-10 lg:pb-10 ${boardId && loadedBoard !== boardId ? "hidden" : ""}`}
         >
           <div className="flex min-h-[500px] min-w-max gap-4">
             {(splitReview ? pullRequestLanes : columns).map((column) => {
@@ -2909,20 +2925,19 @@ export function App() {
                     endDrag();
                     moveCard(card, column.status, along);
                   }}
-                  className={`${collapsed ? "flex w-12" : "w-[280px]"} lane-drop shrink-0 rounded-xl transition-opacity`}
+                  className={`${collapsed ? "flex w-12" : "w-[280px]"} lane-drop shrink-0 rounded-house transition-opacity`}
                 >
                   {folded ? (
-                    <div className="flex min-h-48 w-full flex-col items-center gap-3 rounded-xl border border-dashed border-border/60 px-2 py-3 text-sm text-muted-foreground">
-                      <span
-                        aria-hidden="true"
-                        className="lane-status-dot mt-7 size-2.5 shrink-0 rounded-full"
-                      />
-                      <h2 className="[writing-mode:vertical-rl]">
-                        {column.label}
+                    <div className="flex min-h-48 w-full flex-col items-center gap-3 rounded-house border border-dashed border-hairline px-2 py-3 text-ink-muted">
+                      <h2 className="mt-7">
+                        <Badge
+                          tone={statusTone[column.status]}
+                          className="[writing-mode:vertical-rl]"
+                        >
+                          {column.label}
+                        </Badge>
                       </h2>
-                      <span className="rounded bg-secondary px-1 font-mono text-xs">
-                        0
-                      </span>
+                      <span className="small-print">0</span>
                     </div>
                   ) : collapsed ? (
                     <button
@@ -2930,24 +2945,23 @@ export function App() {
                       aria-label={`Expand ${column.label} lane`}
                       aria-expanded={false}
                       onClick={() => toggleLane(column.id, true)}
-                      className="flex min-h-48 w-full flex-col items-center gap-3 rounded-xl border border-dashed border-border/60 px-2 py-3 text-sm hover:border-primary/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      className="flex min-h-48 w-full cursor-pointer flex-col items-center gap-3 rounded-house border border-dashed border-hairline px-2 py-3 hover:border-ink"
                     >
                       <ChevronRight size={16} />
-                      <span
-                        aria-hidden="true"
-                        className="lane-status-dot size-2.5 shrink-0 rounded-full"
-                      />
-                      <span className="[writing-mode:vertical-rl]">
+                      <Badge
+                        tone={statusTone[column.status]}
+                        className="[writing-mode:vertical-rl]"
+                      >
                         {column.label}
-                      </span>
-                      <span className="rounded bg-secondary px-1 font-mono text-xs text-muted-foreground">
+                      </Badge>
+                      <span className="small-print text-ink-muted">
                         {laneCards.length}
                       </span>
                     </button>
                   ) : (
                     <>
                       <div
-                        className={`mb-2 flex min-h-6 items-center gap-2 px-1 ${idle ? "cursor-pointer" : ""}`}
+                        className={`mb-2 flex min-h-6 items-center gap-3 ${idle ? "cursor-pointer" : ""}`}
                         onClick={(event) => {
                           if (
                             idle &&
@@ -2956,16 +2970,16 @@ export function App() {
                             toggleLane(column.id, false);
                         }}
                       >
-                        <span
-                          aria-hidden="true"
-                          className="lane-status-dot size-2.5 shrink-0 rounded-full"
-                        />
-                        <h2 className="text-sm font-semibold">
-                          {column.label}
+                        <h2>
+                          <Badge tone={statusTone[column.status]}>
+                            {column.label}
+                          </Badge>
                         </h2>
-                        <span className="ml-auto rounded-md bg-secondary px-2 py-0.5 font-mono text-xs text-muted-foreground">
-                          {laneCards.length}
-                        </span>
+                        <i
+                          aria-hidden="true"
+                          className="flex-1 border-t border-ink"
+                        />
+                        <span className="small-print">{laneCards.length}</span>
                         {column.id === "review" &&
                           currentBoard &&
                           mergesLocally(currentBoard) &&
@@ -2980,7 +2994,7 @@ export function App() {
                                   approvedOnBoard,
                                 )
                               }
-                              className="rounded px-1.5 py-0.5 text-xs font-medium text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                              className="cursor-pointer rounded-house text-xs text-ink-muted underline decoration-ink-faint underline-offset-3 hover:text-ink disabled:cursor-default disabled:opacity-50"
                             >
                               Approve {approvedOnBoard.length}
                             </button>
@@ -2994,7 +3008,7 @@ export function App() {
                               setLaneSelection(new Set());
                               setBulkTarget("");
                             }}
-                            className="rounded px-1.5 py-0.5 text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                            className="cursor-pointer rounded-house text-xs text-ink-muted underline decoration-ink-faint underline-offset-3 hover:text-ink"
                           >
                             Select
                           </button>
@@ -3004,7 +3018,7 @@ export function App() {
                           aria-label={`Collapse ${column.label} lane`}
                           aria-expanded={true}
                           onClick={() => toggleLane(column.id, false)}
-                          className="rounded p-1 text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                          className="-mr-1 cursor-pointer rounded-house p-0.5 text-ink-muted hover:text-ink"
                         >
                           <ChevronDown size={16} />
                         </button>
@@ -3015,7 +3029,7 @@ export function App() {
                         dragging.along.length > 0 && (
                           <p
                             role="status"
-                            className="mb-2 rounded-md border border-dashed border-[var(--lane-status-color)] px-2 py-1 text-xs"
+                            className="mb-2 rounded-house border border-dashed border-[var(--lane-status-color)] px-2 py-1 text-xs"
                           >
                             +{dragging.along.length}{" "}
                             {dragging.along.length === 1 ? "card" : "cards"} it
@@ -3023,36 +3037,34 @@ export function App() {
                           </p>
                         )}
                       {selecting && (
-                        <div
+                        <HouseCard
                           role="toolbar"
                           aria-label={`${column.label} card selection`}
-                          className="mb-3 flex flex-wrap items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-xs"
+                          className="mb-3 flex flex-wrap items-center gap-2 text-xs"
                         >
                           <label className="flex items-center gap-2">
-                            <input
-                              type="checkbox"
-                              className="accent-primary"
-                              checked={selectedInLane.length === laneIds.length}
-                              ref={(element) => {
-                                if (element)
-                                  element.indeterminate =
-                                    selectedInLane.length > 0 &&
-                                    selectedInLane.length < laneIds.length;
-                              }}
-                              onChange={(event) =>
+                            <Checkbox
+                              checked={
+                                selectedInLane.length === laneIds.length
+                                  ? true
+                                  : selectedInLane.length > 0
+                                    ? "indeterminate"
+                                    : false
+                              }
+                              onCheckedChange={(checked) =>
                                 setLaneSelection(
-                                  new Set(event.target.checked ? laneIds : []),
+                                  new Set(checked === true ? laneIds : []),
                                 )
                               }
                             />
                             Select all
                           </label>
-                          <span className="text-muted-foreground">
+                          <span className="small-print text-ink-muted">
                             {selectedInLane.length} selected
                           </span>
-                          <select
+                          <Select
                             aria-label="Move selected cards to"
-                            className="min-w-0 rounded-md border border-border bg-background px-2 py-1"
+                            className="min-w-0 flex-1"
                             disabled={busy || selectedCards.length === 0}
                             value={
                               bulkTargets.includes(bulkTarget as Status)
@@ -3075,7 +3087,7 @@ export function App() {
                                   ?.label ?? status}
                               </option>
                             ))}
-                          </select>
+                          </Select>
                           <div className="ml-auto flex gap-1">
                             <Button
                               size="sm"
@@ -3098,15 +3110,15 @@ export function App() {
                               Move
                             </Button>
                           </div>
-                        </div>
+                        </HouseCard>
                       )}
-                      <div className="space-y-1.5">
+                      <div className="space-y-2">
                         {laneCards.map((item) => {
                           const activity = cardActivity(item);
                           const content = (
                             <>
-                              <div className="flex items-start justify-between gap-2 empty:hidden [&:has(>span:empty)]:hidden mb-1.5">
-                                <span className="flex flex-wrap items-center gap-1.5">
+                              <div className="mb-1.5 flex items-start justify-between gap-2 empty:hidden [&:has(>span:empty)]:hidden">
+                                <span className="flex flex-wrap items-center gap-x-3 gap-y-1">
                                   {item.blocked && (
                                     <WaitingBadge
                                       waiting={waitingOn(item, cards)}
@@ -3148,38 +3160,35 @@ export function App() {
                                       <span
                                         data-testid="failure-summary"
                                         title="Why the latest attempt failed. Open the card for the full error."
-                                        className="flex items-center gap-1 rounded border border-status-failed/40 bg-status-failed/10 px-2 py-0.5 text-[11px] font-medium text-status-failed"
+                                        className="basis-full text-xs text-status-danger"
                                       >
-                                        <CircleX size={10} aria-hidden />
                                         {item.failureSummary}
                                       </span>
                                     )}
                                   {!!item.autoRetries && (
-                                    <span
+                                    <Badge
+                                      tone="warning"
                                       data-testid="auto-retry"
                                       title="Auto pickup retries a run that failed on a temporary provider or network error, at most 3 times"
-                                      className="flex items-center gap-1 rounded border border-status-interrupted/40 bg-status-interrupted/10 px-1.5 py-px text-[11px] leading-4 font-medium tabular-nums text-status-interrupted"
                                     >
-                                      <RotateCcw size={10} aria-hidden />
                                       Retry {item.autoRetries}/3
                                       {item.autoRetryAt &&
                                         item.status === "ready" &&
                                         ` · next ${new Date(item.autoRetryAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`}
-                                    </span>
+                                    </Badge>
                                   )}
                                   {item.attempts > 1 && (
-                                    <span
+                                    <Badge
+                                      tone="warning"
                                       data-testid="attempt-count"
                                       title={reworkSummary(item)}
-                                      className="flex items-center gap-1 rounded border border-status-interrupted/40 bg-status-interrupted/10 px-1.5 py-px text-[11px] leading-4 font-medium tabular-nums text-status-interrupted"
                                     >
-                                      <RotateCcw size={10} aria-hidden />
                                       {item.attempts} attempts
-                                    </span>
+                                    </Badge>
                                   )}
                                 </span>
                               </div>
-                              <div className="line-clamp-2 text-[13px] font-medium leading-[1.3] text-foreground">
+                              <div className="line-clamp-2 text-[13px] leading-[1.3] font-medium text-ink">
                                 {item.title}
                               </div>
                               {(() => {
@@ -3198,7 +3207,7 @@ export function App() {
                                 )
                                   return null;
                                 return (
-                                  <p className="mt-0.5 line-clamp-1 text-xs text-muted-foreground">
+                                  <p className="mt-0.5 line-clamp-1 text-xs text-ink-muted">
                                     {body}
                                   </p>
                                 );
@@ -3208,12 +3217,12 @@ export function App() {
                                 item.planOnly) && (
                                 <div className="mt-2 flex flex-wrap gap-1">
                                   {item.planOnly && (
-                                    <span
-                                      className="rounded border border-border px-1.5 py-px text-[11px] leading-4 font-medium text-muted-foreground"
+                                    <Badge
+                                      tone="other"
                                       title="This run produced a plan, not code"
                                     >
                                       Plan
-                                    </span>
+                                    </Badge>
                                   )}
                                   {settings?.showCardModels &&
                                     item.runAgent && (
@@ -3231,69 +3240,93 @@ export function App() {
                                     )}
                                 </div>
                               )}
-                              <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px] tabular-nums text-muted-foreground">
-                                <span className="flex min-w-0 items-center gap-1 truncate">
-                                  <GitBranch size={10} className="shrink-0" />{" "}
-                                  {repoName(item.repo)}
-                                </span>
-                                <span
-                                  className="flex items-center gap-1"
-                                  title={
-                                    item.turnsIncomplete
-                                      ? "Estimated from older transcripts, so it can be wrong. Alice counts new turns exactly."
-                                      : "Completed Pi turns across all attempts"
-                                  }
-                                >
-                                  <Clock3 size={10} />{" "}
-                                  {item.turnsIncomplete
-                                    ? item.turns
-                                      ? `~${item.turns}`
-                                      : "?"
-                                    : item.turns}
-                                </span>
-                                <span className="flex items-center gap-2">
-                                  {reworkHeavy(item) && (
-                                    <span
-                                      data-testid="rework-cost"
-                                      title={`Rework cost ${formatCost(item.reworkCost)} of ${formatCost(item.cost)}: runs after the first attempt`}
-                                      className="flex items-center gap-1 text-status-interrupted"
-                                    >
-                                      <Coins size={10} aria-hidden />
-                                      {Math.round(
-                                        ((item.reworkCost ?? 0) /
-                                          (item.cost ?? 1)) *
-                                          100,
-                                      )}
-                                      % rework
-                                    </span>
-                                  )}
-                                  {(item.priority ?? 0) !== 0 && (
-                                    <PriorityNumber priority={item.priority} />
-                                  )}
-                                  <span title={date(item.createdAt)}>
-                                    {ago(item.createdAt)}
+                              <footer
+                                data-testid="card-footer"
+                                className="mt-2 flex flex-col items-start gap-1.5"
+                              >
+                                <SendBackBadge card={item} />
+                                <div className="small-print flex w-full items-center justify-between gap-2 text-ink-muted tabular-nums">
+                                  <span className="flex min-w-0 items-center gap-1 truncate">
+                                    <GitBranch size={10} className="shrink-0" />{" "}
+                                    {repoName(item.repo)}
                                   </span>
-                                </span>
-                              </div>
+                                  <span
+                                    className="flex items-center gap-1"
+                                    title={
+                                      item.turnsIncomplete
+                                        ? "Estimated from older transcripts, so it can be wrong. Topiary counts new turns exactly."
+                                        : "Completed Pi turns across all attempts"
+                                    }
+                                  >
+                                    <Clock3 size={10} />{" "}
+                                    {item.turnsIncomplete
+                                      ? item.turns
+                                        ? `~${item.turns}`
+                                        : "?"
+                                      : item.turns}
+                                  </span>
+                                  <span className="flex items-center gap-2">
+                                    {reworkHeavy(item) && (
+                                      <span
+                                        data-testid="rework-cost"
+                                        title={`Rework cost ${formatCost(item.reworkCost)} of ${formatCost(item.cost)}: runs after the first attempt`}
+                                        className="flex items-center gap-1 text-status-warning"
+                                      >
+                                        <Coins size={10} aria-hidden />
+                                        {Math.round(
+                                          ((item.reworkCost ?? 0) /
+                                            (item.cost ?? 1)) *
+                                            100,
+                                        )}
+                                        % rework
+                                      </span>
+                                    )}
+                                    {(item.priority ?? 0) !== 0 && (
+                                      <PriorityNumber
+                                        priority={item.priority}
+                                      />
+                                    )}
+                                    <span title={date(item.createdAt)}>
+                                      {ago(item.createdAt)}
+                                    </span>
+                                  </span>
+                                </div>
+                              </footer>
                             </>
                           );
-                          const cardClass =
-                            "group block w-full rounded-lg border bg-card px-3 py-2 text-left transition-colors hover:border-primary/40 hover:bg-accent/45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
+                          // Your review and failures carry a status stripe; the lane already says every other status.
+                          const tone = needsYourReview(item)
+                            ? "success"
+                            : item.status === "failed"
+                              ? "danger"
+                              : undefined;
+                          const surface =
+                            "transition-colors group-hover:bg-pen-wash motion-reduce:transition-none";
                           if (selecting) {
                             const checked = laneSelection.has(item.id);
                             return (
                               <label
                                 key={item.id}
-                                className={`${cardClass} relative cursor-pointer focus-within:ring-2 focus-within:ring-ring ${checked ? "border-primary/60" : "border-border/80"}`}
+                                className="group relative block cursor-pointer rounded-house text-left"
                               >
-                                <input
-                                  type="checkbox"
-                                  className="absolute top-2 right-3 size-4 accent-primary"
-                                  aria-label={`Select ${item.title}`}
-                                  checked={checked}
-                                  onChange={() => toggleLaneSelection(item.id)}
-                                />
-                                {content}
+                                <HouseCard
+                                  tone={tone}
+                                  className={cn(
+                                    surface,
+                                    "pr-9",
+                                    checked && "bg-pen-wash",
+                                  )}
+                                >
+                                  <Checkbox
+                                    className="absolute top-3 right-3"
+                                    aria-label={`Select ${item.title}`}
+                                    checked={checked}
+                                    onCheckedChange={() =>
+                                      toggleLaneSelection(item.id)
+                                    }
+                                  />
+                                  {content}
+                                </HouseCard>
                               </label>
                             );
                           }
@@ -3321,13 +3354,6 @@ export function App() {
                               data-card-tile={item.status}
                               data-card-id={item.id}
                               data-new={newCardIds.has(item.id) || undefined}
-                              data-stripe={
-                                needsYourReview(item)
-                                  ? "review"
-                                  : item.status === "failed"
-                                    ? "failed"
-                                    : undefined
-                              }
                               data-activity={activity ?? undefined}
                               data-turn={
                                 needsYourReview(item) ? "yours" : undefined
@@ -3343,14 +3369,16 @@ export function App() {
                                   ? true
                                   : undefined
                               }
-                              className={`${cardClass} card-activity border-border/80 ${targets.length > 0 ? "cursor-grab active:cursor-grabbing" : ""} data-[dragging]:opacity-50 data-[new]:border-primary data-[new]:ring-2 data-[new]:ring-primary/60`}
+                              className={`card-activity group block w-full rounded-house text-left ${targets.length > 0 ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"} data-[dragging]:opacity-50 data-[new]:outline-2 data-[new]:outline-offset-2 data-[new]:outline-pen`}
                             >
-                              {newCardIds.has(item.id) && (
-                                <span className="mb-1 inline-block rounded-sm bg-primary px-1.5 py-px text-[11px] leading-4 font-semibold text-primary-foreground">
-                                  New
-                                </span>
-                              )}
-                              {content}
+                              <HouseCard tone={tone} className={surface}>
+                                {newCardIds.has(item.id) && (
+                                  <span className="small-print mb-1 block text-pen">
+                                    New
+                                  </span>
+                                )}
+                                {content}
+                              </HouseCard>
                             </button>
                           );
                           if (item.id === firstYourTurn)
@@ -3359,13 +3387,11 @@ export function App() {
                                 <div
                                   role="separator"
                                   aria-label="Your turn"
-                                  className="flex items-center gap-2 px-1 text-[11px] font-semibold uppercase tracking-[.14em] text-foreground"
+                                  className="small-print flex items-center gap-3 text-ink"
                                 >
                                   Your turn
-                                  <span className="h-px flex-1 bg-status-review" />
-                                  <span className="font-mono">
-                                    {yourTurnCount}
-                                  </span>
+                                  <span className="flex-1 border-t border-status-success" />
+                                  <span>{yourTurnCount}</span>
                                 </div>
                                 {tile}
                               </Fragment>
@@ -3376,20 +3402,18 @@ export function App() {
                               <div
                                 role="separator"
                                 aria-label="Not your turn yet"
-                                className="flex items-center gap-2 px-1 pt-2 text-[11px] font-semibold uppercase tracking-[.14em] text-muted-foreground"
+                                className="small-print flex items-center gap-3 pt-2 text-ink-muted"
                               >
                                 Not your turn yet
-                                <span className="h-px flex-1 bg-border" />
-                                <span className="font-mono">
-                                  {waitingCards.length}
-                                </span>
+                                <span className="flex-1 border-t border-hairline" />
+                                <span>{waitingCards.length}</span>
                               </div>
                               {tile}
                             </Fragment>
                           );
                         })}
                         {laneCards.length === 0 && (
-                          <div className="rounded-xl border border-dashed border-border/60 px-4 py-10 text-center text-xs text-muted-foreground">
+                          <div className="rounded-house border border-dashed border-hairline px-4 py-10 text-center text-xs text-ink-muted">
                             {query.trim() ? "No matching cards." : "Drop here."}
                           </div>
                         )}
@@ -3493,7 +3517,7 @@ export function App() {
                 Choose an icon and color for this repository.
               </p>
               <div
-                className="mt-4 grid grid-cols-9 gap-2"
+                className="mt-4 grid grid-cols-8 gap-2"
                 role="group"
                 aria-label="Repository icon"
               >
@@ -3612,7 +3636,7 @@ export function App() {
               <div className="text-sm font-medium">Remote repository</div>
               <p className="mt-1 text-xs text-muted-foreground">
                 Optional link to the remote this repository tracks, such as its
-                GitHub page. It appears below the board heading. Alice never
+                GitHub page. It appears below the board heading. Topiary never
                 pushes to it.
               </p>
               <div className="mt-4 flex gap-2">
@@ -3645,18 +3669,18 @@ export function App() {
               <div className="font-medium">Integration</div>
               <p className="mt-2 text-xs text-muted-foreground">
                 Local merge: Approve merges the card into local main. GitHub
-                pull requests: Approve pushes alice/&lt;card&gt; and opens a
+                pull requests: Approve pushes topiary/&lt;card&gt; and opens a
                 pull request with gh. The card is Done when the pull request
-                merges and the merge is on origin/main. Alice then only
+                merges and the merge is on origin/main. Topiary then only
                 fast-forwards local main to origin/main. This mode needs gh
                 signed in and a GitHub remote link. If a GitHub remote is set
-                and main accepts only pull requests, Alice selects GitHub pull
+                and main accepts only pull requests, Topiary selects GitHub pull
                 requests.
               </p>
 
               <label className="mt-4 block text-xs">
                 Integration mode
-                <select
+                <Select
                   aria-label="Integration mode"
                   value={editingBoard.integration ?? "local"}
                   disabled={busy}
@@ -3678,11 +3702,11 @@ export function App() {
                       setEditingBoard(updated);
                     });
                   }}
-                  className="mt-2 block w-full rounded-md border border-border bg-background px-3 py-2 text-xs"
+                  className="mt-2 w-full"
                 >
                   <option value="local">Local merge</option>
                   <option value="github-pr">GitHub pull requests</option>
-                </select>
+                </Select>
               </label>
 
               {editingBoard.integrationNote && (
@@ -3810,8 +3834,8 @@ export function App() {
                 <span>
                   Days in Review before a card is stale
                   <span className="block text-muted-foreground">
-                    Alice marks stale cards on the board and sends a daily push
-                    digest. Enter 0 to turn this off.
+                    Topiary marks stale cards on the board and sends a daily
+                    push digest. Enter 0 to turn this off.
                   </span>
                 </span>
               </label>
@@ -3888,7 +3912,7 @@ export function App() {
                   <span>
                     Open pull requests automatically
                     <span className="block text-muted-foreground">
-                      When a run reaches Review, Alice pushes the card branch
+                      When a run reaches Review, Topiary pushes the card branch
                       and opens its pull request without waiting for Approve.
                       This applies only to runs that finish after you turn it
                       on. If unattended review is on, the agent reviewer goes
@@ -3912,8 +3936,8 @@ export function App() {
               <div className="font-medium">Limits</div>
               <p className="mt-2 text-xs text-muted-foreground">
                 {pickupBoard.limitsEnabled
-                  ? "On: the daily start limit, the daily cost budget and the agent reviewer's diff caps below apply."
-                  : "Off: no daily start limit, cost budget or review diff caps. Concurrency and loop guards (send-back, CI-fix and retry caps) always apply."}
+                  ? "On: the daily start limit, the daily cost budget, the per-run cost limit and the agent reviewer's diff caps below apply."
+                  : "Off: no daily start limit, cost budget, per-run cost limit or review diff caps. Concurrency, the run time limit and loop guards (send-back, CI-fix and retry caps) always apply."}
               </p>
               <Button
                 className="mt-3"
@@ -3936,11 +3960,64 @@ export function App() {
                   ? "Turn limits off"
                   : "Turn limits on"}
               </Button>
+              <label className="mt-3 flex items-center gap-2 text-xs">
+                Run time limit (minutes)
+                <input
+                  type="number"
+                  inputMode="numeric"
+                  min={runTimeoutMinutes.min}
+                  max={runTimeoutMinutes.max}
+                  step={1}
+                  aria-label="Run time limit (minutes)"
+                  key={`runTimeoutMinutes-${pickupBoard.id}-${pickupBoard.runTimeoutMinutes ?? runTimeoutMinutes.default}`}
+                  defaultValue={
+                    pickupBoard.runTimeoutMinutes ?? runTimeoutMinutes.default
+                  }
+                  disabled={busy}
+                  onBlur={(event) => {
+                    const saved =
+                      pickupBoard.runTimeoutMinutes ??
+                      runTimeoutMinutes.default;
+                    const value = Number(event.target.value);
+                    if (event.target.value.trim() === "" || value === saved) {
+                      event.target.value = String(saved);
+                      return;
+                    }
+                    try {
+                      validateRunTimeoutMinutes(value);
+                    } catch (error) {
+                      event.target.value = String(saved);
+                      setError(
+                        error instanceof Error ? error.message : String(error),
+                      );
+                      return;
+                    }
+                    // A refused save puts the stored value back, so the field never shows a limit that isn't in force.
+                    const input = event.target;
+                    void action(async () => {
+                      updateBoard(
+                        await api<Board>(`/boards/${pickupBoard.id}/settings`, {
+                          method: "PATCH",
+                          body: JSON.stringify({ runTimeoutMinutes: value }),
+                        }),
+                      );
+                    }).then((stored) => {
+                      if (!stored) input.value = String(saved);
+                    });
+                  }}
+                  className="w-20 rounded-md border border-border bg-background px-2 py-1 tabular-nums"
+                />
+                <span className="text-muted-foreground">
+                  Always applies. Ten minutes before, the agent is asked for its
+                  report.
+                </span>
+              </label>
               {pickupBoard.limitsEnabled && (
                 <>
                   <label className="mt-3 flex items-center gap-2 text-xs">
                     Automatic starts per 24 hours{" "}
-                    <select
+                    <Select
+                      className="w-auto"
                       aria-label="Auto pickup daily start limit"
                       value={pickupBoard.pickupDailyLimit}
                       disabled={busy}
@@ -3961,10 +4038,6 @@ export function App() {
                             {
                               method: "PATCH",
                               body: JSON.stringify({
-                                autoPickupEnabled:
-                                  pickupBoard.autoPickupEnabled,
-                                pickupConcurrency:
-                                  pickupBoard.pickupConcurrency,
                                 pickupDailyLimit: limit,
                               }),
                             },
@@ -3972,7 +4045,6 @@ export function App() {
                           updateBoard(updated);
                         });
                       }}
-                      className="rounded-md border border-border bg-background px-2 py-1"
                     >
                       <option value={0}>No limit</option>
                       {Array.from({ length: 99 }, (_, index) => index + 1).map(
@@ -3982,7 +4054,7 @@ export function App() {
                           </option>
                         ),
                       )}
-                    </select>
+                    </Select>
                   </label>
                   <p className="mt-2 text-xs text-muted-foreground">
                     {pickupBoard.pickupDailyLimit === 0
@@ -4029,6 +4101,58 @@ export function App() {
                     Leave blank for no budget. When spend reaches the budget,
                     auto pickup waits. Running work and manual starts continue.
                   </p>
+                  <label className="mt-3 flex items-center gap-2 text-xs">
+                    Cost limit per run (USD)
+                    <input
+                      inputMode="decimal"
+                      placeholder="Off"
+                      aria-label="Cost limit per run (USD)"
+                      key={`runCostLimit-${pickupBoard.id}-${pickupBoard.runCostLimit ?? ""}`}
+                      defaultValue={pickupBoard.runCostLimit ?? ""}
+                      disabled={busy}
+                      onBlur={(event) => {
+                        const saved = pickupBoard.runCostLimit ?? null;
+                        const text = event.target.value
+                          .trim()
+                          .replace(/^\$/, "");
+                        const value = text ? Number(text) : null;
+                        if (value === saved) return;
+                        let limit: number | null;
+                        try {
+                          limit = validateRunCostLimit(value);
+                        } catch (error) {
+                          event.target.value =
+                            saved === null ? "" : String(saved);
+                          setError(
+                            error instanceof Error
+                              ? error.message
+                              : String(error),
+                          );
+                          return;
+                        }
+                        const input = event.target;
+                        void action(async () => {
+                          updateBoard(
+                            await api<Board>(
+                              `/boards/${pickupBoard.id}/settings`,
+                              {
+                                method: "PATCH",
+                                body: JSON.stringify({ runCostLimit: limit }),
+                              },
+                            ),
+                          );
+                        }).then((stored) => {
+                          if (!stored)
+                            input.value = saved === null ? "" : String(saved);
+                        });
+                      }}
+                      className="w-24 rounded-md border border-border bg-background px-2 py-1"
+                    />
+                    <span className="text-muted-foreground">
+                      Leave blank for no limit. A run that spends more is
+                      stopped and marked Failed.
+                    </span>
+                  </label>
                   {pickupBoard.autoPickupEnabled &&
                     pickupBoard.pickupDailyLimit > 0 &&
                     pickupBoard.autoPickupStarts >=
@@ -4141,16 +4265,17 @@ export function App() {
             <div className="mt-8 border-t border-border pt-5 text-sm">
               <div className="font-medium">Auto pickup</div>
               <p className="mt-2 text-xs text-muted-foreground">
-                Alice starts Ready cards in priority order, up to the concurrent
-                run limit. Manual runs count toward that limit. A failed card
-                waits in Failed, and an interrupted run pauses auto pickup. Each
-                run can spend model tokens. To cap daily starts and spend, turn
-                on Limits above. To stop new starts, turn off auto pickup. Runs
-                in progress continue.
+                Topiary starts Ready cards in priority order, up to the
+                concurrent run limit. Manual runs count toward that limit. A
+                failed card waits in Failed, and an interrupted run pauses auto
+                pickup. Each run can spend model tokens. To cap daily starts and
+                spend, turn on Limits above. To stop new starts, turn off auto
+                pickup. Runs in progress continue.
               </p>
               <label className="mt-4 flex items-center gap-2 text-xs">
                 Concurrent runs{" "}
-                <select
+                <Select
+                  className="w-auto"
                   aria-label="Auto pickup concurrency"
                   value={pickupBoard.pickupConcurrency}
                   disabled={busy}
@@ -4161,23 +4286,19 @@ export function App() {
                         `/boards/${pickupBoard.id}/settings`,
                         {
                           method: "PATCH",
-                          body: JSON.stringify({
-                            autoPickupEnabled: pickupBoard.autoPickupEnabled,
-                            pickupConcurrency: limit,
-                          }),
+                          body: JSON.stringify({ pickupConcurrency: limit }),
                         },
                       );
                       updateBoard(updated);
                     });
                   }}
-                  className="rounded-md border border-border bg-background px-2 py-1"
                 >
                   {[1, 2, 3, 4].map((limit) => (
                     <option key={limit} value={limit}>
                       {limit}
                     </option>
                   ))}
-                </select>
+                </Select>
               </label>
               <Button
                 className="mt-3"
@@ -4188,7 +4309,7 @@ export function App() {
                   if (
                     enable &&
                     !(await confirmAction(
-                      `Turn on auto pickup for ${pickupBoard.repo}? Up to ${pickupBoard.pickupConcurrency} paid Pi runs can start without another click, ${!pickupBoard.limitsEnabled ? "with limits off (no daily start limit or budget)" : pickupBoard.pickupDailyLimit === 0 ? "with no daily start limit" : `up to ${pickupBoard.pickupDailyLimit} automatic starts per rolling 24 hours`}. Ready cards may start immediately.`,
+                      `Turn on auto pickup for ${pickupBoard.repo}? Paid Pi runs can start without another click, and Ready cards may start immediately. Pickup follows this board's settings on the server. With Limits on, each limit that is set applies on its own: the daily start limit caps automatic starts, and the cost budget stops new starts once spend reaches it, without stopping runs already in progress. With Limits off, nothing caps automatic starts or spend.`,
                     ))
                   )
                     return;
@@ -4197,10 +4318,7 @@ export function App() {
                       `/boards/${pickupBoard.id}/settings`,
                       {
                         method: "PATCH",
-                        body: JSON.stringify({
-                          autoPickupEnabled: enable,
-                          pickupConcurrency: pickupBoard.pickupConcurrency,
-                        }),
+                        body: JSON.stringify({ autoPickupEnabled: enable }),
                       },
                     );
                     updateBoard(updated);
@@ -4234,7 +4352,8 @@ export function App() {
               </p>
               <label className="mt-3 flex items-center gap-2 text-xs">
                 Agent reviews at the same time
-                <select
+                <Select
+                  className="w-auto"
                   aria-label="Agent review concurrency"
                   value={editingBoard.autoReviewConcurrency ?? 1}
                   disabled={busy}
@@ -4253,14 +4372,13 @@ export function App() {
                       );
                     })
                   }
-                  className="rounded-md border border-border bg-background px-2 py-1"
                 >
                   {[1, 2, 3, 4].map((count) => (
                     <option key={count} value={count}>
                       {count}
                     </option>
                   ))}
-                </select>
+                </Select>
               </label>
               <Button
                 className="mt-3"
@@ -4348,7 +4466,7 @@ export function App() {
                 disabled={busy}
                 onClick={() => removeBoard(editingBoard)}
               >
-                Remove repository from Alice
+                Remove repository from Topiary
               </Button>
             </div>
           )}
@@ -4573,14 +4691,16 @@ function PullRequestBadge({
   card: Card;
   onOpen?: () => void;
 }) {
-  const tone =
-    card.prState === "MERGED"
-      ? "border-status-review/40 bg-status-review/10 text-status-review"
-      : card.prState === "CLOSED" || card.prChecks === "failing"
-        ? "border-status-failed/40 bg-status-failed/10 text-status-failed"
-        : "border-border text-muted-foreground";
   return (
-    <span
+    <Badge
+      tone={
+        card.prState === "MERGED"
+          ? "success"
+          : card.prState === "CLOSED" || card.prChecks === "failing"
+            ? "danger"
+            : "neutral"
+      }
+      hollow={card.prState === "OPEN" && card.prChecks === "pending"}
       data-testid="pr-badge"
       role={onOpen ? "link" : undefined}
       onClick={
@@ -4599,32 +4719,27 @@ function PullRequestBadge({
       ]
         .filter(Boolean)
         .join(" \u00b7 ")}
-      className={`rounded border px-1.5 py-px font-mono text-[11px] leading-4 font-medium ${tone}`}
     >
       PR #{card.prNumber}
       {card.prChecks && card.prState === "OPEN"
         ? ` \u00b7 ${card.prChecks}`
         : ""}
-    </span>
+    </Badge>
   );
 }
 function OriginMainBadge({ state }: { state: "pushed" | "local" }) {
   return (
-    <span
+    <Badge
+      tone={state === "pushed" ? "success" : "warning"}
       data-testid="origin-main-badge"
       title={
         state === "pushed"
           ? "The merge commit is on origin/main, as of the last fetch"
           : "Merged into local main only; origin/main did not have it at the last fetch. Push main to publish it"
       }
-      className={`rounded border px-1.5 py-px text-[11px] leading-4 font-medium ${
-        state === "pushed"
-          ? "border-status-review/40 bg-status-review/10 text-status-review"
-          : "border-status-interrupted/40 bg-status-interrupted/10 text-status-interrupted"
-      }`}
     >
       {state === "pushed" ? "On origin/main" : "Merged locally, not pushed"}
-    </span>
+    </Badge>
   );
 }
 /** Says a Review card is your turn, who has it if not, or that a running agent may be stuck or has been quiet. */
@@ -4637,43 +4752,34 @@ function ActivityBadge({
 }) {
   if (card.status === "interrupted")
     return (
-      <span
-        data-testid="activity-badge"
-        className="flex items-center gap-1 rounded border border-border px-1.5 py-px text-[11px] leading-4 font-medium text-muted-foreground"
-      >
-        <CirclePause size={10} aria-hidden />
+      <Badge tone="warning" data-testid="activity-badge">
         Interrupted
-      </span>
+      </Badge>
     );
   if (card.status === "review" && card.reviewWait)
     return (
-      <span
+      <Badge
+        tone="neutral"
+        hollow={activity === "working"}
         data-testid="activity-badge"
-        className="flex items-center gap-1 rounded border border-border px-1.5 py-px text-[11px] leading-4 font-medium text-muted-foreground"
       >
-        {activity === "working" ? (
-          <LoaderCircle size={10} className="animate-spin" aria-hidden />
-        ) : (
-          <Hourglass size={10} aria-hidden />
-        )}
         {reviewWaitText(card)}
-      </span>
+      </Badge>
     );
-  // An agent approval only waits for your Approve, so it reads quieter than a hand-off with a finding.
   if (agentApproved(card))
     return (
-      <span
+      <Badge
+        tone="success"
         data-testid="activity-badge"
         title="The agent reviewer approved this attempt; Approve merges it"
-        className="flex items-center gap-1 rounded border border-status-review px-1.5 py-px text-[11px] leading-4 font-medium text-foreground"
       >
-        <ShieldCheck size={10} aria-hidden />
         {reviewActionText(card)}
-      </span>
+      </Badge>
     );
   if (needsYourReview(card))
     return (
-      <span
+      <Badge
+        tone="success"
         data-testid="activity-badge"
         title={
           card.reviewAction === "accept_findings"
@@ -4684,36 +4790,33 @@ function ActivityBadge({
                 ? "The agent reviewer left this attempt for you; see its Reviews tab"
                 : "Ready for your review"
         }
-        className="flex items-center gap-1 rounded border border-status-review bg-status-review px-1.5 py-px text-[11px] leading-4 font-semibold text-background"
       >
-        <Eye size={10} aria-hidden />
         {reviewActionText(card) || "Your turn"}
-      </span>
+      </Badge>
     );
   if (card.status === "running" && card.stuck)
     return (
-      <span
+      <Badge
+        tone="warning"
         data-testid="activity-badge"
-        title={`The run ${card.stuck}. Alice told the agent to try a different approach. Check the attempt log, and stop the run if it repeats the same steps.`}
-        className="flex items-center gap-1 rounded border border-status-interrupted/40 bg-status-interrupted/10 px-1.5 py-px text-[11px] leading-4 font-medium text-status-interrupted"
+        title={`The run ${card.stuck}. Topiary told the agent to try a different approach. Check the attempt log, and stop the run if it repeats the same steps.`}
       >
-        <Repeat size={10} aria-hidden />
         May be stuck
-      </span>
+      </Badge>
     );
   if (activity !== "quiet" || !card.lastActivityAt) return null;
   const minutes = Math.round(
     (Date.now() - Date.parse(card.lastActivityAt)) / 60_000,
   );
   return (
-    <span
+    <Badge
+      tone="warning"
+      hollow
       data-testid="activity-badge"
       title="The agent has not reported anything for a while. A long command can be quiet. If it stays quiet, check the attempt log."
-      className="flex items-center gap-1 rounded border border-status-interrupted/40 bg-status-interrupted/10 px-1.5 py-px text-[11px] leading-4 font-medium text-status-interrupted"
     >
-      <CirclePause size={10} aria-hidden />
       Quiet {minutes}m
-    </span>
+    </Badge>
   );
 }
 
@@ -4721,26 +4824,26 @@ function ActivityBadge({
 function StaleBadge({ card }: { card: Card }) {
   const days = reviewAgeDays(card) ?? 0;
   return (
-    <span
+    <Badge
+      tone="warning"
       data-testid="stale-badge"
       title={`In Review for ${days} ${days === 1 ? "day" : "days"}, so main has probably changed. Approve it, run it again on current main, or close it.`}
-      className="flex items-center gap-1 rounded border border-status-interrupted/40 bg-status-interrupted/10 px-1.5 py-px text-[11px] leading-4 font-medium tabular-nums text-status-interrupted"
     >
-      <CalendarClock size={10} aria-hidden />
       Stale {days}d
-    </span>
+    </Badge>
   );
 }
 
 function WaitingBadge({ waiting }: { waiting: Card[] }) {
   return (
-    <span
+    <Badge
+      tone="info"
+      hollow
       data-testid="waiting-badge"
       title={`Starts after ${waiting.map((item) => item.title).join(", ")} ${waiting.length === 1 ? "is" : "are"} Done`}
-      className="rounded border border-status-running/40 bg-status-running/10 px-1.5 py-px text-[11px] leading-4 font-medium text-status-running"
     >
       Waiting on {waiting.length}
-    </span>
+    </Badge>
   );
 }
 function PriorityNumber({ priority }: { priority: Priority }) {
@@ -4769,6 +4872,40 @@ const shortcutList: [string, string][] = [
   [`${modKey} Enter`, "Create or save card in the form"],
   ["?", "Show or hide keyboard shortcuts"],
 ];
+/**
+ * The images on a paste. Office apps put a rendered image next to copied text; when the paste has text, the text
+ * wins and nothing is attached.
+ */
+function pastedImages(data: DataTransfer): File[] {
+  if (data.getData("text/plain")) return [];
+  return [...data.files].filter((file) => file.type.startsWith("image/"));
+}
+/**
+ * `pasted` with each generic clipboard name ("image.png") replaced by `pasted-image-N`, taking the lowest N that no
+ * file in `pending` or earlier in this paste uses, so removing one and pasting again never repeats a name.
+ */
+function namePastedImages(pasted: File[], pending: File[]): File[] {
+  const taken = new Set(pending.map((file) => file.name));
+  return pasted.map((file) => {
+    if (file.name && !/^image\.\w+$/i.test(file.name)) return file;
+    const extension = file.type.split("/")[1]?.split("+")[0] || "png";
+    let number = 1;
+    while (taken.has(`pasted-image-${number}.${extension}`)) number++;
+    const name = `pasted-image-${number}.${extension}`;
+    taken.add(name);
+    return new File([file], name, {
+      type: file.type,
+      lastModified: file.lastModified,
+    });
+  });
+}
+// A pending file's list key. An index key would hand a removed file's focused Remove button to the next file.
+const fileKeys = new WeakMap<File, number>();
+let nextFileKey = 0;
+const fileKey = (file: File) => {
+  if (!fileKeys.has(file)) fileKeys.set(file, ++nextFileKey);
+  return fileKeys.get(file)!;
+};
 /** What one opening of the new-card dialog keeps across retries of Create. */
 type Draft = {
   key: string;
@@ -4817,6 +4954,25 @@ function CardForm({
   const pending = useRef(false);
   const [submitting, setSubmitting] = useState(false);
   const [failure, setFailure] = useState("");
+  // A new card takes a pasted image wherever focus is while its modal dialog is open, not only inside the form:
+  // after Remove, focus is on the dialog, or on the page body in Safari, which doesn't focus a clicked button.
+  useEffect(() => {
+    if (initial) return;
+    const paste = (event: ClipboardEvent) => {
+      const pasted = event.clipboardData
+        ? pastedImages(event.clipboardData)
+        : [];
+      // The form is locked while it submits, and the request already holds the files.
+      if (!pasted.length || pending.current) return;
+      event.preventDefault();
+      setFiles((previous) => [
+        ...previous,
+        ...namePastedImages(pasted, previous),
+      ]);
+    };
+    document.addEventListener("paste", paste);
+    return () => document.removeEventListener("paste", paste);
+  }, [initial]);
   function submit(event: FormEvent) {
     event.preventDefault();
     if (pending.current) return;
@@ -4900,7 +5056,7 @@ function CardForm({
               />
               {files.map((file, index) => (
                 <span
-                  key={index}
+                  key={fileKey(file)}
                   className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-1 font-normal"
                 >
                   {file.name} ({formatSize(file.size)})
@@ -4918,6 +5074,9 @@ function CardForm({
                 </span>
               ))}
             </div>
+            <p className="mt-1.5 font-normal text-muted-foreground">
+              Or paste an image into the form.
+            </p>
           </div>
         )}
         {!initial && (

@@ -32,7 +32,7 @@ export const approveAllOrder = <T extends CardRef & { updatedAt: string }>(
   );
 
 /**
- * Approve all, for the web app and `alice approve-approved`: approves `cards` oldest first with the single-card Approve
+ * Approve all, for the web app and `topiary approve-approved`: approves `cards` oldest first with the single-card Approve
  * (`approve`), one at a time, and stops at the first that fails. It keeps no state of its own, so every card it got to is
  * a normal approval, and if it dies part-way the rest simply wait in Review.
  */
@@ -72,6 +72,32 @@ export const reviewWaitLabels: Record<ReviewWait, string> = {
   rerun_queued: "Rerun queued",
 };
 
+/** Times the agent reviewer sends a card back to its implementer; the next request for changes goes to a person. */
+export const maxReviewerSendBacks = 2;
+
+/** A card still in progress at the send-back limit: the agent reviews it again, but a request for changes goes to you. */
+export const atSendBackLimit = (
+  card: Pick<Card, "status" | "reviewerSendBacks">,
+): boolean =>
+  (card.reviewerSendBacks ?? 0) >= maxReviewerSendBacks &&
+  card.status !== "done" &&
+  card.status !== "archived";
+
+/**
+ * How close a card is to the agent reviewer handing it to you: "Sent back 1/2", and at the limit what happens next.
+ * Empty when the card was never sent back or its board has auto-review off (`reviewerSendBacks` is null).
+ */
+export const sendBackText = (
+  card: Pick<Card, "status" | "reviewerSendBacks">,
+): string => {
+  const count = card.reviewerSendBacks;
+  if (!count) return "";
+  const text = `Sent back ${count}/${maxReviewerSendBacks}`;
+  return atSendBackLimit(card)
+    ? `${text} · next request for changes goes to you`
+    : text;
+};
+
 /** A Review card you can act on now, rather than one an agent, CI or GitHub still has. */
 export const needsYourReview = (card: Pick<Card, "status" | "reviewWait">) =>
   card.status === "review" && !card.reviewWait;
@@ -104,7 +130,7 @@ export const quietAfterMs = 5 * 60_000;
 
 /**
  * Whether work is happening on the card right now: an agent is `working`, the card is `waiting` on something
- * outside Alice, or a running agent has gone `quiet`. Null when nothing is in flight.
+ * outside Topiary, or a running agent has gone `quiet`. Null when nothing is in flight.
  */
 export function cardActivity(
   card: Pick<Card, "status" | "lastActivityAt" | "reviewWait" | "reviewQueue">,
@@ -124,7 +150,7 @@ export function cardActivity(
 }
 
 /** A dependency is finished once it is Done or archived. */
-export const isFinished = (status: CardStatus) =>
+const isFinished = (status: CardStatus) =>
   status === "done" || status === "archived";
 
 /**

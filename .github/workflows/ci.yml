@@ -34,7 +34,7 @@ jobs:
           fi
 
   test:
-    name: test (${{ matrix.os }})
+    name: test (${{ matrix.os }}, ${{ matrix.shard }}/3)
     needs: plan
     if: needs.plan.outputs.test == 'true'
     runs-on: ${{ matrix.os }}
@@ -42,6 +42,9 @@ jobs:
       fail-fast: false
       matrix:
         os: ${{ fromJSON(needs.plan.outputs.os) }}
+        # Each OS splits the test files into three jobs; npm test is nearly all of a job's time. Three, not more, because
+        # an account runs at most five macOS jobs at once across every pull request.
+        shard: [1, 2, 3]
     # Windows still has flaky tests, so its job reports without blocking. Drop this once a run of main passes there.
     continue-on-error: ${{ matrix.os == 'windows-latest' }}
     steps:
@@ -49,8 +52,8 @@ jobs:
       - run: git config --global core.autocrlf false
       # Tests create temporary Git repositories and commit in them.
       - run: |
-          git config --global user.name "Alice CI"
-          git config --global user.email "ci@alice.invalid"
+          git config --global user.name "Topiary CI"
+          git config --global user.email "ci@topiary.invalid"
           git config --global init.defaultBranch main
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -62,5 +65,9 @@ jobs:
       - run: npx playwright install --with-deps chromium
       - if: runner.os == 'macOS'
         run: npx playwright install webkit
+      # In NODE_OPTIONS because node --test ignores flags after the file globs in the npm script.
       - run: npm test
-      - run: npm run build
+        env:
+          NODE_OPTIONS: --test-shard=${{ matrix.shard }}/3
+      - if: matrix.shard == 1
+        run: npm run build

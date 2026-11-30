@@ -145,7 +145,7 @@
   --syntax-heading: #3a4b5c;
   --syntax-list: #5a4f30;
 }
-/* Hearth: warm timber, plaster cream and oven fire, drawn from a pixel-art bakery. */
+/* Hearth: warm timber, plaster cream and oven fire, drawn from a pixel-art oven. */
 :root[data-theme="hearth"] {
   --color-paper: #221812;
   --color-raised: #2f2118;

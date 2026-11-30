@@ -8,6 +8,8 @@ import { serviceCheck } from "./service.mjs";
 import { formatVersion } from "./version.mjs";
 import { dataDir } from "../server/data-dir.ts";
 import { nodeTooOld, worktrunkVersion } from "../server/platform.ts";
+import { PI_INSTALL_URL, PI_MIN_VERSION, PI_PROVIDERS_URL } from "../shared/pi.ts";
+import { parseModelList } from "../shared/agent-models.ts";
 
 // Bare names like `pi` are npm `.cmd` shims on Windows, which only a shell can run.
 function run(bin, args, timeout = 20_000) {
@@ -17,7 +19,7 @@ function run(bin, args, timeout = 20_000) {
   if (result.error?.code === "EACCES") return { missing: true, ok: false, output, hint: "not found or not executable" };
   if (result.error?.code === "ENOENT" || (process.platform === "win32" && result.status !== 0 && /not recognized/.test(output))) return { missing: true, ok: false, output };
   if (result.error) return { ok: false, output: result.error.message };
-  return { ok: result.status === 0, output };
+  return { ok: result.status === 0, output, stdout: result.stdout ?? "" };
 }
 
 const firstLine = text => text.split("\n").find(line => line.trim())?.trim() ?? "";
@@ -43,17 +45,30 @@ function gitChecks() {
   ];
 }
 
+const parseVersion = text => /(\d+)\.(\d+)\.(\d+)/.exec(text)?.slice(1).map(Number) ?? null;
+const olderThan = (a, b) => { const i = a.findIndex((part, n) => part !== b[n]); return i >= 0 && a[i] < b[i]; };
+
+/** The `pi` row for a working `pi --version`: fails below PI_MIN_VERSION, warns when the output has no version in it. */
+function piVersionCheck(bin, output) {
+  const found = parseVersion(output);
+  if (!found) return { status: "warn", name: "pi", detail: `${bin} --version printed no version (${firstLine(output) || "nothing"}); Topiary needs Pi ${PI_MIN_VERSION} or newer` };
+  const version = found.join(".");
+  return olderThan(found, parseVersion(PI_MIN_VERSION))
+    ? { status: "fail", name: "pi", detail: `${bin} ${version} is too old; Topiary needs Pi ${PI_MIN_VERSION} or newer. Run pi update, or see ${PI_INSTALL_URL}` }
+    : { status: "pass", name: "pi", detail: `${bin} ${version}` };
+}
+
 function piChecks(env) {
   const bin = env.TOPIARY_PI_BIN ?? "pi";
   const version = run(bin, ["--version"]);
-  if (!version.ok) return [{ status: "fail", name: "pi", detail: version.missing ? `${bin} ${version.hint ?? "not found"}; install Pi or set TOPIARY_PI_BIN` : `${bin} --version failed: ${firstLine(version.output)}` }];
+  if (!version.ok) return [{ status: "fail", name: "pi", detail: version.missing ? `${bin} ${version.hint ?? "not found"}; install Pi (${PI_INSTALL_URL}) or set TOPIARY_PI_BIN` : `${bin} --version failed: ${firstLine(version.output)}` }];
   const list = run(bin, ["--list-models"], 60_000);
-  // Same table shape the server parses: a "provider model ..." header, then one model per line.
-  const models = list.ok ? list.output.split("\n").map(line => line.trim().split(/\s+/)).filter(([provider, model]) => provider && model && provider !== "provider") : [];
+  // The server's parser, on stdout only: Pi prints warnings to stderr.
+  const models = list.ok ? parseModelList(list.stdout) : [];
   return [
-    { status: "pass", name: "pi", detail: `${bin} ${firstLine(version.output)}` },
+    piVersionCheck(bin, version.output),
     models.length ? { status: "pass", name: "pi models", detail: `${models.length} available` }
-      : { status: "fail", name: "pi models", detail: list.ok ? "pi lists no models; configure a provider in Pi" : `${bin} --list-models failed: ${firstLine(list.output)}` },
+      : { status: "fail", name: "pi models", detail: `${list.ok ? "pi lists no models" : `${bin} --list-models failed: ${firstLine(list.output)}`}; set up a provider in Pi: ${PI_PROVIDERS_URL} (install help: ${PI_INSTALL_URL})` },
   ];
 }
 

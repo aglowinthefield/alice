@@ -7,6 +7,7 @@ import type { Board, Card, RepoBoard } from "./board.js";
 import { githubRepo, parsePullRequestUrl } from "./github-url.js";
 import { githubMarkdown } from "./github-markdown.js";
 import { loopGuards } from "./repo-limits.js";
+import { redact } from "./secrets.js";
 
 // GitHub pull request integration. On a `github-pr` board a card is Done once its PR has merged on GitHub
 // and the merge commit is on origin/main. Local main is only ever fast-forwarded to origin/main.
@@ -35,7 +36,7 @@ const listFields = "number,url,state,mergedAt,mergeCommit,headRefName,headRefOid
 
 type Exec = { stdout: string; stderr: string };
 function run(bin: string, args: string[], cwd?: string, timeout = 60_000): Promise<Exec> {
-  const started = Date.now(), label = `${bin} ${args.filter(arg => !arg.startsWith("body=") && !arg.includes("\n")).slice(0, 6).join(" ").slice(0, 120)}`;
+  const started = Date.now(), label = redact(`${bin} ${args.filter(arg => !arg.startsWith("body=") && !arg.includes("\n")).slice(0, 6).join(" ").slice(0, 120)}`);
   return new Promise((resolve, reject) => {
     execFile(...command(bin, args), { cwd, timeout, maxBuffer: 16 * 1024 * 1024, encoding: "utf8", env: { ...process.env, GH_PROMPT_DISABLED: "1", GIT_TERMINAL_PROMPT: "0" } }, (error, stdout, stderr) => {
       console.debug(`[gh] ${error ? "FAILED" : "ok"} ${Date.now() - started}ms ${label}`);
@@ -52,14 +53,14 @@ function run(bin: string, args: string[], cwd?: string, timeout = 60_000): Promi
     });
   });
 }
-export const git = async (repo: string, ...args: string[]) => (await run("git", ["-C", repo, ...args])).stdout.trim();
+const git = async (repo: string, ...args: string[]) => (await run("git", ["-C", repo, ...args])).stdout.trim();
 async function isAncestor(repo: string, ancestor: string, descendant: string): Promise<boolean> {
   try { await run("git", ["-C", repo, "merge-base", "--is-ancestor", ancestor, descendant]); return true; }
   catch (error) { if ((error as { exitCode?: unknown }).exitCode === 1) return false; throw error; }
 }
 
 /** Throws the reason `gh` cannot be used: not installed, or `gh auth status` fails. */
-export async function checkGh(ghBin: string): Promise<void> {
+async function checkGh(ghBin: string): Promise<void> {
   try { await run(ghBin, ["--version"], undefined, 15_000); }
   catch (error) { throw new Error(`GitHub CLI unavailable: ${(error as Error).message}`); }
   try { await run(ghBin, ["auth", "status", "--hostname", "github.com"], undefined, 15_000); }
@@ -106,7 +107,7 @@ const checkName = (check: Check) => check.context ?? [check.workflowName, check.
  * The newest run of each check. The rollup keeps every run on the head commit, so a check that was
  * cancelled and rerun, or that failed and then passed, appears more than once; only the newest counts.
  */
-export function latestChecks(pr: Pick<PullRequest, "statusCheckRollup">): Check[] {
+function latestChecks(pr: Pick<PullRequest, "statusCheckRollup">): Check[] {
   const latest = new Map<string, Check>();
   (pr.statusCheckRollup ?? []).forEach((check, index) => {
     const key = checkName(check) || `#${index}`, seen = latest.get(key);
@@ -130,7 +131,7 @@ export function fixableFailures(pr: Pick<PullRequest, "statusCheckRollup">): Che
 }
 
 /** GitHub Actions job id from a check's details link, when the check is an Actions job. */
-export function actionsJobId(check: Check): string | undefined {
+function actionsJobId(check: Check): string | undefined {
   return (check.detailsUrl || check.targetUrl || "").match(/\/actions\/runs\/\d+\/job\/(\d+)/)?.[1];
 }
 
@@ -183,14 +184,14 @@ const prCommentsQuery = `query($owner: String!, $name: String!, $number: Int!) {
 } } }`;
 
 /** The reaction Topiary leaves on a `/topiary` comment it has read. GitHub's set has no pie; eyes says "seen". */
-export const acknowledgedReaction = "eyes";
+const acknowledgedReaction = "eyes";
 
 /** How gh reports a missing or rejected sign-in on any command. */
 const signedOut = /HTTP 401|Bad credentials|not logged in|gh auth login/i;
 /** How long a passing `check()` is reused. `gh auth status` calls GitHub's API, which costs most of a second. */
 const checkTtlMs = 10 * 60_000;
 /** A gh call failed because gh is signed out. Board sync lets it through instead of filing it on one card. */
-export class GhSignedOutError extends Error {}
+class GhSignedOutError extends Error {}
 
 export class GitHub {
   private checkedAt = 0;
@@ -265,9 +266,9 @@ export class GitHub {
   async ready(repo: string, number: number): Promise<void> {
     await this.gh(["pr", "ready", String(number), "--repo", repo]);
   }
-  /** Posts a comment on a PR. */
+  /** Posts a comment on a PR. The body may quote an agent's report, so it is redacted. */
   async comment(repo: string, number: number, body: string): Promise<void> {
-    await this.gh(["pr", "comment", String(number), "--repo", repo, "--body", body]);
+    await this.gh(["pr", "comment", String(number), "--repo", repo, "--body", redact(body)]);
   }
   /** A PR's recent comments, reviews and inline review comments, in one GraphQL call. */
   async prComments(repo: string, number: number): Promise<PrComment[]> {
@@ -288,9 +289,29 @@ export class GitHub {
   async reactToNode(nodeId: string): Promise<void> {
     await this.gh(["api", "graphql", "-f", "query=mutation($id: ID!, $content: ReactionContent!) { addReaction(input: {subjectId: $id, content: $content}) { reaction { content } } }", "-f", `id=${nodeId}`, "-f", `content=${acknowledgedReaction.toUpperCase()}`]);
   }
-  /** Opens a PR (a draft one when asked) and returns its URL. `gh` errors (title rules, permissions) are thrown verbatim. */
+  /** The signed-in GitHub user. */
+  async viewer(): Promise<string> { return (await this.gh(["api", "user", "--jq", ".login"])).trim(); }
+  /** Every comment on a PR, oldest first. */
+  async listComments(repo: string, number: number): Promise<{ id: string; body: string; author: string }[]> {
+    const out = await this.gh(["api", "--paginate", `repos/${repo}/issues/${number}/comments`, "--jq", ".[] | {id: (.id | tostring), body: .body, author: .user.login} | tojson"]);
+    return out.split("\n").filter(Boolean).map(line => JSON.parse(line) as { id: string; body: string; author: string });
+  }
+  /** Posts a comment and returns its id. The body is redacted. */
+  async createComment(repo: string, number: number, body: string): Promise<string> {
+    return (await this.gh(["api", "-X", "POST", `repos/${repo}/issues/${number}/comments`, "-f", `body=${redact(body)}`, "--jq", ".id"])).trim();
+  }
+  /** A comment's body, or null when it no longer exists (someone deleted it). */
+  async getComment(repo: string, commentId: string): Promise<string | null> {
+    try { return (await this.gh(["api", `repos/${repo}/issues/comments/${commentId}`, "--jq", ".body"])).replace(/\n$/, ""); }
+    catch (error) { if (/HTTP 404/.test((error as Error).message)) return null; throw error; }
+  }
+  /** Replaces a comment's body, redacted. */
+  async editComment(repo: string, commentId: string, body: string): Promise<void> {
+    await this.gh(["api", "-X", "PATCH", `repos/${repo}/issues/comments/${commentId}`, "-f", `body=${redact(body)}`]);
+  }
+  /** Opens a PR (a draft one when asked) and returns its URL. The title and body are redacted. `gh` errors (title rules, permissions) are thrown verbatim. */
   async create(repo: string, branch: string, title: string, body: string, draft = false): Promise<string> {
-    const output = await this.gh(["pr", "create", "--repo", repo, "--head", branch, "--base", "main", "--title", title, "--body", body, ...(draft ? ["--draft"] : [])]);
+    const output = await this.gh(["pr", "create", "--repo", repo, "--head", branch, "--base", "main", "--title", redact(title), "--body", redact(body), ...(draft ? ["--draft"] : [])]);
     const url = output.trim().split("\n").reverse().find(line => parsePullRequestUrl(line.trim()));
     if (!url) throw new Error(`gh pr create did not print a pull request URL: ${output.trim().slice(0, 500)}`);
     return url.trim();
@@ -301,22 +322,74 @@ export class GitHub {
 const topiaryIconUrl = () => `https://raw.githubusercontent.com/aglowinthefield/topiary/main/public/icons/${repoIcons[Math.floor(Math.random() * repoIcons.length)]}.png`;
 
 /**
- * Topiary comments on its PRs at each turning point (sent back for CI, fix pushed, gave up, update pushed) so
- * reviewers can see what the automation did. A comment that fails to post never blocks the work; it is logged.
+ * Topiary posts a new comment on its PRs when a person is needed (a loop cap reached, a request blocked, a fix run
+ * that changed nothing), since a new comment notifies and an edit does not. Routine progress goes on the status comment
+ * (`updatePullRequestStatus`). A comment that fails to post never blocks the work; it is logged.
  */
-export async function commentOnPullRequest(github: GitHub, repo: string, number: number | null | undefined, body: string): Promise<void> {
+async function commentOnPullRequest(github: GitHub, repo: string, number: number | null | undefined, body: string): Promise<void> {
   if (!number) return;
   try { await postPullRequestComment(github, repo, number, body); }
   catch (error) { console.error(`Could not comment on ${repo}#${number}: ${error instanceof Error ? error.message : String(error)}`); }
 }
 
+const statusStart = (cardId: string) => `<!-- topiary-status ${cardId} -->`, statusEnd = "<!-- /topiary-status -->";
+const summaryStart = "<!-- topiary-summary -->", summaryEnd = "<!-- /topiary-summary -->";
+/** A long-lived PR keeps its newest lines; GitHub caps a comment at 65,536 characters. */
+const maxStatusLines = 60;
+const between = (body: string, start: string, end: string) => {
+  const from = body.indexOf(start), to = body.indexOf(end, from + 1);
+  return from < 0 || to < 0 ? undefined : body.slice(from + start.length, to);
+};
+function statusBody(cardId: string, lines: string[], summary: string | undefined): string {
+  return [statusStart(cardId), "Topiary's progress on this pull request. Routine steps are added here; anything that needs a person gets its own comment.", "",
+    ...lines.slice(-maxStatusLines), statusEnd,
+    ...(summary ? [`${summaryStart}\n<details><summary>Latest run summary</summary>\n\n${summary}\n\n</details>\n${summaryEnd}`] : []),
+    "", `<img src="${topiaryIconUrl()}" width="16" height="16" alt="" /> Posted by Topiary`].join("\n");
+}
+/** Where Topiary keeps each card's status comment id. `Board` is one. */
+export type StatusCommentStore = { getCard(cardId: string): Pick<Card, "prStatusComment"> | undefined; setPrStatusComment(cardId: string, value: string): void };
+/** Per card, so two updates (a sync pass and a push) never read the same body and drop each other's line, or post two comments. */
+const statusQueues = new Map<string, Promise<void>>();
+
+/**
+ * Routine progress (sent back for CI, conflict repair started, a fix or update pushed) goes on one Topiary status
+ * comment per PR, edited in place with a new timeline line each time, so it does not bury human review. Edits notify
+ * nobody, so anything that needs a person goes through `commentOnPullRequest` instead. The comment id is stored on the
+ * card; a comment someone deleted is posted again. `summary` replaces the run summary shown under the timeline. Like
+ * `commentOnPullRequest`, a failure is logged and never blocks the work.
+ */
+export function updatePullRequestStatus(github: GitHub, store: StatusCommentStore, cardId: string, repo: string, number: number | null | undefined, line: string, summary?: string): Promise<void> {
+  if (!number) return Promise.resolve();
+  const next = (statusQueues.get(cardId) ?? Promise.resolve())
+    .then(() => appendStatus(github, store, cardId, repo, number, line, summary))
+    .catch(error => console.error(`Could not update Topiary's status comment on ${repo}#${number}: ${error instanceof Error ? error.message : String(error)}`));
+  statusQueues.set(cardId, next);
+  void next.then(() => { if (statusQueues.get(cardId) === next) statusQueues.delete(cardId); });
+  return next;
+}
+async function appendStatus(github: GitHub, store: StatusCommentStore, cardId: string, repo: string, number: number, line: string, summary: string | undefined): Promise<void> {
+  const key = `${repo}#${number}:`, stored = store.getCard(cardId)?.prStatusComment;
+  const entry = `- ${new Date().toISOString().slice(0, 16).replace("T", " ")} UTC: ${githubMarkdown(line).replace(/\s*\n\s*/g, " ").trim()}`;
+  const id = stored?.startsWith(key) ? stored.slice(key.length) : undefined;
+  if (id) {
+    const body = await github.getComment(repo, id);
+    if (body !== null) {
+      const lines = (between(body, statusStart(cardId), statusEnd) ?? "").split("\n").filter(item => item.startsWith("- "));
+      await github.editComment(repo, id, statusBody(cardId, [...lines, entry], summary ?? between(body, summaryStart, summaryEnd)?.match(/<\/summary>\n\n([\s\S]*)\n\n<\/details>/)?.[1]));
+      return;
+    }
+    console.log(`[status ${repo}#${number}] Topiary's status comment ${id} was deleted; posting a new one`);
+  }
+  const created = await github.createComment(repo, number, statusBody(cardId, [entry], summary));
+  store.setPrStatusComment(cardId, `${key}${created}`);
+}
 /** Like `commentOnPullRequest`, but a failure to post is thrown, for comments that must not be lost. */
 export function postPullRequestComment(github: GitHub, repo: string, number: number, body: string): Promise<void> {
   return github.comment(repo, number, `${githubMarkdown(body)}\n\n<img src="${topiaryIconUrl()}" width="16" height="16" alt="" /> Posted by Topiary`);
 }
 
 /** Runs a reaction; one that fails is logged, never blocking the work it acknowledges. */
-export async function acknowledge(react: () => Promise<void>, what: string): Promise<void> {
+async function acknowledge(react: () => Promise<void>, what: string): Promise<void> {
   try { await react(); }
   catch (error) { console.error(`Could not react to ${what}: ${error instanceof Error ? error.message : String(error)}`); }
 }
@@ -546,7 +619,7 @@ export class GitHubSync {
     }
     console.log(`[sync ${repo}] card ${card.id.slice(0, 8)} PR #${pr.number} has ${requests.length} requested change(s) from ${[...new Set(requests.map(item => item.author))].join(", ")}`);
     this.board.recordCommentRequests(card.id, head, JSON.stringify(requests, null, 1), latest);
-    await commentOnPullRequest(this.github, repo, pr.number, `Topiary sent this back to its coding agent with ${requests.length === 1 ? "the request" : `the ${requests.length} requested changes`} above. Its changes will wait for the operator's approval before they are pushed here.`);
+    await updatePullRequestStatus(this.github, this.board, card.id, repo, pr.number, `Sent back to the coding agent with ${requests.length === 1 ? "1 requested change" : `${requests.length} requested changes`} from ${[...new Set(requests.map(item => item.author))].join(", ")}. Its changes will wait for the operator's approval before they are pushed here.`);
     return this.startRework(card);
   }
   /**
@@ -597,7 +670,7 @@ export class GitHubSync {
       return said(`The pull request conflicts with main${files.length ? ` in ${files.join(", ")}` : ""}; ${reason}, so a person needs to resolve it.`);
     }
     this.board.recordConflictRepair(card.id, key, head, files, details || "GitHub reports a conflict with main");
-    await commentOnPullRequest(this.github, repo, pr.number, `This pull request conflicts with main at ${short}${files.length ? ` in ${files.map(file => `\`${file}\``).join(", ")}` : ""}. Topiary sent it back to its coding agent to merge main in (automatic conflict repair ${card.conflictRepairs + 1} of ${maxConflictRepairs}). The resolution will be pushed here when it's ready.`);
+    await updatePullRequestStatus(this.github, this.board, card.id, repo, pr.number, `This pull request conflicts with main at ${short}${files.length ? ` in ${files.map(file => `\`${file}\``).join(", ")}` : ""}. Topiary sent it back to its coding agent to merge main in (automatic conflict repair ${card.conflictRepairs + 1} of ${maxConflictRepairs}). The resolution will be pushed here when it's ready.`);
     return this.startRework(card);
   }
   /**
@@ -653,7 +726,7 @@ export class GitHubSync {
     const cancelled = latestChecks(pr).filter(check => outcome(check) === "CANCELLED").map(checkName).filter(Boolean);
     if (cancelled.length) sections.push(`### Not run\nThese checks were cancelled before they finished, so they may hide further failures: ${cancelled.slice(0, 12).join(", ")}. Run the repository's full local verification, not only the checks that failed above, so this round fixes everything.`);
     this.board.recordCiFailure(card.id, head, sections.join("\n\n"));
-    await commentOnPullRequest(this.github, repo, pr.number, `CI failed at ${head.slice(0, 12)}: ${failures.map(check => `\`${checkName(check) || "check"}\``).join(", ")}. Topiary sent this back to its coding agent with the failure logs (automatic fix run ${card.ciReworks + 1} of ${maxCiReworks}). The fix will be pushed here when it's ready.`);
+    await updatePullRequestStatus(this.github, this.board, card.id, repo, pr.number, `CI failed at ${head.slice(0, 12)}: ${failures.map(check => `\`${checkName(check) || "check"}\``).join(", ")}. Topiary sent this back to its coding agent with the failure logs (automatic fix run ${card.ciReworks + 1} of ${maxCiReworks}). The fix will be pushed here when it's ready.`);
     return this.startRework(card);
   }
   /**
@@ -687,9 +760,13 @@ export class GitHubSync {
       return true;
     }
   }
+  /**
+   * The fix run starts once the sync gets to it, and only if the card is still in Review: a card that left Review
+   * meanwhile (the operator stopped a fix run, say) is a person's, and any failures it kept wait for the run they start.
+   */
   private startRework(card: Card): { rework: () => unknown } {
     const rework = this.rework!;
-    return { rework: () => rework(this.board.getCard(card.id)!) };
+    return { rework: () => { const fresh = this.board.getCard(card.id); return fresh?.status === "review" ? rework(fresh) : undefined; } };
   }
   /**
    * Removes a Done card's worktree and branch. A squash merge leaves the branch unmerged by Git ancestry, so

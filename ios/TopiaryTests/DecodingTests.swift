@@ -3,11 +3,11 @@ import XCTest
 
 /// Decodes card lists the way APIClient does (a plain JSONDecoder), without a server.
 final class DecodingTests: XCTestCase {
-    private func cards(reviewActions: [String]) throws -> [Card] {
-        let items = reviewActions.enumerated().map { i, action in
+    private func cards(_ values: [String], field: String = "reviewAction") throws -> [Card] {
+        let items = values.enumerated().map { i, value in
             """
             {"id":"c\(i)","title":"Card \(i)","body":"","repo":"/r","status":"review","priority":0,\
-            "createdAt":"2025-01-01T00:00:00.000Z","updatedAt":"2025-01-01T00:00:00.000Z","reviewAction":"\(action)"}
+            "createdAt":"2025-01-01T00:00:00.000Z","updatedAt":"2025-01-01T00:00:00.000Z","\(field)":"\(value)"}
             """
         }
         return try JSONDecoder().decode([Card].self, from: Data("[\(items.joined(separator: ","))]".utf8))
@@ -22,11 +22,47 @@ final class DecodingTests: XCTestCase {
             ("needs_you", .needs_you, "Needs you"),
             ("some_future_action", .unknown, nil),
         ]
-        let decoded = try cards(reviewActions: expected.map(\.0))
+        let decoded = try cards(expected.map(\.0))
         XCTAssertEqual(decoded.count, expected.count)
         for (card, (raw, action, label)) in zip(decoded, expected) {
             XCTAssertEqual(card.reviewAction, action, raw)
             XCTAssertEqual(card.reviewAction?.label, label, raw)
         }
+    }
+
+    /// Every value server/board.ts sends, with its reviewWaitLabels label, so one queued rerun never fails the list.
+    func testReviewWaitsDecodeWithTheirLabels() throws {
+        let expected: [(String, ReviewWait, String)] = [
+            ("agent_review", .agent_review, "Agent reviewing"),
+            ("ci_fix", .ci_fix, "CI fix queued"),
+            ("github", .github, "Waiting on GitHub"),
+            ("rerun_queued", .rerun_queued, "Rerun queued"),
+        ]
+        let decoded = try cards(expected.map(\.0), field: "reviewWait")
+        XCTAssertEqual(decoded.count, expected.count)
+        for (card, (raw, wait, label)) in zip(decoded, expected) {
+            XCTAssertEqual(card.reviewWait, wait, raw)
+            XCTAssertEqual(card.reviewWaitLabel, label, raw)
+        }
+    }
+
+    /// A restart-queued start says so; a slot-queued review rerun leaves the wait to its review label.
+    func testQueuedStartLabels() throws {
+        func card(_ fields: String) throws -> Card {
+            let json = """
+            {"id":"c","title":"Card","body":"","repo":"/r","status":"review","priority":0,\
+            "createdAt":"2025-01-01T00:00:00.000Z","updatedAt":"2025-01-01T00:00:00.000Z",\(fields)}
+            """
+            return try JSONDecoder().decode(Card.self, from: Data(json.utf8))
+        }
+        XCTAssertEqual(try card(#""startQueued":true,"startQueuedForSlot":false"#).startQueuedLabel, "Queued, starts after restart")
+        XCTAssertEqual(try card(#""startQueued":true"#).startQueuedLabel, "Queued, starts after restart", "an older server sends no startQueuedForSlot")
+        let rerun = try card(#""startQueued":true,"startQueuedForSlot":true,"reviewWait":"rerun_queued""#)
+        XCTAssertEqual(rerun.startQueuedForSlot, true)
+        XCTAssertNil(rerun.startQueuedLabel)
+        XCTAssertEqual(rerun.reviewWaitLabel, "Rerun queued")
+        XCTAssertNil(try card(#""startQueued":true,"startQueuedForSlot":true,"reviewWait":"github""#).startQueuedLabel)
+        XCTAssertEqual(try card(#""startQueued":true,"startQueuedForSlot":true"#).startQueuedLabel, "Queued, starts when a run finishes")
+        XCTAssertNil(try card(#""startQueued":false"#).startQueuedLabel)
     }
 }

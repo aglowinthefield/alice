@@ -137,7 +137,7 @@ test("repository boards expand home paths, inherit roots, and isolate cards", as
     const addedAt = new Date().toISOString();
     const first = (await request("/boards")).data[0];
     assert.equal(first.repo, realpathSync.native(alpha));
-    assert.deepEqual([first.icon, first.color], ["topiary_smile", "violet"]);
+    assert.deepEqual([first.icon, first.color], ["juniper", "violet"]);
     assert.equal(first.autoReviewEnabled, true, "a new board starts with auto-review on");
     assert.ok(first.autoReviewEnabledAt && first.autoReviewEnabledAt >= beforeAdd && first.autoReviewEnabledAt <= addedAt, "auto-review is on from when the board was added");
     assert.equal(first.autoPickupEnabled, false);
@@ -159,15 +159,15 @@ test("repository boards expand home paths, inherit roots, and isolate cards", as
     assert.equal((await request(`/boards/${second.id}/chats/${chat.id}`, "PATCH", { model: "has space", thinking: "low" })).status, 400);
     assert.equal((await request(`/boards/${second.id}/chats`)).data.find((item: { id: string }) => item.id === chat.id).thinking, "minimal");
     assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { icon: "unknown", color: "coral" })).status, 400);
-    assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { icon: "topiary_stern", color: "red; background:url(x)" })).status, 400);
-    assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { icon: "topiary_stern" })).status, 400);
-    assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { icon: "topiary_stern", color: "coral", limitsEnabled: true })).status, 400);
+    assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { icon: "cedar", color: "red; background:url(x)" })).status, 400);
+    assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { icon: "cedar" })).status, 400);
+    assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { icon: "cedar", color: "coral", limitsEnabled: true })).status, 400);
     assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { icon: "croissant", color: "coral" })).status, 400, "the pastry icons are retired");
-    const appearance = await request(`/boards/${first.id}/settings`, "PATCH", { icon: "topiary_stern", color: "coral" });
+    const appearance = await request(`/boards/${first.id}/settings`, "PATCH", { icon: "cedar", color: "coral" });
     assert.equal(appearance.status, 200);
-    assert.deepEqual([appearance.data.icon, appearance.data.color], ["topiary_stern", "coral"]);
+    assert.deepEqual([appearance.data.icon, appearance.data.color], ["cedar", "coral"]);
     assert.deepEqual([(await request("/boards")).data.find((item: { id: string }) => item.id === first.id).icon,
-      (await request("/boards")).data.find((item: { id: string }) => item.id === second.id).color], ["topiary_stern", "violet"]);
+      (await request("/boards")).data.find((item: { id: string }) => item.id === second.id).color], ["cedar", "violet"]);
     assert.equal(first.remoteUrl, "");
     for (const remoteUrl of ["javascript:alert(1)", "github.com/owner/repo", `https://example.com/${"x".repeat(500)}`, 42])
       assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { remoteUrl })).status, 400);
@@ -176,6 +176,18 @@ test("repository boards expand home paths, inherit roots, and isolate cards", as
     assert.deepEqual((await request("/boards")).data.map((item: { id: string; remoteUrl: string }) => [item.id, item.remoteUrl]).sort(),
       [[first.id, "https://github.com/o/r"], [second.id, ""]].sort());
     assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { remoteUrl: "" })).data.remoteUrl, "");
+    assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { runTimeoutMinutes: 45, runCostLimit: 3 })).data.runTimeoutMinutes, 45);
+    const refusedLimits = await request(`/boards/${first.id}/settings`, "PATCH", { runTimeoutMinutes: 90, runCostLimit: -1 });
+    assert.equal(refusedLimits.status, 400);
+    assert.match(refusedLimits.data.error, /Per-run cost limit must be off or between/);
+    const keptLimits = (await request("/boards")).data.find((item: { id: string }) => item.id === first.id);
+    assert.deepEqual([keptLimits.runTimeoutMinutes, keptLimits.runCostLimit], [45, 3], "a refused cost limit leaves the timeout unchanged too");
+    assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { runTimeoutMinutes: 60, limitsEnabled: true })).status, 400, "run limits are set apart from other settings");
+    const pickupBefore = (await request("/boards")).data.find((item: { id: string }) => item.id === first.id).pickupConcurrency;
+    const mixed = await request(`/boards/${first.id}/settings`, "PATCH", { autoPickupEnabled: false, pickupConcurrency: pickupBefore === 3 ? 2 : 3, runCostLimit: -1 });
+    assert.equal(mixed.status, 400, "auto pickup ignores extra fields, so run limits are checked first");
+    const afterMixed = (await request("/boards")).data.find((item: { id: string }) => item.id === first.id);
+    assert.deepEqual([afterMixed.pickupConcurrency, afterMixed.runCostLimit, afterMixed.runTimeoutMinutes], [pickupBefore, 3, 45], "a refused mixed request changes neither setting");
     assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { autoCollapseEmptySwimlanes: true })).status, 400, "the removed setting is refused");
     assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", {})).status, 400);
     assert.equal((await request(`/boards/missing/settings`, "PATCH", { limitsEnabled: true })).status, 404);
@@ -199,21 +211,26 @@ test("repository boards expand home paths, inherit roots, and isolate cards", as
     assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { autoReviewEnabled: false })).data.autoReviewEnabled, false);
     const otherAfter = (await request("/boards")).data.find((item: { id: string }) => item.id === second.id);
     assert.equal(otherAfter.autoReviewEnabled, true);
-    assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { autoPickupEnabled: true, pickupConcurrency: 0 })).status, 400);
-    assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { autoPickupEnabled: true, pickupConcurrency: 5 })).status, 400);
-    assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { autoPickupEnabled: true })).status, 400);
-    assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { autoPickupEnabled: true, pickupConcurrency: 2, pickupDailyLimit: -1 })).status, 400);
-    assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { autoPickupEnabled: true, pickupConcurrency: 2, pickupDailyLimit: 100 })).status, 400);
-    const unlimited = await request(`/boards/${first.id}/settings`, "PATCH", { autoPickupEnabled: false, pickupConcurrency: 2, pickupDailyLimit: 0 });
+    assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { autoPickupEnabled: true, autoPickupToggle: true, pickupConcurrency: 0 })).status, 400);
+    assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { autoPickupEnabled: true, autoPickupToggle: true, pickupConcurrency: 5 })).status, 400);
+    assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { autoPickupEnabled: "yes" })).status, 400);
+    assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { autoPickupEnabled: true, autoPickupToggle: true, pickupConcurrency: 2, pickupDailyLimit: -1 })).status, 400);
+    assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { autoPickupEnabled: true, autoPickupToggle: true, pickupConcurrency: 2, pickupDailyLimit: 100 })).status, 400);
+    const unlimited = await request(`/boards/${first.id}/settings`, "PATCH", { autoPickupEnabled: false, autoPickupToggle: true, pickupConcurrency: 2, pickupDailyLimit: 0 });
     assert.equal(unlimited.status, 200);
     assert.equal(unlimited.data.pickupDailyLimit, 0);
     assert.equal(unlimited.data.autoPickupNextAt, null);
-    const pickup = await request(`/boards/${first.id}/settings`, "PATCH", { autoPickupEnabled: true, pickupConcurrency: 2, pickupDailyLimit: 99 });
+    const pickup = await request(`/boards/${first.id}/settings`, "PATCH", { autoPickupEnabled: true, autoPickupToggle: true, pickupConcurrency: 2, pickupDailyLimit: 99 });
     assert.equal(pickup.data.autoPickupEnabled, true);
     assert.equal(pickup.data.pickupDailyLimit, 99);
+    assert.equal(typeof pickup.data.autoPickupEnabledAt, "string");
+    // A limit-only edit on an enabled board keeps the time pickup was turned on, which bounds the account check.
+    const capped = (await request(`/boards/${first.id}/settings`, "PATCH", { pickupDailyLimit: 50 })).data;
+    assert.deepEqual([capped.pickupDailyLimit, capped.autoPickupEnabled, capped.autoPickupEnabledAt, capped.autoPickupError], [50, true, pickup.data.autoPickupEnabledAt, ""]);
+    assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { pickupDailyLimit: 99 })).data.pickupDailyLimit, 99);
     assert.equal((await request(`/boards/${first.id}/auto-pickup/reset-limit`, "POST")).status, 400);
     assert.equal((await request(`/boards/missing/auto-pickup/reset-limit`, "POST")).status, 404);
-    assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { autoPickupEnabled: false, pickupConcurrency: 2 })).data.pickupDailyLimit, 99);
+    assert.equal((await request(`/boards/${first.id}/settings`, "PATCH", { autoPickupEnabled: false, autoPickupToggle: true, pickupConcurrency: 2 })).data.pickupDailyLimit, 99);
     execFileSync("git", ["-C", alpha, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "initial"]);
     const card = (await request(`/boards/${first.id}/cards`, "POST", { title: "Alpha", body: "No Pi" })).data;
     assert.equal(card.repo, realpathSync.native(alpha));
@@ -280,7 +297,7 @@ test("repository boards expand home paths, inherit roots, and isolate cards", as
     const moved = await request(`/boards/${first.id}`, "PATCH", { repo: "~/code/gamma" });
     assert.equal(moved.data.repo, realpathSync.native(gamma));
     assert.equal(moved.status, 200);
-    assert.deepEqual([moved.data.icon, moved.data.color], ["topiary_stern", "coral"]);
+    assert.deepEqual([moved.data.icon, moved.data.color], ["cedar", "coral"]);
     assert.equal((await request(`/boards/${first.id}/cards`)).data[0].repo, realpathSync.native(gamma));
     assert.equal((await request(`/boards/${first.id}`, "DELETE")).status, 200);
     assert.equal((await request(`/boards/${first.id}/cards`)).status, 404);
@@ -289,7 +306,7 @@ test("repository boards expand home paths, inherit roots, and isolate cards", as
     const restored = await request("/boards", "POST", { repo: gamma });
     assert.equal(restored.data.id, first.id);
     assert.equal(restored.data.autoReviewEnabled, false, "re-adding an existing board keeps its auto-review setting");
-    assert.deepEqual([restored.data.icon, restored.data.color], ["topiary_stern", "coral"]);
+    assert.deepEqual([restored.data.icon, restored.data.color], ["cedar", "coral"]);
     assert.ok((await request(`/boards/${first.id}/cards`)).data.some((item: { id: string }) => item.id === card.id));
     // Close without merging takes an optional reason from a fixed list, and a note only alongside one.
     const dropped = (await request(`/boards/${first.id}/cards`, "POST", { title: "Dropped", body: "" })).data;
@@ -352,6 +369,16 @@ test("repository boards expand home paths, inherit roots, and isolate cards", as
     assert.deepEqual([staleStart.status, staleStart.data.code], [409, "card_changed"]);
     assert.equal((await request(`/boards/${first.id}/cards/${followUp.id}`, "PATCH", { title: "Plan", body: "", from: "triage" })).status, 409);
     assert.match((await request(`/boards/${first.id}/cards/${followUp.id}/status`, "POST", { status: "ready", from: "ready" })).data.error, /from must be triage/);
+    assert.match((await request(`/boards/${first.id}/cards/${followUp.id}/close`, "POST", { from: "triage", followUp: "Follow-up" })).data.error, /followUp must hold the follow-up's key and the title/);
+    // A follow-up renamed after its row was drawn: Start and Drop sent under the old title get 409 and leave it in Triage.
+    const renamed = (await request(`/boards/${first.id}/cards`, "POST", { title: "Run the backfill", body: "", source: "follow-up", idempotencyKey: "follow-up:run:1" })).data;
+    assert.equal((await request(`/boards/${first.id}/cards/${renamed.id}`, "PATCH", { title: "Run the backfill on staging first", body: "" })).status, 200);
+    const shownRow = { from: "triage", followUp: { key: "follow-up:run:1", title: "Run the backfill" } };
+    const renamedStart = await request(`/boards/${first.id}/cards/${renamed.id}/status`, "POST", { status: "ready", ...shownRow });
+    const renamedDrop = await request(`/boards/${first.id}/cards/${renamed.id}/close`, "POST", { reason: "not-needed", ...shownRow });
+    assert.deepEqual([renamedStart.status, renamedStart.data.code, renamedDrop.status, renamedDrop.data.code], [409, "card_changed", 409, "card_changed"]);
+    const afterRename = (await request(`/boards/${first.id}/cards`)).data.find((card: { id: string }) => card.id === renamed.id);
+    assert.deepEqual([afterRename.status, afterRename.title], ["triage", "Run the backfill on staging first"]);
     // A plan rewrite names the text it was based on; an edit made since then wins.
     const staleText = await request(`/boards/${first.id}/cards/${followUp.id}`, "PATCH", { title: "Plan", body: "", checked: { title: "Older", body: "" } });
     assert.deepEqual([staleText.status, staleText.data.code], [409, "card_changed"]);
@@ -595,6 +622,145 @@ echo '${JSON.stringify({ type: "agent_settled", aborted: false })}'
   }
 });
 
+/**
+ * Serves a board at a 1-run limit: each title in `reviewed` has one attempt in Review, and a "Blocker" run holds the only
+ * slot until `release()`. The fake Pi logs every prompt to `prompts()`.
+ */
+async function atRunLimit(reviewed: string[], scenario: (server: {
+  request: (path: string, method?: string, input?: unknown) => Promise<{ status: number; data: any }>;
+  cards: { id: string; base: string }[];
+  boardId: string;
+  db: DatabaseSync;
+  release: () => void;
+  prompts: () => string;
+  until: (what: string, check: () => Promise<boolean>) => Promise<void>;
+  runs: (base: string) => Promise<{ id: string; status: string }[]>;
+  listed: (id: string) => Promise<{ reviewWait: string | null; startQueuedForSlot: boolean }>;
+  history: (base: string) => Promise<string[]>;
+  requestChanges: (base: string, comment: string) => Promise<void>;
+}) => Promise<void>) {
+  const home = mkdtempSync(join(tmpdir(), "topiary-reqlimit-"));
+  const repo = join(home, "code", "alpha");
+  mkdirSync(repo, { recursive: true });
+  execFileSync("git", ["init", "-q", repo]);
+  execFileSync("git", ["-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "initial"]);
+  const log = join(home, "prompts.log"), release = join(home, "release"), fakePi = join(home, "fake-pi");
+  writeFileSync(log, "");
+  writeFileSync(fakePi, `#!/bin/sh
+echo "$@" >> '${log}'
+case "$*" in *Blocker*) while [ ! -f '${release}' ]; do sleep 0.05; done;; esac
+echo '${JSON.stringify({ type: "agent_settled", aborted: false })}'
+`);
+  chmodSync(fakePi, 0o755);
+  const port = await freePort();
+  const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
+    cwd: process.cwd(),
+    env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, USERPROFILE: home, TOPIARY_DATA_DIR: join(home, "data"), TOPIARY_PORT: String(port), TOPIARY_PI_BIN: fakePi, TOPIARY_WT_BIN: join(home, "no-wt") },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let output = "", db: DatabaseSync | undefined;
+  child.stderr?.on("data", chunk => { output += chunk.toString(); });
+  try {
+    const url = `http://127.0.0.1:${port}`;
+    async function request(path: string, method = "GET", input?: unknown) {
+      const response = await fetch(`${url}/api${path}`, { method, headers: input ? { "Content-Type": "application/json" } : undefined, body: input ? JSON.stringify(input) : undefined });
+      return { status: response.status, data: await response.json() };
+    }
+    await serverStarted(url, child, () => output);
+    const boardId = (await request("/boards", "POST", { repo })).data.id as string;
+    const until = async (what: string, check: () => Promise<boolean>) => {
+      const deadline = Date.now() + 15_000;
+      while (!(await check())) {
+        if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}: ${output}`);
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+    };
+    const runs = async (base: string) => (await request(`${base}/runs`)).data as { id: string; status: string }[];
+    const started = async (title: string) => {
+      const card = (await request(`/boards/${boardId}/cards`, "POST", { title, body: "" })).data as { id: string };
+      const base = `/boards/${boardId}/cards/${card.id}`;
+      await request(`${base}/status`, "POST", { status: "ready" });
+      assert.equal((await request(`${base}/start`, "POST")).status, 202);
+      return { id: card.id, base };
+    };
+    const cards = [];
+    for (const title of reviewed) {
+      const card = await started(title);
+      await until(`${title} to reach review`, async () => (await runs(card.base))[0]?.status === "review");
+      cards.push(card);
+    }
+    const blocker = await started("Blocker");
+    await until("the blocker to run", async () => (await runs(blocker.base))[0]?.status === "running");
+    assert.equal((await request(`/boards/${boardId}/settings`, "PATCH", { autoPickupEnabled: true, autoPickupToggle: true, pickupConcurrency: 1 })).status, 200);
+    db = new DatabaseSync(join(home, "data", "topiary.sqlite"));
+    await scenario({
+      request, cards, boardId, db, until, runs,
+      release: () => writeFileSync(release, ""),
+      prompts: () => readFileSync(log, "utf8"),
+      listed: async id => ((await request(`/boards/${boardId}/cards`)).data as { id: string; reviewWait: string | null; startQueuedForSlot: boolean }[]).find(item => item.id === id)!,
+      history: async base => ((await request(`${base}/history`)).data as { text: string }[]).map(entry => entry.text),
+      requestChanges: async (base, comment) => {
+        const fingerprint = (await request(`${base}/review?fingerprint=1`)).data.fingerprint;
+        assert.equal((await request(`${base}/comments`, "POST", { fingerprint, path: "", line: 0, body: comment })).status, 201);
+        assert.equal((await request(`${base}/request-changes`, "POST", { fingerprint })).status, 200);
+      },
+    });
+  } finally {
+    db?.close(); // An open handle keeps board.sqlite locked on Windows.
+    if (child.exitCode === null) {
+      child.kill("SIGTERM");
+      await new Promise(resolve => child.once("close", resolve));
+    }
+    rmSync(home, { recursive: true, force: true });
+  }
+}
+
+test("requesting changes at the run limit queues the next attempt, which starts with the comments once a slot frees", async () => {
+  await atRunLimit(["Rework"], async ({ cards: [card], release, prompts, until, runs, listed, history, requestChanges }) => {
+    await requestChanges(card.base, "please rename the helper");
+    assert.equal((await listed(card.id)).startQueuedForSlot, true, "the attempt waits for a slot");
+    assert.equal((await listed(card.id)).reviewWait, "rerun_queued", "it is not the person's turn");
+    assert.equal((await runs(card.base)).length, 1, "no attempt starts while the board is full");
+    assert.ok((await history(card.base)).includes("Changes requested; the next attempt starts when a run slot frees."));
+    assert.ok(!(await history(card.base)).some(text => /could not start the new attempt/.test(text)));
+
+    release();
+    await until("the queued attempt to reach review", async () => { const latest = await runs(card.base); return latest.length === 2 && latest[0].status === "review"; });
+    assert.match(prompts(), /please rename the helper/);
+    assert.ok((await history(card.base)).some(text => /Attempt 2 started with your requested changes/.test(text)));
+    assert.equal((await listed(card.id)).startQueuedForSlot, false);
+  });
+});
+
+test("a queued attempt for requested changes does not start while the card's pushed PR waits on GitHub", async () => {
+  // "Witness" is queued after "Rework", so once Witness starts, auto pickup has passed over Rework with a free slot.
+  await atRunLimit(["Rework", "Witness"], async ({ cards: [card, witness], boardId, db, release, prompts, until, runs, listed, requestChanges, history }) => {
+    db.prepare("UPDATE boards SET integration='github-pr' WHERE id=?").run(boardId);
+    // The pushed PR failed its checks, so it is not waiting on GitHub and changes can be requested.
+    db.prepare("UPDATE cards SET prState='OPEN', prChecks='failing', prPushedRunId=? WHERE id=?").run((await runs(card.base))[0].id, card.id);
+    assert.equal((await listed(card.id)).reviewWait, null);
+    await requestChanges(card.base, "please rename the helper");
+    await requestChanges(witness.base, "witness comment");
+    assert.equal((await listed(card.id)).reviewWait, "rerun_queued");
+
+    // The checks run again on GitHub: the PR waits there, and that shows over the queued rerun.
+    db.prepare("UPDATE cards SET prChecks='pending' WHERE id=?").run(card.id);
+    assert.equal((await listed(card.id)).reviewWait, "github");
+    release();
+    await until("the witness's queued attempt to start", async () => (await runs(witness.base)).length === 2);
+    assert.equal((await runs(card.base)).length, 1, "no attempt starts beside the PR waiting on GitHub");
+    assert.equal((await listed(card.id)).startQueuedForSlot, true, "the attempt stays queued");
+    assert.deepEqual(db.prepare("SELECT state, body FROM review_comments WHERE cardId=?").all(card.id).map(row => ({ ...row })), [{ state: "requested", body: "please rename the helper" }], "the comments stay requested");
+    assert.doesNotMatch(prompts(), /please rename the helper/);
+
+    // The checks fail again: the PR no longer waits, so the queued attempt starts. (It then fails to fetch the PR
+    // branch, since this repository has no origin; the test above covers the comments reaching Pi.)
+    db.prepare("UPDATE cards SET prChecks='failing' WHERE id=?").run(card.id);
+    await until("the queued attempt to start", async () => (await history(card.base)).includes("Attempt 2 started with your requested changes"));
+    assert.equal((await listed(card.id)).startQueuedForSlot, false);
+  });
+});
+
 test("requesting changes while the pushed PR waits on GitHub keeps the comments and starts nothing, even during a drain", async () => {
   const home = mkdtempSync(join(tmpdir(), "topiary-reqwait-"));
   const repo = join(home, "code", "alpha");
@@ -656,6 +822,74 @@ test("requesting changes while the pushed PR waits on GitHub keeps the comments 
     await requestWhileWaiting(second);
   } finally {
     db?.close(); // An open handle keeps board.sqlite locked on Windows.
+    if (child.exitCode === null) {
+      child.kill("SIGTERM");
+      await new Promise(resolve => child.once("close", resolve));
+    }
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("changing the daily limit, budget or concurrency of pickup paused on an account failure keeps it off with its reason", async () => {
+  const home = mkdtempSync(join(tmpdir(), "topiary-pickup-paused-"));
+  const repo = join(home, "code", "alpha");
+  mkdirSync(repo, { recursive: true });
+  execFileSync("git", ["init", "-q", repo]);
+  execFileSync("git", ["-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "initial"]);
+  // Every run is refused for a bad API key, which pauses pickup for the whole board.
+  const fakePi = join(home, "fake-pi"), errorMessage = '401 {"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}';
+  writeFileSync(fakePi, `#!/bin/sh\nprintf '%s\\n' '${JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage } })}'\nprintf '%s\\n' '{"type":"agent_settled","aborted":false}'\n`);
+  chmodSync(fakePi, 0o755);
+  const port = await freePort();
+  const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
+    cwd: process.cwd(),
+    env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, USERPROFILE: home, TOPIARY_DATA_DIR: join(home, "data"), TOPIARY_PORT: String(port), TOPIARY_PI_BIN: fakePi, TOPIARY_WT_BIN: join(home, "no-wt") },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let output = "";
+  child.stderr?.on("data", chunk => { output += chunk.toString(); });
+  try {
+    const url = `http://127.0.0.1:${port}`;
+    async function request(path: string, method = "GET", input?: unknown) {
+      const response = await fetch(`${url}/api${path}`, { method, headers: input ? { "Content-Type": "application/json" } : undefined, body: input ? JSON.stringify(input) : undefined });
+      return { status: response.status, data: await response.json() };
+    }
+    await serverStarted(url, child, () => output);
+    const board = (await request("/boards", "POST", { repo })).data;
+    for (const title of ["Bad key", "Waiting"]) {
+      const card = (await request(`/boards/${board.id}/cards`, "POST", { title, body: "" })).data;
+      await request(`/boards/${board.id}/cards/${card.id}/status`, "POST", { status: "ready" });
+    }
+    assert.equal((await request(`/boards/${board.id}/settings`, "PATCH", { autoPickupEnabled: true, autoPickupToggle: true, pickupConcurrency: 1 })).data.autoPickupEnabled, true);
+    const current = async () => (await request("/boards")).data.find((item: { id: string }) => item.id === board.id);
+    const until = Date.now() + 60_000;
+    let paused = await current();
+    while (paused.autoPickupEnabled) {
+      if (Date.now() > until) throw new Error(`Pickup did not pause: ${output}`);
+      await new Promise(resolve => setTimeout(resolve, 50));
+      paused = await current();
+    }
+    assert.match(paused.autoPickupError, /authentication or billing/);
+    const pauseFields = (item: Record<string, unknown>) => ({ autoPickupEnabled: item.autoPickupEnabled, autoPickupEnabledAt: item.autoPickupEnabledAt, autoPickupError: item.autoPickupError,
+      pickupDailyLimit: item.pickupDailyLimit, limitsEnabled: item.limitsEnabled });
+    // An older client resends the toggle it last polled, from before the pause, with the limit it changes.
+    for (const rejected of [{ autoPickupEnabled: true, pickupConcurrency: 1, pickupDailyLimit: 4 }, { autoPickupToggle: true, pickupDailyLimit: 4 },
+      { autoPickupEnabled: true, autoPickupToggle: false, pickupDailyLimit: 4 }, { autoPickupEnabled: true, autoPickupToggle: true, pickupDailyLimit: 100 },
+      // The marker never rides along with another setting, and the toggle never drops one.
+      { autoPickupToggle: true, limitsEnabled: !paused.limitsEnabled },
+      { autoPickupEnabled: true, autoPickupToggle: true, limitsEnabled: !paused.limitsEnabled }]) {
+      assert.equal((await request(`/boards/${board.id}/settings`, "PATCH", rejected)).status, 400, JSON.stringify(rejected));
+      assert.deepEqual(pauseFields(await current()), pauseFields(paused), `${JSON.stringify(rejected)} changes nothing`);
+    }
+    for (const [patch, key, value] of [[{ pickupDailyLimit: 4 }, "pickupDailyLimit", 4], [{ pickupCostBudget: 5 }, "pickupCostBudget", 5], [{ pickupConcurrency: 2 }, "pickupConcurrency", 2]] as const) {
+      const updated = await request(`/boards/${board.id}/settings`, "PATCH", patch);
+      assert.equal(updated.status, 200, JSON.stringify(updated.data));
+      assert.equal(updated.data[key], value);
+      assert.equal(updated.data.autoPickupEnabled, false, `${key} does not turn pickup back on`);
+      assert.equal(updated.data.autoPickupEnabledAt, null);
+      assert.equal(updated.data.autoPickupError, paused.autoPickupError, `${key} keeps the reason pickup paused`);
+    }
+  } finally {
     if (child.exitCode === null) {
       child.kill("SIGTERM");
       await new Promise(resolve => child.once("close", resolve));

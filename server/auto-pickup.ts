@@ -4,8 +4,9 @@ import { sendBackReason } from "./auto-review.js";
 import type { Worker } from "./worker.js";
 
 // The database claim is the final concurrency/cap guard. This timer only chooses eligible Ready cards, and Review
-// cards whose refused push or reviewer send-back waits for a slot; it never resumes interrupted runs or restarts failed ones, which wait in their lanes without holding up other cards. Like the start
-// limit, a reached cost budget only makes pickup wait; spend already running is never stopped.
+// cards whose refused push, reviewer send-back or requested changes wait for a slot; it never resumes interrupted runs or restarts failed ones, which wait in their lanes without holding up other cards. Like the start
+// limit, a reached cost budget only makes pickup wait; spend already running is never stopped. An agent review or automatic
+// pull request waiting for an agent slot holds it against pickup (see autoStartRefusal), so finishing work goes first.
 export class AutoPickup {
   private timer?: ReturnType<typeof setInterval>;
   constructor(private readonly board: Board, private readonly worker: Worker) {}
@@ -25,10 +26,14 @@ export class AutoPickup {
         this.board.noteCard(card.id, `Could not send the refused push's hook output to the agent: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
-    // So does a reviewer send-back the run limit refused: the card is mid-review, and the reviewer's changes wait on its run.
+    // So does a reviewer send-back or a person's requested changes the run limit refused: the card is mid-review, and the
+    // changes wait on its run.
     for (const { card, why } of this.board.listSlotQueuedStarts()) {
       // Approved or rejected meanwhile: nothing is left to start. Any claimed run already consumed the entry.
       if (!["ready", "failed", "review"].includes(card.status)) { this.board.cancelQueuedStart(card.id); continue; }
+      // Same guard as /start: a revision must not run beside a pushed PR that waits on GitHub. The entry and the
+      // requested changes stay until the checks finish.
+      if (card.reviewWait === "github") continue;
       const repoBoard = this.board.boardForRepo(card.repo);
       if ((repoBoard?.autoPickupEnabled && atRunCapacity(repoBoard, this.board.runningCount(card.repo))) || this.board.atMachineCapacity()) continue;
       try {
@@ -42,19 +47,24 @@ export class AutoPickup {
         this.board.noteCard(card.id, `Topiary could not start the queued attempt: ${error instanceof Error ? error.message : String(error)}. Run it again, or review it yourself.`);
       }
     }
-    for (const repoBoard of this.board.listBoards().filter(item => item.autoPickupEnabled)) {
+    const pickupBoards = this.board.listBoards().filter(item => item.autoPickupEnabled);
+    for (const repoBoard of pickupBoards) {
       const blocker = this.board.autoPickupBlocker(repoBoard);
       if (!blocker) continue;
       console.log(`[pickup ${repoBoard.repo}] paused: ${blocker}`);
       this.board.pauseAutoPickup(repoBoard.id, blocker);
     }
+    if (!pickupBoards.length) return;
+    // Finishing work waiting for an agent slot is counted once per tick, not once per board and card. Starting a card
+    // only uses up slots, so the count stays right for the whole tick; each claim still counts afresh.
+    const waiting = this.board.waitingForAgentSlot();
     // One candidate query per tick, after the pauses above, rather than one per board.
     const byBoard = new Map<string, ReturnType<Board["listAutoPickupCandidates"]>>();
-    for (const item of this.board.listAutoPickupCandidates()) byBoard.set(item.board.id, [...byBoard.get(item.board.id) ?? [], item]);
+    for (const item of this.board.listAutoPickupCandidates(waiting)) byBoard.set(item.board.id, [...byBoard.get(item.board.id) ?? [], item]);
     for (const [boardId, candidates] of byBoard) {
       for (const { card, board: repoBoard } of candidates) {
         // Read fresh each time: every start uses a slot and a daily start, and spend moves.
-        const refusal = this.board.autoStartRefusal(this.board.getBoard(boardId) ?? repoBoard);
+        const refusal = this.board.autoStartRefusal(this.board.getBoard(boardId) ?? repoBoard, waiting);
         if (refusal) break;
         try {
           console.log(`[pickup ${repoBoard.repo}] starting card ${card.id.slice(0, 8)} "${card.title.slice(0, 60)}"`);

@@ -18,10 +18,10 @@ export type Migration = { name: string; up: (db: DatabaseSync) => void };
 /** The schema as it stood before migrations. Its reserved timestamp sorts before any real one. */
 export const baselineName = "00000000T0000-baseline";
 /**
- * PRAGMA user_version 1 to 4 marked the one-off backfills in the baseline. After them, user_version is 4 plus the
+ * PRAGMA user_version 1 to 5 marked the one-off backfills in the baseline. After them, user_version is 5 plus the
  * number of migrations applied, so it only grows and tools that read it see each one land.
  */
-const legacyVersions = 4;
+const legacyVersions = 5;
 
 /** The migration files to load, in the order they run. Throws on a misnamed file or one that would sort before the baseline. */
 export function migrationOrder(files: string[]): string[] {

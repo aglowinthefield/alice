@@ -2,16 +2,18 @@ import type { DatabaseSync } from "node:sqlite";
 
 // The schema as it stood before migrations, and every upgrade any earlier database needs to reach it. A database
 // from before this migration may be any earlier shape, so this one probes columns and tables before changing them;
-// later migrations know exactly what came before and don't. PRAGMA user_version 1 to 4 marked the one-off backfills
+// later migrations know exactly what came before and don't. PRAGMA user_version 1 to 5 marked the one-off backfills
 // below before migrations were recorded by name.
 //
-// Every default and backfill rule below is a copy of the app's value at commit 5817cfd, not an import, so changing
+// Every default and backfill rule below is a copy of the app's value on main at commit f0fc313, not an import, so changing
 // the app later never changes what this migration writes. A new default needs a new migration.
 const now = () => new Date().toISOString();
 const defaultStaleReviewDays = 3;
 const defaultChatModel = { model: "openai/gpt-6.1-sol", thinking: "low" };
-const repoIcons = ["topiary_smile", "topiary_calm", "topiary_surprised", "topiary_stern", "topiary_smirk", "topiary_huh", "topiary_worried", "topiary_wry", "topiary_gasp"];
-const retiredRepoIcons = ["sprinkle_donut", "baguette", "bread_loaf", "cake_slice", "cherry_pie", "choc_cookie", "cinnamon_roll", "croissant", "cupcake", "fried_egg", "green_teapot", "hot_coffee", "iced_latte", "jam_jar", "milk_bottle", "wheat_bundle"];
+const repoIcons = ["juniper", "cypress", "cedar", "black_pine", "douglas_fir", "fir", "larch", "scots_pine", "spruce", "yew", "arnica", "buckhorn_plantain", "chamomile", "dandelion", "stinging_nettle", "valerian"];
+// Icons boards used before, oldest first: the pastries, then Topiary's expressions. Their images stay in public/icons for links in old PR comments.
+const retiredRepoIcons = ["sprinkle_donut", "baguette", "bread_loaf", "cake_slice", "cherry_pie", "choc_cookie", "cinnamon_roll", "croissant", "cupcake", "fried_egg", "green_teapot", "hot_coffee", "iced_latte", "jam_jar", "milk_bottle", "wheat_bundle", "topiary_smile", "topiary_calm", "topiary_surprised", "topiary_stern", "topiary_smirk", "topiary_huh", "topiary_worried", "topiary_wry", "topiary_gasp"];
+const defaultRunTimeoutMinutes = 60;
 
 /** The source an idempotency key's prefix implies, as server/board.ts `sourceFromKey` read it. */
 function sourceFromKey(key: string | null): string | null {
@@ -60,7 +62,7 @@ export default function baseline(db: DatabaseSync): void {
   db.exec(`CREATE TABLE migrations (name TEXT PRIMARY KEY, appliedAt TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS cards (id TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL, repo TEXT NOT NULL, status TEXT NOT NULL, source TEXT NOT NULL, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0, unseen INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, cardId TEXT NOT NULL REFERENCES cards(id), attempt INTEGER NOT NULL, status TEXT NOT NULL, pid INTEGER, worktree TEXT, sessionId TEXT NOT NULL, output TEXT NOT NULL DEFAULT '', error TEXT, startedAt TEXT, finishedAt TEXT, turns INTEGER NOT NULL DEFAULT 0, turnsIncomplete INTEGER NOT NULL DEFAULT 0, startedBy TEXT NOT NULL DEFAULT 'manual', ${usageDefinitions}, UNIQUE(cardId, attempt));
-    CREATE TABLE IF NOT EXISTS boards (id TEXT PRIMARY KEY, repo TEXT NOT NULL UNIQUE, archived INTEGER NOT NULL DEFAULT 0, icon TEXT NOT NULL DEFAULT 'topiary_smile', color TEXT NOT NULL DEFAULT 'violet', remoteUrl TEXT NOT NULL DEFAULT '', autoReviewEnabled INTEGER NOT NULL DEFAULT 0, autoReviewEnabledAt TEXT, autoPickupEnabled INTEGER NOT NULL DEFAULT 0, pickupConcurrency INTEGER NOT NULL DEFAULT 2, pickupDailyLimit INTEGER NOT NULL DEFAULT 6, autoPickupResetRunRowid INTEGER NOT NULL DEFAULT 0, autoPickupEnabledAt TEXT, autoPickupError TEXT NOT NULL DEFAULT '', agentModels TEXT NOT NULL DEFAULT '{}', pickupCostBudget REAL);
+    CREATE TABLE IF NOT EXISTS boards (id TEXT PRIMARY KEY, repo TEXT NOT NULL UNIQUE, archived INTEGER NOT NULL DEFAULT 0, icon TEXT NOT NULL DEFAULT 'juniper', color TEXT NOT NULL DEFAULT 'violet', remoteUrl TEXT NOT NULL DEFAULT '', autoReviewEnabled INTEGER NOT NULL DEFAULT 0, autoReviewEnabledAt TEXT, autoPickupEnabled INTEGER NOT NULL DEFAULT 0, pickupConcurrency INTEGER NOT NULL DEFAULT 2, pickupDailyLimit INTEGER NOT NULL DEFAULT 6, autoPickupResetRunRowid INTEGER NOT NULL DEFAULT 0, autoPickupEnabledAt TEXT, autoPickupError TEXT NOT NULL DEFAULT '', agentModels TEXT NOT NULL DEFAULT '{}', pickupCostBudget REAL);
     CREATE TABLE IF NOT EXISTS approvals (cardId TEXT PRIMARY KEY, runId TEXT NOT NULL, candidate TEXT NOT NULL, preparedHead TEXT, merged INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE IF NOT EXISTS external_integrations (cardId TEXT PRIMARY KEY REFERENCES cards(id), runId TEXT NOT NULL REFERENCES runs(id), candidate TEXT NOT NULL, mergeCommit TEXT NOT NULL, integratedAt TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS queued_starts (cardId TEXT PRIMARY KEY REFERENCES cards(id), queuedAt TEXT NOT NULL);
@@ -76,8 +78,8 @@ export default function baseline(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS review_comments_card ON review_comments(cardId, runId, state);
     CREATE TABLE IF NOT EXISTS discussion_messages (id TEXT PRIMARY KEY, cardId TEXT NOT NULL REFERENCES cards(id), role TEXT NOT NULL CHECK(role IN ('user','agent','error')), body TEXT NOT NULL, createdAt TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS discussion_messages_card ON discussion_messages(cardId, createdAt);
-    -- Files the operator attached to a card, or to one of its discussion messages (messageId). The bytes live on disk; see server/attachments.ts.
-    CREATE TABLE IF NOT EXISTS attachments (id TEXT PRIMARY KEY, cardId TEXT NOT NULL REFERENCES cards(id), messageId TEXT REFERENCES discussion_messages(id), name TEXT NOT NULL, type TEXT NOT NULL, size INTEGER NOT NULL, createdAt TEXT NOT NULL);
+    -- Files attached to a card, or to one of its discussion messages (messageId), by the operator or by one of the card's runs (runId). The bytes live on disk; see server/attachments.ts.
+    CREATE TABLE IF NOT EXISTS attachments (id TEXT PRIMARY KEY, cardId TEXT NOT NULL REFERENCES cards(id), messageId TEXT REFERENCES discussion_messages(id), name TEXT NOT NULL, type TEXT NOT NULL, size INTEGER NOT NULL, createdAt TEXT NOT NULL, runId TEXT REFERENCES runs(id));
     CREATE INDEX IF NOT EXISTS attachments_card ON attachments(cardId, createdAt);
     CREATE INDEX IF NOT EXISTS cards_repo_status ON cards(repo, status);
     CREATE TABLE IF NOT EXISTS chats (id TEXT PRIMARY KEY, boardId TEXT NOT NULL, title TEXT NOT NULL, topic TEXT NOT NULL DEFAULT '', createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL, model TEXT NOT NULL DEFAULT '', thinking TEXT NOT NULL DEFAULT '', unread INTEGER NOT NULL DEFAULT 0);
@@ -119,7 +121,7 @@ export default function baseline(db: DatabaseSync): void {
   // 1 for a card made outside the board UI (CLI, chat, agents, scripts, plans) until the operator opens the board.
   // Cards that exist before this column are not new, and a card made in the board UI never is.
   if (!cardColumns.has("unseen")) db.exec("ALTER TABLE cards ADD COLUMN unseen INTEGER NOT NULL DEFAULT 0");
-  for (const column of ["prOverrideUrl TEXT", "prNumber INTEGER", "prUrl TEXT", "prState TEXT", "prChecks TEXT", "prError TEXT", "ciReworks INTEGER NOT NULL DEFAULT 0", "ciReworkSha TEXT", "prPushedRunId TEXT", "prCiPending INTEGER NOT NULL DEFAULT 0", "createdCardIds TEXT", "conflictRepairs INTEGER NOT NULL DEFAULT 0", "conflictRepairKey TEXT", "prCommentsSeen TEXT", "autoRetries INTEGER NOT NULL DEFAULT 0", "autoRetryAt TEXT"])
+  for (const column of ["prOverrideUrl TEXT", "prNumber INTEGER", "prUrl TEXT", "prState TEXT", "prChecks TEXT", "prError TEXT", "ciReworks INTEGER NOT NULL DEFAULT 0", "ciReworkSha TEXT", "prPushedRunId TEXT", "prCiPending INTEGER NOT NULL DEFAULT 0", "createdCardIds TEXT", "conflictRepairs INTEGER NOT NULL DEFAULT 0", "conflictRepairKey TEXT", "prCommentsSeen TEXT", "autoRetries INTEGER NOT NULL DEFAULT 0", "autoRetryAt TEXT", "prStatusComment TEXT"])
     if (!cardColumns.has(column.split(" ")[0])) db.exec(`ALTER TABLE cards ADD COLUMN ${column}`);
   if (!cardColumns.has("prPushedRunId")) {
     // Before this column, a PR was opened from the latest run unless a CI fix run came after it. When a fix run may
@@ -175,16 +177,17 @@ export default function baseline(db: DatabaseSync): void {
   if (!migratedSettings.has("density")) db.exec("ALTER TABLE settings ADD COLUMN density TEXT NOT NULL DEFAULT 'default' CHECK(density IN ('compact', 'default', 'cozy'))");
   const boardColumns = new Set((db.prepare("PRAGMA table_info(boards)").all() as { name: string }[]).map(column => column.name));
   if (!boardColumns.has("staleReviewDays")) db.exec(`ALTER TABLE boards ADD COLUMN staleReviewDays INTEGER NOT NULL DEFAULT ${defaultStaleReviewDays}`);
+  if (!(db.prepare("PRAGMA table_info(attachments)").all() as { name: string }[]).some(column => column.name === "runId")) db.exec("ALTER TABLE attachments ADD COLUMN runId TEXT REFERENCES runs(id)");
   if (!boardColumns.has("sharedCaches")) db.exec("ALTER TABLE boards ADD COLUMN sharedCaches TEXT NOT NULL DEFAULT '[]'");
   if (!boardColumns.has("pushMainAfterMerge")) db.exec("ALTER TABLE boards ADD COLUMN pushMainAfterMerge INTEGER NOT NULL DEFAULT 0");
   if (!boardColumns.has("autoPullRequestEnabled")) db.exec("ALTER TABLE boards ADD COLUMN autoPullRequestEnabled INTEGER NOT NULL DEFAULT 0");
   if (!boardColumns.has("autoPullRequestEnabledAt")) db.exec("ALTER TABLE boards ADD COLUMN autoPullRequestEnabledAt TEXT");
   if (!boardColumns.has("archived")) db.exec("ALTER TABLE boards ADD COLUMN archived INTEGER NOT NULL DEFAULT 0");
-  if (!boardColumns.has("icon")) db.exec("ALTER TABLE boards ADD COLUMN icon TEXT NOT NULL DEFAULT 'topiary_smile'");
-  // The pastry icons are retired: each board moves to a Topiary expression once, spread so boards keep telling apart.
-  if (version() < 4) {
+  if (!boardColumns.has("icon")) db.exec("ALTER TABLE boards ADD COLUMN icon TEXT NOT NULL DEFAULT 'juniper'");
+  // Retired icons (pastries, then Topiary's expressions): each board moves to a current icon once, spread so boards keep telling apart.
+  if (version() < 5) {
     const cases = retiredRepoIcons.map((icon, index) => `WHEN '${icon}' THEN '${repoIcons[index % repoIcons.length]}'`).join(" ");
-    db.exec(`UPDATE boards SET icon = CASE icon ${cases} ELSE '${repoIcons[0]}' END WHERE icon NOT IN (${repoIcons.map(icon => `'${icon}'`).join(", ")}); PRAGMA user_version = 4`);
+    db.exec(`UPDATE boards SET icon = CASE icon ${cases} ELSE '${repoIcons[0]}' END WHERE icon NOT IN (${repoIcons.map(icon => `'${icon}'`).join(", ")}); PRAGMA user_version = 5`);
   }
   if (!boardColumns.has("color")) db.exec("ALTER TABLE boards ADD COLUMN color TEXT NOT NULL DEFAULT 'violet'");
   if (!boardColumns.has("remoteUrl")) db.exec("ALTER TABLE boards ADD COLUMN remoteUrl TEXT NOT NULL DEFAULT ''");
@@ -204,6 +207,9 @@ export default function baseline(db: DatabaseSync): void {
   if (!boardColumns.has("autoPickupEnabledAt")) db.exec("ALTER TABLE boards ADD COLUMN autoPickupEnabledAt TEXT");
   if (!boardColumns.has("autoPickupError")) db.exec("ALTER TABLE boards ADD COLUMN autoPickupError TEXT NOT NULL DEFAULT ''");
   if (!boardColumns.has("pickupCostBudget")) db.exec("ALTER TABLE boards ADD COLUMN pickupCostBudget REAL");
+  // The run time limit used to be a fixed 60 minutes; existing boards keep it. NULL cost limit means off.
+  if (!boardColumns.has("runTimeoutMinutes")) db.exec(`ALTER TABLE boards ADD COLUMN runTimeoutMinutes INTEGER NOT NULL DEFAULT ${defaultRunTimeoutMinutes}`);
+  if (!boardColumns.has("runCostLimit")) db.exec("ALTER TABLE boards ADD COLUMN runCostLimit REAL");
   // A failed automatic run no longer pauses pickup: the card waits in Failed and the rest of the board carries on.
   // Boards paused for one by an older version resume.
   db.prepare("UPDATE boards SET autoPickupEnabled=1, autoPickupEnabledAt=COALESCE(autoPickupEnabledAt, ?), autoPickupError='' WHERE autoPickupEnabled=0 AND autoPickupError IN (?, ?)")
@@ -281,8 +287,11 @@ export default function baseline(db: DatabaseSync): void {
   if (!jobColumns.has("humanChecks")) db.exec("ALTER TABLE auto_review_jobs ADD COLUMN humanChecks TEXT NOT NULL DEFAULT ''");
   if (!jobColumns.has("humanChecksTicked")) db.exec("ALTER TABLE auto_review_jobs ADD COLUMN humanChecksTicked TEXT NOT NULL DEFAULT ''");
   if (!jobColumns.has("humanChecksRevision")) db.exec("ALTER TABLE auto_review_jobs ADD COLUMN humanChecksRevision INTEGER NOT NULL DEFAULT 0");
+  if (!jobColumns.has("humanChecksGeneration")) db.exec("ALTER TABLE auto_review_jobs ADD COLUMN humanChecksGeneration INTEGER NOT NULL DEFAULT 0");
   if (!jobColumns.has("handoff")) db.exec("ALTER TABLE auto_review_jobs ADD COLUMN handoff TEXT NOT NULL DEFAULT ''");
   if (!jobColumns.has("handoffPending")) db.exec("ALTER TABLE auto_review_jobs ADD COLUMN handoffPending INTEGER NOT NULL DEFAULT 0");
+  if (!jobColumns.has("reviewedBase")) db.exec("ALTER TABLE auto_review_jobs ADD COLUMN reviewedBase TEXT NOT NULL DEFAULT ''");
+  if (!jobColumns.has("reviewedTree")) db.exec("ALTER TABLE auto_review_jobs ADD COLUMN reviewedTree TEXT NOT NULL DEFAULT ''");
   // Older attempts and reviews keep NULL usage so the UI shows "—" rather than an invented 0.
   for (const [table, columns] of [["runs", runColumns], ["auto_review_jobs", jobColumns]] as const)
     for (const definition of usageDefinitions.split(", "))

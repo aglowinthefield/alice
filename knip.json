@@ -1,0 +1,13 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  "entry": [
+    "scripts/dev-server.mjs",
+    "scripts/pi-wrap-up.mjs",
+    "public/sw.js",
+    "desktop/connection.{js,css}",
+    "tests/*.test.{ts,tsx,mjs}",
+    "server/migrations/*.ts"
+  ],
+  "ignore": ["src/components/ui/**"],
+  "ignoreBinaries": ["xdotool"]
+}

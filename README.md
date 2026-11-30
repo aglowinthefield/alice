@@ -23,18 +23,7 @@ You write down tasks. Agents work on them in the background, each in its own che
 - **Local.** One server on `127.0.0.1`, one SQLite file, no account.
 - **Parallel.** Several cards can run at once, and cards can wait on other cards.
 
-```mermaid
-flowchart LR
-  you([You]) -->|browser| ui[Board UI]
-  you -->|terminal| cli[topiary]
-  ui --> server
-  cli --> server
-  server[Topiary server<br/>127.0.0.1:4317] --> db[(SQLite)]
-  server -->|one per card| wt[Git worktree<br/>branch topiary/CARD_ID]
-  server -->|spawns| pi[pi agent]
-  pi -->|edits| wt
-  wt -->|Approve and merge into local main| main[local main]
-```
+![You reach the Topiary server from the board or the topiary CLI. The server keeps cards in SQLite, gives each card its own Git worktree, and spawns a pi agent that edits it. Only your approval merges a worktree into local main.](docs/images/architecture.svg)
 
 ## Problems it solves
 

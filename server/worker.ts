@@ -1,4 +1,5 @@
-import { spawn, execFileSync, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
+import { execFileSync } from "./blocking.js";
 import { command, killTree, worktrunkVersion } from "./platform.js";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -20,34 +21,34 @@ import { redactedTail } from "./secrets.js";
  * and a write to a file that was already untracked. Null when Git cannot answer, so a Git hiccup is not a change.
  */
 function worktreeFingerprint(worktree: string): string | null {
-  const gitOut = (args: string[], input?: string) => execFileSync("git", ["-C", worktree, ...args], { encoding: "utf8", input, stdio: [input === undefined ? "ignore" : "pipe", "pipe", "ignore"], maxBuffer: 64 * 1024 * 1024 });
+  const gitOut = (site: string, args: string[], input?: string) => execFileSync(site, "git", ["-C", worktree, ...args], { encoding: "utf8", input, stdio: [input === undefined ? "ignore" : "pipe", "pipe", "ignore"], maxBuffer: 64 * 1024 * 1024 });
   try {
     const paths = [
-      ...gitOut(["diff", "--name-only", "--no-renames", "-z", "HEAD", "--"]).split("\0"),
-      ...gitOut(["ls-files", "--others", "--exclude-standard", "-z"]).split("\0"),
+      ...gitOut("worker.worktreeFingerprint.diff", ["diff", "--name-only", "--no-renames", "-z", "HEAD", "--"]).split("\0"),
+      ...gitOut("worker.worktreeFingerprint.ls-files", ["ls-files", "--others", "--exclude-standard", "-z"]).split("\0"),
     ].filter(Boolean).sort();
     // Deleted paths and directories (submodules) have no content to hash; their names alone are in the fingerprint.
     // `--stdin-paths` reads one path per line, so a name holding a newline is left to the name list too.
     const files = paths.filter(path => !path.includes("\n") && statSync(join(worktree, path), { throwIfNoEntry: false })?.isFile());
-    return `${paths.join("\0")}\n${files.length ? gitOut(["hash-object", "--no-filters", "--stdin-paths"], `${files.join("\n")}\n`) : ""}`;
+    return `${paths.join("\0")}\n${files.length ? gitOut("worker.worktreeFingerprint.hash-object", ["hash-object", "--no-filters", "--stdin-paths"], `${files.join("\n")}\n`) : ""}`;
   } catch { return null; }
 }
 
-function git(repo: string, ...args: string[]) {
-  return execFileSync("git", ["-C", repo, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+function git(site: string, repo: string, ...args: string[]) {
+  return execFileSync(site, "git", ["-C", repo, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 }
 
 /** Unmerged paths in a worktree mid-merge or mid-rebase, read NUL-delimited so names keep their real spelling instead of Git's quoting. */
 function unmergedFiles(repo: string): string[] {
-  return execFileSync("git", ["-C", repo, "diff", "--name-only", "-z", "--diff-filter=U"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).split("\0").filter(Boolean);
+  return execFileSync("worker.unmergedFiles.diff", "git", ["-C", repo, "diff", "--name-only", "-z", "--diff-filter=U"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).split("\0").filter(Boolean);
 }
 
 function fetchOrigin(repo: string) {
-  try { execFileSync("git", ["-C", repo, "fetch", "origin", "--prune", "--quiet"], { stdio: ["ignore", "pipe", "pipe"], timeout: 120_000, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } }); }
+  try { execFileSync("worker.fetchOrigin.fetch", "git", ["-C", repo, "fetch", "origin", "--prune", "--quiet"], { stdio: ["ignore", "pipe", "pipe"], timeout: 120_000, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } }); }
   catch (error) { throw new Error(`git fetch origin failed: ${((error as { stderr?: Buffer }).stderr?.toString() || String(error)).trim().slice(0, 2000)}`); }
 }
-function isAncestor(repo: string, ancestor: string, descendant: string) {
-  try { execFileSync("git", ["-C", repo, "merge-base", "--is-ancestor", ancestor, descendant], { stdio: "ignore" }); return true; }
+function isAncestor(site: string, repo: string, ancestor: string, descendant: string) {
+  try { execFileSync(site, "git", ["-C", repo, "merge-base", "--is-ancestor", ancestor, descendant], { stdio: "ignore" }); return true; }
   catch (error) { if ((error as { status?: number }).status === 1) return false; throw error; }
 }
 
@@ -90,7 +91,7 @@ export function currentMainRules(prMode: boolean): string {
     : "This is an implementation attempt on current main. You are authorized to stash, rebase or merge local `main` into the card branch in this worktree, as described above, so the card's work sits on current main; leave the card's own work uncommitted, since Topiary commits it after Approve. Do not change main, push, create a PR, deploy, or post externally.";
 }
 function revParseOrEmpty(cwd: string, ref: string): string {
-  try { return git(cwd, "rev-parse", "--verify", "--quiet", ref); } catch { return ""; }
+  try { return git("worker.revParseOrEmpty.rev-parse", cwd, "rev-parse", "--verify", "--quiet", ref); } catch { return ""; }
 }
 const RECOVERY = "The earlier Pi session for this card was rejected by the model provider (invalid message history), so this is a fresh session that has none of its conversation. The card's worktree, branch and uncommitted edits are untouched and may hold that session's partial work: check `git status` and `git diff` first and build on them rather than starting over. Do not discard or reset existing changes. ";
 
@@ -183,9 +184,9 @@ export class Worker {
     if (this.draining) throw new Error("Topiary is waiting for active runs to finish before restarting to load code changes; start this run after the restart");
     if (card.status === "triage") throw new Error("Move this card to Ready before starting a run");
     // Validate the workspace before claiming. Never run an agent in the app's own directory by default.
-    const root = git(card.repo, "rev-parse", "--show-toplevel");
+    const root = git("worker.start.repo-root", card.repo, "rev-parse", "--show-toplevel");
     if (realpathSync.native(root) !== realpathSync.native(card.repo)) throw new Error("Workspace must be the root of a Git repository");
-    try { git(root, "rev-parse", "--verify", "HEAD^{commit}"); }
+    try { git("worker.start.head", root, "rev-parse", "--verify", "HEAD^{commit}"); }
     catch { throw new Error(`Repository ${root} has no HEAD commit. Make an initial commit before starting a run; Topiary will not commit for you.`); }
     const worktree = join(this.dataDir, "worktrees", card.id);
     const branch = `topiary/${card.id}`;
@@ -200,10 +201,10 @@ export class Worker {
     const ciFeedback = this.board.getCiFeedback(card.id);
     if (conflict && !existsSync(worktree)) throw new Error("Card worktree is missing; inspect and restore it before repairing the conflict");
     if (conflict && (
-      realpathSync.native(git(worktree, "rev-parse", "--show-toplevel")) !== realpathSync.native(worktree) ||
-      git(worktree, "symbolic-ref", "--short", "HEAD") !== branch ||
-      realpathSync.native(git(root, "rev-parse", "--path-format=absolute", "--git-common-dir")) !==
-      realpathSync.native(git(worktree, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+      realpathSync.native(git("worker.start.repair-top", worktree, "rev-parse", "--show-toplevel")) !== realpathSync.native(worktree) ||
+      git("worker.start.repair-branch", worktree, "symbolic-ref", "--short", "HEAD") !== branch ||
+      realpathSync.native(git("worker.start.repair-repo-common", root, "rev-parse", "--path-format=absolute", "--git-common-dir")) !==
+      realpathSync.native(git("worker.start.repair-worktree-common", worktree, "rev-parse", "--path-format=absolute", "--git-common-dir"))
     )) throw new Error("Conflict repair requires the card worktree on its original branch in this repository");
     // A session the provider rejected replays the same history every time; only an explicit recovery gets past it.
     if (!recoverFrom && latestRun?.status === "failed" && latestRun.failureKind === "invalid-history") throw new PoisonedSessionError(card.id, latestRun.id, `run ${latestRun.attempt}`);
@@ -220,11 +221,11 @@ export class Worker {
     let created = false;
     let mainMerged = "";
     try {
-      if (existsSync(worktree) && realpathSync.native(git(worktree, "rev-parse", "--show-toplevel")) !== realpathSync.native(worktree)) throw new Error("Existing path is not the card worktree");
+      if (existsSync(worktree) && realpathSync.native(git("worker.start.worktree-top", worktree, "rev-parse", "--show-toplevel")) !== realpathSync.native(worktree)) throw new Error("Existing path is not the card worktree");
       mkdirSync(join(this.dataDir, "worktrees"), { recursive: true });
       // On a github-pr board a card starts from origin/main, fetched now, so it never builds on a stale checkout.
       if (prMode) fetchOrigin(root);
-      if (!existsSync(worktree)) { git(root, "worktree", "add", "-b", branch, worktree, prMode ? "origin/main" : this.localBase(run, root)); created = true; }
+      if (!existsSync(worktree)) { git("worker.start.worktree", root, "worktree", "add", "-b", branch, worktree, prMode ? "origin/main" : this.localBase(run, root)); created = true; }
       else if (prMode && !conflict && ciFeedback?.source === "ci") mainMerged = this.mergeMainForCiFix(run, worktree);
       else if (prMode && !conflict) this.rebaseRetry(card, run, worktree, branch);
     } catch (error) {
@@ -233,7 +234,7 @@ export class Worker {
     }
     // A github-pr card conflicts with origin/main (fetched above), not with the local checkout's main.
     const mainRef = prMode ? "origin/main" : "main";
-    const mainTip = conflict ? git(root, "rev-parse", mainRef) : null;
+    const mainTip = conflict ? git("worker.start.main", root, "rev-parse", mainRef) : null;
     // Topiary pushes this work through the repository's pre-push hook after Approve. A check the agent could have run
     // here otherwise surfaces only then, as another full round.
     const hookCheck = prMode || this.board.boardForRepo(card.repo)?.pushMainAfterMerge
@@ -316,21 +317,21 @@ export class Worker {
    * the next start is a conflict-repair run that merges origin/main instead of retrying the same rebase.
    */
   private rebaseRetry(card: Card, run: Run, worktree: string, branch: string) {
-    if (git(worktree, "status", "--porcelain")) return;
-    try { git(worktree, "rev-parse", "--verify", "--quiet", `refs/remotes/origin/${branch}`); return; } catch { /* Never pushed. */ }
-    if (isAncestor(worktree, "origin/main", "HEAD")) return;
+    if (git("worker.rebaseRetry.status", worktree, "status", "--porcelain")) return;
+    try { git("worker.rebaseRetry.rev-parse", worktree, "rev-parse", "--verify", "--quiet", `refs/remotes/origin/${branch}`); return; } catch { /* Never pushed. */ }
+    if (isAncestor("worker.rebaseRetry.is-ancestor", worktree, "origin/main", "HEAD")) return;
     // A merge of origin/main on the branch is a conflict repair. A rebase would drop it and replay the card's own
     // commits onto the same conflict, so a branch carrying one is brought up to date by merging instead.
-    const merging = git(worktree, "rev-list", "--merges", "--max-count=1", "origin/main..HEAD") !== "";
+    const merging = git("worker.rebaseRetry.rev-list", worktree, "rev-list", "--merges", "--max-count=1", "origin/main..HEAD") !== "";
     this.board.append(run.id, merging ? "Merging origin/main into the card branch…\n" : "Rebasing the card branch onto origin/main…\n");
     try {
-      if (merging) { git(worktree, "merge", "--no-edit", "origin/main"); return; }
-      if (this.hasWorktrunk()) execFileSync(...command(this.wtBin!, ["-C", worktree, "step", "rebase", "origin/main", "--yes"]), { cwd: worktree, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 120_000 });
-      else git(worktree, "rebase", "origin/main");
+      if (merging) { git("worker.rebaseRetry.merge", worktree, "merge", "--no-edit", "origin/main"); return; }
+      if (this.hasWorktrunk()) execFileSync("worker.rebaseRetry.wt-rebase", ...command(this.wtBin!, ["-C", worktree, "step", "rebase", "origin/main", "--yes"]), { cwd: worktree, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 120_000 });
+      else git("worker.rebaseRetry.rebase", worktree, "rebase", "origin/main");
     } catch (error) {
       let conflicted: string[] = [];
       try { conflicted = unmergedFiles(worktree); } catch { /* Keep the rebase error. */ }
-      try { git(worktree, merging ? "merge" : "rebase", "--abort"); } catch { /* Nothing in progress. */ }
+      try { git("worker.rebaseRetry.abort", worktree, merging ? "merge" : "rebase", "--abort"); } catch { /* Nothing in progress. */ }
       const detail = (error as { stderr?: string }).stderr?.toString().trim() || (error instanceof Error ? error.message : String(error));
       if (conflicted.length) this.board.recordMergeFailure(card.id, conflicted, detail);
       const next = conflicted.length ? "Choose Fix conflict with Pi, or resolve it yourself" : "Resolve it";
@@ -345,16 +346,16 @@ export class Worker {
    */
   private mergeMainForCiFix(run: Run, worktree: string): string {
     try {
-      if (git(worktree, "status", "--porcelain") || isAncestor(worktree, "origin/main", "HEAD")) return "";
+      if (git("worker.mergeMainForCiFix.status", worktree, "status", "--porcelain") || isAncestor("worker.mergeMainForCiFix.is-ancestor", worktree, "origin/main", "HEAD")) return "";
     } catch { return ""; }
-    const tip = git(worktree, "rev-parse", "origin/main");
+    const tip = git("worker.mergeMainForCiFix.rev-parse", worktree, "rev-parse", "origin/main");
     this.board.append(run.id, "Merging origin/main into the card branch so the fix run sees what CI tested…\n");
     try {
-      git(worktree, ...commitIdentityArgs(worktree), "merge", "--no-edit", "origin/main");
+      git("worker.mergeMainForCiFix.merge", worktree, ...commitIdentityArgs(worktree), "merge", "--no-edit", "origin/main");
     } catch {
       let files: string[] = [];
       try { files = unmergedFiles(worktree); } catch { /* Keep going without the list. */ }
-      try { git(worktree, "merge", "--abort"); } catch { /* Nothing in progress. */ }
+      try { git("worker.mergeMainForCiFix.merge-abort", worktree, "merge", "--abort"); } catch { /* Nothing in progress. */ }
       // Counts toward the board's conflict hotspots. The fix run still targets CI, so the card gets no merge failure.
       if (files.length) this.board.recordConflictEvents(run.cardId, files);
       this.board.append(run.id, `The merge conflicted${files.length ? ` in ${files.join(", ")}` : ""}; the card branch is unchanged.\n`);
@@ -391,7 +392,7 @@ export class Worker {
       const reason = this.terminationReasons.get(run.id);
       this.terminationReasons.delete(run.id);
       if (!failure && !reason) {
-        try { execFileSync(...command(this.wtBin!, ["-C", worktree, "hook", "post-start", "--yes"]), { cwd: worktree, stdio: "ignore", timeout: 30_000 }); }
+        try { execFileSync("worker.runWorktrunkHooks.wt-hook", ...command(this.wtBin!, ["-C", worktree, "hook", "post-start", "--yes"]), { cwd: worktree, stdio: "ignore", timeout: 30_000 }); }
         catch { this.board.append(run.id, "Worktrunk post-start hooks could not start; continuing without them.\n"); }
         this.board.append(run.id, "Worktrunk hooks done. Starting Pi.\n");
         launch();
@@ -400,7 +401,7 @@ export class Worker {
       }
       this.release(run.id);
       if (output.trim()) this.board.append(run.id, `${output.trimEnd()}\n`);
-      try { git(root, "worktree", "remove", "--force", worktree); git(root, "branch", "-D", branch); }
+      try { git("worker.runWorktrunkHooks.worktree", root, "worktree", "remove", "--force", worktree); git("worker.runWorktrunkHooks.branch", root, "branch", "-D", branch); }
       catch { /* Keep the hook error; a leftover worktree only means the next attempt skips hooks. */ }
       this.board.finish(run.id, "failed", reason ? `Worktrunk pre-start hooks stopped; Topiary sent SIGTERM: ${reason}` : failure!);
     };
@@ -480,8 +481,8 @@ export class Worker {
         case "snapshotWorktree":
           try {
             const paths = [
-              execFileSync("git", ["-C", worktree, "diff", "--name-only", "-z", "HEAD", "--"], { encoding: "utf8" }),
-              execFileSync("git", ["-C", worktree, "ls-files", "--others", "--exclude-standard", "-z"], { encoding: "utf8" }),
+              execFileSync("worker.launchPi.diff", "git", ["-C", worktree, "diff", "--name-only", "-z", "HEAD", "--"], { encoding: "utf8" }),
+              execFileSync("worker.launchPi.ls-files", "git", ["-C", worktree, "ls-files", "--others", "--exclude-standard", "-z"], { encoding: "utf8" }),
             ].flatMap(list => list.split("\0").filter(Boolean)).sort();
             const snapshot = JSON.stringify(paths);
             if (paths.length && snapshot !== lastWorktreeSnapshot) {

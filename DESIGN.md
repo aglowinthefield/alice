@@ -120,7 +120,7 @@ Topiary follows the `house-style` skill and takes its parts from the [@house reg
 
 ## Overview
 
-A tool Tom keeps open all day to dispatch, watch and review agent work across repos. It reads like Linear's issue board crossed with a macOS sidebar app, printed in ink on paper: compact rows, quiet neutrals, colour only for card status and diffs, and a blue pen for Topiary's own voice.
+A tool its operator keeps open all day to dispatch, watch and review agent work across repos. It reads like Linear's issue board crossed with a macOS sidebar app, printed in ink on paper: compact rows, quiet neutrals, colour only for card status and diffs, and a blue pen for Topiary's own voice.
 
 ## The registry
 
@@ -156,7 +156,9 @@ Built on the house parts (Radix underneath) with Lucide icons. Buttons come in f
 
 Today follows the hub's reference build: the date in small print over the display title, the tallies, the capture field, then ruled small-print section heads over dense rows. Topiary's line drawing stands at the right, cropped by the page edge, and says one thing in a pen bubble: which stale card has waited longest. The pen circles that card's age and stars cards twice past their board's stale threshold. Topiary and her bubble only show once the page is wide enough that they cover nothing.
 
-The board, Statistics, Logs and Settings open the same way through `PageHeader` (`src/page-header.tsx`): small print above the display title, small-print tallies below it, the page's controls at the right. The board's small print names how Approve integrates and links the remote; its tallies count cards by lane and the last 24 hours' spend. No figure, bubble or star leaves Today. Elsewhere the pen marks only the current sidebar entry, the current settings category and the current card tab.
+Setup, shown while there are no boards, is built the same way: "First run" in small print over the display title, then ruled sections for the checks, the repository and a first card. Each check is a dense row with its status badge; a problem's fix sits under it with commands set as code, selected whole in one click. Topiary's bubble names the next step.
+
+The board, Statistics, Logs and Settings open the same way through `PageHeader` (`src/page-header.tsx`): small print above the display title, small-print tallies below it, the page's controls at the right. The board's small print names how Approve integrates and links the remote; its tallies count cards by lane and the last 24 hours' spend. Only Today and Setup have a figure, bubble or star. Elsewhere the pen marks only the current sidebar entry, the current settings category and the current card tab.
 
 Each lane heads with a status Badge ruled across to its count, as Today heads its sections. A card is a button holding a house Card. Only your review (success) and failures (danger) get the status stripe, since the lane already names every other status. States on a card are Badges, with a hollow dot while something still moves; the failure summary is one line in the danger tone; repo, turns and age sit in small print. A new card is outlined in pen. Notices above the lanes are Cards toned warning or danger.
 

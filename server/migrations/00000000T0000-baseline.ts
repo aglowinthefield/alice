@@ -303,6 +303,8 @@ export default function baseline(db: DatabaseSync): void {
   if (!jobColumns.has("handoffPending")) db.exec("ALTER TABLE auto_review_jobs ADD COLUMN handoffPending INTEGER NOT NULL DEFAULT 0");
   if (!jobColumns.has("reviewedWork")) db.exec("ALTER TABLE auto_review_jobs ADD COLUMN reviewedWork TEXT NOT NULL DEFAULT ''");
   if (!jobColumns.has("reusedFrom")) db.exec("ALTER TABLE auto_review_jobs ADD COLUMN reusedFrom TEXT NOT NULL DEFAULT ''");
+  // Approve all can tell "main moved" from "the work changed". Older reviews keep '' and fall back to the fingerprint.
+  if (!jobColumns.has("work")) db.exec("ALTER TABLE auto_review_jobs ADD COLUMN work TEXT NOT NULL DEFAULT ''");
   if (!jobColumns.has("reviewedBase")) db.exec("ALTER TABLE auto_review_jobs ADD COLUMN reviewedBase TEXT NOT NULL DEFAULT ''");
   if (!jobColumns.has("reviewedTree")) db.exec("ALTER TABLE auto_review_jobs ADD COLUMN reviewedTree TEXT NOT NULL DEFAULT ''");
   // Older attempts and reviews keep NULL usage so the UI shows "—" rather than an invented 0.

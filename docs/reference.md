@@ -292,6 +292,7 @@ flowchart LR
 - The reviewer reads the repository's `AGENTS.md`, `CLAUDE.md` and review instructions and runs the checks they ask for itself, instead of sending the card back for missing proof. Checks only a person can do, such as device runs, screenshots or staging access, leave the card for you.
 - When it hands a card to you, or approves work a person should still try, the reviewer can list up to 8 checks only a person can do. They show as checkboxes under **Checks for you** on the card's Overview and Reviews tabs. Ticks are saved on that attempt, so a new attempt starts with a fresh list. A re-review of the same attempt, such as one after a restart, replaces the list and clears its ticks. A tick made on a list that has changed since you opened it, by another tick or a re-review, is refused and the card reloads the current list. `topiary show` prints them with `[x]` for ticked.
 - Turning the setting off stops a review in progress from opening a PR.
+- **Approve N** in the Review lane header of a local board (or `topiary approve-approved`, then `topiary approve-approved --yes`) approves every agent-approved card, oldest first. It asks first, naming the count; the CLI's `--yes` approves exactly the cards its preview listed, and if they changed it shows the difference and merges nothing. It then approves the cards one at a time with the normal Approve, which also checks each card's work is what the agent reviewed. It stops at the first card that conflicts, fails or changed since the agent reviewed it, and lists the cards that merged and those that did not. Nothing about the run is kept on the server: if it is interrupted, the cards it approved are ordinary approvals and the rest wait in Review. Cards that aren't agent-approved are left alone, and it isn't offered on boards where Approve can't merge locally.
 - The reviewer is a full Pi agent in the card's worktree, with the same tools, extensions, skills, and context files as a card run. It can read code and run builds or tests, and runs locally with your permissions. It's told not to change anything; if the work changes during review, the card is left for you.
 
 ### Conflict repair on local boards
@@ -333,6 +334,7 @@ npm run topiary -- start CARD_ID... --yes
 npm run topiary -- recover CARD_ID --yes
 npm run topiary -- runs CARD_ID
 npm run topiary -- conflicts
+npm run topiary -- approve-approved [--yes]
 npm run topiary -- pickup [on|off|reset] [--concurrency 2] [--limit 6] [--budget 5|off] [--yes]
 npm run topiary -- board [--integration local|github-pr]
 npm run topiary -- pr CARD_ID [URL|off]

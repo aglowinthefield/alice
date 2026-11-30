@@ -52,7 +52,8 @@ Labels: `repo` is the board's repository path. `agent` is the run's models as To
 | `topiary_cards` | gauge | `repo`, `status` | Cards per lane |
 | `topiary_active_runs` | gauge | none | Agent runs going now |
 | `topiary_active_agent_reviews` | gauge | none | Agent reviews going now |
-| `topiary_active_pull_request_drafts` | gauge | none | Pull request drafts going now |
+| `topiary_active_pull_request_drafts` | gauge | none | Automatic pull requests being drafted or pushed now |
+| `topiary_active_run_started_seconds` | gauge | `repo`, `card`, `title`, `kind` | Start time in Unix seconds, one series per run, agent review or pull request draft going now. `card` is the card id, `title` its first 80 characters, `kind` is `run`, `agent_review` or `pr_draft`. A `pr_draft` series lasts while Pi writes the title and body, for any card, and not while a draft waits for a slot or is pushed |
 | `topiary_event_loop_delay_seconds` | gauge | `quantile` | Event-loop delay since the last scrape. `quantile` is `0.5`, `0.99`, or `1` for the maximum |
 | `topiary_blocking_call_duration_seconds` | histogram | `site` | Time one synchronous child process blocked the server. Buckets from 5 ms to 2 minutes |
 
@@ -64,6 +65,9 @@ sum by (repo) (increase(topiary_run_cost_dollars_total[1d]))
 
 # Failure rate per model over the last week
 sum by (agent) (increase(topiary_runs_total{status="failed"}[7d])) / sum by (agent) (increase(topiary_runs_total[7d]))
+
+# What is running now, and for how long
+time() - topiary_active_run_started_seconds
 
 # p95 run time per repository
 histogram_quantile(0.95, sum by (repo, le) (rate(topiary_run_duration_seconds_bucket[1d])))

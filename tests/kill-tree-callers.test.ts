@@ -197,3 +197,40 @@ test("a shutdown during a run's grace period still force-kills a descendant that
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test("a replaced pull request draft settles once its grace period ends, even when a helper Pi started holds its output open", { skip: process.platform === "win32" && "ending the job stops the whole tree at once" }, () => withDir(async dir => {
+  mkdirSync(join(dir, ".github"), { recursive: true });
+  writeFileSync(join(dir, ".github", "pull_request_template.md"), "## Summary\n");
+  // Pi exits on SIGTERM, but leaves a helper that ignores SIGTERM and shares its stdout, so `close` waits on the helper.
+  const pidFile = join(dir, "helper.pid"), piPidFile = join(dir, "pi.pid"), pi = join(dir, "pi-helper");
+  writeFileSync(pi, `#!/usr/bin/env node
+require("fs").writeFileSync(${JSON.stringify(piPidFile)}, String(process.pid));
+require("child_process").spawn(process.execPath, ["-e", ${JSON.stringify(`process.on("SIGTERM", () => {}); require("fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000);`)}], { stdio: ["ignore", "inherit", "inherit"] });
+setInterval(() => {}, 1000);
+`);
+  chmodSync(pi, 0o755);
+  const helper = () => (existsSync(pidFile) ? Number(readFileSync(pidFile, "utf8")) : 0);
+  const abort = new AbortController();
+  mock.timers.enable({ apis: ["setTimeout"] });
+  let settled = false;
+  try {
+    const draft = draftPullRequest({ card: { id: "c", title: "t", body: "" } as never, run: { output: "" } as never, worktree: dir, patch: "", piBin: pi, models: [], signal: abort.signal });
+    void draft.finally(() => { settled = true; });
+    await until(() => helper() > 0);
+    abort.abort();
+    // Pi exits on SIGTERM; the draft must still be open, because the helper holds its output.
+    const piPid = Number(readFileSync(piPidFile, "utf8"));
+    await until(() => !alive(piPid));
+    assert.equal(alive(piPid), false, "Pi exited on SIGTERM");
+    assert.equal(settled, false);
+    mock.timers.tick(5_000);
+    await until(() => settled);
+    assert.equal(settled, true, "the draft settled after the grace period");
+    assert.match((await draft).problem, /newer attempt replaced/);
+    await until(() => !alive(helper()));
+    assert.equal(alive(helper()), false, "the helper is gone");
+  } finally {
+    mock.timers.reset();
+    try { process.kill(helper(), "SIGKILL"); } catch { /* Already gone. */ }
+  }
+}));

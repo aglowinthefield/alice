@@ -93,9 +93,9 @@ const integration = new Integration(board, dataDir);
 integration.startConflictRepair = (card, why) => worker.start(card, "manual", why);
 // github-pr boards: the PR draft and the repository's hooks run when a run reaches Review, so Approve only pushes.
 const readiness = new Readiness(board, integration, {
-  draft: (card, run, onProgress) => {
+  draft: (card, run, onProgress, signal) => {
     const patch = integration.review(card).files.map(file => `File: ${file.path}\n${file.patch}`).join("\n");
-    return draftPullRequest({ card, run, worktree: run.worktree!, patch, piBin, models: piModelArgs(board.agentModelFor(card.repo, "draft")), onProgress });
+    return draftPullRequest({ card, run, worktree: run.worktree!, patch, piBin, models: piModelArgs(board.agentModelFor(card.repo, "draft")), onProgress, signal });
   },
   sendBack: (card, error) => sendBackHookFailure(card, error),
 });
@@ -346,7 +346,8 @@ const server = createServer(async (req, res) => {
     if (path === "/metrics" && req.method === "GET") {
       if (process.env.TOPIARY_METRICS !== "1") { send(res, 404, { error: "Metrics are off. Set TOPIARY_METRICS=1 to serve them." }); return; }
       res.writeHead(200, { "Content-Type": "text/plain; version=0.0.4; charset=utf-8", "Cache-Control": "no-store" });
-      res.end(renderMetrics(board.statsInput(), { runs: worker.activeCount, reviews: autoReview.activeCount, pullRequests: autoPullRequest.activeCount }, version.version, blockingStats()));
+      const work = [...board.runsGoingNow(worker.activeRunIds), ...autoReview.activeWork, ...readiness.activeWork];
+      res.end(renderMetrics(board.statsInput(), { runs: worker.activeCount, reviews: autoReview.activeCount, pullRequests: autoPullRequest.activeCount, work }, version.version, blockingStats()));
       return;
     }
     if (path === "/api/status" && req.method === "GET") {
@@ -925,7 +926,13 @@ const server = createServer(async (req, res) => {
           send(res, 200, { ...draft, hooks: readiness.status(id).hooks }); return;
         }
         if (req.method === "POST" && action === "approve") {
-          const { fingerprint, title, body: prBody } = await body(req);
+          const { fingerprint, title, body: prBody, agentApproved } = await body(req);
+          // Approve all (the UI and `topiary approve-approved`) approves each card on what the agent reviewer saw, not a diff
+          // the person opened. The board and card are read again after the body: either can change while it arrives.
+          if (agentApproved === true) {
+            if (!board.getBoard(repoBoard.id) || board.getCard(id)?.repo !== repoBoard.repo) { send(res, 404, { error: "Card not found on this board" }); return; }
+            send(res, 200, integration.approveAgentApproved(id)); return;
+          }
           if (typeof fingerprint !== "string" || !/^[a-f0-9]{64}$/.test(fingerprint)) throw new Error("Open the review diff before approving");
           if (repoBoard.integration === "github-pr") {
             if ((title !== undefined || prBody !== undefined) && (typeof title !== "string" || !title.trim() || title.length > 250 || typeof prBody !== "string" || prBody.length > 20_000))

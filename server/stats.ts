@@ -1,11 +1,11 @@
-// Aggregates what Alice already records per card (runs, agent reviews, usage) for the Statistics page.
+// Aggregates what Topiary already records per card (runs, agent reviews, usage) for the Statistics page.
 import type { DayPoint, GroupRow, Stats } from "../shared/wire.js";
-export type { DayPoint, GroupRow, Stats };
+export type { Stats };
 export type StatsRun = { repo: string; cardId: string; status: string; startedBy: string; agent: string; ciFix: number; startedAt: string; finishedAt: string | null; cost: number | null; inputTokens: number | null; outputTokens: number | null; cacheReadTokens: number | null; cacheWriteTokens: number | null; cacheTasks: number; cacheHits: number; cacheSavedMs: number };
-export type StatsReview = { repo: string; state: string; agent: string; startedAt: string; finishedAt: string | null; cost: number | null };
-export type StatsCard = { repo: string; status: string; createdAt: string; updatedAt: string; attempts: number; reviewRounds: number; ciReworks: number };
+type StatsReview = { repo: string; state: string; agent: string; startedAt: string; finishedAt: string | null; cost: number | null };
+type StatsCard = { repo: string; status: string; createdAt: string; updatedAt: string; attempts: number; reviewRounds: number; ciReworks: number };
 /** One close without merging; reason is '' when the operator skipped it. */
-export type StatsClose = { repo: string; at: string; reason: string };
+type StatsClose = { repo: string; at: string; reason: string };
 export type StatsInput = { runs: StatsRun[]; reviews: StatsReview[]; cards: StatsCard[]; closes: StatsClose[] };
 export type StatsOptions = { days: number | null; repo: string | null; now?: number };
 

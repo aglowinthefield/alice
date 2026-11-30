@@ -1,6 +1,6 @@
-# Alice for iOS
+# Topiary for iOS
 
-A native SwiftUI client for a running Alice server. It uses the same `/api` endpoints as the web board and follows the web UI: Today, board lanes, card tiles, card detail (Overview, Review, Attempts, Discuss, Details), chat, settings.
+A native SwiftUI client for a running Topiary server. It uses the same `/api` endpoints as the web board and follows the web UI: Today, board lanes, card tiles, card detail (Overview, Review, Attempts, Discuss, Details), chat, settings.
 
 ## Run it
 
@@ -9,27 +9,27 @@ The project is generated with [XcodeGen](https://github.com/yonaskolb/XcodeGen) 
 ```sh
 cd ios
 xcodegen generate
-open Alice.xcodeproj
+open Topiary.xcodeproj
 ```
 
-On first launch enter the server address, for example `mochi:4317`. The server only accepts Host names listed in `ALICE_ALLOWED_HOSTS`, so add that name there.
+On first launch enter the server address, for example `mochi:4317`. The server only accepts Host names listed in `TOPIARY_ALLOWED_HOSTS`, so add that name there.
 
 `scripts/sim.sh` builds on a remote Mac over ssh and launches the simulator (`MAC_HOST`, default `visitingstar`). Launch arguments such as `-serverURL`, `-startRoute today|settings|board:<id>` and `-startCard <id>` open a screen directly.
 
 ## Layout
 
-- `Alice/Networking` API client.
-- `Alice/Models` Codable types mirroring `src/model.ts`.
-- `Alice/Theme` colours from `src/style.css`, light and dark.
-- `Alice/Views` screens.
+- `Topiary/Networking` API client.
+- `Topiary/Models` Codable types mirroring `src/model.ts`.
+- `Topiary/Theme` colours from `src/style.css`, light and dark.
+- `Topiary/Views` screens.
 
 ## Tests
 
-`AliceTests` are unit tests with no server, for example decoding. Run them on the Mac with `xcodegen generate`, then `xcodebuild -project Alice.xcodeproj -scheme Alice -sdk iphonesimulator -destination 'platform=iOS Simulator,name=iPhone 16' CODE_SIGNING_ALLOWED=NO -only-testing:AliceTests test`.
+`TopiaryTests` are unit tests with no server, for example decoding. Run them on the Mac with `xcodegen generate`, then `xcodebuild -project Topiary.xcodeproj -scheme Topiary -sdk iphonesimulator -destination 'platform=iOS Simulator,name=iPhone 16' CODE_SIGNING_ALLOWED=NO -only-testing:TopiaryTests test`.
 
 ## UI tests
 
-`ALICE_BOARD=<scratch board id> scripts/sim.sh test` runs `AliceUITests` on the simulator against a live server and copies screenshots to `/tmp/alice-ios-shots`. Use a scratch board: the tests create and move cards.
+`TOPIARY_BOARD=<scratch board id> scripts/sim.sh test` runs `TopiaryUITests` on the simulator against a live server and copies screenshots to `/tmp/topiary-ios-shots`. Use a scratch board: the tests create and move cards.
 
 ## TestFlight
 

@@ -1,0 +1,101 @@
+/**
+ * Secrets Topiary holds, the Discord webhook and tokens in its environment, must never reach a log line, a stored
+ * transcript, a chat shown in the UI or a pull request. Each of those writes passes its text through `redact`, or
+ * structured data through `redactValue`. Streamed text also holds back a tail that could be a secret's first half.
+ */
+/** Longest first, so a webhook URL is replaced whole rather than around its token. */
+const known: string[] = [];
+/** The names `topiary doctor` hides, less ENDPOINT: an endpoint is usually a plain URL that runs print on purpose. */
+const secretName = /TOKEN|SECRET|KEY|PASSWORD|WEBHOOK/;
+/** Shorter values ("1", "true") are flags, not secrets, and replacing them would garble every line. */
+const minLength = 12;
+const redacted = "[redacted]";
+
+/** Hides `value` from every later `redact`. A replaced webhook stays hidden too. */
+export function addSecret(value: string | undefined): void {
+  if (!value || value.length < minLength || known.includes(value)) return;
+  known.push(value);
+  known.sort((a, b) => b.length - a.length);
+}
+
+/**
+ * A webhook URL, the URL without its query (`?wait=true`, say), and its token, the last path segment: the token alone
+ * is enough to post.
+ */
+export function addWebhookSecret(url: string | undefined): void {
+  if (!url) return;
+  addSecret(url);
+  let parsed: URL;
+  try { parsed = new URL(url); } catch { return; }
+  addSecret(`${parsed.origin}${parsed.pathname}`);
+  addSecret(parsed.pathname.split("/").filter(Boolean).pop());
+}
+
+/** Hides every environment value whose name marks it as a secret. */
+export function addEnvSecrets(env: NodeJS.ProcessEnv = process.env): void {
+  for (const [name, value] of Object.entries(env)) if (secretName.test(name)) addSecret(value);
+}
+
+export function redact(text: string): string {
+  for (const secret of known) if (text.includes(secret)) text = text.replaceAll(secret, redacted);
+  return text;
+}
+
+/**
+ * `value` with every string in its arrays, plain objects and errors (message, stack, cause, custom fields) redacted,
+ * copying only what changed. Use it before JSON or console formatting, which escapes quotes and newlines so the
+ * formatted text no longer contains the secret. Other objects, and a cycle back to an enclosing value, come back as is.
+ */
+export function redactValue<T>(value: T, enclosing = new WeakSet<object>()): T {
+  if (typeof value === "string") return redact(value) as T;
+  if (!value || typeof value !== "object" || enclosing.has(value)) return value;
+  enclosing.add(value);
+  try { return redactObject(value, enclosing); } finally { enclosing.delete(value); }
+}
+function redactObject<T extends object>(value: T, seen: WeakSet<object>): T {
+  if (Array.isArray(value)) {
+    const items = value.map(item => redactValue(item, seen));
+    return items.some((item, index) => item !== value[index]) ? items as T : value;
+  }
+  if (value instanceof Error) {
+    const keys = Reflect.ownKeys(value), safe = keys.map(key => redactValue(Reflect.get(value, key), seen));
+    if (safe.every((item, index) => item === Reflect.get(value, keys[index]))) return value;
+    // An own `stack` is an accessor that only works on the original, so the copy gets plain values.
+    const copy = Object.create(Object.getPrototypeOf(value)) as Error;
+    keys.forEach((key, index) => Object.defineProperty(copy, key, { value: safe[index], writable: true, configurable: true, enumerable: Object.getOwnPropertyDescriptor(value, key)!.enumerable }));
+    return copy as T;
+  }
+  if ([Object.prototype, null].includes(Object.getPrototypeOf(value))) {
+    const entries = Object.entries(value), safe = entries.map(([key, item]) => [key, redactValue(item, seen)] as const);
+    return safe.some(([, item], index) => item !== entries[index][1]) ? Object.fromEntries(safe) as T : value;
+  }
+  return value;
+}
+
+/**
+ * The last `max` characters of process output, redacted before the cap: capping first could cut a secret's start
+ * and keep the rest. Use it for every rolling stderr or output buffer.
+ */
+export function redactedTail(text: string, max: number): string {
+  return redact(text).slice(-max);
+}
+
+/** How many trailing characters of `text` could be the start of a secret still being written. */
+export function pendingSecretLength(text: string): number {
+  for (let start = Math.max(0, text.length - (known[0]?.length ?? 0) + 1); start < text.length; start++) {
+    const tail = text.slice(start);
+    if (known.some(secret => secret.length > tail.length && secret.startsWith(tail))) return tail.length;
+  }
+  return 0;
+}
+
+/** Streamed text, redacted, split into what is safe to keep now and a tail to hold until more text arrives. */
+export function splitPending(text: string): { safe: string; pending: string } {
+  const safe = redact(text), held = pendingSecretLength(safe);
+  return { safe: safe.slice(0, safe.length - held), pending: safe.slice(safe.length - held) };
+}
+
+/** A held tail the stream ended on. A long one is most of a secret, so it is replaced; a short one is kept. */
+export function settlePending(pending: string): string {
+  return pending.length < minLength ? pending : redacted;
+}

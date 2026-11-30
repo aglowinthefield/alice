@@ -9,7 +9,7 @@ test("a follow-up added from a run report is created with source follow-up, and 
   const browser = await chromium.launch();
   try {
     const page = await browser.newPage();
-    const card = { id: "card", title: "Ship the importer", body: "", repo: "/tmp/repo", source: "manual", status: "done", priority: 0, createdAt: "2026-01-01", updatedAt: "2026-01-01", turns: 1, turnsIncomplete: 0, attempts: 1, reviewRounds: 0, runAgent: "", reviewAgent: "", dependsOn: [], blocked: false, idempotencyKey: "alice-local-1234" };
+    const card = { id: "card", title: "Ship the importer", body: "", repo: "/tmp/repo", source: "manual", status: "done", priority: 0, createdAt: "2026-01-01", updatedAt: "2026-01-01", turns: 1, turnsIncomplete: 0, attempts: 1, reviewRounds: 0, runAgent: "", reviewAgent: "", dependsOn: [], blocked: false, idempotencyKey: "topiary-local-1234" };
     const run = { id: "run", cardId: "card", attempt: 1, status: "review", report: "Done.\n\n## Follow-ups\n- Add an index on `cards.repo`", output: "", error: null, startedAt: "2026-01-01", finishedAt: "2026-01-01", turns: 1, turnsIncomplete: 0, startedBy: "manual", agent: "", lastActivityAt: null, ciFix: 0, failureKind: null, recoveryOf: null, retryScheduled: 0, changedFiles: null };
     const data: Record<string, unknown> = {
       "/api/boards": [{ id: "board", repo: "/tmp/repo" }],
@@ -43,12 +43,13 @@ test("a follow-up added from a run report is created with source follow-up, and 
     await page.getByRole("button", { name: "Expand Done lane" }).click();
     await page.getByRole("button", { name: /Ship the importer/ }).first().click();
     await page.getByRole("button", { name: "Add to Triage" }).click();
-    await page.getByText("In Triage").waitFor();
+    // Inside the row and exact: the board's lane tally also says "in triage", before the POST has landed.
+    await page.getByTestId("follow-up").getByText("In Triage", { exact: true }).waitFor();
     assert.equal(posts.length, 1);
     assert.deepEqual(posts[0], { title: "Add an index on cards.repo", body: "Add an index on `cards.repo`\n\nFollow-up from card card: Ship the importer", idempotencyKey: "follow-up:run:0", source: "follow-up" });
     await page.getByRole("tab", { name: "Details" }).click();
     const source = page.getByTestId("card-source");
     await source.waitFor();
-    assert.equal((await source.textContent())?.trim(), "Sourcemanual(made before Alice recorded sources)");
+    assert.equal((await source.textContent())?.trim(), "Sourcemanual(made before Topiary recorded sources)");
   } finally { await browser.close(); await server.close(); }
 });

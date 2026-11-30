@@ -16,6 +16,7 @@ import { Circled } from "./components/ui/pen-mark";
 import { cn } from "./lib/utils";
 import { date, newIdempotencyKey } from "./api.js";
 import { formatCost } from "./usage.js";
+import { trustModel } from "./confirm.js";
 import { repoName } from "./repo-appearance.js";
 import {
   needsYouLabels,
@@ -31,14 +32,15 @@ import {
   isStaleReview,
   reviewAgeDays,
 } from "./stale-review.js";
-import aliceLine from "./alice-line.png";
+import topiaryLine from "./topiary-line.png";
+import {
+  PI_INSTALL_URL,
+  PI_MIN_VERSION,
+  PI_PROVIDERS_URL,
+} from "../shared/pi.js";
 
 /** Review cards past their board's stale threshold, oldest first: what the daily push digest lists. */
-export const staleReviewCards = (
-  cards: Card[],
-  boards: Board[],
-  now = Date.now(),
-) =>
+const staleReviewCards = (cards: Card[], boards: Board[], now = Date.now()) =>
   cards
     .filter((card) => {
       const board = boards.find((item) => item.repo === card.repo);
@@ -55,8 +57,10 @@ export const staleReviewCards = (
 
 type Props = {
   boards: Board[];
+  /** The boards list loaded and holds no repositories: show how to get started instead of "Nothing needs you". */
+  firstRun: boolean;
   cards: Card[];
-  /** When you last opened Alice. Cards finished after it count as new. */
+  /** When you last opened Topiary. Cards finished after it count as new. */
   since: string;
   onOpen: (card: Card) => void;
   onReview: () => void;
@@ -75,12 +79,12 @@ type Props = {
   ) => Promise<Card | null>;
 };
 
-// Alice and her bubble stand to the right once the page is wide enough that they cover nothing; the column leaves them room.
+// Topiary and her bubble stand to the right once the page is wide enough that they cover nothing; the column leaves them room.
 const wide = "@min-[64rem]:block";
 const column =
   "relative z-10 w-full max-w-[640px] @min-[64rem]:w-[min(640px,calc(100%-300px))]";
 
-/** A card's short name for Alice to say: its leading ID (SIL-912, gh-6638/t1) or its quoted title. */
+/** A card's short name for Topiary to say: its leading ID (SIL-912, gh-6638/t1) or its quoted title. */
 const shortName = (card: Card) =>
   /^[A-Za-z]+-\d+(\/t\d+)?(?=[:\s]|$)/.exec(card.title)?.[0] ??
   `“${card.title.length > 40 ? `${card.title.slice(0, 39)}…` : card.title}”`;
@@ -89,6 +93,7 @@ const days = (count: number) => `${count} ${count === 1 ? "day" : "days"}`;
 
 export function Today({
   boards,
+  firstRun,
   cards,
   since,
   onOpen,
@@ -110,8 +115,8 @@ export function Today({
   return (
     <div className="@container relative min-h-[calc(100vh_-_var(--titlebar-h))] overflow-hidden px-6 py-10 lg:pl-14">
       <Figure
-        src={aliceLine}
-        label="Alice"
+        src={topiaryLine}
+        label="Topiary"
         fade={["left"]}
         className={cn(
           "absolute top-8 -right-24 hidden h-[840px] w-[500px]",
@@ -176,9 +181,12 @@ export function Today({
             {reviews === 1 ? "card" : "cards"}
           </Button>
         )}
-        {attention.length === 0 && (
-          <EmptyState mark="tick">Nothing needs you.</EmptyState>
-        )}
+        {attention.length === 0 &&
+          (firstRun ? (
+            <FirstRun />
+          ) : (
+            <EmptyState mark="tick">Nothing needs you.</EmptyState>
+          ))}
         <CardList
           cards={attention}
           onOpen={onOpen}
@@ -207,6 +215,52 @@ export function Today({
         </Section>
       )}
     </div>
+  );
+}
+
+const docLink = "underline underline-offset-2 hover:text-ink";
+
+/** What Today says before there is a board: add a repository, what a run can reach, and get Pi working first. */
+function FirstRun() {
+  return (
+    <EmptyState
+      mark="star"
+      action={
+        <>
+          <a
+            href={trustModel.href}
+            target="_blank"
+            rel="noreferrer"
+            className="text-sm text-primary underline underline-offset-2"
+          >
+            {trustModel.label}
+          </a>
+          <p className="m-0 max-w-[60ch] text-sm text-ink-muted">
+            Cards run on Pi {PI_MIN_VERSION} or newer.{" "}
+            <a
+              href={PI_INSTALL_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className={docLink}
+            >
+              Install Pi
+            </a>{" "}
+            and{" "}
+            <a
+              href={PI_PROVIDERS_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className={docLink}
+            >
+              set up a model provider
+            </a>
+            , then run <code>topiary doctor</code> to check your setup.
+          </p>
+        </>
+      }
+    >
+      Add a repository from the sidebar to start.
+    </EmptyState>
   );
 }
 
@@ -290,7 +344,7 @@ function StaleRow({
   onClose,
 }: {
   card: Card;
-  /** The oldest card gets the pen circle round its age; Alice's bubble names it. */
+  /** The oldest card gets the pen circle round its age; Topiary's bubble names it. */
   oldest: boolean;
   threshold: number;
 } & Pick<Props, "onOpen" | "onApprove" | "onRunAgain" | "onClose">) {
@@ -349,7 +403,7 @@ function StaleRow({
   );
 }
 
-const captureKey = "alice-capture-board";
+const captureKey = "topiary-capture-board";
 
 function Capture({
   boards,

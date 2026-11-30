@@ -1,0 +1,176 @@
+import assert from "node:assert/strict";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
+import { execFileSync } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
+import { Board } from "../server/board.js";
+import { Worker } from "../server/worker.js";
+import { Integration } from "../server/integration.js";
+import { GitHub, GitHubSync, type PullRequest } from "../server/github.js";
+
+// Shared by the github-pr*.test.ts files, which are split by topic so CI's shards can run them in parallel.
+//
+// A local bare repository plays origin and a fake `gh` on PATH plays GitHub. The fake keeps its pull requests
+// in prs.json, logs each call to calls.log, fails every call but --version while auth-fail exists, and fails the batched
+// `pr list` (no --head) with GitHub's 504 while list-fail exists. `gh api` answers main's rulesets from rules.json
+// (none by default) and its branch protection from protection.json (unprotected by default).
+const fakeGh = `#!/usr/bin/env node
+const fs = require("node:fs"), path = require("node:path");
+const dir = process.env.FAKE_GH_DIR, args = process.argv.slice(2), file = path.join(dir, "prs.json");
+fs.appendFileSync(path.join(dir, "calls.log"), JSON.stringify(args) + "\\n");
+const prs = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : [];
+const flag = name => { const i = args.indexOf(name); return i < 0 ? undefined : args[i + 1]; };
+// Like gh, return only the fields asked for with --json.
+const pick = pr => flag("--json") ? Object.fromEntries(flag("--json").split(",").filter(key => key in pr).map(key => [key, pr[key]])) : pr;
+if (args[0] === "--version") { console.log("gh version 2.99.0 (fake)"); process.exit(0); }
+if (fs.existsSync(path.join(dir, "auth-fail"))) { console.error("You are not logged into any GitHub hosts. To log in, run: gh auth login"); process.exit(1); }
+if (args[0] === "auth" && args[1] === "status") { console.log("Logged in to github.com"); process.exit(0); }
+if (args[0] === "pr" && args[1] === "list") {
+  const head = flag("--head");
+  if (!head && fs.existsSync(path.join(dir, "list-fail"))) { console.error("HTTP 504: 504 Gateway Timeout (https://api.github.com/graphql)"); process.exit(1); }
+  console.log(JSON.stringify(prs.filter(pr => !head || pr.headRefName === head).reverse().map(pick)));
+  process.exit(0);
+}
+if (args[0] === "pr" && args[1] === "view") {
+  const pr = prs.find(item => item.number === Number(args[2]));
+  if (!pr) { console.error("GraphQL: Could not resolve to a PullRequest with the number of " + args[2] + "."); process.exit(1); }
+  console.log(JSON.stringify(pick(pr))); process.exit(0);
+}
+if (args[0] === "pr" && args[1] === "create") {
+  if (fs.existsSync(path.join(dir, "create-error"))) { process.stderr.write(fs.readFileSync(path.join(dir, "create-error"), "utf8")); process.exit(1); }
+  const number = 100 + prs.length, url = "https://github.com/" + flag("--repo") + "/pull/" + number;
+  prs.push({ number, url, state: "OPEN", mergedAt: null, mergeCommit: null, headRefName: flag("--head"), headRefOid: "", statusCheckRollup: [],
+    title: flag("--title"), body: flag("--body"), base: flag("--base"), isDraft: args.includes("--draft") });
+  fs.writeFileSync(file, JSON.stringify(prs));
+  console.log(url); process.exit(0);
+}
+if (args[0] === "pr" && args[1] === "ready") {
+  const pr = prs.find(item => item.number === Number(args[2]));
+  if (pr) pr.isDraft = false;
+  fs.writeFileSync(file, JSON.stringify(prs)); process.exit(0);
+}
+if (args[0] === "pr" && args[1] === "comment") {
+  if (fs.existsSync(path.join(dir, "comment-error"))) { console.error("comment failed"); process.exit(1); }
+  fs.appendFileSync(path.join(dir, "comments.log"), JSON.stringify({ number: Number(args[2]), body: flag("--body") }) + "\\n");
+  process.exit(0);
+}
+if (args[0] === "run" && args[1] === "view") {
+  const log = path.join(dir, "job-" + flag("--job") + ".log");
+  if (!fs.existsSync(log)) { console.error("job not found"); process.exit(1); }
+  process.stdout.write(fs.readFileSync(log, "utf8")); process.exit(0);
+}
+if (args[0] === "api" && args[1] === "graphql") {
+  const file = path.join(dir, "pr-comments.json");
+  console.log(fs.existsSync(file) ? fs.readFileSync(file, "utf8") : JSON.stringify({ data: { repository: { pullRequest: { comments: { nodes: [] }, reviews: { nodes: [] } } } } }));
+  process.exit(0);
+}
+// Issue comments made through the REST API (Topiary's status comment) live in issue-comments.json; comment-error fails them too.
+if (args[0] === "api" && /\\/issues\\/(\\d+\\/comments|comments\\/\\d+)$/.test(args.find(arg => arg.startsWith("repos/")) ?? "")) {
+  if (fs.existsSync(path.join(dir, "comment-error"))) { console.error("comment failed"); process.exit(1); }
+  const store = path.join(dir, "issue-comments.json"), comments = fs.existsSync(store) ? JSON.parse(fs.readFileSync(store, "utf8")) : [];
+  const endpoint = args.find(arg => arg.startsWith("repos/")), method = flag("-X") ?? "GET", body = (flag("-f") ?? "").replace(/^body=/, "");
+  const created = endpoint.match(/\\/issues\\/(\\d+)\\/comments$/), found = comments.find(item => endpoint.endsWith("/issues/comments/" + item.id));
+  if (created && method === "POST") { const id = 9000 + comments.length; comments.push({ id: String(id), number: Number(created[1]), body }); fs.writeFileSync(store, JSON.stringify(comments)); console.log(id); process.exit(0); }
+  if (!found) { console.error("gh: Not Found (HTTP 404)"); process.exit(1); }
+  if (method === "PATCH") { found.body = body; fs.writeFileSync(store, JSON.stringify(comments)); console.log("{}"); process.exit(0); }
+  console.log(found.body); process.exit(0);
+}
+if (args[0] === "api") {
+  const read = name => fs.existsSync(path.join(dir, name)) ? fs.readFileSync(path.join(dir, name), "utf8") : undefined;
+  if (args[1].endsWith("/rules/branches/main")) { console.log(read("rules.json") ?? "[]"); process.exit(0); }
+  if (args[1].endsWith("/branches/main/protection")) {
+    const protection = read("protection.json");
+    if (protection) { console.log(protection); process.exit(0); }
+    console.log(JSON.stringify({ message: "Branch not protected", status: "404" })); console.error("gh: Branch not protected (HTTP 404)"); process.exit(1);
+  }
+}
+console.error("fake gh: unsupported " + args.join(" ")); process.exit(2);
+`;
+
+export const commitArgs = ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm"];
+export const git = (repo: string, ...args: string[]) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+
+export function fixture(wtBin?: string, integration: "github-pr" | "default" = "github-pr") {
+  const dir = mkdtempSync(join(tmpdir(), "topiary-github-"));
+  const bin = join(dir, "bin"), ghDir = join(dir, "gh"), origin = join(dir, "origin.git"), repo = join(dir, "repo"), upstream = join(dir, "upstream"), data = join(dir, "data");
+  mkdirSync(bin); mkdirSync(ghDir);
+  writeFileSync(join(bin, "gh"), fakeGh); chmodSync(join(bin, "gh"), 0o755);
+  const fakePi = join(dir, "pi-fake");
+  writeFileSync(fakePi, `#!/bin/sh\necho "feature from $(basename "$PWD")" > feature.txt\nprintf '%s\\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Added feature.txt"}}' '{"type":"agent_settled","aborted":false}'\n`);
+  chmodSync(fakePi, 0o755);
+  execFileSync("git", ["init", "-q", "--bare", "-b", "main", origin]);
+  execFileSync("git", ["clone", "-q", origin, upstream], { stdio: "ignore" });
+  git(upstream, "checkout", "-q", "-b", "main");
+  writeFileSync(join(upstream, "README.md"), "fixture\n");
+  git(upstream, "add", "README.md"); git(upstream, ...commitArgs, "initial"); git(upstream, "push", "-q", "origin", "main");
+  execFileSync("git", ["clone", "-q", origin, repo], { stdio: "ignore" });
+  const previousPath = process.env.PATH;
+  process.env.PATH = `${bin}${delimiter}${previousPath}`;
+  process.env.FAKE_GH_DIR = ghDir;
+  const board = new Board(join(dir, "board.sqlite"));
+  const repoBoard = board.addRepo(repo);
+  board.setAutoReview(repoBoard.id, false);
+  board.setRemoteUrl(repoBoard.id, "https://github.com/acme/widgets");
+  if (integration === "github-pr") board.setIntegration(repoBoard.id, "github-pr");
+  const github = new GitHub("gh");
+  const sync = new GitHubSync(board, data, github, wtBin);
+  const prs = () => (existsSync(join(ghDir, "prs.json")) ? JSON.parse(readFileSync(join(ghDir, "prs.json"), "utf8")) : []) as (PullRequest & { title: string; body: string; base: string })[];
+  const setPrs = (value: unknown[]) => writeFileSync(join(ghDir, "prs.json"), JSON.stringify(value));
+  const comments = () => existsSync(join(ghDir, "comments.log")) ? readFileSync(join(ghDir, "comments.log"), "utf8").trim().split("\n").map(line => JSON.parse(line) as { number: number; body: string }) : [];
+  /** Comments posted through the REST API: Topiary's status comments. */
+  const statusComments = () => (existsSync(join(ghDir, "issue-comments.json")) ? JSON.parse(readFileSync(join(ghDir, "issue-comments.json"), "utf8")) : []) as { id: string; number: number; body: string }[];
+  /** The timeline lines of the PR's one status comment, without their timestamps. */
+  const status = (number = 100) => {
+    const found = statusComments().filter(item => item.number === number);
+    assert.ok(found.length <= 1, `one status comment on #${number}, not ${found.length}`);
+    return (found[0]?.body ?? "").split("\n").filter(line => line.startsWith("- ")).map(line => line.replace(/^- \d{4}-\d\d-\d\d \d\d:\d\d UTC: /, ""));
+  };
+  const calls = () => existsSync(join(ghDir, "calls.log")) ? readFileSync(join(ghDir, "calls.log"), "utf8").trim().split("\n").map(line => JSON.parse(line) as string[]) : [];
+  /** Lands a commit on origin/main from another clone, as other merged work would. */
+  const landUpstream = (name: string) => {
+    git(upstream, "pull", "-q", "--ff-only", "origin", "main");
+    writeFileSync(join(upstream, name), `${name}\n`); git(upstream, "add", name); git(upstream, ...commitArgs, `land ${name}`); git(upstream, "push", "-q", "origin", "main");
+    return git(upstream, "rev-parse", "HEAD");
+  };
+  /** Squash-merges a pushed branch on "GitHub": one new commit on origin/main, not a descendant of the branch. */
+  const squashMerge = (branch: string) => {
+    git(upstream, "pull", "-q", "--ff-only", "origin", "main");
+    git(upstream, "fetch", "-q", "origin", branch);
+    git(upstream, "merge", "-q", "--squash", "FETCH_HEAD"); git(upstream, ...commitArgs, `squash ${branch}`); git(upstream, "push", "-q", "origin", "main");
+    return git(upstream, "rev-parse", "HEAD");
+  };
+  const cleanup = () => { board.close(); process.env.PATH = previousPath; delete process.env.FAKE_GH_DIR; rmSync(dir, { recursive: true, force: true }); };
+  return { dir, ghDir, origin, repo, upstream, data, fakePi, board, repoBoard, github, sync, prs, setPrs, calls, comments, statusComments, status, landUpstream, squashMerge, cleanup };
+}
+export type Fixture = ReturnType<typeof fixture>;
+
+export async function waitFor(predicate: () => boolean) {
+  const end = Date.now() + 5000;
+  while (!predicate()) {
+    if (Date.now() > end) throw new Error("Timed out");
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+}
+
+/** Runs the fake Pi on a new card so it reaches Review with an uncommitted feature.txt. */
+export async function reviewedCard(f: Fixture, title = "Add feature") {
+  const card = f.board.createCard({ title, body: "Card body text.", repo: f.repo });
+  f.board.setStatus(card.id, "ready");
+  const run = new Worker(f.board, f.data, f.fakePi).start(f.board.getCard(card.id)!);
+  await waitFor(() => f.board.getRun(run.id)?.status !== "running");
+  assert.equal(f.board.getRun(run.id)?.status, "review", f.board.getRun(run.id)?.error ?? "");
+  return f.board.getCard(card.id)!;
+}
+
+export async function approve(f: Fixture, cardId: string) {
+  const card = f.board.getCard(cardId)!;
+  const integration = new Integration(f.board, f.data);
+  return integration.openPullRequest(card, integration.review(card).fingerprint, f.github);
+}
+
+export const externalRow = (f: Fixture, cardId: string) => {
+  const db = new DatabaseSync(join(f.dir, "board.sqlite"));
+  try { return db.prepare("SELECT runId, candidate, mergeCommit, integratedAt FROM external_integrations WHERE cardId=?").get(cardId) as { mergeCommit: string; candidate: string } | undefined; }
+  finally { db.close(); }
+};

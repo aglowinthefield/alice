@@ -108,12 +108,15 @@ test("Stop ends a card run's whole process tree, force-killing what ignores SIGT
 
 test("the run timeout ends a card run's whole process tree, force-killing what ignores SIGTERM", () => withDir(async dir => {
   const { pi, board, worker, card } = cardRun(dir, true);
+  // Runs take their board's time limit unless a test sets one.
+  const runTimeoutMs = 60_000;
+  worker.timing = { ...worker.timing, runTimeoutMs };
   mock.timers.enable({ apis: ["setTimeout"] });
   try {
     const run = worker.start(card);
     await until(() => descendantRecorded(dir));
     const piPid = board.getRun(run.id)!.pid!;
-    mock.timers.tick(worker.timing.runTimeoutMs);
+    mock.timers.tick(runTimeoutMs);
     if (process.platform === "win32") {
       // Ending the launcher closes the job, which ends every process in it at once, with no grace period.
       await until(() => board.getRun(run.id)?.status === "failed");

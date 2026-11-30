@@ -245,3 +245,11 @@ export type LogEntry = {
   level: LogLevel;
   message: string;
 };
+
+/** One `topiary doctor` check. `fix` says what to run or do when it does not pass; backticks mark commands. INFO rows never pass or fail. */
+export type DoctorCheck = {
+  status: "pass" | "warn" | "fail" | "info";
+  name: string;
+  detail: string;
+  fix?: string;
+};

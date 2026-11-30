@@ -411,14 +411,13 @@ test("an agent-approved card reads as approved, apart from a hand-off that needs
 });
 const expectText = (read: () => Promise<string>, expected: string) => eventually(() => read().then(text => text.trim()), expected);
 
-test("With no repositories, Today says to add one and links the trust model", async () => {
+test("With no repositories, setup replaces Today and links the trust model beside the repository field", async () => {
   const { page } = await open({ cards: [], boards: [] });
   try {
-    const needs = section(page, "Needs you");
-    await needs.getByText("Add a repository from the sidebar to start.").waitFor();
-    const link = needs.getByRole("link", { name: "What a run can do on this machine" });
+    await page.getByRole("heading", { name: "Set up" }).waitFor();
+    const link = page.getByRole("region", { name: "Repository" }).getByRole("link", { name: "What a run can do on this machine" });
     assert.equal(await link.getAttribute("href"), "https://github.com/aglowinthefield/topiary/blob/main/docs/security.md");
-    assert.equal(await needs.getByText("Nothing needs you.").count(), 0);
+    assert.equal(await page.getByText("Nothing needs you.").count(), 0);
   } finally { await page.close(); }
 });
 

@@ -1,8 +1,16 @@
 import { useEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, Clock3 } from "lucide-react";
 import { date } from "./api.js";
+import { Badge } from "./components/ui/badge.js";
 import { Button } from "./components/ui/button.js";
-import type { Card, Run } from "./model.js";
+import {
+  atSendBackLimit,
+  maxReviewerSendBacks,
+  sendBackText,
+  type AutoReviewJob,
+  type Card,
+  type Run,
+} from "./model.js";
 import { costByKind, runKindLabels } from "./run-kinds.js";
 import { formatCost, usageTitle, type UsageFields } from "./usage.js";
 
@@ -34,6 +42,45 @@ export function reworkSummary(
   return `${plural(card.attempts, "attempt")} · ${plural(card.reviewRounds, "review round")} (Request changes)`;
 }
 
+/**
+ * How many times the agent reviewer sent the card back, out of the limit before it hands the card to you. With the
+ * card's review jobs (card details) the hover lists the reviewer's reasons, oldest first.
+ */
+export function SendBackBadge({
+  card,
+  jobs,
+}: {
+  card: Pick<Card, "status" | "reviewerSendBacks">;
+  jobs?: AutoReviewJob[];
+}) {
+  const text = sendBackText(card);
+  if (!text) return null;
+  const atLimit = atSendBackLimit(card);
+  const finished = card.status === "done" || card.status === "archived";
+  const reasons = (jobs ?? [])
+    .filter((job) => job.changes)
+    .sort((a, b) => a.startedAt.localeCompare(b.startedAt))
+    .map(
+      (job, index) =>
+        `${index + 1}. ${job.details.replace(/^Sent back to the implementer: /, "")}`,
+    );
+  const limit = finished
+    ? ""
+    : atLimit
+      ? " The agent still reviews the next attempt and can approve it, but if it asks for changes again, the card comes to you."
+      : ` After ${maxReviewerSendBacks} send-backs, the reviewer's next request for changes comes to you.`;
+  return (
+    <Badge
+      tone={atLimit ? "success" : "warning"}
+      data-testid="send-back-count"
+      title={`The agent reviewer sent this card back to its implementer.${limit}\n${reasons.length ? reasons.join("\n") : "Open the card for the reviewer's reasons."}`}
+      className="tabular-nums"
+    >
+      {text}
+    </Badge>
+  );
+}
+
 // Shows which provider/model ran a phase, e.g. "Run: anthropic/claude-sonnet-4-5".
 export function AgentBadge({
   phase,
@@ -57,7 +104,7 @@ export function AgentBadge({
 
 const OUTPUT_TAIL_LINES = 40;
 
-export function errorPrompt(
+function errorPrompt(
   run: Run,
   card?: Pick<Card, "title" | "repo"> | null,
 ): string {
@@ -87,13 +134,7 @@ export function errorPrompt(
 }
 
 // The card's spend split by why each run happened, plus its agent reviews, so the parts add up to the card total.
-export function CostSplit({
-  runs,
-  reviews,
-}: {
-  runs: Run[];
-  reviews: UsageFields[];
-}) {
+function CostSplit({ runs, reviews }: { runs: Run[]; reviews: UsageFields[] }) {
   const split = costByKind(runs, reviews);
   const parts = [
     ...split.kinds.map((part) => ({

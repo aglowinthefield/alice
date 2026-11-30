@@ -5,6 +5,7 @@ import type { Card, Run } from "./board.js";
 import { settledReply } from "./agent.js";
 import { githubMarkdown } from "./github-markdown.js";
 import { defaultSemanticTypes, semanticTitleProblem, type SemanticTitleRules } from "../src/pr-title.js";
+import { redact, redactedTail } from "./secrets.js";
 
 /** What a repository requires of a pull request title and body, read from its own files. */
 export type PullRequestRules = {
@@ -131,15 +132,16 @@ export function parseDraftReply(stream: string): { title: string; body: string }
   const json = text.trim().replace(/^```(?:json)?\s*\n([\s\S]*)\n```$/, "$1");
   let answer: unknown;
   try { answer = JSON.parse(json); }
-  catch { throw new Error(`The drafting agent's reply was not JSON: ${JSON.stringify(text.trim().slice(0, 300))}`); }
+  catch { throw new Error(`The drafting agent's reply was not JSON: ${JSON.stringify(redact(text).trim().slice(0, 300))}`); }
   const fields = (answer && typeof answer === "object" ? answer : {}) as Record<string, unknown>;
   if (typeof fields.title !== "string" || !fields.title.trim() || typeof fields.body !== "string" || !fields.body.trim())
     throw new Error("The drafting agent's reply needs a non-empty title and body");
-  return { title: fields.title.replace(/\s+/g, " ").trim().slice(0, 250), body: fields.body.trim().slice(0, 20_000) };
+  // Redacted before the caps and whitespace changes, which could otherwise leave most of a secret behind.
+  return { title: redact(fields.title).replace(/\s+/g, " ").trim().slice(0, 250), body: redact(fields.body).trim().slice(0, 20_000) };
 }
 
 /** One line for a Pi JSON event worth showing the operator, or "" for the rest. */
-export function progressLine(line: string): string {
+function progressLine(line: string): string {
   let event: { type?: string; toolName?: string; args?: { path?: string }; message?: { role?: string } };
   try { event = JSON.parse(line); } catch { return ""; }
   if (event.type === "tool_execution_start") return `Reading ${event.args?.path ?? event.toolName ?? "a file"}`;
@@ -164,7 +166,7 @@ function runPi(piBin: string, prompt: string, cwd: string, models: string[], onP
       for (const line of lines) { const step = progressLine(line); if (step) onProgress(step); }
       if (stdout.length > 1_000_000) { exceeded = true; killTree(child); }
     });
-    child.stderr?.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString()).slice(-4000); });
+    child.stderr?.on("data", (chunk: Buffer) => { stderr = redactedTail(stderr + chunk.toString(), 4000); });
     child.once("error", error => { clearTimeout(timer); reject(error); });
     child.once("close", code => {
       clearTimeout(timer);

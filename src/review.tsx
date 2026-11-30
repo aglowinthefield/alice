@@ -11,6 +11,7 @@ import { ChevronDown, ChevronRight, RefreshCw, XCircle } from "lucide-react";
 import { parsePatchFiles, type FileDiffOptions } from "@pierre/diffs";
 import { FileDiff, type DiffLineAnnotation } from "@pierre/diffs/react";
 import { Button } from "./components/ui/button";
+import { Select } from "./components/ui/input";
 import { parseDiff, type DiffLine } from "./diff-lines.js";
 import {
   DIFF_THEME_KEY,
@@ -136,21 +137,21 @@ export function ReviewPanel({
           Review diff
         </h3>
         <div className="flex items-center gap-2">
-          <select
+          <Select
+            className="w-auto"
             aria-label="Diff theme"
             value={diffTheme}
             onChange={(event) => {
               if (isDiffTheme(event.target.value))
                 chooseDiffTheme(event.target.value);
             }}
-            className="rounded-md border border-border bg-card px-1.5 py-1 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             {(Object.keys(diffThemes) as DiffTheme[]).map((theme) => (
               <option key={theme} value={theme}>
                 {diffThemes[theme].label}
               </option>
             ))}
-          </select>
+          </Select>
           <div
             role="radiogroup"
             aria-label="Diff layout"

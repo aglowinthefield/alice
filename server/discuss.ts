@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { killTree, spawnTree } from "./platform.js";
 import { settledReply } from "./agent.js";
 import type { Card, DiscussionMessage, Run } from "./board.js";
+import { redactedTail } from "./secrets.js";
 
 const maxHistory = 12;
 
@@ -31,7 +32,7 @@ export function discuss({ prompt, cwd, piBin, models }: { prompt: string; cwd: s
     let stdoutBytes = 0, stderr = "", exceeded = false;
     const timer = setTimeout(() => { exceeded = true; killTree(child); }, 10 * 60_000);
     child.stdout?.on("data", (chunk: Buffer) => { chunks.push(chunk); stdoutBytes += chunk.length; if (stdoutBytes > 500_000_000) { exceeded = true; killTree(child); } });
-    child.stderr?.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString()).slice(-1000); });
+    child.stderr?.on("data", (chunk: Buffer) => { stderr = redactedTail(stderr + chunk.toString(), 1000); });
     child.once("error", error => { clearTimeout(timer); reject(new Error(`Pi could not start: ${error.message}`)); });
     child.once("close", code => {
       clearTimeout(timer);

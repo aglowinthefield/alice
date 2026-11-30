@@ -4,13 +4,14 @@ import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSy
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Board, type Card } from "./board.js";
-import { boardGithubRepo, commentOnPullRequest, fetchOrigin, type GitHub, postPullRequestComment } from "./github.js";
+import { boardGithubRepo, fetchOrigin, type GitHub, postPullRequestComment, updatePullRequestStatus } from "./github.js";
 import { cardTitle, pullRequestBody, readPullRequestRules } from "./pr-draft.js";
 import { semanticTitleProblem } from "../src/pr-title.js";
 import { githubMarkdown } from "./github-markdown.js";
 import { githubRepo } from "./github-url.js";
 import { commitIdentityArgs } from "./git-identity.js";
 import { behindOriginMessage, compareWithOriginMain, fetchOriginBestEffort, hasOrigin, syncMainWithOrigin } from "./origin.js";
+import { redact, redactedTail } from "./secrets.js";
 
 function gitCommand(repo: string, args: string[], index?: string, raw = false, maxBuffer = 8 * 1024 * 1024): string {
   try {
@@ -180,7 +181,7 @@ function mergeRemoteBranch(worktree: string, branch: string, scratch = false): {
 }
 
 // The title is user text. It reaches Git only as an argv entry, never through a shell.
-export function mergeMessage(card: Pick<Card, "id" | "title">, branch = `topiary/${card.id}`): string[] {
+function mergeMessage(card: Pick<Card, "id" | "title">, branch = `topiary/${card.id}`): string[] {
   const prefix = "Merge card: ", limit = 72 - prefix.length;
   const title = card.title.replace(/\s+/g, " ").trim() || "(untitled)";
   const chars = [...title];
@@ -228,8 +229,8 @@ function gitAsync(cwd: string, args: string[], signal: AbortSignal): Promise<str
     let stdout = "", output = "";
     const abort = () => killGroup(child);
     signal.addEventListener("abort", abort, { once: true });
-    child.stdout.on("data", (chunk: Buffer) => { stdout += chunk.toString(); output = (output + chunk.toString()).slice(-8000); });
-    child.stderr.on("data", (chunk: Buffer) => { output = (output + chunk.toString()).slice(-8000); });
+    child.stdout.on("data", (chunk: Buffer) => { stdout += chunk.toString(); output = redactedTail(output + chunk.toString(), 8000); });
+    child.stderr.on("data", (chunk: Buffer) => { output = redactedTail(output + chunk.toString(), 8000); });
     child.on("error", error => { signal.removeEventListener("abort", abort); reject(error); });
     child.on("close", code => {
       signal.removeEventListener("abort", abort);
@@ -244,7 +245,7 @@ function gitAsync(cwd: string, args: string[], signal: AbortSignal): Promise<str
  * `flags` go before the remote: `--dry-run` to run only the pre-push hook, `--no-verify` to skip it. Aborting
  * `signal` kills Git and the hook it is running (their whole process group).
  */
-export function pushBranch(cwd: string, refspec: string, onLine: (line: string, replace: boolean) => void, options: { flags?: string[]; signal?: AbortSignal } = {}): Promise<void> {
+function pushBranch(cwd: string, refspec: string, onLine: (line: string, replace: boolean) => void, options: { flags?: string[]; signal?: AbortSignal } = {}): Promise<void> {
   return new Promise((resolve, reject) => {
     if (options.signal?.aborted) { reject(new Error("Cancelled")); return; }
     const child = spawn("git", ["-C", cwd, "push", "--progress", ...(options.flags ?? []), "origin", refspec], { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, GIT_TERMINAL_PROMPT: "0" }, detached: !!options.signal && process.platform !== "win32" });
@@ -253,8 +254,9 @@ export function pushBranch(cwd: string, refspec: string, onLine: (line: string, 
     const output: string[] = [];
     // Per stream: text not yet ended by a newline, and whether the next line redraws the last (after a bare \r).
     const state = { stdout: { pending: "", redraw: false }, stderr: { pending: "", redraw: false } };
+    // A hook prints whatever it likes, so each line is redacted before it reaches push progress or the error.
     const emit = (line: string, replace: boolean) => {
-      const text = line.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "").trimEnd();
+      const text = redact(line.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "").trimEnd());
       if (replace && output.length) output[output.length - 1] = text; else output.push(text);
       onLine(text, replace);
     };
@@ -312,7 +314,7 @@ export class Integration {
       entry.step = "Done";
       return result;
     } catch (error) {
-      entry.error = error instanceof Error ? error.message : String(error);
+      entry.error = redact(error instanceof Error ? error.message : String(error));
       throw error;
     } finally {
       entry.finishedAt = new Date().toISOString();
@@ -766,15 +768,14 @@ export class Integration {
 
   /**
    * The open PR from `topiary/<id>`, or a new one with `content` (default: the card title and body) plus the footer and
-   * run summary. `pushed` is what Topiary just pushed, commented on an open PR; null when nothing was pushed.
+   * run summary. `pushed` is what Topiary just pushed, added to an open PR's status comment; null when nothing was pushed.
    */
   private async ensurePullRequest(card: Card, output: string, slug: string, github: GitHub, pushed: { sha: string; why: string } | null, content?: { title: string; body: string }, handoff?: string): Promise<{ number: number; url: string; handoffPosted: boolean }> {
     const branch = `topiary/${card.id}`;
     const existing = await github.findByBranch(slug, branch);
     let url = existing?.state === "OPEN" ? existing.url : "";
     const summary = (output || "").trim().slice(-3000);
-    const details = summary ? `\n\n<details><summary>Run summary</summary>\n\n${summary}\n\n</details>` : "";
-    if (existing && url && pushed) await commentOnPullRequest(github, slug, existing.number, `Topiary pushed ${pushed.sha.slice(0, 12)}: ${pushed.why}.${details}`);
+    if (existing && url && pushed) await updatePullRequestStatus(github, this.board, card.id, slug, existing.number, `Topiary pushed ${pushed.sha.slice(0, 12)}: ${pushed.why}.`, summary || undefined);
     let handoffPosted = true;
     if (!url) {
       // The findings go in the body so they exist the moment the draft does; a separate comment could fail and never be retried.

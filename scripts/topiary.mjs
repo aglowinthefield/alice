@@ -153,7 +153,10 @@ const usageText = item => typeof item.cost !== "number" ? "—"
 
 const imageTypes = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp" };
 
-/** Streams one local file to the card's attachment route. Fails with the file's path when it is missing or not a regular file. */
+/**
+ * Streams one local file to the card's attachment route. Fails with the file's path when it is missing or not a regular file.
+ * Inside a work run, Topiary sets TOPIARY_RUN_ID, and the server records the file as that run's when the run is this card's.
+ */
 async function uploadAttachment(origin, base, file) {
   const path = resolve(file);
   let info;
@@ -164,7 +167,8 @@ async function uploadAttachment(origin, base, file) {
   const type = imageTypes[extname(path).toLowerCase()] ?? "application/octet-stream";
   let response;
   try {
-    response = await fetch(new URL(`${base}?name=${encodeURIComponent(basename(path))}`, origin), {
+    const run = process.env.TOPIARY_RUN_ID ? `&run=${encodeURIComponent(process.env.TOPIARY_RUN_ID)}` : "";
+    response = await fetch(new URL(`${base}?name=${encodeURIComponent(basename(path))}${run}`, origin), {
       method: "POST", headers: { "Content-Type": type, "Content-Length": String(info.size) },
       body: Readable.toWeb(createReadStream(path)), duplex: "half",
     });
@@ -453,8 +457,9 @@ async function main() {
     const updated = args.length ? await request(origin, `${path}/settings`, "PATCH", { limitsEnabled: args[0] === "on" }) : board;
     const daily = updated.pickupDailyLimit === 0 ? "no daily start limit" : `${updated.pickupDailyLimit} starts per 24h`;
     const budget = typeof updated.pickupCostBudget === "number" ? `${money(updated.pickupCostBudget)} daily budget` : "no budget";
+    const runCost = typeof updated.runCostLimit === "number" ? `${money(updated.runCostLimit)} per run` : "no per-run cost limit";
     const diff = updated.autoReviewMaxFiles || updated.autoReviewMaxPatchChars ? `review diffs up to ${updated.autoReviewMaxFiles || "any"} files / ${updated.autoReviewMaxPatchChars || "any"} characters` : "no review diff caps";
-    print(updated, opts.json, [`Limits ${updated.limitsEnabled ? "on" : "off"}${updated.limitsEnabled ? "" : " (stored, not applied)"}: ${daily}; ${budget}; ${diff}. Concurrency ${updated.pickupConcurrency} runs, ${updated.autoReviewConcurrency ?? 1} reviews; loop guards always apply.`,
+    print(updated, opts.json, [`Limits ${updated.limitsEnabled ? "on" : "off"}${updated.limitsEnabled ? "" : " (stored, not applied)"}: ${daily}; ${budget}; ${runCost}; ${diff}. Concurrency ${updated.pickupConcurrency} runs, ${updated.autoReviewConcurrency ?? 1} reviews; ${updated.runTimeoutMinutes ?? 60}-minute run time limit; loop guards always apply.`,
       ...await request(origin, "/api/settings").then(settings => typeof settings.activeAgentsLimit === "number" ? [`All boards: ${settings.activeAgents} of ${settings.activeAgentsLimit} agents running (topiary agents).`] : [], () => [])]);
   } else if (command === "pickup") {
     const summary = pickupSummary;
@@ -467,19 +472,25 @@ async function main() {
       return;
     }
     if (args[0] === "on" && !opts.yes) throw new Error("Enabling pickup can start paid Pi runs immediately. Repeat with --yes to confirm.");
-    const concurrency = opts.concurrency === undefined ? board.pickupConcurrency : Number(opts.concurrency);
-    if (!Number.isSafeInteger(concurrency) || concurrency < 1 || concurrency > 4) throw new Error("Concurrency must be an integer from 1 to 4");
-    const limit = opts.limit === undefined ? (board.pickupDailyLimit ?? 6) : opts.limit === "off" ? 0 : /^\d+$/.test(opts.limit) ? Number(opts.limit) : NaN;
-    if (!Number.isSafeInteger(limit) || limit < 0 || limit > 99) throw new Error("Limit must be off, 0 (no limit) or an integer from 1 to 99");
-    const current = board.pickupDailyLimit ?? 6;
-    if (args[0] === "on" && board.autoPickupEnabled && current !== 0 && (limit === 0 || limit > current) && !opts.yes)
-      throw new Error("Raising the limit can start paid Pi runs immediately. Repeat with --yes to confirm.");
-    const input = { autoPickupEnabled: args[0] === "on", pickupConcurrency: concurrency, pickupDailyLimit: limit };
+    // Only the flags given are sent, so the toggle never writes back limits read before someone changed them.
+    const input = { autoPickupEnabled: args[0] === "on" };
+    if (opts.concurrency !== undefined) {
+      const concurrency = Number(opts.concurrency);
+      if (!Number.isSafeInteger(concurrency) || concurrency < 1 || concurrency > 4) throw new Error("Concurrency must be an integer from 1 to 4");
+      input.pickupConcurrency = concurrency;
+    }
+    if (opts.limit !== undefined) {
+      const limit = opts.limit === "off" ? 0 : /^\d+$/.test(opts.limit) ? Number(opts.limit) : NaN;
+      if (!Number.isSafeInteger(limit) || limit < 0 || limit > 99) throw new Error("Limit must be off, 0 (no limit) or an integer from 1 to 99");
+      input.pickupDailyLimit = limit;
+    }
     if (opts.budget !== undefined) {
       const budget = opts.budget === "off" ? null : Number(opts.budget.replace(/^\$/, ""));
       if (budget !== null && (!Number.isFinite(budget) || budget < 0.01 || budget > 10000)) throw new Error("Budget must be off or a USD amount from 0.01 to 10000");
       input.pickupCostBudget = budget;
     }
+    // autoPickupToggle tells the server the toggle is meant, not a stale value resent with the limits.
+    if (Object.keys(input).length > 1) input.autoPickupToggle = true;
     const updated = await request(origin, `${path}/settings`, "PATCH", input);
     print(updated, opts.json, [summary(updated)]);
   }

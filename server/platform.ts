@@ -86,7 +86,7 @@ export function worktrunkVersion(
 }
 
 /**
- * The POSIX shell for user-written command lines (a board's verification command) and Git hooks: `/bin/sh` off
+ * The POSIX shell for Git hooks: `/bin/sh` off
  * Windows, the `sh.exe` that ships with Git for Windows there. Undefined on Windows when none is found.
  */
 export function posixShell(
@@ -264,6 +264,9 @@ function groupAlive(group: number): boolean {
  */
 export function killTree(child: ChildProcess, signal: NodeJS.Signals = "SIGTERM"): boolean {
   if (!child.pid || process.platform === "win32") return child.kill(signal);
+  // Once the child and its pipes have closed its pid may be reused, so the group is left alone then.
+  const live = (child.exitCode === null && child.signalCode === null) || [child.stdout, child.stderr].some((stream) => stream && !stream.closed);
+  if (!live) return child.kill(signal);
   const group = -child.pid;
   try {
     process.kill(group, signal);

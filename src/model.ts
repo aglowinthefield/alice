@@ -10,10 +10,13 @@ import type { Card, CardPriority, CardStatus } from "../shared/wire.js";
 import type { RepoColor, RepoIcon } from "./repo-appearance.js";
 import type { Tone } from "./components/ui/badge";
 
-export type { Card, ReviewAction, ReviewWait, Run } from "../shared/wire.js";
+export type { Card, ReviewWait, Run } from "../shared/wire.js";
 export {
   agentApproved,
+  atSendBackLimit,
   cardActivity,
+  maxReviewerSendBacks,
+  sendBackText,
   needsYouLabels,
   needsYouStatuses,
   needsYourReview,
@@ -80,6 +83,10 @@ export type Board = {
   autoPickupEnabledAt: string | null;
   autoPickupError: string;
   pickupCostBudget?: number | null;
+  /** Minutes before Topiary stops a run (shared/run-limits.ts); always applies. */
+  runTimeoutMinutes?: number;
+  /** USD one run may spend before Topiary stops it; null is off. A spend limit, so only applied while limits are on. */
+  runCostLimit?: number | null;
   cost24h?: number;
   autoPickupBudgetReached?: boolean;
   agentModels?: BoardAgentModels;
@@ -123,6 +130,8 @@ export type AutoReviewJob = {
   humanChecksTicked?: string;
   /** Goes up on every saved tick and every re-review; a save names the revision it was made on. */
   humanChecksRevision?: number;
+  /** Goes up only when a re-review replaces the list, so ticks still saving never show on the new one. */
+  humanChecksGeneration?: number;
 } & UsageFields;
 export type TopiarySettings = {
   confirmRunStart: boolean;
@@ -212,7 +221,7 @@ export const priorityTone = (value: number) =>
         ? "text-amber-400"
         : "text-muted-foreground";
 // Stable sort: equal priorities keep the server's existing order.
-export const byPriority = <T extends { priority?: number }>(items: T[]) =>
+const byPriority = <T extends { priority?: number }>(items: T[]) =>
   [...items].sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0));
 export const cardSorts = {
   priority: "Priority",
@@ -316,6 +325,8 @@ export type Attachment = {
   type: string;
   size: number;
   createdAt: string;
+  /** The run whose agent saved the file with `topiary attach`; null for a person's uploads. */
+  runId: string | null;
 };
 
 /** One message in a card's Discuss chat; "error" is a failed agent reply. */

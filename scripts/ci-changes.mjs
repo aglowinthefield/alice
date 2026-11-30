@@ -12,8 +12,8 @@ const docsOnly = [/\.md$/i, /^docs\//, /^\.github\/ISSUE_TEMPLATE\//];
 
 // Code that behaves differently on macOS: platform shims, spawning processes and creating worktrees, and the UI,
 // which the tests drive in WebKit only on macOS (tests/setup.ts), with shared/, which the UI bundles. Their tests and the CI setup count too.
-// These server modules spawn child processes or handle worktrees; a test file named after one (`chat.test.ts`,
-// `chat-images.test.ts`) counts with it.
+// These server modules spawn child processes or handle worktrees; a test file or test helper named after one
+// (`chat.test.ts`, `chat-images.test.ts`, `github-pr-fixture.ts`) counts with it.
 const processModules = [
   "platform", "auto-review", "board", "chat", "discuss", "github", "index", "integration", "lock", "origin-main",
   "origin", "pr-draft", "shared-cache-env",
@@ -26,7 +26,7 @@ const browserTests = [
 ];
 const macosSensitive = [
   new RegExp(`^server/(${processModules.join("|")})\\.ts$`),
-  new RegExp(`^tests/(${processModules.join("|")})(-[\\w-]+)?\\.test\\.ts$`),
+  new RegExp(`^tests/(${processModules.join("|")})(-[\\w-]+)?(\\.test)?\\.ts$`),
   new RegExp(`^tests/(${browserTests.join("|")})\\.test\\.ts$`),
   /^src\//,
   /^shared\//,

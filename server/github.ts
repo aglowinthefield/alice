@@ -183,6 +183,19 @@ const prCommentsQuery = `query($owner: String!, $name: String!, $number: Int!) {
   reviews(last: 50) { nodes { id submittedAt authorAssociation author { login } body comments(first: 100) { nodes { id createdAt authorAssociation author { login } body path line originalLine } } } }
 } } }`;
 
+const mainChecksQuery = `query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { ref(qualifiedName: "refs/heads/main") { target { oid ... on Commit { statusCheckRollup { state } } } } } }`;
+const mergeStateQuery = `query($owner: String!, $name: String!, $number: Int!) { viewer { login } repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+  state isDraft baseRefName headRefOid mergeable isMergeQueueEnabled isInMergeQueue autoMergeRequest { enabledAt }
+  mergedBy { login } mergeCommit { oid parents { totalCount } }
+  commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } }
+} } }`;
+/** What automatic merging needs to know about one PR, read live from GitHub in one call. `checks` is the combined state of `checksOf`, its newest commit. */
+export type MergeState = {
+  viewer: string; state: PullRequest["state"]; isDraft: boolean; baseRefName: string; headRefOid: string; mergeable: string;
+  isMergeQueueEnabled: boolean; isInMergeQueue: boolean; autoMerge: boolean; mergedBy: string | null; mergeCommit: string | null; mergeParents: number;
+  checksOf: string | null; checks: string | null;
+};
+
 /** The reaction Topiary leaves on a `/topiary` comment it has read. GitHub's set has no pie; eyes says "seen". */
 const acknowledgedReaction = "eyes";
 
@@ -261,6 +274,33 @@ export class GitHub {
       throw new Error(`could not read branch protection: ${(error as Error).message}`);
     }
     return protection.required_pull_request_reviews ? "branch protection requires a pull request" : null;
+  }
+  /**
+   * Squash-merges a PR, but only while its head is still `head`: GitHub refuses if anyone pushed since. Never `--admin`,
+   * so branch protection and required reviews still apply. `gh` errors are thrown verbatim.
+   */
+  async merge(repo: string, number: number, head: string): Promise<void> {
+    await this.gh(["pr", "merge", String(number), "--repo", repo, "--squash", "--match-head-commit", head]);
+  }
+  /** main's current tip on GitHub and the combined state of its checks (`SUCCESS`, `FAILURE`, `ERROR`, `PENDING`, `EXPECTED`), or null when it has none. */
+  async mainChecks(repo: string): Promise<{ sha: string; state: string | null }> {
+    const [owner, name] = repo.split("/");
+    const target = JSON.parse(await this.gh(["api", "graphql", "-f", `query=${mainChecksQuery}`, "-f", `owner=${owner}`, "-f", `name=${name}`])).data?.repository?.ref?.target;
+    if (!target?.oid) throw new Error(`GitHub reports no main branch for ${repo}`);
+    return { sha: target.oid, state: target.statusCheckRollup?.state ?? null };
+  }
+  /** One PR's merge state, live; see `MergeState`. */
+  async mergeState(repo: string, number: number): Promise<MergeState> {
+    const [owner, name] = repo.split("/");
+    const out = JSON.parse(await this.gh(["api", "graphql", "-f", `query=${mergeStateQuery}`, "-f", `owner=${owner}`, "-f", `name=${name}`, "-F", `number=${number}`])).data;
+    const pr = out?.repository?.pullRequest;
+    if (!pr) throw new Error(`GitHub did not return pull request #${number}`);
+    const last = pr.commits?.nodes?.[0]?.commit;
+    return {
+      viewer: out.viewer?.login ?? "", state: pr.state, isDraft: !!pr.isDraft, baseRefName: pr.baseRefName ?? "", headRefOid: pr.headRefOid ?? "", mergeable: pr.mergeable ?? "UNKNOWN",
+      isMergeQueueEnabled: !!pr.isMergeQueueEnabled, isInMergeQueue: !!pr.isInMergeQueue, autoMerge: !!pr.autoMergeRequest, mergedBy: pr.mergedBy?.login ?? null,
+      mergeCommit: pr.mergeCommit?.oid ?? null, mergeParents: pr.mergeCommit?.parents?.totalCount ?? 0, checksOf: last?.oid ?? null, checks: last?.statusCheckRollup?.state ?? null,
+    };
   }
   /** Marks a draft PR ready for review. */
   async ready(repo: string, number: number): Promise<void> {
@@ -507,6 +547,8 @@ export class GitHubSync {
         return;
       }
       const syncStart = Date.now();
+      // main's checks drive the pause banner every pass, whether or not a card is ready to merge.
+      if (repoBoard.autoMergeEnabled) await this.mergingPaused(repoBoard.id, repo);
       for (const pending of this.board.listPendingHandoffs(repoBoard.repo)) {
         try { await postPullRequestComment(this.github, repo, pending.prNumber, pending.handoff); this.board.setHandoffPending(pending.runId, false); }
         catch (error) { console.error(`Could not post the reviewer's findings on ${repo}#${pending.prNumber}: ${error instanceof Error ? error.message : String(error)} (retrying)`); }
@@ -550,7 +592,8 @@ export class GitHubSync {
       if (card.status === "failed") { this.board.recordPullRequest(card.id, { ...pr, checks }); return; }
       if (await this.pushCiFix(card, pr, repo)) return;
       const fresh = this.board.getCard(card.id) ?? card;
-      const ci = await this.sendBackComments(fresh, pr, repo) ?? await this.sendBackConflict(fresh, pr, repo) ?? await this.sendBackFailingCi(fresh, pr, repo);
+      const sentBack = await this.sendBackComments(fresh, pr, repo) ?? await this.sendBackConflict(fresh, pr, repo) ?? await this.sendBackFailingCi(fresh, pr, repo);
+      const ci: { error?: string; rework?: () => unknown; pending?: boolean } = sentBack.rework || sentBack.error || sentBack.pending ? sentBack : await this.autoMerge(repoBoard, fresh, pr, repo, checks);
       console.debug(`[sync ${repo}] card ${card.id.slice(0, 8)} PR #${pr.number} open checks=${checks}${ci.pending ? " ci-pending" : ""}${ci.rework ? " sending-back" : ""}${ci.error ? ` note=${ci.error.slice(0, 160)}` : ""}`);
       this.board.recordPullRequest(card.id, { ...pr, checks, error: ci.error, ciPending: ci.pending || !!ci.rework });
       if (ci.rework) {
@@ -575,9 +618,126 @@ export class GitHubSync {
     this.board.recordPullRequest(card.id, { ...pr, checks });
     console.log(`[sync ${repo}] card ${card.id.slice(0, 8)} PR #${pr.number} merged as ${merge.slice(0, 12)}`);
     this.board.recordPullRequestMerge(card.id, pr.headRefOid || merge, merge);
-    await this.removeWorktree(repoBoard.repo, card);
+    await this.removeWorktree(repoBoard.repo, card, pr.headRefOid);
     try { await this.onMerged(card.id); }
     catch (error) { console.error(`[sync ${repo}] could not update the cards that depend on ${card.id.slice(0, 8)}: ${error instanceof Error ? error.message : String(error)}`); }
+  }
+  /**
+   * delivery/I5: on a board with Merge automatically on, squash-merges the card's PR once the agent reviewer approved the
+   * exact tree at the PR head on the latest attempt, every check it left for a person is ticked, the head is the commit
+   * Topiary pushed for that attempt, the card has no local work beyond it, and GitHub reports, live, that the PR still
+   * targets main at that head with no conflict, no merge queue and passing combined checks, while main's tip is not
+   * failing. The local conditions are checked again after the GitHub lookups, just before the merge. A refusal goes on
+   * the card and that head is not tried again, so the card waits for a person. Returns the card's error, if any.
+   */
+  private async autoMerge(repoBoard: RepoBoard, card: Card, pr: PullRequest, repo: string, checks: string | null): Promise<{ error?: string }> {
+    const head = pr.headRefOid;
+    // The PR list's rollup is only a cheap first filter; GitHub's live combined state for the head decides below.
+    if (!head || checks !== "passing" || await this.mergeBlocker(repoBoard, card.id, pr.number, head)) return {};
+    const short = head.slice(0, 12), refused = this.board.getCard(card.id)?.autoMergeRefusal;
+    const leave = (why: string) => ({ error: `Topiary did not merge this pull request automatically at ${short}: ${why}. Merge it on GitHub yourself, or push a new commit for Topiary to try again.` });
+    /** Keeps Topiary off this head from now on, and puts the reason on the card before a sign-out stops the board. */
+    const refuse = (why: string, error?: unknown) => {
+      this.board.recordAutoMergeRefusal(card.id, head, why);
+      const result = leave(why);
+      if (error instanceof GhSignedOutError) { this.board.recordPullRequestError(card.id, result.error); throw error; }
+      return result;
+    };
+    if (refused?.startsWith(`${head} `)) return leave(refused.slice(head.length + 1));
+    let live: MergeState;
+    try { live = await this.github.mergeState(repo, pr.number); }
+    catch (error) {
+      if (error instanceof GhSignedOutError) throw error;
+      console.error(`[sync ${repo}] card ${card.id.slice(0, 8)} PR #${pr.number}: could not read its merge state, so it waits: ${error instanceof Error ? error.message : String(error)}`);
+      return {};
+    }
+    if (live.state !== "OPEN" || live.isDraft || live.headRefOid !== head || live.checksOf !== head || live.checks !== "SUCCESS" || live.mergeable !== "MERGEABLE" || live.baseRefName !== "main" || live.isInMergeQueue || live.autoMerge) return {};
+    // gh would add it to the queue, ignoring --squash, instead of merging it.
+    if (live.isMergeQueueEnabled) return leave("main requires a merge queue, so a person adds it to the queue");
+    if (await this.mergingPaused(repoBoard.id, repo)) return {};
+    const blocked = await this.mergeBlocker(repoBoard, card.id, pr.number, head);
+    if (blocked) { console.log(`[sync ${repo}] card ${card.id.slice(0, 8)} PR #${pr.number}: not merging, since ${blocked}`); return {}; }
+    const run = this.board.listRuns(card.id)[0], job = this.board.getAutoReviewJob(run.id)!;
+    const forPerson = job.humanChecks ? (JSON.parse(job.humanChecks) as string[]).length : 0;
+    try { await this.github.merge(repo, pr.number, head); }
+    catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error(`[sync ${repo}] card ${card.id.slice(0, 8)} PR #${pr.number}: gh pr merge refused: ${message}`);
+      return refuse(`GitHub refused it: ${message}`, error);
+    }
+    // gh can exit 0 without merging: it may queue the PR or turn on deferred merging, or someone may have merged it first.
+    let after: MergeState;
+    try { after = await this.github.mergeState(repo, pr.number); }
+    catch (error) { return refuse(`gh pr merge exited without error, but Topiary could not read the result back (${error instanceof Error ? error.message : String(error)})`, error); }
+    if (after.state === "MERGED" && (after.mergedBy !== after.viewer || after.mergeParents !== 1)) {
+      console.log(`[sync ${repo}] card ${card.id.slice(0, 8)} PR #${pr.number} merged, but not as Topiary's squash merge (by ${after.mergedBy ?? "unknown"}), so Topiary claims nothing`);
+      return {};
+    }
+    if (after.state !== "MERGED") return refuse(`gh pr merge exited without error, but the pull request is still ${after.state.toLowerCase()}${after.isInMergeQueue ? " and in the merge queue" : after.autoMerge ? " with automatic merging turned on" : ""}`);
+    console.log(`[sync ${repo}] card ${card.id.slice(0, 8)} PR #${pr.number} merged automatically at ${short}`);
+    const why = `the agent reviewer approved attempt ${run.attempt} at this exact tree, ${forPerson ? `all ${forPerson} of its checks for a person are ticked` : "it left no checks for a person"}, the head ${short} is the commit Topiary pushed for that attempt, GitHub reported no conflict with main, and the head's combined checks passed`;
+    this.board.noteCard(card.id, `Topiary squash-merged pull request #${pr.number} automatically: ${why}`);
+    await commentOnPullRequest(this.github, repo, pr.number, `Topiary squash-merged this pull request because **Merge automatically** is on for this board and every condition held: ${why}. No person merged it.`);
+    return {};
+  }
+  /**
+   * Why the local conditions for an automatic merge of the PR at `head` fail, read fresh, or undefined when they hold.
+   * Run again just before the merge, since the operator may act while GitHub is being asked.
+   */
+  private async mergeBlocker(repoBoard: RepoBoard, cardId: string, number: number, head: string): Promise<string | undefined> {
+    const card = this.board.getCard(cardId), run = this.board.listRuns(cardId)[0];
+    if (!this.board.getBoard(repoBoard.id)?.autoMergeEnabled) return "Merge automatically is off";
+    if (card?.status !== "review" || card.prOverrideUrl || card.prNumber !== number) return "the card or its pull request link changed";
+    if (run?.status !== "review" || card.prPushedRunId !== run.id) return "its latest attempt is not the one Topiary pushed";
+    if (card.prPushedSha !== head) return "the head is not the commit Topiary pushed";
+    const job = this.board.getAutoReviewJob(run.id);
+    // Positive evidence only: a hand-off a person approved, or a job from before approvals were kept, has no approved tree.
+    if (!job || (job.state !== "pull_request" && job.state !== "approved") || job.requeued || !job.approvedTree) return "the agent reviewer has not approved this attempt";
+    const forPerson: string[] = job.humanChecks ? JSON.parse(job.humanChecks) : [], ticked = new Set<number>(job.humanChecksTicked ? JSON.parse(job.humanChecksTicked) : []);
+    if (forPerson.some((_, index) => !ticked.has(index))) return "a check for a person is not ticked";
+    if (this.board.hasRequestedChanges(cardId, run.id) || this.board.hasDraftReviewComments(cardId, run.id)) return "a person is reviewing it";
+    try { if (await git(repoBoard.repo, "rev-parse", "--verify", "--quiet", `${head}^{tree}`) !== job.approvedTree) return "the agent reviewer approved a different tree"; }
+    catch { return "the head commit is not fetched"; }
+    return this.localWorkBeyond(repoBoard.repo, cardId, head);
+  }
+  /** Why the card's worktree or local branch holds work that `head` lacks (delivery/I3), or undefined when it holds none. */
+  private async localWorkBeyond(repo: string, cardId: string, head: string): Promise<string | undefined> {
+    const worktree = join(this.dataDir, "worktrees", cardId);
+    try {
+      if (existsSync(worktree)) {
+        if (await git(worktree, "status", "--porcelain")) return "the card's worktree has uncommitted changes";
+        if (!await isAncestor(worktree, "HEAD", head)) return "the card's worktree has commits the pull request lacks";
+      }
+      let tip = "";
+      try { tip = await git(repo, "rev-parse", "--verify", "--quiet", `refs/heads/topiary/${cardId}`); } catch { /* No local branch. */ }
+      if (tip && !await isAncestor(repo, tip, head)) return `topiary/${cardId} has commits the pull request lacks`;
+    } catch (error) { return `the card's local work could not be compared with ${head.slice(0, 12)} (${error instanceof Error ? error.message : String(error)})`; }
+    return undefined;
+  }
+  /**
+   * Whether main holds automatic merging back, from main's tip on GitHub, read live. A failing tip pauses the board on
+   * that commit, which its banner names. Only a newer tip that passes resumes it: a rerun that turns the same commit green,
+   * or a newer commit still running its checks, keeps the pause. When GitHub cannot say, nothing merges.
+   */
+  private async mergingPaused(boardId: string, repo: string): Promise<boolean> {
+    let main: { sha: string; state: string | null };
+    try { main = await this.github.mainChecks(repo); }
+    catch (error) {
+      if (error instanceof GhSignedOutError) throw error;
+      console.error(`[sync ${repo}] could not read main's checks, so nothing merges automatically: ${error instanceof Error ? error.message : String(error)}`);
+      return true;
+    }
+    const paused = this.board.getBoard(boardId)?.autoMergePausedSha ?? "";
+    if (main.state === "FAILURE" || main.state === "ERROR") {
+      if (paused !== main.sha) { console.log(`[sync ${repo}] main fails its checks at ${main.sha.slice(0, 12)}; automatic merging pauses`); this.board.setAutoMergePaused(boardId, main.sha); }
+      return true;
+    }
+    if (paused && main.state === "SUCCESS" && main.sha !== paused) {
+      console.log(`[sync ${repo}] main passes at ${main.sha.slice(0, 12)}; automatic merging resumes`);
+      this.board.setAutoMergePaused(boardId, "");
+      return false;
+    }
+    return !!paused;
   }
   /**
    * A comment on the PR that starts with `/topiary`, from someone with write-level access to the
@@ -744,7 +904,7 @@ export class GitHubSync {
     catch { return false; }
     if (unchanged) {
       // The PR already holds everything this run has, so the run counts as pushed and the card is the operator's turn.
-      this.board.recordPullRequestPush(card.id, run.id);
+      this.board.recordPullRequestPush(card.id, run.id, null);
       const report = (run.report ?? "").trim();
       const what = run.ciFix === 2 ? "conflict with main" : "CI failure";
       await commentOnPullRequest(this.github, repo, pr.number, `The automatic fix run for the ${what} at ${(pr.headRefOid ?? "").slice(0, 12)} made no change, so nothing was pushed. A person needs to ${run.ciFix === 2 ? "resolve the conflict" : "decide whether to rerun the failed checks or fix it by hand"}.${report ? `\n\nThe agent's report:\n\n${report.slice(0, 3000).split("\n").map(line => `> ${line}`).join("\n")}` : ""}`);
@@ -770,10 +930,17 @@ export class GitHubSync {
   }
   /**
    * Removes a Done card's worktree and branch. A squash merge leaves the branch unmerged by Git ancestry, so
-   * the branch is force-deleted, which is safe only because GitHub confirmed the PR merged. A dirty worktree is kept.
+   * the branch is force-deleted, which is safe only because GitHub confirmed the PR merged and the merged head holds
+   * all of the card's local work (delivery/I3). A dirty worktree, or one with commits the merged head lacks, is kept.
    */
-  private async removeWorktree(repo: string, card: Card): Promise<void> {
+  private async removeWorktree(repo: string, card: Card, head: string | undefined): Promise<void> {
     const branch = `topiary/${card.id}`, worktree = join(this.dataDir, "worktrees", card.id);
+    const kept = head ? await this.localWorkBeyond(repo, card.id, head) : "GitHub gave no head commit to compare it with";
+    if (kept) {
+      console.error(`Card ${card.id} is Done, but its worktree and branch were kept: ${kept}`);
+      this.board.noteCard(card.id, `Done, but Topiary kept the worktree and branch: ${kept}`);
+      return;
+    }
     try {
       if (this.wtBin && worktrunkVersion(this.wtBin)) await run(this.wtBin, ["-C", repo, "remove", branch, "--yes", "--foreground", "--force-delete"], repo, 120_000);
       else {

@@ -556,6 +556,10 @@ const server = createServer(async (req, res) => {
         if (input.autoPullRequestEnabled && repoBoard.integration !== "github-pr") throw new Error("Automatic pull requests need a board that integrates through GitHub pull requests");
         send(res, 200, board.setAutoPullRequest(repoBoard.id, input.autoPullRequestEnabled)); return;
       }
+      if ("autoMergeEnabled" in input) {
+        if (Object.keys(input).length !== 1 || typeof input.autoMergeEnabled !== "boolean") throw new Error("Update autoMergeEnabled as a boolean, separately from other board settings");
+        send(res, 200, board.setAutoMerge(repoBoard.id, input.autoMergeEnabled)); return;
+      }
       if ("autoReviewMaxFiles" in input || "autoReviewMaxPatchChars" in input) {
         const keys = Object.keys(input);
         if (keys.some(key => key !== "autoReviewMaxFiles" && key !== "autoReviewMaxPatchChars") || [input.autoReviewMaxFiles, input.autoReviewMaxPatchChars].some(value => value !== undefined && !Number.isSafeInteger(value))) throw new Error("Update autoReviewMaxFiles and autoReviewMaxPatchChars as integers (0 for no limit), separately from other board settings");

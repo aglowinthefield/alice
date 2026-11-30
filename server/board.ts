@@ -22,18 +22,23 @@ import type { Card, CardPriority, CardSource, CardStatus, ReviewAction, ReviewWa
 export type { Card, CardPriority, CardSource, CardStatus, ReviewAction, ReviewWait, Run };
 export { reviewActionLabels } from "../shared/card-state.js";
 export type RepoBoard = { id: string; repo: string; icon: RepoIcon; color: RepoColor; remoteUrl: string; autoReviewEnabled: boolean; autoReviewEnabledAt: string | null; limitsEnabled: boolean; autoReviewConcurrency: number; autoReviewMaxFiles: number; autoReviewMaxPatchChars: number; autoPickupEnabled: boolean; pickupConcurrency: number; pickupDailyLimit: number; autoPickupStarts: number; autoPickupNextAt: string | null; autoPickupEnabledAt: string | null; autoPickupError: string; agentModels: BoardAgentModels; pickupCostBudget: number | null; runCostLimit: number | null; runTimeoutMinutes: number; cost24h: number; autoPickupBudgetReached: boolean; integration: IntegrationMode; integrationError: string; integrationWarning: string; integrationSyncedAt: string | null; integrationChosen: boolean; githubMainProtected: boolean | null; integrationNote: string; pushMainAfterMerge: boolean; autoPullRequestEnabled: boolean; autoPullRequestEnabledAt: string | null; sharedCaches: SharedCache[];
+  /** github-pr boards: GitHub sync merges a card's PR once every condition of delivery/I5 holds. */
+  autoMergeEnabled: boolean;
+  /** The main commit whose failing checks paused automatic merging; empty when it is not paused. A newer passing commit clears it. */
+  autoMergePausedSha: string;
   /** Days a card may sit in Review before the board marks it stale and the push digest lists it; 0 is off. */
   staleReviewDays: number };
 /** `local` merges into local main on Approve; `github-pr` opens a PR and waits for it to merge on GitHub. */
 export type IntegrationMode = "local" | "github-pr";
 export type TopiarySettings = { confirmRunStart: boolean; notifyOnReview: boolean; cardDetailsLayout: "dialog" | "side"; theme: ThemeName; density: "compact" | "default" | "cozy"; showCardModels: boolean; agentModels: AgentModels; discordWebhookUrl: string; telemetryEnabled: boolean; maxActiveAgents: number };
-type BoardRow = { id: string; repo: string; icon: RepoIcon; color: RepoColor; remoteUrl: string; autoReviewEnabled: number; autoReviewEnabledAt: string | null; limitsEnabled: number; autoReviewConcurrency: number; autoReviewMaxFiles: number; autoReviewMaxPatchChars: number; autoPickupEnabled: number; pickupConcurrency: number; pickupDailyLimit: number; autoPickupResetRunRowid: number; autoPickupEnabledAt: string | null; autoPickupError: string; agentModels: string; pickupCostBudget: number | null; runCostLimit: number | null; runTimeoutMinutes: number; integration: IntegrationMode; integrationError: string; integrationWarning: string; integrationSyncedAt: string | null; integrationChosen: number; githubMainProtected: number | null; integrationNote: string; pushMainAfterMerge: number; autoPullRequestEnabled: number; autoPullRequestEnabledAt: string | null; sharedCaches: string; staleReviewDays: number };
+type BoardRow = { id: string; repo: string; icon: RepoIcon; color: RepoColor; remoteUrl: string; autoReviewEnabled: number; autoReviewEnabledAt: string | null; limitsEnabled: number; autoReviewConcurrency: number; autoReviewMaxFiles: number; autoReviewMaxPatchChars: number; autoPickupEnabled: number; pickupConcurrency: number; pickupDailyLimit: number; autoPickupResetRunRowid: number; autoPickupEnabledAt: string | null; autoPickupError: string; agentModels: string; pickupCostBudget: number | null; runCostLimit: number | null; runTimeoutMinutes: number; integration: IntegrationMode; integrationError: string; integrationWarning: string; integrationSyncedAt: string | null; integrationChosen: number; githubMainProtected: number | null; integrationNote: string; pushMainAfterMerge: number; autoPullRequestEnabled: number; autoPullRequestEnabledAt: string | null; autoMergeEnabled: number; autoMergePausedSha: string; sharedCaches: string; staleReviewDays: number };
 const toRepoBoard = (row: BoardRow, starts: string[], cost24h: number): RepoBoard => ({
   id: row.id, repo: row.repo, icon: row.icon, color: row.color, remoteUrl: row.remoteUrl,
   autoReviewEnabledAt: row.autoReviewEnabledAt, autoReviewConcurrency: row.autoReviewConcurrency, autoReviewMaxFiles: row.autoReviewMaxFiles, autoReviewMaxPatchChars: row.autoReviewMaxPatchChars, pickupConcurrency: row.pickupConcurrency,
   pickupDailyLimit: row.pickupDailyLimit, autoPickupEnabledAt: row.autoPickupEnabledAt, autoPickupError: row.autoPickupError,
   pushMainAfterMerge: row.pushMainAfterMerge !== 0,
   autoPullRequestEnabled: row.autoPullRequestEnabled !== 0, autoPullRequestEnabledAt: row.autoPullRequestEnabledAt,
+  autoMergeEnabled: row.autoMergeEnabled !== 0, autoMergePausedSha: row.autoMergePausedSha,
   autoReviewEnabled: row.autoReviewEnabled !== 0, autoPickupEnabled: row.autoPickupEnabled !== 0,
   autoPickupStarts: starts.length, agentModels: parseBoardAgentModels(row.agentModels), sharedCaches: validateSharedCaches(JSON.parse(row.sharedCaches)),
   autoPickupNextAt: nextStartAt(limitSettings(row), starts),
@@ -123,13 +128,15 @@ export type AutoReviewJob = { cardId: string; runId: string; state: "running" | 
   humanChecksGeneration: number;
   /** The merge base with main and the Git tree a send-back reviewed, so the next review can diff what changed since; empty otherwise. */
   reviewedBase: string;
-  reviewedTree: string } & UsageFields;
+  reviewedTree: string;
+  /** The Git tree the agent reviewer approved; empty for any other verdict and for jobs from before it was kept. Automatic merging needs it to match the PR head. */
+  approvedTree: string } & UsageFields;
 export type MergeFailure = { cardId: string; files: string[]; details: string };
 export { conflictHotspotDays, type ConflictHotspot };
 // Conflict events older than this are pruned; only the hotspot window reads them.
 const conflictEventRetentionDays = 30;
 export type ReviewComment = { id: string; cardId: string; runId: string; fingerprint: string; path: string; line: number; fileLine: number | null; kind: "add" | "remove" | "context"; code: string; body: string; state: "draft" | "requested"; createdAt: string };
-const boardFields = "id, repo, icon, color, remoteUrl, autoReviewEnabled, autoReviewEnabledAt, limitsEnabled, autoReviewConcurrency, autoReviewMaxFiles, autoReviewMaxPatchChars, autoPickupEnabled, pickupConcurrency, pickupDailyLimit, autoPickupResetRunRowid, autoPickupEnabledAt, autoPickupError, agentModels, pickupCostBudget, runCostLimit, runTimeoutMinutes, integration, integrationError, integrationWarning, integrationSyncedAt, integrationChosen, githubMainProtected, integrationNote, pushMainAfterMerge, autoPullRequestEnabled, autoPullRequestEnabledAt, sharedCaches, staleReviewDays";
+const boardFields = "id, repo, icon, color, remoteUrl, autoReviewEnabled, autoReviewEnabledAt, limitsEnabled, autoReviewConcurrency, autoReviewMaxFiles, autoReviewMaxPatchChars, autoPickupEnabled, pickupConcurrency, pickupDailyLimit, autoPickupResetRunRowid, autoPickupEnabledAt, autoPickupError, agentModels, pickupCostBudget, runCostLimit, runTimeoutMinutes, integration, integrationError, integrationWarning, integrationSyncedAt, integrationChosen, githubMainProtected, integrationNote, pushMainAfterMerge, autoPullRequestEnabled, autoPullRequestEnabledAt, autoMergeEnabled, autoMergePausedSha, sharedCaches, staleReviewDays";
 /** Where a card was created: the board's own UI, or anywhere else (CLI, chat, agents, GitHub, plans). */
 export type CardOrigin = "ui" | "api";
 const now = () => new Date().toISOString();
@@ -284,7 +291,7 @@ export class Board {
     // 1 for a card made outside the board UI (CLI, chat, agents, scripts, plans) until the operator opens the board.
     // Cards that exist before this column are not new, and a card made in the board UI never is.
     if (!cardColumns.has("unseen")) this.db.exec("ALTER TABLE cards ADD COLUMN unseen INTEGER NOT NULL DEFAULT 0");
-    for (const column of ["prOverrideUrl TEXT", "prNumber INTEGER", "prUrl TEXT", "prState TEXT", "prChecks TEXT", "prError TEXT", "ciReworks INTEGER NOT NULL DEFAULT 0", "ciReworkSha TEXT", "prPushedRunId TEXT", "prCiPending INTEGER NOT NULL DEFAULT 0", "createdCardIds TEXT", "conflictRepairs INTEGER NOT NULL DEFAULT 0", "conflictRepairKey TEXT", "prCommentsSeen TEXT", "autoRetries INTEGER NOT NULL DEFAULT 0", "autoRetryAt TEXT", "prStatusComment TEXT"])
+    for (const column of ["prOverrideUrl TEXT", "prNumber INTEGER", "prUrl TEXT", "prState TEXT", "prChecks TEXT", "prError TEXT", "ciReworks INTEGER NOT NULL DEFAULT 0", "ciReworkSha TEXT", "prPushedRunId TEXT", "prCiPending INTEGER NOT NULL DEFAULT 0", "createdCardIds TEXT", "conflictRepairs INTEGER NOT NULL DEFAULT 0", "conflictRepairKey TEXT", "prCommentsSeen TEXT", "autoRetries INTEGER NOT NULL DEFAULT 0", "autoRetryAt TEXT", "prStatusComment TEXT", "prPushedSha TEXT", "autoMergeRefusal TEXT"])
       if (!cardColumns.has(column.split(" ")[0])) this.db.exec(`ALTER TABLE cards ADD COLUMN ${column}`);
     if (!cardColumns.has("prPushedRunId")) {
       // Before this column, a PR was opened from the latest run unless a CI fix run came after it. When a fix run may
@@ -351,6 +358,17 @@ export class Board {
     if (!boardColumns.has("pushMainAfterMerge")) this.db.exec("ALTER TABLE boards ADD COLUMN pushMainAfterMerge INTEGER NOT NULL DEFAULT 0");
     if (!boardColumns.has("autoPullRequestEnabled")) this.db.exec("ALTER TABLE boards ADD COLUMN autoPullRequestEnabled INTEGER NOT NULL DEFAULT 0");
     if (!boardColumns.has("autoPullRequestEnabledAt")) this.db.exec("ALTER TABLE boards ADD COLUMN autoPullRequestEnabledAt TEXT");
+    // Merge automatically is on by default and for existing boards, except silk-remix, whose operator merges by hand.
+    // One transaction, so an interrupted upgrade cannot leave the column added and silk-remix still on.
+    if (!boardColumns.has("autoMergeEnabled")) {
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        this.db.exec(`ALTER TABLE boards ADD COLUMN autoMergeEnabled INTEGER NOT NULL DEFAULT 1;
+          UPDATE boards SET autoMergeEnabled=0 WHERE repo LIKE '%/silk-remix' OR repo LIKE '%\\silk-remix'`);
+        this.db.exec("COMMIT");
+      } catch (error) { this.db.exec("ROLLBACK"); throw error; }
+    }
+    if (!boardColumns.has("autoMergePausedSha")) this.db.exec("ALTER TABLE boards ADD COLUMN autoMergePausedSha TEXT NOT NULL DEFAULT ''");
     if (!boardColumns.has("archived")) this.db.exec("ALTER TABLE boards ADD COLUMN archived INTEGER NOT NULL DEFAULT 0");
     if (!boardColumns.has("icon")) this.db.exec("ALTER TABLE boards ADD COLUMN icon TEXT NOT NULL DEFAULT 'juniper'");
     // Retired icons (pastries, then Topiary's expressions): each board moves to a current icon once, spread so boards keep telling apart.
@@ -460,6 +478,7 @@ export class Board {
     if (!jobColumns.has("handoffPending")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN handoffPending INTEGER NOT NULL DEFAULT 0");
     if (!jobColumns.has("reviewedBase")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN reviewedBase TEXT NOT NULL DEFAULT ''");
     if (!jobColumns.has("reviewedTree")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN reviewedTree TEXT NOT NULL DEFAULT ''");
+    if (!jobColumns.has("approvedTree")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN approvedTree TEXT NOT NULL DEFAULT ''");
     // Older attempts and reviews keep NULL usage so the UI shows "—" rather than an invented 0.
     for (const [table, columns] of [["runs", runColumns], ["auto_review_jobs", jobColumns]] as const)
       for (const definition of usageDefinitions.split(", "))
@@ -655,9 +674,16 @@ export class Board {
     this.db.prepare("UPDATE cards SET prNumber=?, prUrl=?, prState=?, prChecks=?, prError=?, prCiPending=? WHERE id=?")
       .run(pr.number, pr.url, pr.state, pr.checks ?? null, pr.error ? redact(pr.error) : null, pr.ciPending ? 1 : 0, cardId);
   }
-  /** Approve pushed `runId`'s work to the card's PR. */
-  recordPullRequestPush(cardId: string, runId: string): void {
-    this.db.prepare("UPDATE cards SET prPushedRunId=? WHERE id=?").run(runId, cardId);
+  /**
+   * Topiary pushed `runId`'s work to the card's PR. `sha` is the commit it pushed, or null when the PR head is not a
+   * commit Topiary pushed for this run (origin's branch was already ahead, or the run changed nothing).
+   */
+  recordPullRequestPush(cardId: string, runId: string, sha: string | null): void {
+    this.db.prepare("UPDATE cards SET prPushedRunId=?, prPushedSha=? WHERE id=?").run(runId, sha, cardId);
+  }
+  /** `gh pr merge` refused to merge the PR at `head`; Topiary does not try that head again. */
+  recordAutoMergeRefusal(cardId: string, head: string, error: string): void {
+    this.db.prepare("UPDATE cards SET autoMergeRefusal=? WHERE id=?").run(`${head} ${redact(error).slice(0, 2000)}`, cardId);
   }
   /** Remembers Topiary's status comment on the card's PR (`owner/repo#number:commentId`). */
   setPrStatusComment(cardId: string, value: string): void {
@@ -869,6 +895,16 @@ export class Board {
       .run(enabled ? 1 : 0, enabled ? board.autoPullRequestEnabledAt ?? now() : null, id);
     return this.getBoard(id)!;
   }
+  /** github-pr boards: merge a card's PR on GitHub without a person once delivery/I5's conditions hold. */
+  setAutoMerge(id: string, enabled: boolean): RepoBoard {
+    if (!this.getBoard(id)) throw new Error("Board not found");
+    this.db.prepare("UPDATE boards SET autoMergeEnabled=? WHERE id=?").run(enabled ? 1 : 0, id);
+    return this.getBoard(id)!;
+  }
+  /** Pauses automatic merging on the main commit `sha` whose checks fail, or resumes it with ''. */
+  setAutoMergePaused(id: string, sha: string): void {
+    this.db.prepare("UPDATE boards SET autoMergePausedSha=? WHERE id=?").run(sha, id);
+  }
   setAutoReview(id: string, enabled: boolean): RepoBoard {
     const board = this.getBoard(id);
     if (!board) throw new Error("Board not found");
@@ -1058,7 +1094,7 @@ export class Board {
   }
   listAutoReviewCandidates(): { card: Card; run: Run; board: RepoBoard }[] {
     const result: { card: Card; run: Run; board: RepoBoard }[] = [];
-    // On a github-pr board AutoReview never merges: an agent approval opens the PR, and GitHub decides the merge.
+    // On a github-pr board AutoReview never merges: an agent approval opens the PR, and GitHub sync merges it only under delivery/I5.
     for (const repoBoard of this.listBoards().filter(item => item.autoReviewEnabled)) {
       for (const { cardId, run } of this.reviewsAwaiting(repoBoard)) {
         const card = this.getCard(cardId);
@@ -1251,14 +1287,14 @@ export class Board {
       if (!candidate) throw new Error("Auto-review is not eligible for this card");
       // A requeued job keeps its row, so the interrupted attempt's spend and agent still count.
       this.db.prepare(`INSERT INTO auto_review_jobs(cardId,runId,state,startedAt,inputTokens,outputTokens,cacheReadTokens,cacheWriteTokens,cost) VALUES (?,?,'running',?,0,0,0,0,0)
-        ON CONFLICT(runId) DO UPDATE SET state='running', details='', fingerprint='', humanChecks='', humanChecksTicked='', humanChecksRevision=humanChecksRevision+1, humanChecksGeneration=humanChecksGeneration+1, startedAt=excluded.startedAt, finishedAt=NULL, requeued=0 WHERE requeued=1`).run(cardId, runId, now());
+        ON CONFLICT(runId) DO UPDATE SET state='running', details='', fingerprint='', approvedTree='', humanChecks='', humanChecksTicked='', humanChecksRevision=humanChecksRevision+1, humanChecksGeneration=humanChecksGeneration+1, startedAt=excluded.startedAt, finishedAt=NULL, requeued=0 WHERE requeued=1`).run(cardId, runId, now());
       this.db.exec("COMMIT");
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
   }
   finishAutoReview(runId: string, state: "needs_human" | "approved" | "merged" | "pull_request", details: string, fingerprint = "", changes?: { path: string; line?: number; comment: string }[], handoff = "",
-    { humanChecks, reviewed }: { humanChecks?: string[]; reviewed?: { base: string; tree: string } } = {}): void {
-    this.db.prepare("UPDATE auto_review_jobs SET state=?, details=?, fingerprint=?, finishedAt=?, changes=?, handoff=?, humanChecks=?, humanChecksTicked='', humanChecksRevision=humanChecksRevision+1, humanChecksGeneration=humanChecksGeneration+1, reviewedBase=?, reviewedTree=? WHERE runId=? AND state='running'")
-      .run(state, redact(details).slice(0, 4000), fingerprint, now(), changes ? JSON.stringify(redactValue(changes)) : "", redact(handoff), humanChecks?.length ? JSON.stringify(redactValue(humanChecks)) : "", reviewed?.base ?? "", reviewed?.tree ?? "", runId);
+    { humanChecks, reviewed, approvedTree }: { humanChecks?: string[]; reviewed?: { base: string; tree: string }; approvedTree?: string } = {}): void {
+    this.db.prepare("UPDATE auto_review_jobs SET state=?, details=?, fingerprint=?, finishedAt=?, changes=?, handoff=?, humanChecks=?, humanChecksTicked='', humanChecksRevision=humanChecksRevision+1, humanChecksGeneration=humanChecksGeneration+1, reviewedBase=?, reviewedTree=?, approvedTree=? WHERE runId=? AND state='running'")
+      .run(state, redact(details).slice(0, 4000), fingerprint, now(), changes ? JSON.stringify(redactValue(changes)) : "", redact(handoff), humanChecks?.length ? JSON.stringify(redactValue(humanChecks)) : "", reviewed?.base ?? "", reviewed?.tree ?? "", approvedTree ?? "", runId);
   }
   /** Ticks or unticks one of the checks the agent reviewer left for a person on this run. Ticks belong to the run. */
   tickHumanCheck(cardId: string, runId: string, revision: number, index: number, ticked: boolean): AutoReviewJob {

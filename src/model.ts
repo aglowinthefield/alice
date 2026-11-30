@@ -66,6 +66,10 @@ export type Board = {
   /** Build caches card worktrees share with the main checkout (shared/shared-caches.ts). */
   sharedCaches?: string[];
   autoPullRequestEnabled?: boolean;
+  /** github-pr boards: Topiary merges a card's PR once the agent approved it and its checks pass. */
+  autoMergeEnabled?: boolean;
+  /** The main commit whose failing checks paused automatic merging; empty when it is not paused. */
+  autoMergePausedSha?: string;
   autoReviewEnabled: boolean;
   autoReviewEnabledAt: string | null;
   /** Spend limits (daily starts, cost budget, review diff caps) apply only when on; off by default. */

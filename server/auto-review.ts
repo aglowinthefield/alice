@@ -269,8 +269,8 @@ export class AutoReview {
     try { this.board.beginAutoReview(card.id, run.id); }
     catch { return; } // Another action changed the candidate before it could be claimed.
     let fingerprint = "", work = "";
-    /** The checks of an approval whose work was verified unchanged; kept if opening the pull request fails. */
-    let approvedChecks: string[] | undefined;
+    /** The checks and tree of an approval whose work was verified unchanged; kept if opening the pull request fails. */
+    let approvedChecks: string[] | undefined, approvedTree: string | undefined;
     // Local main moves while a review runs (another card merges, an update fast-forwards it), which changes the
     // fingerprint but not this card's work. Only a new run or a new tree stops the review; when only main moved,
     // carry on with the fingerprint for the current main.
@@ -342,9 +342,11 @@ export class AutoReview {
         console.error(`Auto-review left card ${card.id} for a human: ${verdict.verdict}`);
         return;
       }
-      const checks = { humanChecks: verdict.humanChecks };
+      // The tree is what automatic merging later matches against the PR head (delivery/I5), so a re-push needs a new approval.
+      const checks = { humanChecks: verdict.humanChecks, approvedTree: reviewed.tree };
       // The work is verified unchanged, so a failed draft or push below still leaves this list for the person.
       approvedChecks = verdict.humanChecks;
+      approvedTree = reviewed.tree;
       // Nothing merges into local main without a person: on a local board, and on a pull-request board where Topiary
       // cannot push, the agent's approval is advice and the card waits in Review for Approve.
       if (!pullRequests || !this.openPullRequest) {
@@ -374,7 +376,7 @@ export class AutoReview {
       // Reviewer stderr can hold secrets, so the public pull request note never carries it. Only errors Topiary wrote
       // for this purpose are published; push, hook, git and reviewer failures stay local.
       const publicReason = error instanceof PublicReviewError ? reason : error instanceof ReviewerError ? "the agent reviewer failed or gave no usable verdict" : "Topiary hit an error; see the card's auto-review details";
-      this.board.finishAutoReview(run.id, "needs_human", reason, fingerprint, undefined, `The agent review stopped before a verdict: ${publicReason}`, { humanChecks: approvedChecks });
+      this.board.finishAutoReview(run.id, "needs_human", reason, fingerprint, undefined, `The agent review stopped before a verdict: ${publicReason}`, { humanChecks: approvedChecks, approvedTree });
       console.error(`Auto-review left card ${card.id} for a human: ${reason}`);
     }
   }

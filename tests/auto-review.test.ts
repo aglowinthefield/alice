@@ -602,7 +602,7 @@ test("on a pull-request board an agent approval opens the pull request, and the 
     const auto = new AutoReview(item.board, new Integration(item.board, item.data), join(item.dir, "fake-pi"), undefined, async (card, fingerprint) => {
       opened.push({ cardId: card.id, fingerprint });
       item.board.recordPullRequest(card.id, { number: 7, url: "https://github.com/example/repo/pull/7", state: "OPEN" });
-      item.board.recordPullRequestPush(card.id, current.run.id);
+      item.board.recordPullRequestPush(card.id, current.run.id, null);
       return item.board.getCard(card.id)!;
     });
     await auto.tick();
@@ -611,6 +611,7 @@ test("on a pull-request board an agent approval opens the pull request, and the 
     assert.match(opened[0].fingerprint, /^[a-f0-9]{64}$/);
     assert.equal(job?.state, "pull_request");
     assert.equal(job?.details, "Diff is small and correct\n\nOpened https://github.com/example/repo/pull/7");
+    assert.equal(job?.approvedTree, new Integration(item.board, item.data).reviewState(card).work.split(":")[1], "the approval keeps the tree it approved, which automatic merging matches against the PR head");
     assert.equal(card.status, "review");
     assert.equal(card.reviewWait, "github", "the card waits for the pull request to merge, not for a person");
     assert.equal(readFileSync(join(item.repo, "README.md"), "utf8"), "original\n", "local main is untouched");

@@ -2712,6 +2712,19 @@ export function App() {
               </Button>
             </HouseCard>
           )}
+        {currentBoard?.integration === "github-pr" &&
+          currentBoard.autoMergeEnabled &&
+          currentBoard.autoMergePausedSha && (
+            <HouseCard
+              tone="warning"
+              role="status"
+              className="mx-6 mb-4 text-sm lg:mx-10"
+            >
+              Automatic merging is paused: main&apos;s latest commit{" "}
+              {currentBoard.autoMergePausedSha.slice(0, 12)} fails its checks.
+              It resumes when a newer commit on main passes.
+            </HouseCard>
+          )}
         {!selected && mergeConflicts.length > 0 && (
           <HouseCard
             tone="danger"
@@ -3844,6 +3857,46 @@ export function App() {
                       sends back runs again. A card it hands to a person, or a
                       card with no reruns left, gets a draft pull request with
                       its findings.
+                    </span>
+                  </span>
+                </label>
+              )}
+              {(editingBoard.integration ?? "local") === "github-pr" && (
+                <label className="mt-4 flex items-start gap-2 text-xs">
+                  <input
+                    type="checkbox"
+                    aria-label="Merge automatically"
+                    checked={editingBoard.autoMergeEnabled ?? false}
+                    disabled={busy}
+                    onChange={(event) => {
+                      const autoMergeEnabled = event.target.checked;
+                      void action(async () => {
+                        const updated = await api<Board>(
+                          `/boards/${editingBoard.id}/settings`,
+                          {
+                            method: "PATCH",
+                            body: JSON.stringify({ autoMergeEnabled }),
+                          },
+                        );
+                        setBoards((previous) =>
+                          previous.map((item) =>
+                            item.id === updated.id ? updated : item,
+                          ),
+                        );
+                        setEditingBoard(updated);
+                      });
+                    }}
+                    className="mt-0.5 accent-primary"
+                  />
+                  <span>
+                    Merge automatically
+                    <span className="block text-muted-foreground">
+                      Topiary squash-merges a card&apos;s pull request once the
+                      agent reviewer approved its latest attempt, you ticked
+                      every check it left for you, the head is the commit
+                      Topiary pushed, GitHub reports no conflict and its checks
+                      pass. It pauses while main&apos;s latest commit fails its
+                      checks.
                     </span>
                   </span>
                 </label>

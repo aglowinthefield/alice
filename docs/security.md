@@ -102,6 +102,7 @@ Outside that directory:
 | Unattended review approves (pull request board) | `topiary/<card>` and the PR | The agent reviewer |
 | **Open pull requests automatically** is on | `topiary/<card>` and its first PR, as soon as a run reaches Review | Nobody reviewed it; the PR comment says so |
 | Both of the above are on | The reviewer goes first. Its approval opens the PR. When it hands the card to a person or runs out of reruns, Topiary still pushes and opens a **draft** PR with its findings. | The agent reviewer, then nobody |
+| **Merge automatically** is on (pull request board, the default) | `gh pr merge --squash --match-head-commit <head>` on the card's PR, never `--admin`. Only when the agent reviewer approved the exact tree at the head on the latest attempt, every check it left for a person is ticked, the head is the commit Topiary pushed and holds all the card's local work, and GitHub reports the PR targets main with no conflict, no merge queue and passing checks, while main's tip isn't failing. | The agent reviewer, plus you for any checks it left for a person |
 | CI fix run reaches Review | The fix, to the same PR | Topiary, up to 3 CI fixes per card |
 | Conflict repair run reaches Review (the PR conflicts with `main`) | The merge with `main`, to the same PR | Topiary, up to 3 repairs per card |
 | **Publish as PR** | The approved commit to `topiary/<card>` | You |

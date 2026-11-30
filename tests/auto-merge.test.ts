@@ -1,0 +1,329 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { Board } from "../server/board.js";
+import { Integration } from "../server/integration.js";
+import { fixture, type Fixture, git, commitArgs, reviewedCard, approve } from "./github-pr-fixture.js";
+
+// delivery/I5: GitHub sync squash-merges an agent-approved card's PR on its own when every condition holds.
+
+const passing = [{ name: "test", workflowName: "CI", status: "COMPLETED", conclusion: "SUCCESS", startedAt: "2026-01-01T00:00:00Z" }];
+
+/** Sets fields on one PR (all of them when `number` is omitted), keeping the rest. */
+const setPr = (f: Fixture, fields: Record<string, unknown>, number?: number) =>
+  f.setPrs(f.prs().map(pr => number === undefined || pr.number === number ? { ...pr, ...fields } : pr));
+/** Sets the combined checks GitHub reports for commits, by sha. */
+const setChecks = (f: Fixture, states: Record<string, string>) => {
+  const file = join(f.ghDir, "commit-checks.json");
+  writeFileSync(file, JSON.stringify({ ...(existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {}), ...states }));
+};
+const mainSha = (f: Fixture) => git(f.origin, "rev-parse", "main");
+const merges = (f: Fixture) => f.calls().filter(call => call[0] === "pr" && call[1] === "merge");
+const sync = (f: Fixture) => f.sync.syncBoard(f.repoBoard.id);
+const db = <T>(f: Fixture, use: (db: DatabaseSync) => T) => { const handle = new DatabaseSync(join(f.dir, "board.sqlite")); try { return use(handle); } finally { handle.close(); } };
+
+/**
+ * A card whose run reached Review and that Topiary pushed as a PR, open, mergeable, its head's checks passing and main
+ * passing. `verdict` "approve" records the agent reviewer's approval of the exact tree Topiary pushed (as AutoReview
+ * does); "handoff" records a hand-off to a person, which the operator's Approve then resolves.
+ */
+async function pushedCard(f: Fixture, { humanChecks, verdict = "approve" }: { humanChecks?: string[]; verdict?: "approve" | "handoff" } = {}) {
+  f.board.setAutoReview(f.repoBoard.id, true);
+  const card = await reviewedCard(f, `Card ${f.prs().length + 1}`);
+  const run = f.board.listRuns(card.id)[0];
+  const tree = new Integration(f.board, f.data).reviewState(card).work.split(":")[1];
+  f.board.beginAutoReview(card.id, run.id);
+  if (verdict === "approve") f.board.finishAutoReview(run.id, "pull_request", "Looks right", "", undefined, "", { humanChecks, approvedTree: tree });
+  else f.board.finishAutoReview(run.id, "needs_human", "Agent requested human review: product call", "", undefined, "The agent reviewer left this for a person", { humanChecks });
+  await approve(f, card.id);
+  const head = git(f.origin, "rev-parse", `topiary/${card.id}`), number = f.board.getCard(card.id)!.prNumber!;
+  setPr(f, { headRefOid: head, mergeable: "MERGEABLE", statusCheckRollup: passing }, number);
+  setChecks(f, { [head]: "SUCCESS", [mainSha(f)]: "SUCCESS" });
+  return { card, run, head, number, tree };
+}
+
+test("auto-merge: an agent-approved PR with every condition met is squash-merged at the pushed head, and the PR says why", async () => {
+  const f = fixture();
+  try {
+    const { card, head } = await pushedCard(f);
+    assert.equal(f.board.getCard(card.id)!.prPushedSha, head);
+    await sync(f);
+    assert.deepEqual(merges(f), [["pr", "merge", "100", "--repo", "acme/widgets", "--squash", "--match-head-commit", head]]);
+    assert.ok(!f.calls().some(call => call.includes("--admin")));
+    const comment = f.comments().find(item => item.body.includes("Topiary squash-merged this pull request"));
+    assert.ok(comment, "a PR comment says Topiary merged it");
+    assert.match(comment.body, /agent reviewer approved attempt 1 at this exact tree.*no checks for a person.*commit Topiary pushed.*no conflict.*combined checks passed/);
+    assert.equal(f.board.getCard(card.id)!.prError, null);
+  } finally { f.cleanup(); }
+});
+
+test("auto-merge: each unmet condition leaves the PR for a person", async () => {
+  const cases: [string, (f: Fixture, ctx: Awaited<ReturnType<typeof pushedCard>>) => void][] = [
+    ["Merge automatically is off", f => f.board.setAutoMerge(f.repoBoard.id, false)],
+    ["Topiary requeued the review after changing the work", (f, { card, run }) => f.board.requeueAutoReview(card.id, run.id)],
+    ["the PR list shows a failing check", f => setPr(f, { statusCheckRollup: [{ ...passing[0], conclusion: "FAILURE" }] })],
+    ["the PR list shows a running check", f => setPr(f, { statusCheckRollup: [{ ...passing[0], status: "IN_PROGRESS", conclusion: "" }] })],
+    ["the head has no checks", (f, { head }) => { setPr(f, { statusCheckRollup: [] }); setChecks(f, { [head]: "" }); }],
+    ["GitHub's combined state for the head is failing though the list looks green", (f, { head }) => setChecks(f, { [head]: "FAILURE" })],
+    ["a stale check: the list counts it as passing, GitHub's combined state does not", (f, { head }) => { setPr(f, { statusCheckRollup: [{ ...passing[0], conclusion: "STALE" }] }); setChecks(f, { [head]: "PENDING" }); }],
+    ["GitHub reports a conflict", f => setPr(f, { mergeable: "CONFLICTING" })],
+    ["GitHub has not worked out whether it conflicts", f => setPr(f, { mergeable: "UNKNOWN" })],
+    ["the PR is a draft", f => setPr(f, { isDraft: true })],
+    ["the PR was retargeted to another branch", f => setPr(f, { baseRefName: "release" })],
+    ["a person requested changes", (f, { card, run }) => db(f, handle => handle.prepare("INSERT INTO review_comments(id, cardId, runId, fingerprint, path, line, fileLine, kind, code, body, state, createdAt) VALUES ('c1', ?, ?, '', 'a', 1, 1, 'add', '', 'no', 'requested', '2026-01-01')").run(card.id, run.id))],
+  ];
+  for (const [name, change] of cases) {
+    const f = fixture();
+    try {
+      const ctx = await pushedCard(f);
+      change(f, ctx);
+      await sync(f);
+      assert.deepEqual(merges(f), [], name);
+      assert.equal(f.prs()[0].state, "OPEN", name);
+    } finally { f.cleanup(); }
+  }
+});
+
+test("auto-merge: every check for a person must be ticked", async () => {
+  const f = fixture();
+  try {
+    const { card, run, head } = await pushedCard(f, { humanChecks: ["Open it on a phone", "Check dark mode"] });
+    f.board.tickHumanCheck(card.id, run.id, f.board.getAutoReviewJob(run.id)!.humanChecksRevision, 0, true);
+    await sync(f);
+    assert.deepEqual(merges(f), [], "one of two checks for a person is unticked");
+    f.board.tickHumanCheck(card.id, run.id, f.board.getAutoReviewJob(run.id)!.humanChecksRevision, 1, true);
+    await sync(f);
+    assert.deepEqual(merges(f).map(call => call.at(-1)), [head]);
+    assert.match(f.comments().at(-1)!.body, /all 2 of its checks for a person are ticked/);
+  } finally { f.cleanup(); }
+});
+
+test("auto-merge: work re-pushed within the same attempt needs a new agent approval (delivery/I2)", async () => {
+  const f = fixture();
+  try {
+    const { card, head } = await pushedCard(f);
+    writeFileSync(join(f.data, "worktrees", card.id, "feature.txt"), "edited after the agent approved\n");
+    await approve(f, card.id);
+    const repushed = git(f.origin, "rev-parse", `topiary/${card.id}`);
+    assert.notEqual(repushed, head);
+    assert.equal(f.board.getCard(card.id)!.prPushedSha, repushed, "Topiary pushed it, in the same attempt");
+    setPr(f, { headRefOid: repushed });
+    setChecks(f, { [repushed]: "SUCCESS" });
+    await sync(f);
+    assert.deepEqual(merges(f), []);
+  } finally { f.cleanup(); }
+});
+
+test("auto-merge: a hand-off a person approved and a review from before approvals were kept are not agent approvals", async () => {
+  const handoff = fixture();
+  try {
+    const { run } = await pushedCard(handoff, { verdict: "handoff" });
+    assert.equal(handoff.board.getAutoReviewJob(run.id)!.state, "pull_request", "the operator's Approve resolved the hand-off");
+    await sync(handoff);
+    assert.deepEqual(merges(handoff), []);
+  } finally { handoff.cleanup(); }
+  const legacy = fixture();
+  try {
+    const { run } = await pushedCard(legacy);
+    db(legacy, handle => handle.prepare("UPDATE auto_review_jobs SET approvedTree='' WHERE runId=?").run(run.id));
+    await sync(legacy);
+    assert.deepEqual(merges(legacy), []);
+  } finally { legacy.cleanup(); }
+});
+
+test("auto-merge: a PR head moved by someone else's commit is not merged", async () => {
+  const f = fixture();
+  try {
+    const { card, head } = await pushedCard(f);
+    git(f.upstream, "fetch", "-q", "origin", `topiary/${card.id}`);
+    git(f.upstream, "checkout", "-q", "-b", "theirs", "FETCH_HEAD");
+    writeFileSync(join(f.upstream, "theirs.txt"), "someone else's change\n");
+    git(f.upstream, "add", "theirs.txt"); git(f.upstream, ...commitArgs, "their commit");
+    git(f.upstream, "push", "-q", "origin", `HEAD:topiary/${card.id}`);
+    const moved = git(f.upstream, "rev-parse", "HEAD");
+    setPr(f, { headRefOid: moved });
+    setChecks(f, { [moved]: "SUCCESS" });
+    await sync(f);
+    assert.notEqual(moved, head);
+    assert.deepEqual(merges(f), []);
+  } finally { f.cleanup(); }
+});
+
+test("auto-merge: a clean local commit beyond the PR head blocks the merge, and a merge on GitHub keeps it (delivery/I3)", async () => {
+  const f = fixture();
+  try {
+    const { card, head, number } = await pushedCard(f);
+    const worktree = join(f.data, "worktrees", card.id);
+    writeFileSync(join(worktree, "local.txt"), "not pushed\n");
+    git(worktree, "add", "local.txt"); git(worktree, ...commitArgs, "local only");
+    const local = git(worktree, "rev-parse", "HEAD");
+    await sync(f);
+    assert.deepEqual(merges(f), [], "the local commit is not in the PR");
+
+    // A person merges the older head on GitHub: the card is Done, but its worktree and branch keep the local commit.
+    const merge = f.squashMerge(`topiary/${card.id}`);
+    setPr(f, { state: "MERGED", mergedAt: new Date().toISOString(), mergeCommit: { oid: merge }, headRefOid: head }, number);
+    await sync(f);
+    assert.equal(f.board.getCard(card.id)!.status, "done");
+    assert.ok(existsSync(worktree), "the worktree is kept");
+    assert.equal(git(f.repo, "rev-parse", `topiary/${card.id}`), local, "the branch is kept");
+    assert.ok(f.board.listCardEvents(card.id).some(event => /kept the worktree and branch: the card's worktree has commits the pull request lacks/.test(event.reason)));
+  } finally { f.cleanup(); }
+});
+
+test("auto-merge: eligibility is checked again after the GitHub lookups, just before the merge", async () => {
+  const cases: [string, (f: Fixture, ctx: Awaited<ReturnType<typeof pushedCard>>) => void][] = [
+    ["Merge automatically turned off", f => f.board.setAutoMerge(f.repoBoard.id, false)],
+    ["a tick revoked", (f, { card, run }) => f.board.tickHumanCheck(card.id, run.id, f.board.getAutoReviewJob(run.id)!.humanChecksRevision, 0, false)],
+    ["the PR link changed", (f, { card }) => f.board.setPullRequestOverride(card.id, "https://github.com/acme/widgets/pull/555")],
+    ["a newer attempt", (f, { card }) => db(f, handle => handle.prepare("INSERT INTO runs(id, cardId, attempt, status, sessionId, startedAt, finishedAt) VALUES ('newer', ?, 2, 'review', 's', '2026-01-02', '2026-01-02')").run(card.id))],
+  ];
+  for (const [name, change] of cases) {
+    const f = fixture();
+    try {
+      const ctx = await pushedCard(f, { humanChecks: ["Look at it"] });
+      f.board.tickHumanCheck(ctx.card.id, ctx.run.id, f.board.getAutoReviewJob(ctx.run.id)!.humanChecksRevision, 0, true);
+      const lookup = f.github.mergeState.bind(f.github);
+      let changed = false;
+      f.github.mergeState = async (repo, number) => {
+        const state = await lookup(repo, number);
+        if (!changed) { changed = true; change(f, ctx); }
+        return state;
+      };
+      await sync(f);
+      assert.ok(changed, name);
+      assert.deepEqual(merges(f), [], name);
+    } finally { f.cleanup(); }
+  }
+});
+
+test("auto-merge: a gh refusal goes on the card, that head is not tried again, and the card waits for a person", async () => {
+  const f = fixture();
+  try {
+    const { card, head } = await pushedCard(f);
+    writeFileSync(join(f.ghDir, "merge-error"), "X Pull request acme/widgets#100 is not mergeable: the base branch policy prohibits the merge.\n");
+    await sync(f);
+    assert.equal(merges(f).length, 1);
+    const error = f.board.getCard(card.id)!.prError ?? "";
+    assert.match(error, new RegExp(`did not merge this pull request automatically at ${head.slice(0, 12)}: GitHub refused it: .*base branch policy prohibits the merge`));
+    assert.ok(!f.comments().some(item => item.body.includes("squash-merged")));
+    rmSync(join(f.ghDir, "merge-error"));
+    await sync(f);
+    assert.equal(merges(f).length, 1, "the refused head is not tried again");
+    const after = f.board.getCard(card.id)!;
+    assert.equal(after.prError, error, "the refusal stays on the card");
+    assert.equal(after.status, "review");
+    assert.equal(after.reviewWait, "github");
+  } finally { f.cleanup(); }
+});
+
+test("auto-merge: a sign-out refusal goes on the card with its retry guard before the board stops", async () => {
+  const f = fixture();
+  try {
+    const { card } = await pushedCard(f);
+    writeFileSync(join(f.ghDir, "merge-error"), "HTTP 401: Bad credentials (https://api.github.com/graphql)\n");
+    await sync(f);
+    assert.match(f.board.getBoard(f.repoBoard.id)!.integrationError, /not signed in/);
+    assert.match(f.board.getCard(card.id)!.prError ?? "", /GitHub refused it: .*HTTP 401: Bad credentials/);
+    rmSync(join(f.ghDir, "merge-error"));
+    await sync(f);
+    assert.equal(merges(f).length, 1, "the refused head is not tried again after signing back in");
+  } finally { f.cleanup(); }
+});
+
+test("auto-merge: gh exiting 0 is not proof Topiary merged it", async () => {
+  for (const [outcome, expected] of [["queue", /still open and in the merge queue/], ["noop", /still open\./]] as const) {
+    const f = fixture();
+    try {
+      const { card } = await pushedCard(f);
+      writeFileSync(join(f.ghDir, "merge-outcome"), outcome);
+      await sync(f);
+      assert.equal(merges(f).length, 1, outcome);
+      assert.match(f.board.getCard(card.id)!.prError ?? "", expected, outcome);
+      assert.ok(!f.comments().some(item => item.body.includes("squash-merged")), outcome);
+      await sync(f);
+      assert.equal(merges(f).length, 1, `${outcome}: not tried again`);
+    } finally { f.cleanup(); }
+  }
+  const f = fixture();
+  try {
+    const { card } = await pushedCard(f);
+    writeFileSync(join(f.ghDir, "merge-outcome"), "other");
+    await sync(f);
+    assert.ok(!f.comments().some(item => item.body.includes("squash-merged")), "someone else merged it first; Topiary claims nothing");
+    assert.ok(!f.board.listCardEvents(card.id).some(event => event.reason.includes("squash-merged")));
+  } finally { f.cleanup(); }
+});
+
+test("auto-merge: a branch that requires a merge queue is left for a person", async () => {
+  const f = fixture();
+  try {
+    const { card } = await pushedCard(f);
+    setPr(f, { isMergeQueueEnabled: true });
+    await sync(f);
+    assert.deepEqual(merges(f), []);
+    assert.match(f.board.getCard(card.id)!.prError ?? "", /main requires a merge queue/);
+  } finally { f.cleanup(); }
+});
+
+test("auto-merge: a failing main pauses merging even with no PR ready, and a rerun of the same commit does not resume it", async () => {
+  const f = fixture();
+  try {
+    const red = mainSha(f);
+    setChecks(f, { [red]: "FAILURE" });
+    await sync(f);
+    assert.equal(f.board.getBoard(f.repoBoard.id)!.autoMergePausedSha, red, "the banner shows with no card on the board");
+    setChecks(f, { [red]: "SUCCESS" });
+    await sync(f);
+    assert.equal(f.board.getBoard(f.repoBoard.id)!.autoMergePausedSha, red, "the same commit going green keeps the pause");
+    const { head } = await pushedCard(f);
+    await sync(f);
+    assert.deepEqual(merges(f), [], "paused");
+
+    // A newer commit on main whose checks are still running keeps the pause; once it passes, merging resumes.
+    const newer = f.landUpstream("newer.txt");
+    setChecks(f, { [newer]: "PENDING" });
+    await sync(f);
+    assert.equal(f.board.getBoard(f.repoBoard.id)!.autoMergePausedSha, red);
+    assert.deepEqual(merges(f), []);
+    setChecks(f, { [newer]: "SUCCESS" });
+    await sync(f);
+    assert.equal(f.board.getBoard(f.repoBoard.id)!.autoMergePausedSha, "");
+    assert.deepEqual(merges(f).map(call => call.at(-1)), [head]);
+  } finally { f.cleanup(); }
+});
+
+test("auto-merge: main going red during a pass stops the next merge in that pass", async () => {
+  const f = fixture();
+  try {
+    const first = await pushedCard(f), second = await pushedCard(f);
+    const merge = f.github.merge.bind(f.github);
+    f.github.merge = async (repo, number, head) => { await merge(repo, number, head); setChecks(f, { [mainSha(f)]: "FAILURE" }); };
+    await sync(f);
+    assert.equal(merges(f).length, 1, "only the first card in the pass merged");
+    assert.ok([first.head, second.head].includes(merges(f)[0].at(-1)!));
+    assert.equal(f.board.getBoard(f.repoBoard.id)!.autoMergePausedSha, mainSha(f));
+  } finally { f.cleanup(); }
+});
+
+test("auto-merge: Merge automatically is on for new boards, and an upgrade turns it on for every board but silk-remix", () => {
+  const f = fixture();
+  try {
+    assert.equal(f.repoBoard.autoMergeEnabled, true);
+    const path = join(f.dir, "upgrade.sqlite");
+    let board = new Board(path);
+    const widgets = board.addRepo(f.repo), remix = board.addRepo(f.upstream.replace(/upstream$/, "silk-remix"));
+    board.close();
+    const handle = new DatabaseSync(path);
+    handle.exec("ALTER TABLE boards DROP COLUMN autoMergeEnabled; ALTER TABLE boards DROP COLUMN autoMergePausedSha");
+    handle.close();
+    board = new Board(path);
+    try {
+      assert.equal(board.getBoard(widgets.id)!.autoMergeEnabled, true);
+      assert.equal(board.getBoard(remix.id)!.autoMergeEnabled, false);
+      assert.equal(board.getBoard(widgets.id)!.autoMergePausedSha, "");
+    } finally { board.close(); }
+  } finally { f.cleanup(); }
+});

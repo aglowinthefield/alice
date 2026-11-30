@@ -727,7 +727,8 @@ export class Integration {
         this.board.resolveHandoff(run.id);
       }
       this.board.recordPullRequest(card.id, { number: pr.number, url: pr.url, state: "OPEN" });
-      this.board.recordPullRequestPush(card.id, run.id);
+      // Only a commit Topiary pushed itself counts: when origin's branch was ahead, its head is someone else's.
+      this.board.recordPullRequestPush(card.id, run.id, pushed?.sha ?? null);
       return this.board.getCard(card.id)!;
     });
   }

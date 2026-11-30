@@ -23,7 +23,7 @@ function fixture(mode: "github-pr" | "local" = "github-pr") {
   const open = async (card: Card) => {
     opened.push(card.id);
     board.recordPullRequest(card.id, { number: 7, url: "https://github.com/example/repo/pull/7", state: "OPEN" });
-    board.recordPullRequestPush(card.id, board.listRuns(card.id)[0].id);
+    board.recordPullRequestPush(card.id, board.listRuns(card.id)[0].id, null);
     return board.getCard(card.id)!;
   };
   function reviewedCard() {

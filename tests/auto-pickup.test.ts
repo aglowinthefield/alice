@@ -311,7 +311,7 @@ test("an automatic pull request draft waits for an agent slot, holds one while i
     const drafted = new Promise<void>(resolve => { finishDraft = resolve; });
     const auto = new AutoPullRequest(item.board, () => "f".repeat(64), async () => { drafts++; await drafted; return { title: "t", body: "b" }; }, async card => {
       item.board.recordPullRequest(card.id, { number: 7, url: "https://github.com/example/repo/pull/7", state: "OPEN" });
-      item.board.recordPullRequestPush(card.id, run.id);
+      item.board.recordPullRequestPush(card.id, run.id, null);
       return item.board.getCard(card.id)!;
     });
     // Two runs Topiary started hold both slots, so the draft waits for one.

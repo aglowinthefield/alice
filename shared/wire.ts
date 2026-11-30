@@ -68,6 +68,10 @@ type CardPullRequest = {
   ciReworks: number;
   ciReworkSha: string | null;
   prPushedRunId: string | null;
+  /** The commit Topiary pushed for `prPushedRunId`, or null when the PR head is not one it pushed; automatic merging needs the PR head to match. */
+  prPushedSha: string | null;
+  /** `gh pr merge` refused this PR head: `<sha> <gh error>`. Automatic merging leaves that head for a person. */
+  autoMergeRefusal: string | null;
   prCiPending: number;
   conflictRepairs: number;
   conflictRepairKey: string | null;

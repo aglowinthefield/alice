@@ -1,4 +1,4 @@
-import { execFile, execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -10,7 +10,6 @@ import { semanticTitleProblem } from "../src/pr-title.js";
 import { githubMarkdown } from "./github-markdown.js";
 import { githubRepo } from "./github-url.js";
 import { commitIdentityArgs } from "./git-identity.js";
-import { killTree } from "./platform.js";
 import { behindOriginMessage, compareWithOriginMain, fetchOriginBestEffort, hasOrigin, syncMainWithOrigin } from "./origin.js";
 
 function gitCommand(repo: string, args: string[], index?: string, raw = false, maxBuffer = 8 * 1024 * 1024): string {
@@ -214,14 +213,20 @@ export class CommitHookError extends Error {
   constructor(message: string, readonly output: string) { super(message); }
 }
 
+/** Kills a child started with `detached`, and what it started, such as a hook's test run. */
+function killGroup(child: ChildProcess) {
+  if (child.pid === undefined || child.exitCode !== null) return;
+  try { if (process.platform === "win32") child.kill(); else process.kill(-child.pid, "SIGTERM"); }
+  catch { child.kill(); }
+}
+
 /** Git without blocking the server, for commands that run hooks. Rejects with the end of their output; aborting kills them. */
 function gitAsync(cwd: string, args: string[], signal: AbortSignal): Promise<string> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) { reject(new Error("Cancelled")); return; }
     const child = spawn("git", ["-C", cwd, ...args], { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, GIT_TERMINAL_PROMPT: "0" }, detached: process.platform !== "win32" });
     let stdout = "", output = "";
-    // Detached, so aborting ends Git and what it started, such as a hook's test run.
-    const abort = () => killTree(child);
+    const abort = () => killGroup(child);
     signal.addEventListener("abort", abort, { once: true });
     child.stdout.on("data", (chunk: Buffer) => { stdout += chunk.toString(); output = (output + chunk.toString()).slice(-8000); });
     child.stderr.on("data", (chunk: Buffer) => { output = (output + chunk.toString()).slice(-8000); });
@@ -243,7 +248,7 @@ export function pushBranch(cwd: string, refspec: string, onLine: (line: string, 
   return new Promise((resolve, reject) => {
     if (options.signal?.aborted) { reject(new Error("Cancelled")); return; }
     const child = spawn("git", ["-C", cwd, "push", "--progress", ...(options.flags ?? []), "origin", refspec], { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, GIT_TERMINAL_PROMPT: "0" }, detached: !!options.signal && process.platform !== "win32" });
-    const abort = () => killTree(child);
+    const abort = () => killGroup(child);
     options.signal?.addEventListener("abort", abort, { once: true });
     const output: string[] = [];
     // Per stream: text not yet ended by a newline, and whether the next line redraws the last (after a bare \r).

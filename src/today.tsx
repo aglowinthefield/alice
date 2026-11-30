@@ -14,11 +14,11 @@ import { Checkbox } from "./components/ui/checkbox";
 import { Input, Select } from "./components/ui/input";
 import { Circled } from "./components/ui/pen-mark";
 import { cn } from "./lib/utils";
-import { date, newIdempotencyKey } from "./api.js";
+import { CardDraft, date, type Created } from "./api.js";
 import { formatCost } from "./usage.js";
-import { trustModel } from "./confirm.js";
 import { repoName } from "./repo-appearance.js";
 import {
+  laneName,
   needsYouLabels,
   reviewOrder,
   reviewWaitText,
@@ -33,11 +33,6 @@ import {
   reviewAgeDays,
 } from "./stale-review.js";
 import topiaryLine from "./topiary-line.png";
-import {
-  PI_INSTALL_URL,
-  PI_MIN_VERSION,
-  PI_PROVIDERS_URL,
-} from "../shared/pi.js";
 
 /** Review cards past their board's stale threshold, oldest first: what the daily push digest lists. */
 const staleReviewCards = (cards: Card[], boards: Board[], now = Date.now()) =>
@@ -57,8 +52,6 @@ const staleReviewCards = (cards: Card[], boards: Board[], now = Date.now()) =>
 
 type Props = {
   boards: Board[];
-  /** The boards list loaded and holds no repositories: show how to get started instead of "Nothing needs you". */
-  firstRun: boolean;
   cards: Card[];
   /** When you last opened Topiary. Cards finished after it count as new. */
   since: string;
@@ -69,18 +62,12 @@ type Props = {
   /** Starts a run that first brings the card's work up to date with main. */
   onRunAgain: (card: Card) => void;
   onClose: (card: Card) => void;
-  /** Captured cards start in Ready unless `triage` holds them for review. Resolves to the new card, or null on failure. */
-  onCapture: (
-    board: Board,
-    title: string,
-    triage: boolean,
-    /** The same for every try of one capture, so a retry after a lost reply returns the card already made. */
-    key: string,
-  ) => Promise<Card | null>;
+  /** Runs one try of a capture (Ready unless `triage` holds it), reporting a failure on the page. Resolves null on failure. */
+  onCapture: (attempt: () => Promise<Created>) => Promise<Created | null>;
 };
 
 // Topiary and her bubble stand to the right once the page is wide enough that they cover nothing; the column leaves them room.
-const wide = "@min-[64rem]:block";
+export const wide = "@min-[64rem]:block";
 const column =
   "relative z-10 w-full max-w-[640px] @min-[64rem]:w-[min(640px,calc(100%-300px))]";
 
@@ -93,7 +80,6 @@ const days = (count: number) => `${count} ${count === 1 ? "day" : "days"}`;
 
 export function Today({
   boards,
-  firstRun,
   cards,
   since,
   onOpen,
@@ -181,12 +167,10 @@ export function Today({
             {reviews === 1 ? "card" : "cards"}
           </Button>
         )}
-        {attention.length === 0 &&
-          (firstRun ? (
-            <FirstRun />
-          ) : (
-            <EmptyState mark="tick">Nothing needs you.</EmptyState>
-          ))}
+        {/* With no boards, setup stands in for Today, so an empty list here means a quiet day. */}
+        {attention.length === 0 && (
+          <EmptyState mark="tick">Nothing needs you.</EmptyState>
+        )}
         <CardList
           cards={attention}
           onOpen={onOpen}
@@ -218,60 +202,14 @@ export function Today({
   );
 }
 
-const docLink = "underline underline-offset-2 hover:text-ink";
-
-/** What Today says before there is a board: add a repository, what a run can reach, and get Pi working first. */
-function FirstRun() {
-  return (
-    <EmptyState
-      mark="star"
-      action={
-        <>
-          <a
-            href={trustModel.href}
-            target="_blank"
-            rel="noreferrer"
-            className="text-sm text-primary underline underline-offset-2"
-          >
-            {trustModel.label}
-          </a>
-          <p className="m-0 max-w-[60ch] text-sm text-ink-muted">
-            Cards run on Pi {PI_MIN_VERSION} or newer.{" "}
-            <a
-              href={PI_INSTALL_URL}
-              target="_blank"
-              rel="noopener noreferrer"
-              className={docLink}
-            >
-              Install Pi
-            </a>{" "}
-            and{" "}
-            <a
-              href={PI_PROVIDERS_URL}
-              target="_blank"
-              rel="noopener noreferrer"
-              className={docLink}
-            >
-              set up a model provider
-            </a>
-            , then run <code>topiary doctor</code> to check your setup.
-          </p>
-        </>
-      }
-    >
-      Add a repository from the sidebar to start.
-    </EmptyState>
-  );
-}
-
 /** A small-print heading ruled across to its tally. */
-function Section({
+export function Section({
   title,
   count,
   children,
 }: {
   title: string;
-  count: number;
+  count: ReactNode;
   children: ReactNode;
 }) {
   const id = `today-${title.toLowerCase().replace(/\W+/g, "-")}`;
@@ -422,8 +360,8 @@ function Capture({
   // blocks it at once; the state disables Add.
   const pending = useRef(false);
   const [adding, setAdding] = useState(false);
-  // Kept until a card is confirmed, so trying again after a failure can't make a second one.
-  const key = useRef<string | null>(null);
+  // Keeps one key until a card is confirmed, so trying again after a failure can't make a second one.
+  const [draft] = useState(() => new CardDraft());
   const board =
     boards.find((item) => item.id === boardId) ?? boards[0] ?? undefined;
   if (!board) return null;
@@ -432,24 +370,25 @@ function Capture({
     if (!title.trim() || pending.current) return;
     pending.current = true;
     setAdding(true);
-    key.current ??= newIdempotencyKey();
-    const card = await onCapture(
-      board,
-      title.trim(),
-      triage,
-      key.current,
+    const result = await onCapture(() =>
+      draft.create(board.id, { title: title.trim(), body: "", triage }),
     ).finally(() => {
       pending.current = false;
       setAdding(false);
     });
-    if (!card) return;
-    key.current = null;
+    if (!result) return;
+    const { card, earlier } = result;
+    // The server decides the lane, so a confirmation names the one it reported.
+    if (earlier) {
+      // The capture was edited after a lost reply, and the try before the edits made a card. The edits stay for Add.
+      setAdded(
+        `"${card.title}" was added to ${repoName(card.repo)} before your edits and is in ${laneName(card.status)} now. Add again to add this one too.`,
+      );
+      return;
+    }
     setTitle("");
     setTriage(false);
-    // The server decides the lane, so the confirmation names the one it reported.
-    setAdded(
-      `Added to ${repoName(board.repo)} ${card.status === "triage" ? "Triage" : "Ready"}`,
-    );
+    setAdded(`Added to ${repoName(board.repo)} ${laneName(card.status)}`);
   };
   return (
     <form onSubmit={submit} className={cn(column, "mt-7")}>

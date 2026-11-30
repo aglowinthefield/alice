@@ -11,21 +11,41 @@ const providerSummaries: Record<ProviderFailureKind, string> = {
   unknown: "Provider request failed",
 };
 
-const RUN_TIMEOUT = /Topiary sent SIGTERM: (\d+)-minute run timeout/;
+const KILL = /^(?:Pi exited \([^)]*\)|Worktrunk pre-start hooks stopped); (?:Topiary|Alice|Bakery) sent SIGTERM: ([^;]*)/;
+const STDERR = "; stderr: ";
 /** The worker leads a run's error with this when the run went over its cost limit, whatever else stopped it. */
 const COST_LIMIT = /^Run cost limit of \$[\d.]+ exceeded: spent (\$[\d.]+)/;
 
-/** True when the operator stopped the run: the worker's error names the "manual stop" it recorded. */
-export function isManualStop(error: string | null): boolean {
-  return !!error && /Topiary sent SIGTERM: manual stop/.test(error);
+/**
+ * Why Topiary killed a run, from the line the worker writes when it does: "Pi exited (…); Topiary sent SIGTERM: <reason>"
+ * ("Alice" or "Bakery" before the renames). That line leads the error, or follows the worker's cost-limit note or its
+ * "[kind: description]; " note after a provider failure, and stderr comes after it. Provider text before it and stderr
+ * after it are never read, so a quoted timeout or stop there does not count. Null when Topiary did not kill the run.
+ */
+function killReason(error: string | null | undefined): string | null {
+  if (!error) return null;
+  const exit = error.replace(new RegExp(`${COST_LIMIT.source}; `), "");
+  const own = KILL.exec(exit);
+  if (own || exit.startsWith("Pi exited (") || exit.startsWith("Worktrunk")) return own?.[1] ?? null;
+  // A provider failure: the worker's exit line is the last one after a note, before the stderr that follows it.
+  const firstNote = exit.indexOf("]; Pi exited (");
+  if (firstNote < 0) return null;
+  const stderr = exit.indexOf(STDERR, firstNote);
+  const head = stderr < 0 ? exit : exit.slice(0, stderr);
+  return KILL.exec(head.slice(head.lastIndexOf("]; Pi exited (") + 3))?.[1] ?? null;
+}
+
+/** True when the operator stopped the run, and Topiary killed it for them. */
+export function isManualStop(error: string | null | undefined): boolean {
+  return killReason(error) === "manual stop";
 }
 
 /**
- * True when Topiary killed the run at its run timeout (see the worker's `finish` call), not for any other failure. A run
- * that also went over its cost limit while it shut down counts as over its cost limit, so the next attempt starts afresh.
+ * True when Topiary killed the run at its run timeout, not for any other failure; the worker continues such a session. A
+ * run that also went over its cost limit while it shut down counts as over its cost limit, so the next attempt starts afresh.
  */
-export function isRunTimeout(error: string | null): boolean {
-  return !!error && !COST_LIMIT.test(error) && RUN_TIMEOUT.test(error);
+export function isRunTimeout(error: string | null | undefined): boolean {
+  return !!error && !COST_LIMIT.test(error) && /^\d+-minute run timeout$/.test(killReason(error) ?? "");
 }
 
 /**
@@ -40,7 +60,7 @@ export function summarizeFailure(input: { error: string | null; failureKind: str
   if (!error) return input.prState === "CLOSED" ? "PR closed unmerged" : null;
   const overCost = error.match(COST_LIMIT);
   if (overCost) return `Over cost limit: ${overCost[1]} spent`;
-  const timeout = error.match(RUN_TIMEOUT);
+  const timeout = killReason(error)?.match(/^(\d+)-minute run timeout$/);
   const stuck = error.match(/; stuck in ([\w-]+) for (\d+) min/);
   if (timeout && stuck && Number(stuck[2]) >= 1) return `Timed out: ${stuck[1]} ran ${stuck[2]} min`;
   if (timeout) return `Timed out after ${timeout[1]} min`;

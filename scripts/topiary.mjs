@@ -1,14 +1,15 @@
 #!/usr/bin/env node
 import { createReadStream } from "node:fs";
-import { stat } from "node:fs/promises";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, extname, resolve, sep } from "node:path";
+import { basename, dirname, extname, join, resolve, sep } from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { doctor, report } from "./doctor.mjs";
 import { commandHelp, overview, suggest, usageLine } from "./cli-help.mjs";
-import { c, columns, layout, paint, pretty } from "./cli-style.mjs";
-import { renderBoard } from "./cli-board.mjs";
+import { c, columns, layout, paint, plain, pretty, watch } from "./cli-style.mjs";
+import { renderBoard, renderRunning, runningLines, runningScreen, runningView } from "./cli-board.mjs";
+import { agentApproved, approveAllOrder, approveInOrder, mergesLocally } from "../shared/card-state.ts";
 import { ACTIONS as SERVICE_ACTIONS, service } from "./service.mjs";
 import { openUrl, runTui } from "./cli-tui.mjs";
 import { formatVersion, readVersion } from "./version.mjs";
@@ -74,11 +75,24 @@ async function request(origin, path, method = "GET", input, timeoutMs = 10000) {
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (error) {
-    throw new Error(`Cannot reach Topiary at ${origin.origin}: ${error instanceof Error ? error.message : error}`);
+    throw new Error(`Cannot reach Topiary at ${origin.origin}: ${plain(error instanceof Error ? error.message : error)}`);
   }
   const data = await response.json().catch(() => null);
-  if (!response.ok) throw new Error(`Topiary ${response.status}: ${data?.error ?? response.statusText}`);
+  // The server's text goes to a terminal, so it loses escape sequences and line breaks on the way.
+  if (!response.ok) throw new Error(`Topiary ${response.status}: ${plain(data?.error ?? response.statusText)}`);
   return data;
+}
+
+// What `topiary approve-approved` last listed, per server and board: `--yes` approves exactly those cards.
+const previewFile = () => join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "topiary", "approve-approved.json");
+async function readPreviews() {
+  try { return JSON.parse(await readFile(previewFile(), "utf8")); } catch { return {}; }
+}
+async function savePreview(key, cards) {
+  const previews = await readPreviews();
+  if (cards) previews[key] = cards; else delete previews[key];
+  await mkdir(dirname(previewFile()), { recursive: true });
+  await writeFile(previewFile(), JSON.stringify(previews));
 }
 
 function selectBoard(boards, selector) {
@@ -185,22 +199,6 @@ function print(data, json, lines) {
   else for (const line of pretty() ? layout(lines) : lines) console.log(line);
 }
 
-// Redraws on the terminal's alternate screen until Ctrl-C, keeping the last good board when a fetch fails.
-async function watch(render) {
-  const out = process.stdout;
-  let last = [], problem = "";
-  const leave = () => { out.write("\x1b[?25h\x1b[?1049l"); process.exit(0); };
-  process.on("SIGINT", leave);
-  out.write("\x1b[?1049h\x1b[?25l");
-  for (;;) {
-    try { last = await render(); problem = ""; } catch (error) { problem = error instanceof Error ? error.message : String(error); }
-    const footer = problem ? c.bad(problem) : c.dim(`updated ${new Date().toLocaleTimeString()} · Ctrl-C to quit`);
-    const room = (out.rows || 24) - 1;
-    out.write(`\x1b[H\x1b[2J${[...last.slice(0, room - 1), footer].join("\n")}`);
-    await new Promise(done => setTimeout(done, 2000));
-  }
-}
-
 // A usage mistake, so it exits 2 like other CLIs (house-style references/cli.md).
 function unknown(name) {
   const near = suggest(name);
@@ -220,7 +218,7 @@ async function main() {
     return;
   }
   const variadic = ["start", "recover", "archive", "add", "purge-attachments", "attach"];
-  const expected = { service: 1, doctor: 0, open: 0, limits: 0, agents: 0, board: 0, "board-add": 0, pr: 1, boards: 0, cards: 0, tui: 0, create: 0, ready: 1, triage: 1, runs: 1, conflicts: 0, show: 1, edit: 1, restore: 1, close: 1, stats: 0, depend: 1, undepend: 1 };
+  const expected = { "approve-approved": 0, service: 1, doctor: 0, open: 0, limits: 0, agents: 0, board: 0, "board-add": 0, pr: 1, boards: 0, cards: 0, running: 0, tui: 0, create: 0, ready: 1, triage: 1, runs: 1, conflicts: 0, show: 1, edit: 1, restore: 1, close: 1, stats: 0, depend: 1, undepend: 1 };
   if (!(command in expected) && command !== "pickup" && !variadic.includes(command)) throw unknown(command);
   if ((command === "board" || command === "board-add" || command === "open") && args.length > 1 || command === "pr" && args.length > 2) throw new Error(`Invalid arguments for ${command}\n${usageLine(command)}`);
   if (command === "attach" && args.length < 2) throw new Error(`attach needs a card ID and at least one file\n${usageLine(command)}`);
@@ -242,7 +240,8 @@ async function main() {
   if (command === "pr") cardId(args[0]);
   if (["show", "edit", "archive", "purge-attachments", "close", "restore", "depend", "undepend"].includes(command)) args.forEach(cardId);
   if (command === "attach") cardId(args[0]);
-  if ((opts.all || opts.watch) && command !== "cards") throw new Error("--all and --watch are only valid with cards");
+  if (opts.all && command !== "cards") throw new Error("--all is only valid with cards");
+  if (opts.watch && command !== "cards" && command !== "running") throw new Error("--watch is only valid with cards or running");
   if (opts.print && command !== "open") throw new Error("--print is only valid with open");
   if (command === "tui" && (opts.json || !process.stdout.isTTY || !process.stdin.isTTY)) throw new Error("tui needs a terminal and no --json; use cards for a pipe");
   if (opts.watch && (opts.json || !process.stdout.isTTY)) throw new Error("--watch needs a terminal and no --json");
@@ -251,7 +250,7 @@ async function main() {
   if ((command === "depend" || command === "undepend") && !opts.on.length) throw new Error(`${command} requires --on CARD_ID`);
   [...opts.after, ...opts.on].forEach(cardId);
   if (command !== "pickup" && (opts.concurrency !== undefined || opts.limit !== undefined || opts.budget !== undefined)) throw new Error("--concurrency, --limit and --budget are only valid with pickup");
-  if (opts.yes && !(command === "ready" || command === "pickup" || command === "start" || command === "recover" || command === "purge-attachments" || command === "service")) throw new Error("--yes is only valid with ready, start, recover, pickup, purge-attachments or service");
+  if (opts.yes && !(command === "ready" || command === "pickup" || command === "start" || command === "recover" || command === "approve-approved" || command === "purge-attachments" || command === "service")) throw new Error("--yes is only valid with ready, start, recover, pickup, approve-approved, purge-attachments or service");
   if (opts.host !== undefined && !(command === "service" && args[0] === "install")) throw new Error("--host is only valid with service install");
   if (command === "service") {
     if (!SERVICE_ACTIONS.includes(args[0])) throw new Error(`Unknown service action: ${args[0]}. Use one of ${SERVICE_ACTIONS.join(", ")}.\n${usageLine(command)}`);
@@ -290,6 +289,15 @@ async function main() {
     const settings = args.length ? await request(origin, "/api/settings", "PATCH", { maxActiveAgents: args[0] === "auto" ? 0 : Number(args[0]) }) : await request(origin, "/api/settings");
     print({ maxActiveAgents: settings.maxActiveAgents, limit: settings.activeAgentsLimit, active: settings.activeAgents }, opts.json,
       [`Agents at once, all boards: ${settings.activeAgentsLimit}${settings.maxActiveAgents ? "" : " (automatic)"}; ${settings.activeAgents} running now. Automatic work waits for a slot; runs you start always start.`]);
+    return;
+  }
+  if (command === "running") {
+    if (opts.board) throw new Error("--board is not valid with running; it covers every board");
+    const load = async () => runningView(...await Promise.all(["/api/running", "/api/cards", "/api/boards"].map(route => request(origin, route))));
+    if (opts.watch) return watch(load, (view, { rows, cols }) => runningScreen(view, { width: cols, rows }));
+    const view = await load();
+    if (opts.json) console.log(JSON.stringify(view, null, 2));
+    else for (const line of pretty() ? renderRunning(view, { width: columns() }) : runningLines(view)) console.log(line);
     return;
   }
   const boards = await request(origin, "/api/boards");
@@ -331,7 +339,7 @@ async function main() {
   const path = `/api/boards/${encodeURIComponent(board.id)}`;
   if (command === "cards") {
     const draw = cards => renderBoard(cards, { width: columns(), all: opts.all, title: board.repo.replace(homedir(), "~") });
-    if (opts.watch) return watch(() => request(origin, `${path}/cards`).then(draw));
+    if (opts.watch) return watch(() => request(origin, `${path}/cards`), draw);
     const cards = await request(origin, `${path}/cards`);
     if (pretty() && !opts.json) for (const line of draw(cards)) console.log(line);
     else print(cards, opts.json, cards.map(item => `${item.id}\t${item.status}\tpriority:${priorityName(item.priority)}\tattempts:${item.attempts ?? 0}\treview-rounds:${item.reviewRounds ?? 0}\t${item.title}`));
@@ -410,6 +418,43 @@ async function main() {
   } else if (command === "close") {
     const card = await request(origin, `${path}/cards/${args[0]}/close`, "POST", closeReason ? { reason: closeReason, ...(opts.note ? { note: opts.note } : {}) } : {});
     print(card, opts.json, [cardLine(card)]);
+  } else if (command === "approve-approved") {
+    // A loop over the single-card Approve, the same as the web app's button: no batch state on the server, so a run
+    // that dies part-way leaves normal approvals behind and the rest waiting in Review.
+    if (!mergesLocally(board)) throw new Error("Approve all merges into local main, and this board's cards go through GitHub pull requests");
+    const cards = approveAllOrder((await request(origin, `${path}/cards`)).filter(agentApproved)).map(item => ({ id: item.id, title: item.title, updatedAt: item.updatedAt }));
+    const none = () => print({ merged: [], stopped: null, notMerged: [] }, opts.json, ["No agent-approved cards are waiting for Approve"]);
+    // --yes approves exactly what the preview listed, so the preview is kept on this machine, per server and board.
+    const key = `${origin.origin} ${board.id}`;
+    if (!opts.yes) {
+      await savePreview(key, cards.length ? cards.map(item => ({ id: item.id, title: item.title })) : null);
+      if (!cards.length) return none();
+      throw new Error(`Approve all merges ${cards.length} agent-approved card${cards.length === 1 ? "" : "s"} into local main, oldest first:\n${cards.map(item => `  ${item.id}\t${item.title}`).join("\n")}\nTo approve exactly these, run:\n  topiary approve-approved --board ${board.id} --yes`);
+    }
+    const listed = (await readPreviews())[key];
+    if (!listed && !cards.length) return none();
+    if (!listed) throw new Error(`Run topiary approve-approved --board ${board.id} first: --yes approves exactly the cards it lists`);
+    const added = cards.filter(item => !listed.some(seen => seen.id === item.id)), gone = listed.filter(seen => !cards.some(item => item.id === seen.id));
+    if (added.length || gone.length) throw new Error([
+      "The agent-approved cards changed since the list, so nothing merged:",
+      ...added.map(item => `  + ${item.id}\t${item.title}\tapproved since`),
+      ...gone.map(item => `  - ${item.id}\t${item.title}\tno longer waiting for Approve`),
+      `Run topiary approve-approved --board ${board.id} to list them again.`,
+    ].join("\n"));
+    // One confirmation per preview: a second --yes needs a new list.
+    await savePreview(key, null);
+    const result = await approveInOrder(cards, async card => {
+      // Merges can take minutes.
+      const reply = await request(origin, `${path}/cards/${card.id}/approve`, "POST", { agentApproved: true }, 10 * 60_000);
+      // Anything but this card, now Done, means the approval did not land as expected: stop rather than carry on.
+      if (reply?.id !== card.id || reply.status !== "done") throw new Error("Topiary's reply did not show this card approved and Done; check it before approving the rest");
+    });
+    print(result, opts.json, [
+      ...result.merged.map(item => `${item.id}\tmerged\t${item.title}`),
+      ...(result.stopped ? [`${result.stopped.id}\tstopped\t${result.stopped.title}\t${result.stopped.reason}`] : []),
+      ...result.notMerged.filter(item => item.id !== result.stopped?.id).map(item => `${item.id}\tnot merged\t${item.title}`),
+    ]);
+    if (result.stopped) process.exitCode = 1;
   } else if (command === "archive" || command === "restore") {
     const cards = await request(origin, `${path}/cards/${command === "archive" ? "archive" : "unarchive"}`, "POST", { cardIds: args });
     print(cards, opts.json, cards.map(cardLine));

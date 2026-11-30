@@ -18,34 +18,6 @@ export const repoIcons = [
   "stinging_nettle",
   "valerian",
 ] as const;
-/** Icons boards used before, oldest first: the pastries, then Topiary's expressions. Their images stay in public/icons for links in old PR comments. */
-export const retiredRepoIcons = [
-  "sprinkle_donut",
-  "baguette",
-  "bread_loaf",
-  "cake_slice",
-  "cherry_pie",
-  "choc_cookie",
-  "cinnamon_roll",
-  "croissant",
-  "cupcake",
-  "fried_egg",
-  "green_teapot",
-  "hot_coffee",
-  "iced_latte",
-  "jam_jar",
-  "milk_bottle",
-  "wheat_bundle",
-  "topiary_smile",
-  "topiary_calm",
-  "topiary_surprised",
-  "topiary_stern",
-  "topiary_smirk",
-  "topiary_huh",
-  "topiary_worried",
-  "topiary_wry",
-  "topiary_gasp",
-] as const;
 export type RepoIcon = (typeof repoIcons)[number];
 
 export const repoColors = {

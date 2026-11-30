@@ -28,7 +28,7 @@ export const COMMANDS = [
   {
     name: "cards", group: "Cards", summary: "the board's lanes and cards",
     full: "[--board ID|PATH] [--all] [--watch] [--json]",
-    options: [BOARD, ["--all", "include Archive and every Done card"], ["--watch", "redraw every 2 seconds until Ctrl-C (terminal only)"], JSON_OUT],
+    options: [BOARD, ["--all", "include Archive and every Done card"], ["--watch", "redraw every 2 seconds until q; j/k scroll (terminal only)"], JSON_OUT],
     details: "On a terminal, cards print in the board's lanes with its badges. Piped, each card is one tab-separated line.",
   },
   {
@@ -94,6 +94,12 @@ export const COMMANDS = [
     options: [BOARD, ["--yes", "confirm the paid run"]],
   },
   {
+    name: "running", group: "Runs", summary: "what agents are doing on every board, and what waits for you",
+    full: "[--watch] [--json]",
+    details: "Lists the runs, agent reviews, PR drafts and automatic PR openings going now (card, repository, kind, time so far, current tool), then the cards waiting for you, then how many will start without you. Sized for a terminal pane about 40 columns wide; --watch keeps it open, as the Herdr plugin does (docs/reference.md). In a short pane the counts stay at the top and j/k scroll the list.\nPiped, each item is one tab-separated line led by running, waiting or queued.",
+    options: [["--watch", "redraw every 2 seconds until q (terminal only)"], ["--json", "print { active, waiting, queued }"]],
+  },
+  {
     name: "runs", group: "Runs", args: "CARD_ID", summary: "a card's attempts, tokens and cost",
     full: "CARD_ID [--board ID|PATH] [--json]",
     details: "Lists each attempt's tokens and cost (\"—\" when an older attempt has no record) and the card total, including agent reviews. --json prints { cardId, total, runs, reviews }.",
@@ -102,8 +108,15 @@ export const COMMANDS = [
   {
     name: "close", group: "Runs", args: "CARD_ID", summary: "move a Review card to Done without merging",
     full: "CARD_ID [--reason REASON [--note TEXT]] [--board ID|PATH] [--json]",
-    details: "The worktree and branch stay. No command approves a merge. The reason is optional and shows in the card's history and on the Statistics page.",
+    details: "The worktree and branch stay. To merge agent-approved cards instead, use approve-approved. The reason is optional and shows in the card's history and on the Statistics page.",
     options: [["--reason REASON", "duplicate, wrong-approach, not-needed, superseded or other"], ["--note TEXT", "free text with the reason, up to 500 characters"], BOARD, JSON_OUT],
+  },
+  {
+    name: "approve-approved", group: "Runs", args: "[--yes]", summary: "merge every agent-approved card, oldest first",
+    full: "[--yes] [--board ID|PATH] [--json]",
+    details: "Local boards only. Without --yes it lists the Review cards the agent reviewer approved and remembers the list on this machine. With --yes it lists them again and, if they are still exactly the listed cards, approves each in turn the same way Approve does; if the list changed it shows the difference and merges nothing. It stops at the first card that conflicts, fails, changed since the agent reviewed it, or whose approval Topiary does not confirm, and prints which cards merged and which did not. Each list confirms one run. Exits 1 when it stopped early or refused.",
+    options: [["--yes", "approve the cards the last list showed"], BOARD, JSON_OUT],
+    examples: [["topiary approve-approved", "list what would merge"], ["topiary approve-approved --yes", "approve exactly those, oldest first"]],
   },
   {
     name: "conflicts", group: "Runs", summary: "cards whose merge conflicts",

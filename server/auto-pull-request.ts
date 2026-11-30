@@ -25,6 +25,8 @@ export class AutoPullRequest {
     while (this.active.size) await new Promise(resolve => setTimeout(resolve, 50));
   }
   get activeCount(): number { return this.active.size; }
+  /** The cards being opened now, from their claim until the push settles. */
+  get inProgress(): ReadonlySet<string> { return this.active; }
   /** Starts every waiting card not already being opened, and resolves once those it started have finished. */
   async tick(): Promise<void> {
     if (this.draining) return;

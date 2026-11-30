@@ -505,6 +505,8 @@ export class GitHubSync {
   fetchGraceMs = 5 * 60_000;
   /** Called after a card's pull request merges and the card is Done; brings the cards that depend on it up to date. */
   onMerged: (cardId: string) => Promise<unknown> = async () => {};
+  /** Called with the repository after a pass fast-forwarded local main; checks local Review cards against the new main. */
+  onMainMoved: (repo: string) => Promise<unknown> = async () => {};
   /**
    * `rework` starts a fix run on a card whose PR failed CI; without it failures are only shown. `push` pushes the card's
    * newest attempt to the PR in `target`: a CI fix or conflict repair as it is, or, with `findings`, an attempt the agent
@@ -564,7 +566,11 @@ export class GitHubSync {
         catch (error) { console.error(`Could not post the reviewer's findings on ${where}#${pending.prNumber}: ${error instanceof Error ? error.message : String(error)} (retrying)`); }
       }
       await this.settleCards(repoBoard, repo);
-      await fastForwardMain(repoBoard.repo);
+      // After the fast-forward, not from `onMerged`: a card checked against main must see the main the merge produced.
+      if (await fastForwardMain(repoBoard.repo)) {
+        try { await this.onMainMoved(repoBoard.repo); }
+        catch (error) { console.error(`[sync ${repo}] could not check Review cards against the new main: ${error instanceof Error ? error.message : String(error)}`); }
+      }
       console.debug(`[sync ${repo}] settled ${this.board.listPullRequestCards(repoBoard.repo).length} PR card(s) in ${Date.now() - syncStart}ms`);
       this.board.recordIntegrationSync(boardId);
     } catch (error) {

@@ -961,7 +961,7 @@ test("Approve all refuses a card whose approval became a hand-off after it was l
 test("approvals recorded before the reviewed work was kept all merge while their work is unchanged", async () => {
   const item = await approvedQueue();
   try {
-    // Such reviews kept only the fingerprint, which covers main; it is matched against main's earlier tips.
+    // Such reviews kept only the fingerprint, which is matched against today's run, tree and diff base.
     item.board.sqlite.prepare("UPDATE auto_review_jobs SET work=''").run();
     const result = await item.approveAll();
     assert.deepEqual(names(result.merged), ["First", "Second", "Third"]);

@@ -1252,12 +1252,14 @@ export class Integration {
   }
 
   /**
-   * Reviews from before the work was recorded kept only the fingerprint, which also covers main's tip at review time.
-   * They still describe this work if some recent tip of main, with today's run, tree and diff base, gives the same
-   * fingerprint: the same test the recorded work makes, without needing to know when Approve all started.
+   * Reviews from before the work was recorded kept only the fingerprint. Since conflict repair (#163) it covers the run,
+   * tree and diff base; before that it also covered main's tip at review time. Either still describes this work if it
+   * matches today's run, tree and diff base, the older kind with some recent tip of main: the same test the recorded
+   * work makes, without needing to know when Approve all started.
    */
   private reviewedOnEarlierMain(repo: string, fingerprint: string, work: string): boolean {
     const [run, tree, base] = work.split(":");
+    if (createHash("sha256").update(JSON.stringify({ run, base, tree })).digest("hex") === fingerprint) return true;
     return git("integration.reviewedOnEarlierMain.rev-list", repo, "rev-list", "--first-parent", "--max-count=1000", "main").split("\n")
       .some(main => createHash("sha256").update(JSON.stringify({ run, main, base, tree })).digest("hex") === fingerprint);
   }

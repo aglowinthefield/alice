@@ -106,7 +106,7 @@ export const COMMANDS = [
     options: [BOARD, JSON_OUT],
   },
   {
-    name: "close", group: "Runs", args: "CARD_ID", summary: "move a Review card to Done without merging",
+    name: "close", group: "Runs", args: "CARD_ID", summary: "move a Triage, Ready, Failed or Review card to Done without merging",
     full: "CARD_ID [--reason REASON [--note TEXT]] [--board ID|PATH] [--json]",
     details: "The worktree and branch stay. To merge agent-approved cards instead, use approve-approved. The reason is optional and shows in the card's history and on the Statistics page.",
     options: [["--reason REASON", "duplicate, wrong-approach, not-needed, superseded or other"], ["--note TEXT", "free text with the reason, up to 500 characters"], BOARD, JSON_OUT],

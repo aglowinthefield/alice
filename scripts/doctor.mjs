@@ -1,24 +1,17 @@
 // `topiary doctor`: checks the tools, data directory, server and boards Topiary depends on.
 // Local checks describe the machine running the CLI; board repository checks only run when the
 // server is on this machine, because a remote server's paths are on its own disk.
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
-import { serviceCheck } from "./service.mjs";
+import { existsSync } from "node:fs";
+import { serverLock, serviceCheck } from "./service.mjs";
 import { formatVersion } from "./version.mjs";
-import { dataDir } from "../server/data-dir.ts";
 import { machineChecks, run } from "../server/doctor.ts";
 
-function alive(pid) {
-  try { process.kill(pid, 0); return true; } catch (error) { return error.code === "EPERM"; }
-}
-
 function lockCheck(env) {
-  const lock = join(dataDir(env), "server.lock");
-  if (!existsSync(lock)) return null;
-  const pid = Number(/^\s*(\d+)\s*$/.exec(readFileSync(lock, "utf8"))?.[1]);
-  return !pid ? { status: "warn", name: "server lock", detail: `${lock} has no PID; a server may be starting or crashed while starting, so check that no process owns the data directory before removing it` }
-    : alive(pid) ? { status: "pass", name: "server lock", detail: `held by running PID ${pid}` }
-    : { status: "pass", name: "server lock", detail: `stale lock from PID ${pid}; the next server takes it over` };
+  const lock = serverLock(env);
+  if (!lock) return null;
+  return !lock.pid ? { status: "warn", name: "server lock", detail: `${lock.path} has no PID; a server may be starting or crashed while starting, so check that no process owns the data directory before removing it` }
+    : lock.alive ? { status: "pass", name: "server lock", detail: `held by running PID ${lock.pid}` }
+    : { status: "pass", name: "server lock", detail: `stale lock from PID ${lock.pid}; the next server takes it over` };
 }
 
 async function boardChecks(board, local, host) {

@@ -1,5 +1,7 @@
 # Topiary
 
+![Clipped box hedges in rows and blocks on a hillside](docs/images/hedges.jpg)
+
 <img src="docs/images/topiary.png" alt="Topiary" width="96" align="right" />
 
 A local kanban board that hands coding tasks to [Pi](https://pi.dev) agents, one Git worktree per card, and merges nothing into your `main` branch until you approve it, apart from a conflict repair the agent reviewer approves. It runs on `127.0.0.1` with one SQLite file and no account. Pi runs with your credentials, so read the [trust model](docs/security.md) first.
@@ -28,26 +30,6 @@ Then start one server. Both of these use port 4317 and the same data directory:
 4. **Review the diff** when Pi finishes, then **Approve and merge into local main** or **Request changes**.
 
 Docs: [Reference](docs/reference.md) · [CLI](docs/cli.md) · [Troubleshooting](docs/troubleshooting.md) · [Upgrading](docs/upgrading.md) · [Trust model](docs/security.md) · [Contributing](CONTRIBUTING.md) · [Hermes comparison](docs/hermes.md)
-
-## A tour
-
-These screenshots come from a demo board with real runs. Pi finished one card and you merged it. Another waits in Review, and two cards wait on it.
-
-**Board.** Each repository gets a board with lanes from Triage to Done. Two Ready cards wait on the card in Review, which is your turn.
-
-![The Topiary board: cards in Triage, Ready and Review lanes](docs/images/board.png)
-
-**Review.** The diff shows what the agent changed against `main`. Comment on lines, send the card back with **Request changes**, or approve.
-
-![The Review tab: approve, request changes, and a unified diff of src/fetch.js](docs/images/review-diff.png)
-
-**Attempts.** Each run keeps its worktree path, a transcript grouped by turn, and its token cost. A retry continues the same Pi session.
-
-![The Attempts tab: one attempt with its transcript and cost](docs/images/card-attempt.png)
-
-**Visualizer.** Dependencies drawn as a graph. Dashed cards are blocked until the card they depend on is Done.
-
-![The Visualizer: one card in Review with two blocked cards depending on it](docs/images/visualizer.png)
 
 ## Why Topiary
 

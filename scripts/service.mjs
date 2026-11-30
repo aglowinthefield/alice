@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { homedir, userInfo } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { dataDir } from "../server/data-dir.ts";
 
 export const ACTIONS = ["install", "uninstall", "start", "stop", "restart", "status", "logs"];
 const LABEL = "dev.topiary.server", UPDATE_LABEL = "dev.topiary.update";
@@ -162,6 +163,29 @@ function buildUi(paths, log) {
 
 const ACTIVE_RUNS = "This stops the server at once and ends any active runs.";
 
+function alive(pid) {
+  try { process.kill(pid, 0); return true; } catch (error) { return error.code === "EPERM"; }
+}
+
+/** The PID in the data directory's `server.lock`, and whether that process is running. Null when there is no lock. */
+export function serverLock(env = process.env) {
+  const path = join(dataDir(env), "server.lock");
+  if (!existsSync(path)) return null;
+  const pid = Number(/^\s*(\d+)\s*$/.exec(readFileSync(path, "utf8"))?.[1]) || 0;
+  return { path, pid, alive: pid > 0 && alive(pid) };
+}
+
+/**
+ * Sends SIGUSR2 to the server process alone: it stops picking up cards, waits for its active runs, then exits.
+ * Not `systemctl kill`: that signals the whole control group, every Pi run included.
+ */
+function drain(env, log) {
+  const lock = serverLock(env);
+  if (!lock?.alive) throw new Error(`No running Topiary server holds ${lock?.path ?? join(dataDir(env), "server.lock")}, so there is nothing to drain. Set TOPIARY_DATA_DIR if the service uses another data directory.`);
+  process.kill(lock.pid, "SIGUSR2");
+  log("Topiary restarts once its active runs finish. The board shows it draining until then.");
+}
+
 /** Runs one `topiary service` action. `log` prints one line. */
 export function service(action, { host, yes = false, env = process.env, platform = process.platform, log = console.log } = {}) {
   if (platform !== "linux" && platform !== "darwin") throw new Error("topiary service supports Linux (systemd) and macOS (launchd). On Windows, start `npm start` from Task Scheduler at logon; see docs/server.md.");
@@ -192,10 +216,10 @@ function systemd(action, paths, { host, env, log }) {
     log(`Removed the Topiary units. Settings stay in ${paths.envFile}, and data in the data directory.`);
   } else if (action === "start") { ctl("start", service); log("Started Topiary."); }
   else if (action === "stop") { ctl("stop", service); log("Stopped Topiary. It starts again at your next login unless you uninstall it."); }
-  // SIGUSR2 drains: no new runs, wait for the active ones, then exit, and Restart=always brings it back.
+  // Restart=always brings the server back after the drain ends.
   else if (action === "restart") {
     if (!active()) { ctl("start", service); log("Topiary was not running; started it."); }
-    else { ctl("kill", "--signal=SIGUSR2", service); log("Topiary restarts once its active runs finish. The board shows it draining until then."); }
+    else drain(env, log);
   } else if (action === "status") exec("systemctl", ["--user", "status", "--no-pager", service, timer], { inherit: true, allowFail: true });
   else if (action === "logs") exec("journalctl", ["--user", "-u", service, "-n", "200", "--no-pager"], { inherit: true });
 }
@@ -224,7 +248,7 @@ function launchd(action, paths, { host, env, log }) {
     log("Started Topiary.");
   } else if (action === "stop") { exec("launchctl", ["bootout", `${domain}/${serverLabel}`]); log("Stopped Topiary. It starts again at your next login unless you uninstall it."); }
   // KeepAlive brings the server back after the drain ends.
-  else if (action === "restart") { exec("launchctl", ["kill", "SIGUSR2", `${domain}/${serverLabel}`]); log("Topiary restarts once its active runs finish. The board shows it draining until then."); }
+  else if (action === "restart") drain(env, log);
   else if (action === "status") {
     for (const label of [serverLabel, updateLabel]) log(`${label}\t${loaded(label) ? "loaded" : "not loaded"}`);
   } else if (action === "logs") {

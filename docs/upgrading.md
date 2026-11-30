@@ -30,7 +30,7 @@ When the fetch brings new commits, a notice in the bottom-left corner says how m
 
 The server then refuses new runs, pauses pickup, waits for active runs and the agent review to finish, and exits. Until then it keeps serving the UI that matches its own API. The service manager restarts it, and the new server moves `dist-next` over `dist`.
 
-When every pending change is UI-only (under `src/`, `public/` or `index.html`, outside the modules the server imports, plus tests and docs), the server installs it by itself within 30 seconds of the fetch, and the button reads **Update interface** if you get there first. It swaps the new build over `dist` without draining or restarting, keeps the old build's chunks so open pages still work, and open pages offer **Reload**. Updates that need a restart install only when you ask.
+When every pending change is UI-only (under `src/`, `public/` or `index.html`, outside the modules the server imports, plus tests and docs), the server installs it by itself within 30 seconds of the fetch, and the button reads **Update interface** if you get there first. It swaps the new build over `dist` without draining or restarting, keeps the old build's chunks so open pages still work, and open pages offer **Reload**. Updates that need a restart install by themselves the same way when no run, agent review, pull request draft or chat turn is going; otherwise they wait for you to ask, since the restart pauses new runs until the active ones finish.
 
 To run Topiary under your own service manager instead, have it restart the server when it exits, as a systemd user unit with `Restart=always` does.
 

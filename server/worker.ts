@@ -1,6 +1,6 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { execFileSync } from "./blocking.js";
-import { command, killTree, worktrunkVersion } from "./platform.js";
+import { command, killTree, spawnTree, worktrunkVersion } from "./platform.js";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { initialPiStreamState, INVALID_STREAM, reducePiLine, stuckTool, type LiveActivity, type PiEffect } from "./pi-events.js";
@@ -241,7 +241,10 @@ export class Worker {
       ? " After Approve, Topiary pushes this work through the repository's pre-push hook (find it with `git config core.hooksPath`, for example `.husky/pre-push`, or in `.git/hooks`). If there is one, run the checks it runs before you finish, and fix what they report, since a refused push sends the card back."
       : "";
     const instructions = conflict
-      ? `This is a merge-conflict repair attempt. Topiary could not merge this card into ${mainRef}. Conflicting files: ${JSON.stringify(conflict.files)}. Current ${mainRef} tip: ${mainTip}. Reconcile the reviewed card work with current ${mainRef}. You may merge ${mainRef} into the card worktree and stage and commit the resolution on the card branch only. Preserve both the card's intended behavior and unrelated changes already on main. Do not change main, push, create a PR, deploy, or post externally. Check the resolved work and report what you verified. ${ciFeedback?.source === "conflict" ? "Resolve every conflict that is mechanical, meaning the right result follows from the two sides without a product or design decision (both sides added lines, renamed or moved code, formatting, lockfiles you can regenerate, generated files you can rebuild). Run the checks that cover the files you touched. Topiary pushes your resolution to the pull request itself once you finish, so commit the merge and leave nothing unresolved. If a conflict needs a human decision (the two sides change the same behavior in incompatible ways, say), run `git merge --abort`, change nothing, and explain exactly what the decision is; Topiary posts your report on the pull request." : "Topiary will ask for human review and approval again; do not attempt to integrate it yourself."}`
+      ? `This is a merge-conflict repair attempt. Topiary could not merge this card into ${mainRef}. Conflicting files: ${JSON.stringify(conflict.files)}. Current ${mainRef} tip: ${mainTip}. Reconcile the reviewed card work with current ${mainRef}. You may merge ${mainRef} into the card worktree and stage and commit the resolution on the card branch only. Preserve both the card's intended behavior and unrelated changes already on main. Do not change main, push, create a PR, deploy, or post externally. Check the resolved work and report what you verified. ${ciFeedback?.source !== "conflict" ? "Topiary will ask for human review and approval again; do not attempt to integrate it yourself."
+        : `Resolve every conflict that is mechanical, meaning the right result follows from the two sides without a product or design decision (both sides added lines, renamed or moved code, formatting, lockfiles you can regenerate, generated files you can rebuild). Run the checks that cover the files you touched. ${prMode
+          ? "Topiary pushes your resolution to the pull request itself once you finish, so commit the merge and leave nothing unresolved. If a conflict needs a human decision (the two sides change the same behavior in incompatible ways, say), run `git merge --abort`, change nothing, and explain exactly what the decision is; Topiary posts your report on the pull request."
+          : "If the card's work is uncommitted in this worktree, commit it on the card branch first, then merge main and commit the merge, leaving nothing unresolved. Once the agent reviewer approves your repair, Topiary merges it into local main without another human Approve, but only if it changed nothing outside the conflicting files; a repair that must change other files is fine, it just waits for a person. If a conflict needs a human decision (the two sides change the same behavior in incompatible ways, say), run `git merge --abort`, change nothing, and explain exactly what the decision is; the card then waits for a person."}`}`
       : onCurrentMain
         ? currentMainRules(prMode) + hookCheck
         : "This is an implementation attempt. Do not stage, commit, push, create a PR, merge, deploy, or post externally unless the operator has independently authorized that action." + hookCheck;
@@ -376,7 +379,7 @@ export class Worker {
    */
   private runWorktrunkHooks(run: Run, repo: string, root: string, worktree: string, branch: string, launch: () => Run) {
     this.board.append(run.id, "Running Worktrunk pre-start hooks…\n");
-    const child = spawn(...command(this.wtBin!, ["-C", worktree, "hook", "pre-start", "--foreground", "--yes"]), { cwd: worktree, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...this.board.sharedCacheEnvFor(repo) } });
+    const child = spawnTree(this.wtBin!, ["-C", worktree, "hook", "pre-start", "--foreground", "--yes"], { cwd: worktree, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...this.board.sharedCacheEnvFor(repo) } });
     this.active.set(run.id, child);
     if (child.pid) this.board.attach(run.id, child.pid, worktree);
     let output = "", done = false;
@@ -417,7 +420,7 @@ export class Worker {
       mkdirSync(join(this.dataDir, "wrap-up"), { recursive: true });
       const models = piModelArgs(this.board.agentModelFor(card.repo, phase, run.attempt));
       // IMPRESSION_SESSION=read: the agent gets Impression's memories, but its transcript is never uploaded or extracted.
-      child = spawn(...command(this.piBin, ["--mode", "json", "--session-id", run.sessionId, ...models, "-e", wrapUpExtension, "--", prompt]), { cwd: worktree, stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32", env: { ...process.env, ...this.board.sharedCacheEnvFor(card.repo), ...(this.attach && { ...this.attach.env, TOPIARY_RUN_ID: run.id }), IMPRESSION_SESSION: "read", TOPIARY_WRAP_UP_FILE: wrapUpFile, TOPIARY_SESSION_RECORD: sessionRecord } });
+      child = spawnTree(this.piBin, ["--mode", "json", "--session-id", run.sessionId, ...models, "-e", wrapUpExtension, "--", prompt], { cwd: worktree, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...this.board.sharedCacheEnvFor(card.repo), ...(this.attach && { ...this.attach.env, TOPIARY_RUN_ID: run.id }), IMPRESSION_SESSION: "read", TOPIARY_WRAP_UP_FILE: wrapUpFile, TOPIARY_SESSION_RECORD: sessionRecord } });
     } catch (error) { this.board.finish(run.id, "failed", String(error)); return this.board.getRun(run.id)!; }
     this.active.set(run.id, child);
     if (child.pid) this.board.attach(run.id, child.pid, worktree);
@@ -633,12 +636,12 @@ export class Worker {
   get activeCount() { return this.active.size; }
   /** Each card's live activity, or null for a card whose run is not in progress or has not used a tool yet. */
   withLive<T extends { id: string }>(cards: T[]): (T & { live: LiveActivity | null })[] {
-    const byCard = new Map<string, LiveActivity>();
-    for (const [runId, live] of this.live) {
-      const run = this.active.has(runId) ? this.board.getRun(runId) : undefined;
-      if (run) byCard.set(run.cardId, live);
-    }
+    const byCard = new Map(this.activeRuns().flatMap(({ run, live }) => live ? [[run.cardId, live] as const] : []));
     return cards.map(card => ({ ...card, live: byCard.get(card.id) ?? null }));
+  }
+  /** The runs in progress, each with what its agent is doing; `live` is null before its first tool call. */
+  activeRuns(): { run: Run; live: LiveActivity | null }[] {
+    return [...this.active.keys()].flatMap(id => { const run = this.board.getRun(id); return run ? [{ run, live: this.live.get(id) ?? null }] : []; });
   }
   /** Ids of the runs in progress. */
   get activeRunIds(): string[] { return [...this.active.keys()]; }

@@ -1,7 +1,7 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { mkdirSync, readdirSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
-import { command, killTree } from "./platform.js";
+import { killTree, spawnTree } from "./platform.js";
 import { settledReply } from "./agent.js";
 import { piModelArgs } from "../shared/agent-models.js";
 import { publishChatImages } from "./chat-images.js";
@@ -116,7 +116,7 @@ export function parseTopic(stream: string): string {
 export function writeTopic(piBin: string, cwd: string, models: string[], message: string): Promise<string> {
   const args = ["--print", "--mode", "json", "--no-session", "--no-tools", "--no-mcp", "--no-skills", "--no-context-files", "--thinking", "off", ...models, "--", topicPrompt(message)];
   return new Promise((resolve, reject) => {
-    const child = spawn(...command(piBin, args), { cwd, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, IMPRESSION_SESSION: "off" } });
+    const child = spawnTree(piBin, args, { cwd, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, IMPRESSION_SESSION: "off" } });
     let stdout = "", stderr = "";
     const timer = setTimeout(() => killTree(child), 60_000);
     child.stdout?.on("data", (chunk: Buffer) => { stdout += chunk.toString(); if (stdout.length > 200_000) killTree(child); });
@@ -205,7 +205,7 @@ export class Chats {
     this.name(repoBoard, chatId, message);
     const prompt = chatSystemPrompt(repoBoard, this.board.listCards(repoBoard.repo), this.options.cli);
     const args = ["--print", "--mode", "json", "--session-dir", this.options.sessionDir, "--session-id", chatId, "--append-system-prompt", prompt, ...piModelArgs(chat), "--", message];
-    const child = spawn(...command(this.options.piBin, args), { cwd: repoBoard.repo, env: this.options.env, stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32" });
+    const child = spawnTree(this.options.piBin, args, { cwd: repoBoard.repo, env: this.options.env, stdio: ["ignore", "pipe", "pipe"] });
     const turn: Turn = { child, live: { startedAt: saved.createdAt, parts: [] }, stopped: false };
     this.turns.set(chatId, turn);
     this.emit(chatId, { type: "live", live: turn.live });

@@ -71,6 +71,8 @@ export default function baseline(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS conflict_events_window ON conflict_events(createdAt, repo, file);
     CREATE TABLE IF NOT EXISTS conflict_hotspot_dismissals (repo TEXT NOT NULL, file TEXT NOT NULL, lastEventId INTEGER NOT NULL, PRIMARY KEY(repo, file));
     CREATE TABLE IF NOT EXISTS dependent_updates (cardId TEXT PRIMARY KEY, parentId TEXT NOT NULL, deferredAt TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS repair_merges (cardId TEXT PRIMARY KEY, candidate TEXT NOT NULL, files TEXT NOT NULL, runId TEXT);
+    CREATE TABLE IF NOT EXISTS conflict_checks (cardId TEXT PRIMARY KEY, deferredAt TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS auto_review_jobs (cardId TEXT NOT NULL, runId TEXT NOT NULL PRIMARY KEY, state TEXT NOT NULL CHECK(state IN ('running','needs_human','approved','merged','pull_request')), details TEXT NOT NULL DEFAULT '', fingerprint TEXT NOT NULL DEFAULT '', startedAt TEXT NOT NULL, finishedAt TEXT, ${usageDefinitions});
     CREATE TABLE IF NOT EXISTS auto_pull_requests (runId TEXT PRIMARY KEY, cardId TEXT NOT NULL, at TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS pr_readiness (runId TEXT PRIMARY KEY, cardId TEXT NOT NULL, data TEXT NOT NULL, updatedAt TEXT NOT NULL);

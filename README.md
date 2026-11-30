@@ -2,7 +2,7 @@
 
 <img src="docs/images/topiary.png" alt="Topiary" width="96" align="right" />
 
-A local kanban board that hands coding tasks to [Pi](https://pi.dev) agents, one Git worktree per card. Topiary merges nothing into your `main` branch until you approve it.
+A local kanban board that hands coding tasks to [Pi](https://pi.dev) agents, one Git worktree per card. Topiary merges nothing into your `main` branch until you approve it, apart from a card the agent reviewer approves after Pi repairs its conflict with `main`.
 
 ![The Topiary board: cards in Triage and Ready lanes](docs/images/board.png)
 

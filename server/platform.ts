@@ -1,8 +1,8 @@
-import type { ChildProcess } from "node:child_process";
+import { ChildProcess, spawn, type SpawnOptions } from "node:child_process";
 // A .ts specifier: scripts/doctor.mjs and scripts/cli-tui.mjs load this file with Node's type stripping, which keeps specifiers as written.
-import { execFileSync, spawnSync } from "./blocking.ts";
-import { existsSync, readFileSync } from "node:fs";
-import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
+import { execFileSync } from "./blocking.ts";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { basename, dirname, extname, isAbsolute, join, resolve, win32 } from "node:path";
 
 /**
  * Why Node `version` (as in `process.versions.node`) can't run Topiary, or null when it can. Migrations need
@@ -132,72 +132,195 @@ export function posixShell(
 }
 
 /**
- * Every process descended from `root`, found through the parent ids Windows keeps on orphans. The root may already be
- * gone: a parent that exits while its descendants hold the output pipes is exactly the case that needs this.
+ * The Windows launcher behind `spawnTree`, run by PowerShell. It creates a job object, joins it, then starts the command
+ * and waits for it, so the command is in the job before its first instruction and so is everything it starts, detached
+ * children included. The job has KILL_ON_JOB_CLOSE and the launcher holds its only handle: when the launcher dies
+ * (killed, or its own parent's libuv job closing) Windows ends every process in the job, even ones whose own parent
+ * has already exited. The job allows no breakaway, so nothing Pi starts can opt out; a program that asks to leave the
+ * job fails to start instead. libuv's own jobs nest inside it, and a silent breakaway from one stops at this job.
  */
-function windowsDescendants(root: number): number[] {
-  const table = spawnSync(
-    "platform.windowsDescendants.powershell",
-    "powershell",
-    [
-      "-NoProfile",
-      "-NonInteractive",
-      "-Command",
-      'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId)" }',
-    ],
-    { encoding: "utf8", windowsHide: true },
-  );
-  const children = new Map<number, number[]>();
-  for (const line of (table.stdout ?? "").split(/\r?\n/)) {
-    const [pid, parent] = line.trim().split(/\s+/).map(Number);
-    if (!pid || !parent) continue;
-    children.set(parent, [...(children.get(parent) ?? []), pid]);
-  }
-  const found: number[] = [];
-  const queue = [root];
-  while (queue.length) {
-    for (const pid of children.get(queue.shift()!) ?? []) {
-      if (pid === root || found.includes(pid)) continue;
-      found.push(pid);
-      queue.push(pid);
+const JOB_LAUNCHER = `
+$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'
+Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+public static class TopiaryJob {
+  [StructLayout(LayoutKind.Sequential)] struct Basic { public long A; public long B; public uint Flags; public UIntPtr C; public UIntPtr D; public uint E; public UIntPtr F; public uint G; public uint H; }
+  [StructLayout(LayoutKind.Sequential)] struct Io { public ulong A, B, C, D, E, F; }
+  [StructLayout(LayoutKind.Sequential)] struct Extended { public Basic Basic; public Io Io; public UIntPtr A, B, C, D; }
+  [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr CreateJobObject(IntPtr attributes, string name);
+  [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetInformationJobObject(IntPtr job, int infoClass, ref Extended info, int length);
+  [DllImport("kernel32.dll", SetLastError = true)] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+  [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+  public static int Run(string file, string args) {
+    IntPtr job = CreateJobObject(IntPtr.Zero, null);
+    Extended info = new Extended();
+    info.Basic.Flags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if (job == IntPtr.Zero || !SetInformationJobObject(job, 9, ref info, Marshal.SizeOf(info))) throw new Win32Exception();
+    if (!AssignProcessToJobObject(job, GetCurrentProcess())) throw new Win32Exception();
+    // No redirection: the command inherits the launcher's standard handles, which are the pipes Topiary reads.
+    using (Process child = Process.Start(new ProcessStartInfo(file, args) { UseShellExecute = false })) {
+      child.WaitForExit();
+      return child.ExitCode;
     }
   }
-  return found;
 }
+'@
+$file = $env:TOPIARY_JOB_FILE; $arguments = $env:TOPIARY_JOB_ARGS
+Remove-Item Env:TOPIARY_JOB_FILE, Env:TOPIARY_JOB_ARGS -ErrorAction SilentlyContinue
+exit ([TopiaryJob]::Run($file, $arguments))
+`;
 
-/** Kills a Windows process and its descendants, including ones orphaned by a parent that already exited. */
-function killWindowsTree(pid: number): void {
-  const victims = [...windowsDescendants(pid), pid];
-  for (const victim of victims)
-    spawnSync("platform.killWindowsTree.taskkill", "taskkill", ["/pid", String(victim), "/F"], {
-      stdio: "ignore",
-      windowsHide: true,
-    });
+/**
+ * Windows PowerShell, by its System32 path. Node looks for a bare name in the spawn's `cwd` first, which for Pi is the
+ * card's worktree, so a `powershell.exe` there would run instead.
+ */
+function windowsPowerShell(): string {
+  return win32.join(process.env.SystemRoot ?? process.env.windir ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
 }
 
 /**
- * Stops a child and everything it started. `child.kill()` on Windows ends only that one process, so a tool the agent
- * was running (a test runner, a dev server) would outlive the run and hold its worktree open. Descendants are found by
- * parent id, so this works after the child itself has exited, and the pipes are closed so `close` still fires.
- * Elsewhere this is `child.kill(signal)`.
+ * The file Node's spawn would run for `file` on Windows with this `cwd` and `env`, as libuv looks it up: a name with a
+ * directory resolves against `cwd`, and a bare name is looked for in `cwd` and then each `PATH` entry. Each place
+ * tries the name as given when it has an extension, then with `.com` and `.exe`.
  */
-export function killTree(
-  child: ChildProcess,
-  signal: NodeJS.Signals = "SIGTERM",
-  platform: string = process.platform,
-): boolean {
-  if (platform === "win32" && child.pid) {
-    // True when there was something to stop, as `child.kill()` reports; the child is already gone once taskkill returns.
-    const wasRunning = child.exitCode === null && child.signalCode === null;
-    killWindowsTree(child.pid);
-    child.stdout?.destroy();
-    child.stderr?.destroy();
-    return wasRunning || child.kill(signal);
+function windowsExecutable(file: string, cwd: string, env: NodeJS.ProcessEnv): string | undefined {
+  const path = Object.entries(env).find(([key]) => key.toUpperCase() === "PATH")?.[1] ?? "";
+  const dirs = /[\\/:]/.test(file) ? [""] : [cwd, ...path.split(";").filter(Boolean)];
+  const exts = [...(extname(file) ? [""] : []), ".com", ".exe"];
+  for (const dir of dirs)
+    for (const ext of exts) {
+      const candidate = win32.resolve(cwd, dir, file + ext);
+      try {
+        if (statSync(candidate).isFile()) return candidate;
+      } catch {
+        /* Not here. */
+      }
+    }
+  return undefined;
+}
+
+/** Joins arguments into a Windows command line that the C runtime (and Node) split back into the same arguments. */
+export function windowsCommandLine(args: string[]): string {
+  return args
+    .map((arg) => {
+      if (arg && !/[\s"]/.test(arg)) return arg;
+      // Backslashes are literal unless they precede a quote, so only those runs (and a trailing one) are doubled.
+      return `"${arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
+    })
+    .join(" ");
+}
+
+/**
+ * Spawns `bin` so that `killTree` can end it and everything it starts: in its own process group off Windows, and in
+ * its own job object on Windows, through a PowerShell launcher that waits for it and passes on its exit code. Without
+ * this, Stop on Windows ends only the one process, and a test runner or dev server the agent started outlives the run.
+ * A process that leaves the group on purpose (`setsid`, a daemon) is out of reach off Windows. On Windows a binary
+ * that cannot be found fails the way Node's spawn does: no process, an `error` event (ENOENT), then `close`.
+ */
+export function spawnTree(
+  bin: string,
+  args: string[],
+  options: SpawnOptions,
+): ChildProcess {
+  const [found, fileArgs] = command(bin, args);
+  if (process.platform !== "win32")
+    return spawn(found, fileArgs, { ...options, detached: true });
+  const env = options.env ?? process.env;
+  const file = windowsExecutable(found, String(options.cwd ?? process.cwd()), env);
+  if (!file) {
+    const missing = new ChildProcess();
+    const error = Object.assign(new Error(`spawn ${found} ENOENT`), { code: "ENOENT", errno: -4058, syscall: `spawn ${found}`, path: found, spawnargs: fileArgs });
+    process.nextTick(() => {
+      missing.emit("error", error);
+      missing.emit("close", error.errno, null);
+    });
+    return missing;
   }
-  // A child spawned with `detached` leads its own process group, so signal the group: what it started (tool processes
-  // that inherited its pipes) stops too, even after the child itself exited. Any other child is not a group leader.
+  const encoded = Buffer.from(JOB_LAUNCHER, "utf16le").toString("base64");
+  return spawn(
+    windowsPowerShell(),
+    ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+    {
+      ...options,
+      windowsHide: true,
+      env: {
+        ...env,
+        TOPIARY_JOB_FILE: file,
+        TOPIARY_JOB_ARGS: windowsCommandLine(fileArgs),
+      },
+    },
+  );
+}
+
+/** How long a process group has to exit after SIGTERM before `killTree` sends SIGKILL. */
+const KILL_AFTER_MS = 5_000;
+
+/** Process groups `killTree` signalled that get SIGKILL when their grace period ends, and when that has happened. */
+const pendingGroups = new Map<number, { timer: NodeJS.Timeout; done: Promise<void> }>();
+
+function groupAlive(group: number): boolean {
+  try {
+    process.kill(group, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/**
+ * Stops a child from `spawnTree` and everything it started, and reports whether there was anything to stop: its
+ * process group, or on Windows its job, so it also reaches processes whose own parent has already exited. On Windows
+ * this ends the launcher through its own process handle, never a pid that may have been reused, and Windows then ends
+ * every process in the job at once. Off Windows the group gets SIGKILL `KILL_AFTER_MS` after any other signal, even
+ * if the child itself has exited by then, so a process that ignores SIGTERM cannot keep the run's pipes open.
+ */
+export function killTree(child: ChildProcess, signal: NodeJS.Signals = "SIGTERM"): boolean {
+  if (!child.pid || process.platform === "win32") return child.kill(signal);
   // Once the child and its pipes have closed its pid may be reused, so the group is left alone then.
-  const live = (child.exitCode === null && child.signalCode === null) || [child.stdout, child.stderr].some(stream => stream && !stream.closed);
-  if (child.pid && live) try { process.kill(-child.pid, signal); return true; } catch { /* Not a group leader, or the group is gone. */ }
-  return child.kill(signal);
+  const live = (child.exitCode === null && child.signalCode === null) || [child.stdout, child.stderr].some((stream) => stream && !stream.closed);
+  if (!live) return child.kill(signal);
+  const group = -child.pid;
+  try {
+    process.kill(group, signal);
+  } catch {
+    return child.kill(signal);
+  }
+  if (signal !== "SIGKILL" && !pendingGroups.has(group)) {
+    let fired!: () => void;
+    const done = new Promise<void>((resolve) => (fired = resolve));
+    // Unref'd so a pending SIGKILL never keeps a finished process alive; `finishTreeKills` waits for it at shutdown.
+    const timer = setTimeout(() => {
+      pendingGroups.delete(group);
+      try {
+        process.kill(group, "SIGKILL");
+      } catch {
+        /* The whole group has exited. */
+      }
+      fired();
+    }, KILL_AFTER_MS).unref();
+    pendingGroups.set(group, { timer, done });
+  }
+  return true;
+}
+
+/**
+ * Resolves once every process group `killTree` is still waiting on has gone or had its SIGKILL. The server awaits this
+ * before it exits, so a descendant that ignores SIGTERM and holds no pipe Topiary waits on cannot outlive a shutdown
+ * that starts during its grace period.
+ */
+export function finishTreeKills(): Promise<void> {
+  const waits: Promise<void>[] = [];
+  for (const [group, { timer, done }] of pendingGroups) {
+    if (groupAlive(group)) {
+      timer.ref();
+      waits.push(done);
+    } else {
+      clearTimeout(timer);
+      pendingGroups.delete(group);
+    }
+  }
+  return Promise.all(waits).then(() => undefined);
 }

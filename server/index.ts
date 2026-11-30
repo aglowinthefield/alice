@@ -5,13 +5,13 @@ import { command } from "./platform.js";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { z } from "zod";
 import { HttpError, matchRoute, route, routeTable, runRoute } from "./router.js";
-import { boardSettingGroup, boardSettings, cardEdit, cardFields, cardIds, cardSelection, chatMessageRule, chatModel, chatView, closeReview, destructured, discussionMessage, fingerprint, fromTriage, newCard, newCardOnly, pullNumber, pullRequestDraft, repoPath, reviewComment, rule, settingsPatch } from "./schemas.js";
+import { boardSettingGroup, boardSettings, cardEdit, cardFields, cardIds, cardSelection, chatMessageRule, chatModel, chatView, closeReview, destructured, discussionMessage, fingerprint, humanCheck, newCard, newCardOnly, pullNumber, pullRequestDraft, repoPath, reviewComment, rule, settingsPatch, statusMove } from "./schemas.js";
 import { chmodSync, closeSync, createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync } from "node:fs";
 import { execFile, execFileSync } from "node:child_process";
 import { homedir, hostname } from "node:os";
 import { randomUUID } from "node:crypto";
 import { join, extname, isAbsolute, resolve, sep } from "node:path";
-import { Board, CardChangedError, type Card } from "./board.js";
+import { Board, CardChangedError, RunLimitError, StaleChecklistError, type Card } from "./board.js";
 import { buildStats } from "./stats.js";
 import { renderMetrics } from "./metrics.js";
 import { turboCacheUsage } from "./turbo-summary.js";
@@ -39,13 +39,21 @@ import { LogBuffer } from "./logs.js";
 import { Updates, installScript, promoteStagedUi } from "./updates.js";
 import { PushNotifications, pushSubscription } from "./push.js";
 import { Telemetry, doctorCheck, errorType, runOutcome } from "./telemetry.js";
+import { addEnvSecrets, addWebhookSecret } from "./secrets.js";
+
+// Secret values in this environment are hidden from logs, stored transcripts and PR bodies. Agents, hooks and every
+// other child inherit this environment, and none of them needs the webhook, so it leaves the environment here.
+const envDiscordWebhook = process.env.TOPIARY_DISCORD_WEBHOOK_URL;
+delete process.env.TOPIARY_DISCORD_WEBHOOK_URL;
+addEnvSecrets();
+addWebhookSecret(envDiscordWebhook);
 
 // The Logs view reads this process's console output from here.
 const logs = new LogBuffer();
 logs.captureConsole();
 
 const dataDir = defaultDataDir();
-logs.persist(join(dataDir, "logs", "alice.log"));
+logs.persist(join(dataDir, "logs", "topiary.log"));
 mkdirSync(dataDir, { recursive: true, mode: 0o700 });
 chmodSync(dataDir, 0o700);
 // Exclusive ownership of the local board; a lock left by a dead server is taken over.
@@ -53,28 +61,28 @@ const lockPath = join(dataDir, "server.lock");
 const lock = acquireLock(lockPath);
 if (promoteStagedUi(process.cwd())) console.log("Serving the UI built by the last update.");
 let board: Board;
-try { board = new Board(join(dataDir, "alice.sqlite")); board.recoverInterruptedRuns(); board.recoverAutoReviews(); sweepOrphanAttachments(dataDir, board.allAttachmentKeys()); }
+try { board = new Board(join(dataDir, "topiary.sqlite")); board.recoverInterruptedRuns(); board.recoverAutoReviews(); sweepOrphanAttachments(dataDir, board.allAttachmentKeys()); }
 catch (error) { closeSync(lock); unlinkSync(lockPath); throw error; }
-const piBin = process.env.ALICE_PI_BIN ?? "pi";
+const piBin = process.env.TOPIARY_PI_BIN ?? "pi";
 const staged = new StagedUploads(join(dataDir, "attachments", "uploads"));
 // An upload nobody claims within a day was abandoned (its dialog closed). This frees its disk without waiting for a restart.
 setInterval(() => staged.expire(), 3_600_000).unref();
 /** Cards whose discussion reply is being written; one at a time per card. */
 const discussing = new Set<string>();
-// Worktrunk hooks run in new card worktrees when `wt` is installed. Set ALICE_WT_BIN="" to turn them off.
-const port = Number(process.env.ALICE_PORT ?? 4317);
-const bindHost = process.env.ALICE_HOST || "127.0.0.1";
-// The chat agent drives the board through alice, so it needs an address this server answers on.
+// Worktrunk hooks run in new card worktrees when `wt` is installed. Set TOPIARY_WT_BIN="" to turn them off.
+const port = Number(process.env.TOPIARY_PORT ?? 4317);
+const bindHost = process.env.TOPIARY_HOST || "127.0.0.1";
+// The chat agent drives the board through topiary, so it needs an address this server answers on.
 const cliHost = bindHost === "0.0.0.0" || bindHost === "::" ? "127.0.0.1" : bindHost;
 const chats = new Chats(board, {
-  piBin, sessionDir: join(dataDir, "chat-sessions"), cli: `node ${join(import.meta.dirname, "..", "scripts", "alice.mjs")}`,
-  env: { ...process.env, ALICE_URL: `http://${cliHost.includes(":") ? `[${cliHost}]` : cliHost}:${port}`, ALICE_ALLOW_REMOTE: "1" },
+  piBin, sessionDir: join(dataDir, "chat-sessions"), cli: `node ${join(import.meta.dirname, "..", "scripts", "topiary.mjs")}`,
+  env: { ...process.env, TOPIARY_URL: `http://${cliHost.includes(":") ? `[${cliHost}]` : cliHost}:${port}`, TOPIARY_ALLOW_REMOTE: "1" },
   topic: (repoBoard, message) => writeTopic(piBin, repoBoard.repo, piModelArgs(board.agentModelFor(repoBoard.repo, "draft")), message),
 });
 // Work agents save screenshots and other evidence as card attachments through the CLI, which finds this server through its environment.
-const worker = new Worker(board, dataDir, piBin, process.env.ALICE_WT_BIN ?? "wt", {
-  cli: join(import.meta.dirname, "..", "scripts", "alice.mjs"),
-  env: { ALICE_URL: `http://${cliHost.includes(":") ? `[${cliHost}]` : cliHost}:${port}`, ALICE_ALLOW_REMOTE: "1" },
+const worker = new Worker(board, dataDir, piBin, process.env.TOPIARY_WT_BIN ?? "wt", {
+  cli: join(import.meta.dirname, "..", "scripts", "topiary.mjs"),
+  env: { TOPIARY_URL: `http://${cliHost.includes(":") ? `[${cliHost}]` : cliHost}:${port}`, TOPIARY_ALLOW_REMOTE: "1" },
 });
 const integration = new Integration(board, dataDir);
 // github-pr boards: the PR draft and the repository's hooks run when a run reaches Review, so Approve only pushes.
@@ -98,7 +106,7 @@ board.onRun((event, run) => {
   if (card) integration.recordChangedFiles(card);
   if (card) setImmediate(() => readiness.prepare(board.getCard(card.id) ?? card));
 });
-// Review cards whose readiness a restart interrupted, or that reached Review before Alice prepared it.
+// Review cards whose readiness a restart interrupted, or that reached Review before Topiary prepared it.
 setImmediate(() => { for (const card of board.listCards().filter(item => item.status === "review")) readiness.prepare(card); });
 // Runs that reached Review before the count was kept; one at a time so a big backlog does not hold the server up.
 void (async () => {
@@ -146,29 +154,29 @@ const version = (() => {
   try { [commit, date] = execFileSync("git", ["-C", process.cwd(), "log", "-1", "--format=%h%x09%cI"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim().split("\t"); } catch { /* not a checkout */ }
   return { version: packageVersion, commit, date };
 })();
-// Usage telemetry is off unless ALICE_TELEMETRY_ENDPOINT is set and the operator turns it on in Settings. See docs/telemetry.md.
-const telemetry = new Telemetry({ endpoint: process.env.ALICE_TELEMETRY_ENDPOINT, enabled: () => board.getSettings().telemetryEnabled, dataDir, version: version.version });
+// Usage telemetry is off unless TOPIARY_TELEMETRY_ENDPOINT is set and the operator turns it on in Settings. See docs/telemetry.md.
+const telemetry = new Telemetry({ endpoint: process.env.TOPIARY_TELEMETRY_ENDPOINT, enabled: () => board.getSettings().telemetryEnabled, dataDir, version: version.version });
 board.onRun((event, run) => {
-  if (event === "started") { telemetry.count("alice.runs.started"); return; }
+  if (event === "started") { telemetry.count("topiary.runs.started"); return; }
   const outcome = runOutcome(run);
   if (outcome) telemetry.count(outcome);
 });
-integration.onDelivered = kind => telemetry.count(kind === "merge" ? "alice.merges" : "alice.pull_requests.opened");
+integration.onDelivered = kind => telemetry.count(kind === "merge" ? "topiary.merges" : "topiary.pull_requests.opened");
 const updates = process.send ? null : new Updates(process.cwd(), installScript(process.cwd()), () => startDrain(() => shutdown("SIGTERM")));
 let updateTimer: NodeJS.Timeout | undefined;
 // Browser notifications through Web Push, for browsers that turned them on in Settings. See server/push.ts.
 const push = new PushNotifications(board, board.sqlite, dataDir);
-// github-pr boards: `gh` resolves from PATH unless ALICE_GH_BIN names it. ALICE_GITHUB_SYNC_MS sets the per-board interval.
-const github = new GitHub(process.env.ALICE_GH_BIN || "gh");
+// github-pr boards: `gh` resolves from PATH unless TOPIARY_GH_BIN names it. TOPIARY_GITHUB_SYNC_MS sets the per-board interval.
+const github = new GitHub(process.env.TOPIARY_GH_BIN || "gh");
 const pullFeed = new PullRequestFeed(board, github);
-const githubSync = new GitHubSync(board, dataDir, github, process.env.ALICE_WT_BIN ?? "wt", Number(process.env.ALICE_GITHUB_SYNC_MS) || 60_000,
+const githubSync = new GitHubSync(board, dataDir, github, process.env.TOPIARY_WT_BIN ?? "wt", Number(process.env.TOPIARY_GITHUB_SYNC_MS) || 60_000,
   card => worker.start(card, "manual", board.getCiFeedback(card.id)?.source === "comment" ? "to make the changes requested on the pull request" : "to fix failing CI on the pull request"),
   card => sendBackRefusedPush(card, () => openPullRequest(card, integration.reviewFingerprint(card), undefined, "ci-fix")));
 githubSync.onMerged = cardId => integration.updateDependents(cardId);
 /** The machine-wide agent limit in force and how many agents run now, for Settings and the CLI. */
 const agentSlots = () => { const { limit, active } = board.machineCapacity(); return { activeAgentsLimit: limit, activeAgents: active }; };
-// Posts a message to a Discord channel when a run finishes. The webhook comes from Settings, or ALICE_DISCORD_WEBHOOK_URL when Settings has none.
-new Discord(board, () => board.getSettings().discordWebhookUrl || process.env.ALICE_DISCORD_WEBHOOK_URL);
+// Posts a message to a Discord channel when a run finishes. The webhook comes from Settings, or TOPIARY_DISCORD_WEBHOOK_URL when Settings has none.
+new Discord(board, () => board.getSettings().discordWebhookUrl || envDiscordWebhook);
 /**
  * Runs a push. When the repository's pre-push hook refuses it, the hook's output goes back to the card's coding agent
  * as a new run, like failed CI, and the card (now running) is returned. At the run limit the output waits for a free
@@ -187,11 +195,11 @@ async function sendBackRefusedPush(card: Card, push: () => Promise<Card>): Promi
     let started: boolean;
     try { started = sendBackHookFailure(card, error); }
     catch (startError) {
-      throw new Error(`${error.message}\n\nAlice could not send it back to the agent: ${startError instanceof Error ? startError.message : String(startError)}`);
+      throw new Error(`${error.message}\n\nTopiary could not send it back to the agent: ${startError instanceof Error ? startError.message : String(startError)}`);
     }
     if (!started) {
-      board.noteCard(card.id, "The pre-push hook refused the push. Its output goes to the agent once a run can start (the repository is at its run limit, or Alice is restarting)");
-      throw new Error(`${error.message}\n\nAlice cannot start a run yet (the repository is at its run limit, or Alice is restarting), so it sends this to the agent as soon as one can start.`);
+      board.noteCard(card.id, "The pre-push hook refused the push. Its output goes to the agent once a run can start (the repository is at its run limit, or Topiary is restarting)");
+      throw new Error(`${error.message}\n\nTopiary cannot start a run yet (the repository is at its run limit, or Topiary is restarting), so it sends this to the agent as soon as one can start.`);
     }
     return board.getCard(card.id)!;
   }
@@ -200,8 +208,8 @@ async function sendBackRefusedPush(card: Card, push: () => Promise<Card>): Promi
 function sendBackHookFailure(card: Card, error: PushHookError | CommitHookError): boolean {
   return error instanceof PushHookError ? worker.sendBackHookFailure(card, "push", error.sha, error.output) : worker.sendBackHookFailure(card, "commit", "", error.output);
 }
-// Remote hosting: ALICE_HOST sets the bind address; ALICE_ALLOWED_HOSTS lists extra hostnames (no port) accepted in Host and Origin.
-const extraHosts = (process.env.ALICE_ALLOWED_HOSTS ?? "").split(",").map((h) => h.trim().toLowerCase()).filter(Boolean);
+// Remote hosting: TOPIARY_HOST sets the bind address; TOPIARY_ALLOWED_HOSTS lists extra hostnames (no port) accepted in Host and Origin.
+const extraHosts = (process.env.TOPIARY_ALLOWED_HOSTS ?? "").split(",").map((h) => h.trim().toLowerCase()).filter(Boolean);
 // Listing models can take seconds (Pi may refresh provider catalogs), so successes are cached
 // and concurrent requests share one child. Failures are not cached; the UI just offers no suggestions.
 let modelCache: { models: string[]; at: number } | undefined, modelRequest: Promise<{ models: string[]; error?: string }> | undefined;
@@ -218,7 +226,7 @@ function listModels(): Promise<{ models: string[]; error?: string }> {
 }
 /** Every error response is counted here, once: a caught exception by its class name, an explicit one by its status. */
 function send(res: ServerResponse, status: number, payload: unknown, errorClass?: string) {
-  if (status >= 400) telemetry.count("alice.server.errors", { "error.type": errorClass ?? `Http${status}` });
+  if (status >= 400) telemetry.count("topiary.server.errors", { "error.type": errorClass ?? `Http${status}` });
   res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" });
   res.end(JSON.stringify(payload));
 }
@@ -276,8 +284,8 @@ function cardInput({ title, body: text, priority }: z.output<typeof cardFields>)
 
 // Every API route, one entry each: method, path, request schema and handler. A path that matches no entry answers 404.
 const routes = routeTable([
-  // Prometheus metrics for the operator's own monitoring; off unless ALICE_METRICS=1. See docs/metrics.md.
-  route("GET", "/metrics", { disabled: () => process.env.ALICE_METRICS === "1" ? undefined : "Metrics are off. Set ALICE_METRICS=1 to serve them." }, ({ res }) => {
+  // Prometheus metrics for the operator's own monitoring; off unless TOPIARY_METRICS=1. See docs/metrics.md.
+  route("GET", "/metrics", { disabled: () => process.env.TOPIARY_METRICS === "1" ? undefined : "Metrics are off. Set TOPIARY_METRICS=1 to serve them." }, ({ res }) => {
     res.writeHead(200, { "Content-Type": "text/plain; version=0.0.4; charset=utf-8", "Cache-Control": "no-store" });
     res.end(renderMetrics(board.statsInput(), { runs: worker.activeCount, reviews: autoReview.activeCount, pullRequests: autoPullRequest.activeCount }, version.version));
   }),
@@ -310,15 +318,15 @@ const routes = routeTable([
     const input = await body();
     // Turning it off forgets what was gathered, so turning it on again starts from zero.
     if (input.telemetryEnabled === false) telemetry.discard();
-    if (input.telemetryEnabled === true && !telemetry.available) throw new Error("Telemetry needs ALICE_TELEMETRY_ENDPOINT to be set");
+    if (input.telemetryEnabled === true && !telemetry.available) throw new Error("Telemetry needs TOPIARY_TELEMETRY_ENDPOINT to be set");
     // validateAgentModels fills the phases the request left out, as Board stores every phase.
     const { agentModels, ...rest } = input;
     send(res, 200, { ...board.updateSettings({ ...rest, agentModels: agentModels && validateAgentModels(agentModels) }), telemetryAvailable: telemetry.available, ...agentSlots() });
   }),
-  // `alice doctor` runs in another process, so it reports its failed check names here. Unknown names are ignored.
+  // `topiary doctor` runs in another process, so it reports its failed check names here. Unknown names are ignored.
   route("POST", "/api/telemetry/doctor", { body: destructured({ checks: z.unknown().optional() }) }, async ({ res, body }) => {
     const { checks } = await body();
-    if (Array.isArray(checks)) for (const name of checks.slice(0, 50)) { const check = doctorCheck(name); if (check) telemetry.count("alice.doctor.failures", { "doctor.check": check }); }
+    if (Array.isArray(checks)) for (const name of checks.slice(0, 50)) { const check = doctorCheck(name); if (check) telemetry.count("topiary.doctor.failures", { "doctor.check": check }); }
     send(res, 202, { ok: true });
   }),
   route("GET", "/api/models", {}, async ({ res }) => send(res, 200, await listModels())),
@@ -405,6 +413,7 @@ const routes = routeTable([
     // The schema has already checked that the request names one group of settings, complete and unmixed.
     const repoBoard = boardOf(params.board), input = await body();
     switch (boardSettingGroup(input)) {
+      case "runLimits": send(res, 200, board.setRunLimits(repoBoard.id, { timeoutMinutes: input.runTimeoutMinutes, costLimit: input.runCostLimit })); return;
       // Board checks the icon and color again for its other callers.
       case "appearance": send(res, 200, board.setAppearance(repoBoard.id, input.icon!, input.color!)); return;
       case "agentModels": send(res, 200, board.setAgentModels(repoBoard.id, input.agentModels)); return;
@@ -420,7 +429,7 @@ const routes = routeTable([
         if (detected?.integration === "github-pr" && repoBoard.integration !== "github-pr") void githubSync.syncBoard(updated.id);
         send(res, 200, detected ?? updated); return;
       }
-      case "pickup": send(res, 200, board.setAutoPickup(repoBoard.id, input.autoPickupEnabled!, input.pickupConcurrency!, input.pickupDailyLimit, input.pickupCostBudget)); return;
+      case "pickup": send(res, 200, board.setAutoPickup(repoBoard.id, input.autoPickupEnabled, input.pickupConcurrency, input.pickupDailyLimit, input.pickupCostBudget)); return;
       case "sharedCaches": send(res, 200, board.setSharedCaches(repoBoard.id, input.sharedCaches)); return;
       case "pushMainAfterMerge": send(res, 200, board.setPushMainAfterMerge(repoBoard.id, input.pushMainAfterMerge!)); return;
       case "autoPullRequest":
@@ -434,7 +443,7 @@ const routes = routeTable([
       case "autoReview": send(res, 200, board.setAutoReview(repoBoard.id, input.autoReviewEnabled!)); return;
     }
   }),
-  // Done cards Alice merged into local main whose work is not on origin/main, offered as "Publish as PR".
+  // Done cards Topiary merged into local main whose work is not on origin/main, offered as "Publish as PR".
   route("GET", "/api/boards/:board/local-merges", {}, async ({ res, params }) => send(res, 200, await integration.localMerges(boardOf(params.board).repo))),
   route("POST", "/api/boards/:board/main/reset", { body: z.object({ tip: z.string(rule("Confirm the local main commit to reset (tip)")).regex(/^[a-f0-9]{40,64}$/, rule("Confirm the local main commit to reset (tip)")) }) }, async ({ res, params, body }) => {
     const repoBoard = boardOf(params.board), { tip } = await body();
@@ -461,13 +470,14 @@ const routes = routeTable([
     staged.add({ id, repo: repoBoard.repo, name, type, size });
     send(res, 201, { id, name, type, size });
   }),
-  // Attachments stream as the raw request body (name in ?name=, type in Content-Type), never through JSON.
+  // Attachments stream as the raw request body (name in ?name=, type in Content-Type), never through JSON. A work agent's
+  // `topiary attach` adds ?run= from TOPIARY_RUN_ID so the Review tab can show that run's own files.
   route("GET", "/api/boards/:board/cards/:card/attachments", {}, ({ res, params }) => send(res, 200, board.listAttachments(cardOf(params, "Card not found on this board").item.id))),
-  route("POST", "/api/boards/:board/cards/:card/attachments", {}, async ({ req, res, params }) => {
+  route("POST", "/api/boards/:board/cards/:card/attachments", {}, async ({ req, res, params, query }) => {
     const { item: card } = cardOf(params, "Card not found on this board");
     const { name: cleanName, type } = uploadMeta(req), id = randomUUID();
     const size = await storeUpload(req, attachmentPath(dataDir, { cardId: card.id, id, name: cleanName }));
-    try { send(res, 201, board.addAttachment({ id, cardId: card.id, name: cleanName, type, size })); }
+    try { send(res, 201, board.addAttachment({ id, cardId: card.id, name: cleanName, type, size, runId: query.get("run") })); }
     catch (error) { removeAttachmentFiles(dataDir, { cardId: card.id, id }); throw error; }
   }),
   route("GET", "/api/boards/:board/cards/:card/attachments/:attachment", {}, ({ res, params }) => {
@@ -572,6 +582,10 @@ const routes = routeTable([
   }),
   route("GET", "/api/boards/:board/cards/:card/runs", {}, ({ res, params }) => send(res, 200, board.listRunsWithKinds(cardOf(params).item.id))),
   route("GET", "/api/boards/:board/cards/:card/auto-review", {}, ({ res, params }) => send(res, 200, board.listAutoReviewJobs(cardOf(params).item.id))),
+  route("POST", "/api/boards/:board/cards/:card/human-checks", { body: humanCheck }, async ({ res, params, body }) => {
+    const { item } = cardOf(params), { runId, revision, index, ticked } = await body();
+    send(res, 200, board.tickHumanCheck(item.id, runId, revision, index, ticked));
+  }),
   route("GET", "/api/boards/:board/cards/:card/history", {}, ({ res, params }) => { const { item } = cardOf(params); send(res, 200, cardHistory(item, board.listCardEvents(item.id), board.listRuns(item.id), board.listAutoReviewJobs(item.id))); }),
   route("GET", "/api/boards/:board/cards/:card/push-progress", {}, ({ res, params }) => send(res, 200, integration.pushProgress(cardOf(params).item.id))),
   route("GET", "/api/boards/:board/cards/:card/approval", {}, ({ res, params }) => send(res, 200, { pending: !!board.getApproval(cardOf(params).item.id) })),
@@ -625,8 +639,14 @@ const routes = routeTable([
     else {
       try { worker.start(board.getCard(id)!, "manual", "", undefined, true); }
       catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        board.noteCard(id, `Changes are requested, but Alice could not start the new attempt: ${message}. Run it again to send Pi your feedback.`);
+        // At a run limit the attempt waits for a slot, as automatic work does; AutoPickup starts it once a run finishes.
+        if (error instanceof RunLimitError) {
+          board.queueStart(id, { why: "with your requested changes" });
+          board.noteCard(id, "Changes requested; the next attempt starts when a run slot frees.");
+        } else {
+          const message = error instanceof Error ? error.message : String(error);
+          board.noteCard(id, `Changes are requested, but Topiary could not start the new attempt: ${message}. Run it again to send Pi your feedback.`);
+        }
       }
     }
     send(res, 200, comments);
@@ -639,7 +659,7 @@ const routes = routeTable([
     // "Run again on current main" (a stale Review card): the run first brings the work up to date with main.
     const { currentMain } = await body();
     if (currentMain && item.status !== "review") throw new Error("Only a Review card can run again on current main");
-    if (draining.on && currentMain) throw new Error("Alice is restarting to load code changes; run again on current main after the restart");
+    if (draining.on && currentMain) throw new Error("Topiary is restarting to load code changes; run again on current main after the restart");
     if (draining.on) { board.queueStart(id); send(res, 202, { queued: true, cardId: id }); return; }
     send(res, 202, worker.start(item, "manual", currentMain ? "on current main" : "", undefined, true, !!currentMain));
   }),
@@ -657,7 +677,7 @@ const routes = routeTable([
   route("POST", "/api/boards/:board/cards/:card/approve", { body: z.object({ fingerprint: fingerprint("Open the review diff before approving"), title: z.unknown().optional(), body: z.unknown().optional() }), checks: { pullRequest: pullRequestDraft } }, async ({ res, params, body, check }) => {
     const { repoBoard, item } = cardOf(params), { fingerprint, title, body: prBody } = await body();
     if (repoBoard.integration === "github-pr") {
-      // The Approve dialog sends its draft as both fields; with neither, the PR uses the draft Alice prepared.
+      // The Approve dialog sends its draft as both fields; with neither, the PR uses the draft Topiary prepared.
       const draft = title === undefined && prBody === undefined ? undefined : check("pullRequest", { title, body: prBody });
       const card = await sendBackRefusedPush(item, () => openPullRequest(item, fingerprint, draft));
       void githubSync.syncBoard(repoBoard.id);
@@ -676,7 +696,7 @@ const routes = routeTable([
     void githubSync.syncBoard(repoBoard.id);
     send(res, 200, result);
   }),
-  route("PUT", "/api/boards/:board/cards/:card/pull-request", { body: z.object({ url: z.string(rule("url must be a pull request link, or empty to use the alice/<card> branch")) }) }, async ({ res, params, body }) => {
+  route("PUT", "/api/boards/:board/cards/:card/pull-request", { body: z.object({ url: z.string(rule("url must be a pull request link, or empty to use the topiary/<card> branch")) }) }, async ({ res, params, body }) => {
     const { repoBoard, item } = cardOf(params);
     const card = board.setPullRequestOverride(item.id, (await body()).url);
     if (repoBoard.integration === "github-pr") void githubSync.syncBoard(repoBoard.id);
@@ -690,14 +710,14 @@ const routes = routeTable([
   }),
   // Both optional: skipping the reason, or sending no body at all, still closes the card.
   route("POST", "/api/boards/:board/cards/:card/close", { body: closeReview, bodyWhen: "ifPresent" }, async ({ res, params, body }) => {
-    const { item } = cardOf(params), { reason, note, from } = await body();
-    send(res, 200, board.closeReview(item.id, { reason: reason ?? undefined, note: note ?? undefined, from }));
+    const { item } = cardOf(params), { reason, note, from, followUp } = await body();
+    send(res, 200, board.closeReview(item.id, { reason: reason ?? undefined, note: note ?? undefined, from, followUp }));
   }),
-  route("POST", "/api/boards/:board/cards/:card/status", { body: z.object({ status: z.enum(["triage", "ready", "done"], rule("Status must be triage, ready, or done")), withDependencies: z.unknown().optional(), from: fromTriage }) }, async ({ res, params, body }) => {
-    const { item } = cardOf(params), { status, withDependencies, from } = await body();
+  route("POST", "/api/boards/:board/cards/:card/status", { body: statusMove }, async ({ res, params, body }) => {
+    const { item } = cardOf(params), { status, withDependencies, from, followUp } = await body();
     // Drag-to-Ready also brings the Triage cards this one waits on; the reply lists every card that moved, this one first.
-    if (withDependencies === true && status === "ready" && from === undefined) { send(res, 200, board.moveToReadyWithDependencies(item.id)); return; }
-    send(res, 200, board.setStatus(item.id, status, undefined, from));
+    if (withDependencies === true && status === "ready" && !from && !followUp) { send(res, 200, board.moveToReadyWithDependencies(item.id)); return; }
+    send(res, 200, board.setStatus(item.id, status, undefined, { from, followUp }));
   }),
   route("POST", "/api/boards/:board/cards/:card/stop", {}, ({ res, params }) => {
     const run = board.listRuns(cardOf(params).item.id)[0];
@@ -708,19 +728,19 @@ const routes = routeTable([
 const server = createServer(async (req, res) => {
   try {
     const host = req.headers.host?.split(":")[0];
-    if (host !== "127.0.0.1" && host !== "localhost" && host !== "alice.localhost" && !extraHosts.includes(host?.toLowerCase() ?? "")) { send(res, 403, { error: "Local access only" }); return; }
+    if (host !== "127.0.0.1" && host !== "localhost" && host !== "topiary.localhost" && !extraHosts.includes(host?.toLowerCase() ?? "")) { send(res, 403, { error: "Local access only" }); return; }
     const path = new URL(req.url ?? "/", "http://localhost").pathname;
     if (req.method !== "GET") {
       const origin = req.headers.origin;
       // The dev proxy preserves the public Host, which can differ from the internal listening port.
-      if (origin && !extraOrigin(origin) && ![`http://${req.headers.host}`, "http://127.0.0.1:5173", "http://localhost:5173", `http://127.0.0.1:${port}`, `http://localhost:${port}`, `http://alice.localhost:${port}`].includes(origin)) { send(res, 403, { error: "Origin rejected" }); return; }
+      if (origin && !extraOrigin(origin) && ![`http://${req.headers.host}`, "http://127.0.0.1:5173", "http://localhost:5173", `http://127.0.0.1:${port}`, `http://localhost:${port}`, `http://topiary.localhost:${port}`].includes(origin)) { send(res, 403, { error: "Origin rejected" }); return; }
     }
     const matched = matchRoute(routes, req.method, path);
     if (matched) { await runRoute(matched, req, res); return; }
     if (path.startsWith("/api/")) { send(res, 404, { error: "Not found" }); return; }
     if (req.method !== "GET") { send(res, 405, { error: "Method not allowed" }); return; }
     // Dev runs the UI on Vite (5173); a built dist here goes stale and looks like the app. Serve it only on request.
-    if (process.env.ALICE_SERVE_UI !== "1") { send(res, 404, { error: "This is the Alice API. Open the UI on http://127.0.0.1:5173, or set ALICE_SERVE_UI=1 to serve the built dist here." }); return; }
+    if (process.env.TOPIARY_SERVE_UI !== "1") { send(res, 404, { error: "This is the Topiary API. Open the UI on http://127.0.0.1:5173, or set TOPIARY_SERVE_UI=1 to serve the built dist here." }); return; }
     const dist = resolve("dist");
     const file = resolve(dist, `.${path === "/" ? "/index.html" : path}`);
     const target = file.startsWith(dist + sep) && existsSync(file) ? file : join(dist, "index.html");
@@ -741,6 +761,7 @@ const server = createServer(async (req, res) => {
       send(res, 409, { code: error.code, error: error.message, cardId: error.cardId, files: error.files, details: error.details }, errorType(error));
       return;
     }
+    if (error instanceof StaleChecklistError) { send(res, 409, { code: "checklist_stale", error: error.message }, errorType(error)); return; }
     if (error instanceof CardChangedError) { send(res, 409, { code: "card_changed", error: error.message }, errorType(error)); return; }
     if (error instanceof PoisonedSessionError) { send(res, 409, { code: "session_rejected", error: error.message, cardId: error.cardId, runId: error.runId }, errorType(error)); return; }
     const message = error instanceof Error ? error.message : "Unknown error";
@@ -750,7 +771,8 @@ const server = createServer(async (req, res) => {
   }
 });
 server.on("error", (error) => { board.close(); closeSync(lock); unlinkSync(lockPath); console.error(error); process.exitCode = 1; });
-server.listen(port, bindHost, () => { console.log(`Alice listening on http://${bindHost}:${port}`); process.send?.({ type: "listening" }); autoReview.start(); autoPickup.start(); telemetry.start(); push.start();
+// TOPIARY_PORT=0 takes any free port; the log line names the one bound.
+server.listen(port, bindHost, () => { console.log(`Topiary listening on http://${bindHost}:${(server.address() as { port: number }).port}`); process.send?.({ type: "listening" }); autoReview.start(); autoPickup.start(); telemetry.start(); push.start();
   autoPullRequest.start(); githubSync.start(); pullFeed.start();
   if (updates) {
     void updates.poll();

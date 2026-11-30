@@ -8,7 +8,7 @@ import { isStaleReview, reviewAgeDays } from "../src/stale-review.js";
 
 // Web Push: browsers that turned notifications on in Settings get one when a card becomes your turn (in Review, with
 // nothing else, such as the agent reviewer or GitHub CI, still holding it), fails, or its run may be stuck (see
-// server/stuck.ts), even with no Alice tab open.
+// server/stuck.ts), even with no Topiary tab open.
 // A timer compares the cards against the set it last saw, which is stored, so a restart neither repeats nor drops
 // notifications and turning them on does not replay cards that already needed you.
 // Once a day at most, and only when some Review card has gone stale (see src/stale-review.ts), one digest lists the
@@ -20,17 +20,17 @@ export const pushSubscription = z.object({
   endpoint: z.string(endpointRule).startsWith("https://", endpointRule).max(2000, endpointRule),
   keys: z.object({ p256dh: z.string(keysRule).max(200, keysRule), auth: z.string(keysRule).max(100, keysRule) }, keysRule),
 }, endpointRule);
-export type PushSubscriptionInput = z.output<typeof pushSubscription>;
+type PushSubscriptionInput = z.output<typeof pushSubscription>;
 export type Notice = { title: string; body: string; tag: string; url: string };
 type Kind = "turn" | "failed" | "stuck";
 /** Sends one notice to one subscription; rejects with a `statusCode` of 404 or 410 when the subscription is gone. */
 export type Send = (subscription: PushSubscriptionInput, notice: Notice, keys: VapidKeys) => Promise<void>;
 export type VapidKeys = { publicKey: string; privateKey: string };
 /** The digest goes out at most once in this window. */
-export const digestIntervalMs = 24 * 60 * 60_000;
+const digestIntervalMs = 24 * 60 * 60_000;
 
-// Push services ask for a contact; Alice has no operator address, so this names the project.
-const subject = "https://github.com/aglowinthefield/alice";
+// Push services ask for a contact; Topiary has no operator address, so this names the project.
+const subject = "https://github.com/aglowinthefield/topiary";
 const sendWebPush: Send = async (subscription, notice, keys) => {
   await sendNotification(subscription, JSON.stringify(notice), { vapidDetails: { subject, ...keys }, TTL: 24 * 60 * 60, urgency: "high" });
 };
@@ -170,7 +170,7 @@ export class PushNotifications {
 }
 
 /** One notice for every stale card: the count, then the oldest few with their repo and days in Review. */
-export function digestNotice(stale: Card[], now: number): Notice {
+function digestNotice(stale: Card[], now: number): Notice {
   const shown = 4;
   const lines = stale.slice(0, shown).map(card => `${basename(card.repo)} · ${card.title.slice(0, 60)} (${reviewAgeDays(card, now) ?? 0}d)`);
   if (stale.length > shown) lines.push(`and ${stale.length - shown} more`);

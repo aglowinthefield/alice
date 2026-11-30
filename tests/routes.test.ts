@@ -16,14 +16,14 @@ async function freePort(): Promise<number> {
 }
 
 test("the route table checks bodies against their schemas and answers only declared routes", async () => {
-  const home = mkdtempSync(join(tmpdir(), "alice-routes-"));
+  const home = mkdtempSync(join(tmpdir(), "topiary-routes-"));
   const repo = join(home, "repo");
   mkdirSync(repo);
   execFileSync("git", ["init", "-q", repo]);
   const port = await freePort();
   const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
     cwd: process.cwd(),
-    env: { ...process.env, ALICE_HOST: "", ALICE_ALLOWED_HOSTS: "", HOME: home, USERPROFILE: home, ALICE_DATA_DIR: join(home, "data"), ALICE_PORT: String(port), ALICE_PI_BIN: join(home, "no-pi"), ALICE_GH_BIN: join(home, "no-gh"), ALICE_WT_BIN: "" },
+    env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, USERPROFILE: home, TOPIARY_DATA_DIR: join(home, "data"), TOPIARY_PORT: String(port), TOPIARY_PI_BIN: join(home, "no-pi"), TOPIARY_GH_BIN: join(home, "no-gh"), TOPIARY_WT_BIN: "" },
     stdio: ["ignore", "pipe", "pipe", "ipc"],
   });
   let output = "";
@@ -62,7 +62,7 @@ test("the route table checks bodies against their schemas and answers only decla
     await fails(cards, "POST", { title: "Hi", body: "", priority: "soon" }, ["priority"], "Priority must be a whole number from -100 to 100, or low, normal, high, or urgent");
     await fails(cards, "POST", { title: "Hi", body: "", priority: 101 }, ["priority"], "Priority must be a whole number from -100 to 100, or low, normal, high, or urgent");
     await fails(cards, "POST", { title: "Hi", body: "", source: "Hermes!" }, ["source"], /^Source must be a lower-case name/);
-    await fails(cards, "POST", { title: "Hi", body: "", source: "plan" }, ["source"], "Source plan is set by Alice itself");
+    await fails(cards, "POST", { title: "Hi", body: "", source: "plan" }, ["source"], "Source plan is set by Topiary itself");
     await fails(`${cards}/${card.id}/status`, "POST", { status: "running" }, ["status"], "Status must be triage, ready, or done");
     await fails(chats, "POST", { model: "has space" }, ["model"], /^chat\.model must be a Pi model pattern/);
     await fails(chats, "POST", { thinking: "loud" }, ["thinking"], /^chat\.thinking must be empty or one of off,/);
@@ -75,14 +75,17 @@ test("the route table checks bodies against their schemas and answers only decla
     await fails(settings, "PATCH", { sharedCaches: ["turbo", "nx"] }, ["sharedCaches", 1], /^Unknown shared cache "nx"; known caches are /);
     await fails(settings, "PATCH", { staleReviewDays: 1.5 }, ["staleReviewDays"], /^Stale review days must be a whole number/);
     await fails(settings, "PATCH", { staleReviewDays: -1 }, ["staleReviewDays"], /^Stale review days must be a whole number/);
-    await fails(settings, "PATCH", { autoPickupEnabled: true, pickupConcurrency: 9 }, ["pickupConcurrency"], "Auto-pickup concurrency must be between 1 and 4");
+    await fails(settings, "PATCH", { pickupConcurrency: 9 }, ["pickupConcurrency"], "Auto-pickup concurrency must be between 1 and 4");
     await fails(settings, "PATCH", { autoReviewMaxFiles: -1 }, ["autoReviewMaxFiles"], "Auto-review file limit must be 0 (no limit) or at most 100000");
     await fails("/settings", "PATCH", { maxActiveAgents: 999 }, ["maxActiveAgents"], "Agents at once must be 0 (automatic) or from 1 to 32");
     await fails(settings, "PATCH", { icon: "rocket", color: "violet" }, ["icon"], "Invalid repository icon or color");
     // Board settings come one group per request: a group's required keys together, and not mixed with another group.
-    await fails(settings, "PATCH", { autoPickupEnabled: true }, ["pickupConcurrency"], /^Specify autoPickupEnabled and pickupConcurrency together/);
+    await fails(settings, "PATCH", { autoPickupEnabled: false, pickupConcurrency: 1 }, ["autoPickupToggle"], /^Send autoPickupEnabled on its own/);
+    await fails(settings, "PATCH", { pickupConcurrency: 1, autoPickupToggle: true }, ["autoPickupToggle"], "autoPickupToggle must be true and sent with autoPickupEnabled");
+    await fails(settings, "PATCH", { autoPickupEnabled: false, theme: "x" }, ["theme"], "Update auto-pickup separately from other board settings");
+    await fails(settings, "PATCH", { runTimeoutMinutes: 30, icon: "juniper" }, ["icon"], /^Update runTimeoutMinutes \(minutes\) and runCostLimit/);
     await fails(settings, "PATCH", { staleReviewDays: 3, limitsEnabled: true }, ["limitsEnabled"], "Update staleReviewDays separately from other board settings");
-    await fails(settings, "PATCH", { icon: "alice_smile" }, ["color"], "Specify icon and color together");
+    await fails(settings, "PATCH", { icon: "juniper" }, ["color"], "Specify icon and color together");
     await fails(settings, "PATCH", { verificationCommand: "npm test" }, ["verificationCommand"], "Unknown board setting: verificationCommand");
     // Groups are read from the request's own keys before any value is checked: an own __proto__ still mixes, and an
     // invalid value in the other group does not hide the mix.
@@ -90,8 +93,8 @@ test("the route table checks bodies against their schemas and answers only decla
     await fails(settings, "PATCH", { staleReviewDays: 3, limitsEnabled: "x" }, ["limitsEnabled"], "Update staleReviewDays separately from other board settings");
     await fails("/boards", "POST", { repo: "   " }, ["repo"], "Repository path is required");
     await fails(`/boards/${board.id}`, "PATCH", { repo: " " }, ["repo"], "Repository path is required");
-    // Combinations older clients send still pass: pickup ignores extras, and verificationCommand rides along with autoReviewEnabled.
-    assert.equal((await call(settings, "PATCH", { autoPickupEnabled: false, pickupConcurrency: 1, theme: "x", sharedCaches: false })).status, 200);
+    // The toggle travels with limits when the caller marks it, and verificationCommand from older clients rides along with autoReviewEnabled.
+    assert.equal((await call(settings, "PATCH", { autoPickupEnabled: false, autoPickupToggle: true, pickupConcurrency: 1 })).status, 200);
     assert.equal((await call(settings, "PATCH", { autoReviewEnabled: false, verificationCommand: "npm test" })).status, 200);
 
     // Start reads options only from a JSON body: any other body means none, and JSON must parse, whitespace included.

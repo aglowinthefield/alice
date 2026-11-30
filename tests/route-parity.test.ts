@@ -36,7 +36,7 @@ type Case = [string, string, unknown, number, RegExp?];
 const hex = "a".repeat(64);
 
 test("every route accepts and rejects request bodies as main did", async () => {
-  const home = mkdtempSync(join(tmpdir(), "alice-parity-"));
+  const home = mkdtempSync(join(tmpdir(), "topiary-parity-"));
   const bin = join(home, "bin");
   mkdirSync(bin);
   for (const name of ["pi", "gh"]) { writeFileSync(join(bin, name), "#!/bin/sh\nexit 1\n"); chmodSync(join(bin, name), 0o755); }
@@ -45,7 +45,7 @@ test("every route accepts and rejects request bodies as main did", async () => {
   const port = await freePort();
   const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
     cwd: process.cwd(),
-    env: { ...process.env, ALICE_HOST: "", ALICE_ALLOWED_HOSTS: "", HOME: home, USERPROFILE: home, ALICE_DATA_DIR: join(home, "data"), ALICE_PORT: String(port), ALICE_PI_BIN: join(bin, "pi"), ALICE_GH_BIN: join(bin, "gh"), ALICE_WT_BIN: "", ALICE_METRICS: "" },
+    env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, USERPROFILE: home, TOPIARY_DATA_DIR: join(home, "data"), TOPIARY_PORT: String(port), TOPIARY_PI_BIN: join(bin, "pi"), TOPIARY_GH_BIN: join(bin, "gh"), TOPIARY_WT_BIN: "", TOPIARY_METRICS: "" },
     stdio: ["ignore", "pipe", "pipe", "ipc"],
   });
   let output = "";
@@ -81,7 +81,7 @@ test("every route accepts and rejects request bodies as main did", async () => {
     const chat = async () => (await call("POST", `/boards/${A}/chats`, {})).data.id as string;
     const C = await chat(), C2 = await chat(), C3 = await chat();
     const a = `/boards/${A}`, t = `${a}/cards/${T}`, gt = `/boards/${G}/cards/${GT}`, c = `${a}/chats/${C}`;
-    const settings = `${a}/settings`, pickup = { autoPickupEnabled: false, pickupConcurrency: 1 };
+    const settings = `${a}/settings`, pickup = { autoPickupEnabled: false, autoPickupToggle: true, pickupConcurrency: 1 };
     const newCard = { title: "New", body: "" };
     // A valid body that the card's state then refuses: any error but the pull request field check.
     const accepted = /^(?!Pull request title)/;
@@ -178,11 +178,11 @@ test("every route accepts and rejects request bodies as main did", async () => {
       ["POST", a + "/auto-pickup/reset-limit", undefined, 400, /not currently reached/],
       ["POST", a + "/sync", undefined, 400],
       ["POST", "/boards/missing/sync", undefined, 404],
-      ["PATCH", settings, { icon: "alice_smile", color: "violet" }, 200],
-      ["PATCH", settings, { icon: "alice_smile" }, 400],
+      ["PATCH", settings, { icon: "juniper", color: "violet" }, 200],
+      ["PATCH", settings, { icon: "juniper" }, 400],
       ["PATCH", settings, { icon: "rocket", color: "violet" }, 400],
       ["PATCH", settings, { icon: 1, color: "violet" }, 400],
-      ["PATCH", settings, { icon: "alice_smile", color: "violet", staleReviewDays: 3 }, 400],
+      ["PATCH", settings, { icon: "juniper", color: "violet", staleReviewDays: 3 }, 400],
       ["PATCH", settings, { agentModels: {} }, 200],
       ["PATCH", settings, { agentModels: { retry: { model: "openai/parity" } } }, 200],
       ["PATCH", settings, { agentModels: { retry: { model: 7 } } }, 400],
@@ -196,9 +196,26 @@ test("every route accepts and rejects request bodies as main did", async () => {
       ["PATCH", settings, { remoteUrl: "ftp://example.com/x" }, 400],
       ["PATCH", settings, { remoteUrl: "", extra: 1 }, 400],
       ["PATCH", settings, pickup, 200],
-      ["PATCH", settings, { ...pickup, sharedCaches: false, theme: "x" }, 200],
-      ["PATCH", settings, { autoPickupEnabled: true }, 400],
-      ["PATCH", settings, { pickupConcurrency: 1 }, 400],
+      ["PATCH", settings, { ...pickup, sharedCaches: false, theme: "x" }, 400, /Update auto-pickup separately/],
+      ["PATCH", settings, { autoPickupEnabled: false }, 200],
+      ["PATCH", settings, { pickupConcurrency: 1 }, 200],
+      ["PATCH", settings, { pickupDailyLimit: 5, pickupCostBudget: null }, 200],
+      ["PATCH", settings, { pickupConcurrency: 9 }, 400],
+      ["PATCH", settings, { autoPickupEnabled: false, pickupConcurrency: 1 }, 400, /Send autoPickupEnabled on its own/],
+      ["PATCH", settings, { autoPickupEnabled: false, autoPickupToggle: false }, 400, /autoPickupToggle must be true/],
+      ["PATCH", settings, { autoPickupToggle: true }, 400, /autoPickupToggle must be true/],
+      ["PATCH", settings, { pickupConcurrency: 1, autoPickupToggle: true }, 400, /autoPickupToggle must be true/],
+      ["PATCH", settings, { runTimeoutMinutes: 30, autoPickupToggle: true }, 400, /autoPickupToggle must be true/],
+      ["PATCH", settings, { runTimeoutMinutes: 30 }, 200],
+      ["PATCH", settings, { runCostLimit: 2.5 }, 200],
+      ["PATCH", settings, { runTimeoutMinutes: 60, runCostLimit: null }, 200],
+      ["PATCH", settings, { runTimeoutMinutes: 5 }, 400, /Run time limit must be/],
+      ["PATCH", settings, { runTimeoutMinutes: 30.5 }, 400, /Run time limit must be/],
+      ["PATCH", settings, { runTimeoutMinutes: "30" }, 400, /Run time limit must be/],
+      ["PATCH", settings, { runCostLimit: 0 }, 400, /Per-run cost limit/],
+      ["PATCH", settings, { runCostLimit: "1" }, 400, /Per-run cost limit/],
+      ["PATCH", settings, { runTimeoutMinutes: 30, staleReviewDays: 3 }, 400, /Update runTimeoutMinutes/],
+      ["PATCH", settings, { icon: "juniper", color: "violet", runCostLimit: 1 }, 400, /Update runTimeoutMinutes/],
       ["PATCH", settings, { ...pickup, autoPickupEnabled: "no" }, 400],
       ["PATCH", settings, { ...pickup, pickupConcurrency: 9 }, 400],
       ["PATCH", settings, { ...pickup, pickupDailyLimit: 100 }, 400],
@@ -393,6 +410,13 @@ test("every route accepts and rejects request bodies as main did", async () => {
       ["POST", t + "/request-changes", { fingerprint: hex }, 400, /Only a reviewed run/],
       ["POST", t + "/request-changes", { fingerprint: "x" }, 400],
       ["POST", t + "/request-changes", {}, 400],
+      ["POST", t + "/human-checks", { runId: "missing", revision: 1, index: 0, ticked: true }, 404, /Agent review not found/],
+      ["POST", t + "/human-checks", { runId: "bad id", revision: 1, index: 0, ticked: true }, 400, /Send runId, revision, index and ticked/],
+      ["POST", t + "/human-checks", { runId: "missing", revision: 1.5, index: 0, ticked: true }, 400, /Send runId/],
+      ["POST", t + "/human-checks", { runId: "missing", revision: 1, index: "0", ticked: true }, 400, /Send runId/],
+      ["POST", t + "/human-checks", { runId: "missing", revision: 1, index: 0, ticked: "yes" }, 400, /Send runId/],
+      ["POST", t + "/human-checks", {}, 400, /Send runId/],
+      ["POST", a + "/cards/missing/human-checks", { runId: "missing", revision: 1, index: 0, ticked: true }, 404],
       ["DELETE", t + "/conflict", undefined, 200],
       ["POST", t + "/start", undefined, 400, /Move this card to Ready/],
       ["POST", t + "/start", raw("junk", "text/plain"), 400, /Move this card to Ready/],
@@ -442,6 +466,9 @@ test("every route accepts and rejects request bodies as main did", async () => {
       ["POST", t + "/close", raw("x", "text/plain"), 400],
       ["POST", t + "/close", raw("null"), 400],
       ["POST", t + "/close", { from: "ready" }, 400],
+      ["POST", t + "/close", { followUp: null }, 400, /followUp must hold/],
+      ["POST", t + "/close", { followUp: { key: 1, title: "Triage" } }, 400, /followUp must hold/],
+      ["POST", t + "/close", { from: "triage", followUp: { key: "not-its-key", title: "Triage" } }, 409],
       ["POST", `${a}/cards/${closing[0]}/close`, undefined, 200],
       ["POST", `${a}/cards/${closing[1]}/close`, { reason: "duplicate" }, 200],
       ["POST", `${a}/cards/${closing[2]}/close`, { reason: "other", note: "why", extra: 1 }, 200],
@@ -454,6 +481,10 @@ test("every route accepts and rejects request bodies as main did", async () => {
       ["POST", `${a}/cards/${S}/status`, { status: "triage", from: "ready" }, 400],
       ["POST", `${a}/cards/${S}/status`, { status: "running" }, 400],
       ["POST", `${a}/cards/${S}/status`, {}, 400],
+      ["POST", `${a}/cards/${S}/status`, { status: "bogus", from: "ready" }, 400, /from must be triage/],
+      ["POST", `${a}/cards/${S}/status`, { status: "ready", followUp: "x" }, 400, /followUp must hold/],
+      ["POST", `${a}/cards/${S}/status`, { status: "ready", followUp: { key: "k", title: 5 } }, 400, /followUp must hold/],
+      ["POST", `${a}/cards/${S}/status`, { status: "ready", withDependencies: true, followUp: { key: "not-its-key", title: "Status" } }, 409],
       ["POST", t + "/stop", undefined, 400],
       ["PUT", t, newCard, 404],
       // A body that is not an object, on every route that reads named fields.
@@ -461,7 +492,7 @@ test("every route accepts and rejects request bodies as main did", async () => {
         ["POST", a + "/conflict-hotspots/dismiss"], ["POST", a + "/cards/archive"], ["POST", a + "/cards/purge-attachments"], ["POST", c + "/messages"],
         ["POST", c + "/view"], ["PATCH", t], ["POST", t + "/dependencies"], ["POST", t + "/discussion"], ["POST", t + "/comments"],
         ["POST", t + "/request-changes"], ["POST", t + "/approve"], ["POST", gt + "/approve"], ["POST", t + "/accept-findings"],
-        ["PUT", t + "/pull-request"], ["POST", t + "/resolve"], ["POST", t + "/status"]]
+        ["PUT", t + "/pull-request"], ["POST", t + "/resolve"], ["POST", t + "/status"], ["POST", t + "/human-checks"]]
         .flatMap(([method, path]) => ["[]", "5", "null"].map((body): Case => [method, path, raw(body), 400])),
       ["DELETE", `/boards/${R}`, undefined, 200],
     ];

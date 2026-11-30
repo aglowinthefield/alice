@@ -106,7 +106,7 @@ export function activityText(
 }
 
 /** Cards to draw under a done filter. "relevant" keeps finished cards only while an unfinished card depends on them. */
-export function visibleCards(cards: Card[], done: DoneFilter = "relevant") {
+function visibleCards(cards: Card[], done: DoneFilter = "relevant") {
   if (done === "all") return cards;
   const needed = new Set<string>();
   if (done === "relevant")

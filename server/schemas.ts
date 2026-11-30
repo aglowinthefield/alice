@@ -5,6 +5,7 @@
 // validators in shared/agent-models.ts and shared/shared-caches.ts.
 import { z } from "zod";
 import { agentPhases, modelPattern, thinkingLevels } from "../shared/agent-models.js";
+import { runTimeoutMinutes } from "../shared/run-limits.js";
 import { sharedCaches } from "../shared/shared-caches.js";
 import { repoColors, repoIcons } from "../src/repo-appearance.js";
 import { maxStaleReviewDays } from "../src/stale-review.js";
@@ -37,15 +38,20 @@ const agentModel = (label: string) => z.strictObject({ model: modelName(label).o
 const phaseModels = Object.fromEntries(agentPhases.map(phase => [phase, agentModel(`agentModels.${phase}`).optional()])) as Record<(typeof agentPhases)[number], z.ZodOptional<ReturnType<typeof agentModel>>>;
 const agentModelsRule = { error: (issue: z.core.$ZodRawIssue) => issue.code === "unrecognized_keys" ? `Unknown agent phase: ${issue.keys[0]}` : "agentModels must be an object" };
 /** Global settings: a model choice per phase; a missing phase or field inherits. */
-export const agentModels = z.strictObject(phaseModels, agentModelsRule);
+const agentModels = z.strictObject(phaseModels, agentModelsRule);
 /** A board's choices, plus the optional retry rung of its model ladder. */
-export const boardAgentModels = z.strictObject({ ...phaseModels, retry: agentModel("agentModels.retry").optional() }, agentModelsRule);
+const boardAgentModels = z.strictObject({ ...phaseModels, retry: agentModel("agentModels.retry").optional() }, agentModelsRule);
 export const chatModel = destructured({ model: modelName("chat").optional(), thinking: thinkingLevel("chat").optional() });
 
 const cardText = rule("Title and description are required");
 export const cardFields = z.object({ title: z.string(cardText).max(200, cardText).trim().min(1, cardText), body: z.string(cardText).max(16000, cardText), priority: cardPriority.optional() });
 /** A change sent with `from: "triage"` applies only while the card is still in Triage (a follow-up decided in review). */
-export const fromTriage = z.literal("triage", rule("from must be triage")).optional();
+const fromTriage = z.literal("triage", rule("from must be triage")).optional();
+const followUpRule = rule("followUp must hold the follow-up's key and the title you saw");
+/** A Start or Drop from a follow-up row: `from` plus the row's key and the title it showed; see Board's Expected. */
+const expected = { from: fromTriage, followUp: z.object({ key: z.string(followUpRule), title: z.string(followUpRule) }, followUpRule).optional() };
+/** A status move. The expected state is checked before the status, as the hand-written check did. */
+export const statusMove = z.object({ ...expected, status: z.enum(["triage", "ready", "done"], rule("Status must be triage, ready, or done")), withDependencies: z.unknown().optional() });
 const checkedRule = rule("checked must hold the title and body you checked");
 /** An edit to a card. `checked` is the title and body the edit was based on; see Board.updateCard. */
 export const cardEdit = cardFields.extend({ from: fromTriage, checked: z.object({ title: z.string(checkedRule), body: z.string(checkedRule) }, checkedRule).optional() });
@@ -81,26 +87,35 @@ export const settingsPatch = z.object({
   agentModels: agentModels.optional(),
 }).refine(input => Object.keys(input).length > 0, rule("Specify a setting to update"));
 
-const pickupRule = rule("Specify autoPickupEnabled and pickupConcurrency together, with an optional integer pickupDailyLimit and an optional pickupCostBudget (USD or null for off)");
+const pickupRule = rule("Specify any of a boolean autoPickupEnabled, an integer pickupConcurrency, an integer pickupDailyLimit and a pickupCostBudget (USD or null for off)");
+const pickupLimitKeys = ["pickupConcurrency", "pickupDailyLimit", "pickupCostBudget"];
 const diffLimitRule = rule("Update autoReviewMaxFiles and autoReviewMaxPatchChars as integers (0 for no limit), separately from other board settings");
 const alone = (setting: string, type: string) => rule(`Update ${setting} as ${type}, separately from other board settings`);
 const appearanceRule = { error: (issue: z.core.$ZodRawIssue) => typeof issue.input === "string" ? "Invalid repository icon or color" : "Specify icon and color together" };
 const cacheNames = Object.keys(sharedCaches) as [keyof typeof sharedCaches, ...(keyof typeof sharedCaches)[]];
 const staleRule = rule(`Stale review days must be a whole number from 0 (off) to ${maxStaleReviewDays}`);
 const concurrencyRule = rule("Auto-pickup concurrency must be between 1 and 4"), dailyLimitRule = rule("Auto-pickup daily start limit must be 0 (no limit) or between 1 and 99");
+const timeoutRule = rule(`Run time limit must be a whole number of minutes from ${runTimeoutMinutes.min} to ${runTimeoutMinutes.max}`), costLimitRule = rule("Per-run cost limit must be off or between $0.01 and $10,000");
 const budgetRule = rule("Auto-pickup daily cost budget must be off or between $0.01 and $10,000"), reviewConcurrencyRule = rule("Agent review concurrency must be between 1 and 4");
 const diffLimit = (name: string, max: number) => z.int(diffLimitRule).min(0, rule(`${name} must be 0 (no limit) or at most ${max}`)).max(max, rule(`${name} must be 0 (no limit) or at most ${max}`));
 /**
  * Board settings arrive one group per request. The first group the request names, in this order, decides: its keys
- * may not be mixed with others, except where older clients send extras (pickup ignores them, and the removed
- * verificationCommand rides along with autoReviewEnabled), and its required keys must all be present.
+ * may not be mixed with others (except the removed verificationCommand, which older clients send with
+ * autoReviewEnabled), its required keys must all be present, and its own check must pass.
  */
 const settingGroups = [
+  // First, so a request mixing run limits with any other group writes nothing. Board checks the values.
+  { name: "runLimits", keys: ["runTimeoutMinutes", "runCostLimit"], mixed: "Update runTimeoutMinutes (minutes) and runCostLimit (USD or null for off) separately from other board settings" },
   { name: "appearance", keys: ["icon", "color"], required: ["icon", "color"], mixed: "Update appearance separately from other board settings", missing: "Specify icon and color together" },
   { name: "agentModels", keys: ["agentModels"], mixed: "Update agentModels separately from other board settings" },
   { name: "integration", keys: ["integration"], mixed: "Update integration separately from other board settings" },
   { name: "remoteUrl", keys: ["remoteUrl"], mixed: alone("remoteUrl", "a string").error },
-  { name: "pickup", keys: ["autoPickupEnabled", "pickupConcurrency", "pickupDailyLimit", "pickupCostBudget"], required: ["autoPickupEnabled", "pickupConcurrency"], missing: pickupRule.error },
+  // A limit change sends only that limit, so a stale toggle cannot restart pickup that paused itself. Older clients
+  // resent the toggle they last polled with every limit, so the toggle travels with limits only when the caller marks
+  // it as meant (`bakery-cli pickup on|off --limit`).
+  { name: "pickup", keys: ["autoPickupEnabled", "autoPickupToggle", ...pickupLimitKeys], mixed: "Update auto-pickup separately from other board settings",
+    check: input => "autoPickupEnabled" in input && pickupLimitKeys.some(key => key in input) && (input as { autoPickupToggle?: unknown }).autoPickupToggle !== true
+      ? { field: "autoPickupToggle", message: "Send autoPickupEnabled on its own, or with autoPickupToggle: true to change limits with the toggle; a limit change alone leaves pickup on or off" } : undefined },
   { name: "sharedCaches", keys: ["sharedCaches"], mixed: "Update sharedCaches separately from other board settings" },
   { name: "pushMainAfterMerge", keys: ["pushMainAfterMerge"], mixed: alone("pushMainAfterMerge", "a boolean").error },
   { name: "autoPullRequest", keys: ["autoPullRequestEnabled"], mixed: alone("autoPullRequestEnabled", "a boolean").error },
@@ -110,7 +125,7 @@ const settingGroups = [
   { name: "autoReviewConcurrency", keys: ["autoReviewConcurrency"], mixed: alone("autoReviewConcurrency", "an integer from 1 to 4").error },
   { name: "autoReview", keys: ["autoReviewEnabled", "verificationCommand"], mixed: alone("autoReviewEnabled", "a boolean").error },
 ] as const satisfies SettingRule[];
-interface SettingRule { name: string; keys: readonly string[]; required?: readonly string[]; mixed?: string; missing?: string }
+interface SettingRule { name: string; keys: readonly string[]; required?: readonly string[]; mixed?: string; missing?: string; check?: (input: object) => { field: string; message: string } | undefined }
 type SettingGroup = (typeof settingGroups)[number];
 const groupOf = (input: object): SettingGroup | undefined =>
   // verificationCommand alone names no group: it only rides along with autoReviewEnabled.
@@ -118,12 +133,6 @@ const groupOf = (input: object): SettingGroup | undefined =>
 /** Which group of board settings a checked request updates. */
 export const boardSettingGroup = (input: object): SettingGroup["name"] => groupOf(input)!.name;
 
-/** A pickup request drops whatever else it carries before any field is checked, as older clients relied on. */
-const pickupKeysOnly = (input: unknown) => {
-  if (!input || typeof input !== "object" || Array.isArray(input) || groupOf(input)?.name !== "pickup") return input;
-  const keys: readonly string[] = settingGroups.find(group => group.name === "pickup")!.keys;
-  return Object.fromEntries(Object.entries(input).filter(([key]) => keys.includes(key)));
-};
 /**
  * The group check reads the request's own keys before any field is parsed, so a mix is refused even when a value in
  * the other group is also invalid, and a key Zod would drop (an own `__proto__`) still counts.
@@ -131,15 +140,23 @@ const pickupKeysOnly = (input: unknown) => {
 const oneSettingGroup = (input: unknown, ctx: z.RefinementCtx) => {
   // A value that is not an object fails the object schema below.
   if (input === null || typeof input !== "object") return;
+  // Checked before any group, so the marker never rides along with another setting and is silently dropped.
+  if ("autoPickupToggle" in input && (input.autoPickupToggle !== true || !("autoPickupEnabled" in input))) {
+    ctx.addIssue({ code: "custom", message: "autoPickupToggle must be true and sent with autoPickupEnabled", path: ["autoPickupToggle"] }); return;
+  }
   const keys = Object.keys(input), group: SettingRule | undefined = groupOf(input);
   if (!group) { ctx.addIssue({ code: "custom", message: `Unknown board setting: ${keys.join(", ") || "none given"}`, path: keys.slice(0, 1) }); return; }
   const stray = group.mixed === undefined ? undefined : keys.find(key => !group.keys.includes(key));
   if (stray !== undefined) { ctx.addIssue({ code: "custom", message: group.mixed, path: [stray] }); return; }
   const missing = group.required?.find(key => !(key in input));
-  if (missing !== undefined) ctx.addIssue({ code: "custom", message: group.missing, path: [missing] });
+  if (missing !== undefined) { ctx.addIssue({ code: "custom", message: group.missing, path: [missing] }); return; }
+  const refused = group.check?.(input);
+  if (refused) ctx.addIssue({ code: "custom", message: refused.message, path: [refused.field] });
 };
 // Unknown keys stay, so verificationCommand reaches the handler untouched.
-export const boardSettings = z.unknown().superRefine(oneSettingGroup).pipe(z.preprocess(pickupKeysOnly, z.looseObject({
+export const boardSettings = z.unknown().superRefine(oneSettingGroup).pipe(z.looseObject({
+  runTimeoutMinutes: z.int(timeoutRule).min(runTimeoutMinutes.min, timeoutRule).max(runTimeoutMinutes.max, timeoutRule).optional(),
+  runCostLimit: z.number(costLimitRule).min(0.01, costLimitRule).max(10_000, costLimitRule).nullable().optional(),
   icon: z.enum(repoIcons, appearanceRule).optional(),
   color: z.enum(Object.keys(repoColors) as [keyof typeof repoColors, ...(keyof typeof repoColors)[]], appearanceRule).optional(),
   agentModels: boardAgentModels.optional(),
@@ -158,7 +175,7 @@ export const boardSettings = z.unknown().superRefine(oneSettingGroup).pipe(z.pre
   limitsEnabled: z.boolean(alone("limitsEnabled", "a boolean")).optional(),
   autoReviewConcurrency: z.int(alone("autoReviewConcurrency", "an integer from 1 to 4")).min(1, reviewConcurrencyRule).max(4, reviewConcurrencyRule).optional(),
   autoReviewEnabled: z.boolean(alone("autoReviewEnabled", "a boolean")).optional(),
-})));
+}));
 
 const viewRule = rule("Send a viewer id, whether it is looking, and the update's revision");
 export const chatView = z.object({ viewer: z.string(viewRule).regex(/^[\w-]{1,64}$/, viewRule), looking: z.boolean(viewRule), revision: z.int(viewRule).min(1, viewRule) });
@@ -174,5 +191,8 @@ const prRule = rule("Pull request title (up to 250 characters) and body (up to 2
 /** A pull request's title and body, checked on GitHub boards only; a local board's Approve ignores them. */
 export const pullRequestDraft = z.object({ title: z.string(prRule).max(250, prRule).refine(value => value.trim() !== "", prRule), body: z.string(prRule).max(20_000, prRule) });
 const closeRule = rule("note must be text of at most 500 characters");
-export const closeReview = z.object({ reason: z.enum(closeReasons, rule(`reason must be one of ${closeReasons.join(", ")}`)).nullish(), note: z.string(closeRule).max(500, closeRule).nullish(), from: fromTriage }, rule("Expected a JSON object"))
+export const closeReview = z.object({ reason: z.enum(closeReasons, rule(`reason must be one of ${closeReasons.join(", ")}`)).nullish(), note: z.string(closeRule).max(500, closeRule).nullish(), ...expected }, rule("Expected a JSON object"))
   .refine(input => !(input.note?.trim() && input.reason == null), rule("A note needs a reason; use reason other for free text"));
+const humanCheckRule = rule("Send runId, revision, index and ticked");
+/** A tick or untick on the agent review's checklist of checks only a person can do; `revision` is the list the person saw. */
+export const humanCheck = z.object({ runId: z.string(humanCheckRule).regex(/^[\w-]+$/, humanCheckRule), revision: z.int(humanCheckRule), index: z.number(humanCheckRule), ticked: z.boolean(humanCheckRule) });

@@ -8,7 +8,7 @@ Check [Troubleshooting](docs/troubleshooting.md) first: it explains every `topia
 
 ## Setting up
 
-You need Node 24 and Git. The tests use a fake offline `pi`, so you don't need Pi or a model provider to run them.
+You need Node 24.10 and Git. The tests use a fake offline `pi`, so you don't need Pi or a model provider to run them.
 
 ```sh
 npm install
@@ -37,6 +37,7 @@ CI runs `npm test` and `npm run build` on Linux, macOS and Windows (Windows does
 ## Pull requests
 
 - Keep a change focused on one thing, and add or update a test for behavior you change.
+- A schema change is a new file in `server/migrations`, named by the current UTC time (`20261128T1530-add-priority.ts`), whose default export is a plain synchronous function that changes the database. It imports only `node:` modules and copies any app value it needs, such as a default, so a later app change can't change what it writes. Each runs once, in its own transaction, in filename order, after `00000000T0000-baseline.ts`. Never edit one that has shipped.
 - Put a new feature's tests in a new file named for the feature (for example `tests/today-capture.test.ts`), so parallel changes don't conflict in one shared file.
 - Add a line under **Unreleased** in [CHANGELOG.md](CHANGELOG.md) for a change users notice.
 - Update the docs that describe what you changed. The [reference](docs/reference.md) indexes them.

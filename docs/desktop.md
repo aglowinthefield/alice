@@ -31,7 +31,7 @@ If the server returns 403, add the hostname to `TOPIARY_ALLOWED_HOSTS`. If the A
 
 ## Run and build
 
-Install Node 24+, Rust, and the [Tauri platform prerequisites](https://v2.tauri.app/start/prerequisites/). These include Xcode tools on macOS, MSVC build tools and WebView2 on Windows, and GTK 3/WebKitGTK 4.1 development packages on Linux. A Linux build also needs the packaging dependencies listed by Tauri if you want installers.
+Install Node 24.10+, Rust, and the [Tauri platform prerequisites](https://v2.tauri.app/start/prerequisites/). These include Xcode tools on macOS, MSVC build tools and WebView2 on Windows, and GTK 3/WebKitGTK 4.1 development packages on Linux. A Linux build also needs the packaging dependencies listed by Tauri if you want installers.
 
 ```sh
 npm ci

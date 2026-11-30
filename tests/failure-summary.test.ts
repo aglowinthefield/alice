@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { Board } from "../server/board.js";
-import { describeToolCall, isRunTimeout, summarizeFailure } from "../server/failure-summary.js";
+import { describeToolCall, isManualStop, isRunTimeout, summarizeFailure } from "../server/failure-summary.js";
+import { aliceTimeout, historicTimeout, providerQuotingTimeout, providerThenTimeout, stopQuotingTimeout, timeoutWithProviderStderr } from "./fixtures/run-errors.js";
 
 test("a failed run's error reads as a few words on why it failed", () => {
   const cases: [string | null, string | null, string | null][] = [
@@ -72,4 +73,26 @@ test("a tool call reads as one short line, without the worktree prefix or secret
     "export APP_DB_TEST_URL=<redacted> API_TOKEN=<redacted> && psql postgres://<redacted>@db/x",
   );
   assert.equal(describeToolCall({ command: "x".repeat(300) }).length, 200);
+});
+
+test("timeouts and manual stops are read from the line Topiary writes when it kills a run, not from provider text or stderr", () => {
+  const cases: [string | null, "timeout" | "stop" | null][] = [
+    [timeoutWithProviderStderr, "timeout"],
+    [historicTimeout, "timeout"],
+    [aliceTimeout, "timeout"],
+    [providerThenTimeout, "timeout"],
+    [providerQuotingTimeout, null],
+    [stopQuotingTimeout, "stop"],
+    ["Worktrunk pre-start hooks stopped; Topiary sent SIGTERM: manual stop", "stop"],
+    ["Worktrunk pre-start hooks stopped; Topiary sent SIGTERM: 10-minute Worktrunk hook timeout", null],
+    ["Pi exited (143); termination source unknown (Topiary did not send SIGTERM); no settlement event; stderr: Topiary sent SIGTERM: 60-minute run timeout", null],
+    ["Run cost limit of $1.00 exceeded: spent $1.20; Pi exited (null); Topiary sent SIGTERM: 60-minute run timeout; settled", null],
+    ["Run cost limit of $1.00 exceeded: spent $1.20; Pi exited (null); Topiary sent SIGTERM: manual stop; settled", "stop"],
+    [null, null],
+  ];
+  for (const [error, ending] of cases) {
+    assert.equal(isRunTimeout(error), ending === "timeout", `timeout: ${error}`);
+    assert.equal(isManualStop(error), ending === "stop", `stop: ${error}`);
+  }
+  assert.equal(summarizeFailure({ error: stopQuotingTimeout, failureKind: null }), "Stopped by hand");
 });

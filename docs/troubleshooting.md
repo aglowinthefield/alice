@@ -43,7 +43,7 @@ The CLI couldn't list the server's boards. The detail says which of two things w
 
 ## `node`
 
-Topiary needs Node 24 or newer. Install it, then run `npm install` and `topiary doctor` again. If you run Topiary as a service, run `topiary service install` again too, because the service records where node is.
+Topiary needs Node 24.10 or newer. Install it, then run `npm install` and `topiary doctor` again. If you run Topiary as a service, run `topiary service install` again too, because the service records where node is.
 
 ## `git`
 

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 // @ts-expect-error plain .mjs script without types
-import { changedFiles, plan } from "../scripts/ci-changes.mjs";
+import { changedFiles, plan, windowsTree } from "../scripts/ci-changes.mjs";
 
 const linux = "ubuntu-latest", macos = "macos-latest";
 
@@ -49,6 +49,14 @@ test("every server module that spawns processes selects macOS, and so do its tes
   for (const file of ["server/chat.ts", "server/auto-review.ts", "server/github.ts", "server/discuss.ts", "server/pr-draft.ts", "server/board.ts", "tests/chat.test.ts", "tests/auto-review.test.ts", "tests/github-pr.test.ts", "tests/github-pr-sync.test.ts", "tests/github-pr-fixture.ts", "tests/discuss.test.ts", "tests/pr-draft.test.ts"]) {
     assert.deepEqual(plan([file]), { test: true, os: [linux, macos] }, file);
   }
+});
+
+test("process-tree code and its tests run the focused Windows job, and other changes do not", () => {
+  for (const file of ["server/platform.ts", "server/worker.ts", "tests/platform.test.ts", "tests/kill-tree-callers.test.ts", "tests/setup.ts", ".github/workflows/ci.yml", "scripts/ci-changes.mjs"]) {
+    assert.equal(windowsTree(["README.md", file]), true, file);
+  }
+  assert.equal(windowsTree([]), true, "an empty diff");
+  for (const file of ["README.md", "src/review.tsx", "server/board.ts", "tests/worker.test.ts"]) assert.equal(windowsTree([file]), false, file);
 });
 
 test("Playwright tests without the -ui suffix select macOS", () => {

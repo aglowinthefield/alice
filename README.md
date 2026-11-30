@@ -2,11 +2,11 @@
 
 <img src="docs/images/topiary.png" alt="Topiary" width="96" align="right" />
 
-A local kanban board that hands coding tasks to [Pi](https://pi.dev) agents, one Git worktree per card, and merges nothing into your `main` branch until you approve it. It runs on `127.0.0.1` with one SQLite file and no account. Pi runs with your files and credentials, so read the [trust model](docs/security.md) first.
+A local kanban board that hands coding tasks to [Pi](https://pi.dev) agents, one Git worktree per card, and merges nothing into your `main` branch until you approve it, apart from a conflict repair the agent reviewer approves. It runs on `127.0.0.1` with one SQLite file and no account. Pi runs with your credentials, so read the [trust model](docs/security.md) first.
 
 ## Install
 
-You need Node 24, Git, and [Pi](https://docs.pi.dev/latest/quickstart) 1.0.4 or newer as `pi` on your `PATH`, with a [model provider set up](https://docs.pi.dev/latest/providers).
+You need Node 24.10, Git, and [Pi](https://docs.pi.dev/latest/quickstart) 1.0.4 or newer as `pi` on your `PATH`, with a [model provider set up](https://docs.pi.dev/latest/providers).
 
 ```sh
 git clone https://github.com/aglowinthefield/topiary.git && cd topiary

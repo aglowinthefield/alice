@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { createServer, type ServerResponse } from "node:http";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -16,9 +17,73 @@ const cards = [
   { id: "card-old", title: "Old work", body: "", repo: board.repo, status: "archived", attempts: 0, reviewRounds: 0 },
 ];
 
+// Listed out of order: Approve all goes oldest first. Handed off waits for a person, so it is never approved.
+const approveBoard = { ...board, id: "board-approve", repo: resolve("/tmp/approve-project"), integration: "local" };
+const review = { repo: approveBoard.repo, status: "review", reviewWait: null, attempts: 1, reviewRounds: 0 };
+const approveCards = [
+  { ...review, id: "card-c", title: "Third", reviewAction: "agent_approved", updatedAt: "2026-01-03T00:00:00.000Z" },
+  { ...review, id: "card-a", title: "First", reviewAction: "agent_approved", updatedAt: "2026-01-01T00:00:00.000Z" },
+  { ...review, id: "card-h", title: "Handed off", reviewAction: "needs_you", updatedAt: "2025-12-01T00:00:00.000Z" },
+  { ...review, id: "card-b", title: "Second", reviewAction: "agent_approved", updatedAt: "2026-01-02T00:00:00.000Z" },
+];
+
+/** Replies the fake server gives to Approve, by card id, in place of the card in Done. */
+const approveReplies = new Map<string, unknown>();
+
+// Work going on two boards at once, for running: board-one has pickup on, board-two does not.
+const boardTwo = { ...board, id: "board-two", repo: "/tmp/other-project", autoPickupEnabled: false };
+const hoursAgo = (hours: number) => new Date(Date.now() - hours * 3_600_000).toISOString();
+// A board whose GitHub sync fails: pickup starts nothing there, so its Ready cards are not queued.
+const boardThree = { ...board, id: "board-three", repo: "/tmp/broken-project", integrationError: "gh auth expired" };
+// `continues` is false only for a PR draft written at Review for the Approve dialog: that card still waits for you.
+const activeWork = [
+  { kind: "review", cardId: "card-review", boardId: "board-two", repo: boardTwo.repo, title: "Raise small labels", startedAt: hoursAgo(1), tool: "read", queued: false, continues: true },
+  { kind: "run", cardId: "card-run", boardId: board.id, repo: board.repo, title: "Fix the login redirect", startedAt: hoursAgo(2), tool: "bash", queued: false, continues: true },
+  // Server text with a tab, a line break and escape sequences, which must not split a piped record or reach the terminal.
+  { kind: "run", cardId: "card-run2", boardId: "board-two", repo: boardTwo.repo, title: "Tab\there\nand a line", startedAt: hoursAgo(0.75), tool: "\x1b[31medit\x1b[0m", queued: false, continues: true },
+  { kind: "draft", cardId: "card-draft", boardId: "board-two", repo: boardTwo.repo, title: "Draft me", startedAt: hoursAgo(0.5), tool: "", queued: false, continues: false },
+  // A draft still running from an earlier attempt must not hide the agent review its card is now in line for.
+  { kind: "draft", cardId: "card-line", boardId: "board-two", repo: boardTwo.repo, title: "In line", startedAt: hoursAgo(0.1), tool: "", queued: false, continues: false },
+  // A PR draft waiting for a drafting slot counts as queued, not running.
+  { kind: "draft", cardId: "card-draft2", boardId: board.id, repo: board.repo, title: "Draft later", startedAt: null, tool: "", queued: true, continues: false },
+  // A refused push waiting for a run slot: a queued run, though its card is in Review and has no queued start.
+  { kind: "run", cardId: "card-hookfix", boardId: board.id, repo: board.repo, title: "Hook fix", startedAt: null, tool: "", queued: true, continues: true },
+  // Automatic pull request openings: one going now, one waiting for the scheduler.
+  { kind: "pr", cardId: "card-pr-open", boardId: "board-two", repo: boardTwo.repo, title: "Open me", startedAt: hoursAgo(0.25), tool: "pushing", queued: false, continues: true },
+  { kind: "pr", cardId: "card-pr-wait", boardId: "board-two", repo: boardTwo.repo, title: "Open me later", startedAt: null, tool: "", queued: true, continues: true },
+];
+const allCards = [
+  { id: "card-run", title: "Fix the login redirect", repo: board.repo, status: "running", updatedAt: "2026-01-01" },
+  { id: "card-run2", title: "Tab\there\nand a line", repo: boardTwo.repo, status: "running", updatedAt: "2026-01-01" },
+  { id: "card-draft2", title: "Draft later", repo: board.repo, status: "review", reviewWait: "agent_review", reviewQueue: null, updatedAt: "2026-01-01" },
+  // Its start is already queued, so it does not ask anything of you; it counts as a queued run instead.
+  { id: "card-retry", title: "Retry queued", repo: board.repo, status: "failed", startQueued: true, updatedAt: "2026-01-01" },
+  // Review cards Topiary is still handling are not your turn yet; one whose automatic open failed is.
+  { id: "card-hookfix", title: "Hook fix", repo: board.repo, status: "review", reviewAction: "pr_ready", updatedAt: "2026-01-01" },
+  { id: "card-pr-open", title: "Open me", repo: boardTwo.repo, status: "review", reviewAction: "pr_ready", updatedAt: "2026-01-01" },
+  { id: "card-pr-wait", title: "Open me later", repo: boardTwo.repo, status: "review", reviewAction: "pr_ready", updatedAt: "2026-01-01" },
+  { id: "card-pr-failed", title: "Open failed", repo: boardTwo.repo, status: "review", reviewAction: "pr_ready", prError: "could not open", updatedAt: "2026-01-05" },
+  { id: "card-review", title: "Raise small labels", repo: boardTwo.repo, status: "review", reviewWait: "agent_review", reviewQueue: null, updatedAt: "2026-01-01" },
+  { id: "card-draft", title: "Draft me", repo: boardTwo.repo, status: "review", reviewAction: "pr_ready", updatedAt: "2026-01-04" },
+  { id: "card-broken", title: "Broken build", repo: board.repo, status: "failed", failureSummary: "Timed out", updatedAt: "2026-01-02" },
+  { id: "card-approved", title: "Agent liked it", repo: boardTwo.repo, status: "review", reviewAction: "agent_approved", updatedAt: "2026-01-03" },
+  // Queued: Ready under pickup, a start held for a slot, and an agent review in line. The rest wait for nothing.
+  { id: "card-next", title: "Next up", repo: board.repo, status: "ready", updatedAt: "2026-01-01" },
+  { id: "card-slot", title: "Held for a slot", repo: boardTwo.repo, status: "ready", startQueued: true, updatedAt: "2026-01-01" },
+  { id: "card-line", title: "In line", repo: boardTwo.repo, status: "review", reviewWait: "agent_review", reviewQueue: { position: 1, of: 1 }, updatedAt: "2026-01-01" },
+  { id: "card-idle", title: "Ready, pickup off", repo: boardTwo.repo, status: "ready", updatedAt: "2026-01-01" },
+  // Pickup's dependency rule: an unfinished dependency holds a first attempt, but not a retry, which has its worktree.
+  { id: "card-blocked", title: "Blocked", repo: board.repo, status: "ready", blocked: true, attempts: 0, updatedAt: "2026-01-01" },
+  { id: "card-retry-blocked", title: "Retry, dependency open", repo: board.repo, status: "ready", blocked: true, attempts: 1, updatedAt: "2026-01-01" },
+  { id: "card-sync-broken", title: "Ready, sync failing", repo: boardThree.repo, status: "ready", attempts: 0, updatedAt: "2026-01-01" },
+  { id: "card-github", title: "On GitHub", repo: board.repo, status: "review", reviewWait: "github", updatedAt: "2026-01-01" },
+  { id: "card-triage", title: "Someday", repo: board.repo, status: "triage", updatedAt: "2026-01-01" },
+];
+
 /** Reviewer checks on card-one's latest review, one holding a line break, a tab and a terminal escape. */
 const humanChecksShown = ["Open it on a phone", "Line one\nline two\twith \u001b[31mcolour"];
 async function fixture(boards: object[] = [board]) {
+  const state = mkdtempSync(join(tmpdir(), "topiary-cli-state-"));
   const requests: { method: string; path: string; input: unknown }[] = [];
   const server = createServer(async (req, res) => {
     let text = "";
@@ -32,6 +97,8 @@ async function fixture(boards: object[] = [board]) {
     else if (path === "/api/status") data = { version: "9.8.7", commit: "abc1234" };
     else if (path === "/api/settings") data = { maxActiveAgents: req.method === "PATCH" ? (input as { maxActiveAgents: number }).maxActiveAgents : 0, activeAgentsLimit: req.method === "PATCH" && (input as { maxActiveAgents: number }).maxActiveAgents ? (input as { maxActiveAgents: number }).maxActiveAgents : 4, activeAgents: 3 };
     else if (path === "/api/boards") data = boards;
+    else if (path === "/api/running") data = activeWork;
+    else if (path === "/api/cards") data = allCards;
     else if (path === `/api/boards/${board.id}/cards` && req.method === "GET") data = cards;
     else if (/^\/api\/boards\/board-one\/cards\/[\w-]+$/.test(path) && req.method === "PATCH") {
       const card = cards.find(item => item.id === path.split("/")[5]);
@@ -73,6 +140,10 @@ async function fixture(boards: object[] = [board]) {
       data = { ...cards[0], dependsOn: [other], blocked: true };
     }
     else if (/^\/api\/boards\/board-one\/cards\/card-one\/dependencies\/[\w-]+$/.test(path) && req.method === "DELETE") data = { ...cards[0], dependsOn: [], blocked: false };
+    // Approve all: the board lists its cards, and approving Second conflicts.
+    else if (path === "/api/boards/board-approve/cards" && req.method === "GET") data = approveCards;
+    else if (/^\/api\/boards\/board-approve\/cards\/card-b\/approve$/.test(path)) { res.writeHead(409); res.end(JSON.stringify({ error: "Changes conflict with current main", code: "merge_conflict", files: ["second.txt"] })); return; }
+    else if (/^\/api\/boards\/board-approve\/cards\/[\w-]+\/approve$/.test(path) && req.method === "POST") data = approveReplies.get(path.split("/")[5]) ?? { ...approveCards.find(item => item.id === path.split("/")[5]), status: "done" };
     else if (path === `/api/boards/${board.id}/conflicts`) data = [{ cardId: "card-one", details: "merge conflict" }];
     // Like the server, a PATCH changes only the fields it names on the stored board.
     else if (path === `/api/boards/${board.id}/settings` && req.method === "PATCH") data = boards[0] = { ...boards[0], ...(input as object) };
@@ -83,7 +154,8 @@ async function fixture(boards: object[] = [board]) {
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const port = (server.address() as { port: number }).port;
   const runAt = async (url: string, cwd: string | undefined, ...args: string[]) => {
-    const child = spawn(process.execPath, [cli, ...args], { cwd, env: { ...process.env, TOPIARY_URL: url, FORCE_COLOR: "", NO_COLOR: "" } });
+    // The CLI's own state (approve-approved's last list) stays in this fixture.
+    const child = spawn(process.execPath, [cli, ...args], { cwd, env: { ...process.env, TOPIARY_URL: url, XDG_STATE_HOME: state, FORCE_COLOR: "", NO_COLOR: "" } });
     let stdout = "", stderr = "";
     for await (const chunk of child.stdout) stdout += chunk;
     for await (const chunk of child.stderr) stderr += chunk;
@@ -92,7 +164,7 @@ async function fixture(boards: object[] = [board]) {
   };
   const runIn = (cwd: string | undefined, ...args: string[]) => runAt(`http://127.0.0.1:${port}`, cwd, ...args);
   const run = (...args: string[]) => runIn(undefined, ...args);
-  return { requests, run, runIn, runAt, port, close: () => new Promise<void>(resolve => server.close(() => resolve())) };
+  return { requests, run, runIn, runAt, port, close: () => new Promise<void>(resolve => server.close(() => { rmSync(state, { recursive: true, force: true }); resolve(); })) };
 }
 
 test("TOPIARY_URL without a scheme falls back to HTTP when HTTPS does not answer", async () => {
@@ -478,6 +550,65 @@ test("purge-attachments needs --yes and reports what each card lost", async () =
   } finally { await f.close(); }
 });
 
+test("approve-approved lists the agent-approved cards, then approves each oldest first and stops at the first failure", async () => {
+  // Run from inside another board's repository: the printed command must still approve the board that was listed.
+  const here = realpathSync(mkdtempSync(join(tmpdir(), "topiary-other-board-")));
+  const f = await fixture([{ ...board, id: "board-here", repo: here }, approveBoard, { ...approveBoard, id: "board-pr", integration: "github-pr" }]);
+  try {
+    const asked = await f.runIn(here, "approve-approved", "--board", approveBoard.id);
+    assert.equal(asked.code, 1);
+    assert.match(asked.stderr, /merges 3 agent-approved cards into local main, oldest first:\n  card-a\tFirst\n  card-b\tSecond\n  card-c\tThird\nTo approve exactly these, run:\n  topiary approve-approved --board board-approve --yes\n/);
+    assert.equal(f.requests.filter(r => r.method === "POST").length, 0, "nothing merges without --yes");
+    const printed = asked.stderr.match(/^  topiary (approve-approved .+)$/m)![1].split(" ");
+    const approved = await f.runIn(here, ...printed);
+    assert.equal(approved.code, 1, "stopping early is a failure");
+    assert.equal(approved.stdout, "card-a\tmerged\tFirst\ncard-b\tstopped\tSecond\tTopiary 409: Changes conflict with current main\ncard-c\tnot merged\tThird\n");
+    // One single-card Approve per card, in order, and none after the conflict or for the handed-off card.
+    assert.deepEqual(f.requests.filter(r => r.method === "POST").map(r => [r.path, r.input]), [
+      ["/api/boards/board-approve/cards/card-a/approve", { agentApproved: true }],
+      ["/api/boards/board-approve/cards/card-b/approve", { agentApproved: true }],
+    ]);
+    assert.match((await f.run("approve-approved", "--board", "board-pr", "--yes")).stderr, /cards go through GitHub pull requests/);
+    assert.equal(f.requests.filter(r => r.method === "POST").length, 2);
+    // A confirmation is used up: the next --yes needs a new list.
+    assert.match((await f.run("approve-approved", "--board", approveBoard.id, "--yes")).stderr, /Run topiary approve-approved --board board-approve first/);
+    assert.equal(f.requests.filter(r => r.method === "POST").length, 2);
+  } finally { await f.close(); rmSync(here, { recursive: true, force: true }); }
+});
+
+test("approve-approved --yes refuses, showing the difference, when the cards changed since the list", async () => {
+  const f = await fixture([approveBoard]);
+  const second = approveCards.findIndex(item => item.id === "card-b");
+  const removed = approveCards[second];
+  try {
+    assert.match((await f.run("approve-approved", "--yes")).stderr, /Run topiary approve-approved --board board-approve first/, "--yes alone needs a list first");
+    assert.equal((await f.run("approve-approved")).code, 1);
+    // Second stops waiting and Fourth is approved after the list.
+    approveCards.splice(second, 1, { ...removed, id: "card-d", title: "Fourth", updatedAt: "2026-01-04T00:00:00.000Z" });
+    const refused = await f.run("approve-approved", "--yes");
+    assert.equal(refused.code, 1);
+    assert.match(refused.stderr, /The agent-approved cards changed since the list, so nothing merged:\n  \+ card-d\tFourth\tapproved since\n  - card-b\tSecond\tno longer waiting for Approve\nRun topiary approve-approved --board board-approve to list them again\./);
+    assert.equal(f.requests.filter(r => r.method === "POST").length, 0);
+    // Listing again shows the new set, and confirming it approves those cards.
+    assert.match((await f.run("approve-approved")).stderr, /card-a\tFirst\n  card-c\tThird\n  card-d\tFourth\n/);
+    assert.equal((await f.run("approve-approved", "--yes")).stdout, "card-a\tmerged\tFirst\ncard-c\tmerged\tThird\ncard-d\tmerged\tFourth\n");
+  } finally { approveCards.splice(second, 1, removed); await f.close(); }
+});
+
+test("approve-approved stops when a reply is not the card approved and Done", async () => {
+  for (const reply of [{ id: "card-a", status: "review" }, { id: "card-other", status: "done" }, {}]) {
+    const f = await fixture([approveBoard]);
+    approveReplies.set("card-a", reply);
+    try {
+      await f.run("approve-approved");
+      const result = await f.run("approve-approved", "--yes");
+      assert.equal(result.code, 1, JSON.stringify(reply));
+      assert.equal(result.stdout, "card-a\tstopped\tFirst\tTopiary's reply did not show this card approved and Done; check it before approving the rest\ncard-b\tnot merged\tSecond\ncard-c\tnot merged\tThird\n");
+      assert.equal(f.requests.filter(r => r.method === "POST").length, 1, "nothing after the bad reply");
+    } finally { approveReplies.clear(); await f.close(); }
+  }
+});
+
 test("stats prints per-lane counts and pickup state for the selected board", async () => {
   const f = await fixture([{ ...board, cardCounts: { triage: 2, review: 1, done: 4 } }, { ...board, id: "board-two", repo: resolve("/tmp/another-project"), cardCounts: { ready: 9 } }]);
   try {
@@ -591,6 +722,14 @@ test("doctor ends with INFO rows for the CLI's TOPIARY_* variables and the serve
   assert.ok(!lines.some((line: string) => line.includes("secret")), "secret values never print");
   assert.equal(lines.at(-1), "2 passed, 0 warnings, 0 failed", "INFO rows stay out of the count");
   assert.ok(!(await doctor({ env: {}, origin: new URL("http://127.0.0.1:1"), local: false, fetchBoards: async () => { throw new Error("down"); } })).some((check: { name: string }) => check.name.startsWith("server ")), "no server rows when it is unreachable");
+});
+
+test("doctor fails Node before 24.10, whose node:sqlite lacks the setAuthorizer migrations need, and passes 24.10 on", async () => {
+  const { nodeCheck } = await import("../server/doctor.ts");
+  assert.deepEqual(nodeCheck("24.9.0"), { status: "fail", name: "node", detail: "Topiary needs Node 24.10 or newer, not v24.9.0", fix: "Install Node 24.10 or newer from https://nodejs.org" });
+  assert.deepEqual(nodeCheck("24.10.0"), { status: "pass", name: "node", detail: "v24.10.0" });
+  assert.equal(nodeCheck("25.0.0").status, "pass");
+  assert.equal(nodeCheck("23.11.0").status, "fail");
 });
 
 test("doctor fails the server check when Topiary is not running", async t => {
@@ -733,9 +872,159 @@ test("cards --all and --watch are cards-only, and --watch needs a terminal", asy
     assert.equal(piped.code, 1);
     assert.match(piped.stderr, /--watch needs a terminal/);
     const elsewhere = await f.run("stats", "--all");
-    assert.match(elsewhere.stderr, /--all and --watch are only valid with cards/);
+    assert.match(elsewhere.stderr, /--all is only valid with cards/);
+    assert.match((await f.run("stats", "--watch")).stderr, /--watch is only valid with cards or running/);
+    assert.match((await f.run("running", "--watch")).stderr, /--watch needs a terminal/);
     const all = await f.run("cards", "--all");
     assert.equal(all.code, 0);
     assert.match(all.stdout, /^card-one\ttriage\t/m, "piped output keeps the tab-separated lines");
   } finally { await f.close(); }
+});
+
+test("running lists work on every board, then what waits for you, then the queue; piped it keeps tab-separated lines", async () => {
+  const f = await fixture([board, boardTwo, boardThree]);
+  try {
+    const result = await f.run("running");
+    assert.equal(result.code, 0, result.stderr);
+    const lines = result.stdout.trimEnd().split("\n").map(line => line.replace(/\t(\d+h \d+m|\d+m)\t/, "\tELAPSED\t"));
+    assert.deepEqual(lines, [
+      "running\trun\tcard-run\t/tmp/topiary-project\tELAPSED\tbash\tFix the login redirect",
+      "running\treview\tcard-review\t/tmp/other-project\tELAPSED\tread\tRaise small labels",
+      "running\trun\tcard-run2\t/tmp/other-project\tELAPSED\tedit\tTab here and a line",
+      "running\tdraft\tcard-draft\t/tmp/other-project\tELAPSED\t-\tDraft me",
+      "running\tpr\tcard-pr-open\t/tmp/other-project\tELAPSED\tpushing\tOpen me",
+      "running\tdraft\tcard-line\t/tmp/other-project\tELAPSED\t-\tIn line",
+      "waiting\tcard-approved\t/tmp/other-project\tAgent approved\tAgent liked it",
+      "waiting\tcard-draft\t/tmp/other-project\tPR ready\tDraft me",
+      "waiting\tcard-pr-failed\t/tmp/other-project\tPR ready\tOpen failed",
+      "waiting\tcard-broken\t/tmp/topiary-project\tfailed\tBroken build",
+      "queued\t8\truns:5\treviews:1\tdrafts:1\tprs:1",
+    ]);
+    assert.ok(lines.every(line => line.split("\t").length === { running: 7, waiting: 5, queued: 6 }[line.split("\t")[0]]), "every record keeps its column count");
+    assert.doesNotMatch(result.stdout, /\x1b/, "no colour or escape sequences in a pipe");
+    assert.ok(!f.requests.some(item => item.path.includes("/api/boards/")), "one request per source covers every board");
+    const json = JSON.parse((await f.run("running", "--json")).stdout);
+    assert.deepEqual([json.active.length, json.waiting.length, json.queued], [6, 4, { total: 8, runs: 5, reviews: 1, drafts: 1, prs: 1 }]);
+    // Each queue rule on its own, so one mistake cannot hide behind another in the totals.
+    const { runningView } = await import(new URL("../scripts/cli-board.mjs", import.meta.url).href);
+    const runs = (...ids: string[]) => runningView([], allCards.filter(card => ids.includes(card.id)), [board, boardTwo, boardThree]).queued.runs;
+    assert.equal(runs("card-retry-blocked"), 1, "pickup retries a card whose dependency is unfinished");
+    assert.equal(runs("card-blocked"), 0, "but holds its first attempt");
+    assert.equal(runs("card-sync-broken"), 0, "and starts nothing on a board whose integration fails");
+    assert.equal(runningView(activeWork.filter(item => item.cardId === "card-line"), allCards.filter(card => card.id === "card-line"), [boardTwo]).queued.reviews, 1, "an old draft does not hide a queued review");
+    assert.match((await f.run("running", "--board", "board-one")).stderr, /--board is not valid with running/);
+  } finally { await f.close(); }
+});
+
+test("a server error reaches the terminal on one line, in running and in the watch footer", async () => {
+  const f = await fixture();
+  const nasty = createServer((req, res) => {
+    res.writeHead(req.url === "/api/status" ? 200 : 500, { "content-type": "application/json" });
+    res.end(JSON.stringify(req.url === "/api/status" ? { version: "1" } : { error: "Database locked\n\x1b[2J\x1b]0;owned\x07retry later" }));
+  });
+  await new Promise<void>(resolve => nasty.listen(0, "127.0.0.1", resolve));
+  try {
+    const result = await f.runAt(`http://127.0.0.1:${(nasty.address() as { port: number }).port}`, undefined, "running");
+    assert.equal(result.code, 1);
+    assert.equal(result.stderr, "topiary: Topiary 500: Database locked retry later\n");
+  } finally { await new Promise<void>(resolve => nasty.close(() => resolve())); await f.close(); }
+  const { footer } = await import(new URL("../scripts/cli-style.mjs", import.meta.url).href);
+  const before = process.env.FORCE_COLOR;
+  process.env.FORCE_COLOR = "0";
+  try {
+    assert.equal(footer({ problem: "Topiary 500: Database locked\n\x1b[2Jretry later" }, 40), "Topiary 500: Database locked retry later");
+    assert.equal(footer({ problem: "x".repeat(60) }, 40).length, 40, "clipped to the pane");
+    assert.equal(footer({ updated: "10:00:00", scrolls: true }, 40), "10:00:00 · j/k scroll · q to quit");
+  } finally { if (before === undefined) delete process.env.FORCE_COLOR; else process.env.FORCE_COLOR = before; }
+});
+
+test("watch lays out its last data again when the pane shrinks during a server outage", async () => {
+  const { watch, width } = await import(new URL("../scripts/cli-style.mjs", import.meta.url).href);
+  const { runningScreen, runningView } = await import(new URL("../scripts/cli-board.mjs", import.meta.url).href);
+  const before = process.env.FORCE_COLOR;
+  process.env.FORCE_COLOR = "0";
+  try {
+    const frames: string[] = [];
+    const out = Object.assign(new EventEmitter(), { rows: 40, columns: 80, write: (text: string) => { frames.push(text); return true; } });
+    const loads = [async () => runningView(activeWork, allCards, [board, boardTwo, boardThree]), async () => { throw new Error("Cannot reach Topiary at http://127.0.0.1:4317: connect ECONNREFUSED"); }];
+    let next!: () => void;
+    void watch(() => loads.shift()!(), (view: unknown, { rows, cols }: { rows: number; cols: number }) => runningScreen(view, { width: cols, rows }),
+      { out, input: { isTTY: false }, pause: () => new Promise<void>(resolve => { next = resolve; }) });
+    const screens = () => frames.filter(text => text.startsWith("\x1b[H")).map(text => text.slice("\x1b[H\x1b[2J".length).split("\n"));
+    const until = async (check: () => boolean) => { while (!check()) await new Promise(resolve => setImmediate(resolve)); };
+    await until(() => screens().length === 1);
+    assert.ok(screens()[0].some(line => width(line) > 40), "drawn for 80 columns first");
+    next();
+    await until(() => screens().length === 2);
+    Object.assign(out, { rows: 10, columns: 40 });
+    out.emit("resize");
+    const shrunk = screens()[2];
+    assert.equal(shrunk.length, 10, "fills the shorter pane");
+    assert.deepEqual(shrunk.filter(line => width(line) > 40), [], "no row wraps at 40 columns");
+    assert.equal(shrunk[0], "Running 6 · Waiting 4 · Queued 8", "the counts stay pinned at the top");
+    assert.match(shrunk.at(-1)!, /^Cannot reach Topiary at .*…$/, "and the footer still says why it is stale");
+  } finally { if (before === undefined) delete process.env.FORCE_COLOR; else process.env.FORCE_COLOR = before; }
+});
+
+test("watch reads every key in a chunk of terminal input", async () => {
+  const { keyPresses } = await import(new URL("../scripts/cli-style.mjs", import.meta.url).href);
+  assert.deepEqual(keyPresses("jq"), ["j", "q"], "j then q typed together: both count");
+  assert.deepEqual(keyPresses("\x1b[B\x1b[A\x1bOBG\x1b[6~ "), ["\x1b[B", "\x1b[A", "\x1bOB", "G", "\x1b[6~", " "]);
+  assert.deepEqual(keyPresses(Buffer.from("k\x03")), ["k", "\x03"]);
+});
+
+test("running on a terminal fits a 40-column pane: two lines per item, coloured by kind", async () => {
+  const { renderRunning, runningView, runningScreen, elapsed } = await import(new URL("../scripts/cli-board.mjs", import.meta.url).href);
+  const { frame, width } = await import(new URL("../scripts/cli-style.mjs", import.meta.url).href);
+  const now = Date.parse("2026-11-24T10:00:00Z");
+  assert.deepEqual(["2026-11-24T09:59:18Z", "2026-11-24T09:48:00Z", "2026-11-24T08:55:00Z", "soon"].map(at => elapsed(at, now)), ["42s", "12m", "1h 5m", ""]);
+  const at = (minutes: number) => new Date(now - minutes * 60_000).toISOString();
+  const strip = (lines: string[]) => lines.map(line => line.replace(/\x1b\[[\d;]*m/g, ""));
+  const active = [
+    { kind: "run", cardId: "a", repo: "/code/bakery", title: "Live 'what's running' view for a narrow terminal pane", startedAt: at(12), tool: "bash" },
+    { kind: "review", cardId: "b", repo: "/code/silk", title: "Fix flaky login test", startedAt: at(3), tool: "" },
+  ];
+  const cards = [
+    { id: "c", title: "Broken build", repo: "/code/silk", status: "failed", failureSummary: "Timed out: bash ran 31 min", updatedAt: "" },
+    { id: "d", title: "Retrying", repo: "/code/silk", status: "failed", startQueued: true, updatedAt: "" },
+  ];
+  assert.deepEqual(strip(renderRunning(runningView(active, cards, []), { width: 40, now })), [
+    "▍Running 2",
+    "  Live 'what's running' view for a narr…",
+    "  run · bakery · 12m · bash",
+    "  Fix flaky login test",
+    "  review · silk · 3m · starting",
+    "",
+    "▍Waiting for you 1",
+    "  Broken build",
+    "  failed · silk · Timed out: bash ran 3…",
+    "",
+    "▍Queued 1  1 run",
+  ]);
+
+  // A long repository name gives way to the time and the tool; wide characters count two columns; server text cannot
+  // move the cursor or clear the screen.
+  const odd = [
+    { kind: "run", cardId: "e", repo: "/code/an-extremely-long-repository-name-for-sure", title: "日本語のタイトルはとても長いのでここで切れるはずです", startedAt: at(75), tool: "read_many_files" },
+    { kind: "draft", cardId: "f", repo: "/code/x", title: "\x1b[2Jcleared\x1b]0;pwned\x07 and\nmoved", startedAt: at(1), tool: "Model\tis thinking" },
+  ];
+  const lines = renderRunning(runningView(odd, [], []), { width: 40, now });
+  const plain = strip(lines);
+  assert.equal(plain[2], "  run · an-extrem… · 1h 15m · read_many…", "the repository and the tool split what is left");
+  assert.equal(plain[3], "  cleared and moved");
+  assert.equal(plain[4], "  PR draft · x · 1m · Model is thinking");
+  assert.ok(plain.every((line: string) => width(line) <= 40), plain.join("\n"));
+  assert.ok(lines.every((line: string) => !/\x1b(?!\[[\d;]*m)|[\x00-\x09\x0b-\x1a\x7f]/.test(line)), "only the CLI's own colour codes reach the terminal");
+
+  // A short pane keeps the three counts pinned and scrolls the list, down to its last row.
+  const many = Array.from({ length: 5 }, (_, i) => ({ kind: "run", cardId: `r${i}`, repo: "/code/bakery", title: `Run ${i}`, startedAt: at(i), tool: "bash" }));
+  const screen = runningScreen(runningView(many, cards, []), { width: 40, rows: 8, now });
+  assert.deepEqual(strip(screen.head), ["Running 5 · Waiting 1 · Queued 1"]);
+  assert.deepEqual(strip(runningScreen(runningView(active, [], []), { width: 40, rows: 24, now }).head), [], "nothing is pinned when it all fits");
+  const top = frame(screen, 8, 0), bottom = frame(screen, 8, 1000);
+  assert.equal(top.lines.length, 7, "head and body fill the screen above the footer");
+  assert.ok(top.scrolls);
+  assert.equal(bottom.top, screen.body.length - 6, "scrolling stops at the last row");
+  assert.deepEqual(strip(bottom.lines.slice(-1)), ["▍Queued 1  1 run"]);
+  assert.equal(frame(screen, 8, -5).top, 0);
 });

@@ -2,9 +2,9 @@
 
 How Topiary works on the board: cards, dependencies, review and merge. For an overview, see the [README](../README.md).
 
-Topiary is a local kanban board that hands coding tasks to Pi agents, one Git worktree per card. Nothing reaches your `main` branch until you approve it.
+Topiary is a local kanban board that hands coding tasks to Pi agents, one Git worktree per card. Nothing reaches your `main` branch until you approve it, apart from an agent-approved [conflict repair](automation.md#conflict-repair-on-local-boards).
 
-New boards start with [unattended review](automation.md#unattended-review) on. On a GitHub pull request board, an agent reviewer's approval pushes `topiary/<card>` and opens a PR without you; turn review off in the board's settings to stop that. Apart from that, Topiary doesn't push, deploy, or write to an issue tracker unless you turn it on. PRs open only on GitHub pull request boards, and a board can opt in to pushing `main` after each local merge (see [Reviewing and merging](#reviewing-and-merging)).
+New boards start with [unattended review](automation.md#unattended-review) on. On a GitHub pull request board, an agent reviewer's approval pushes `topiary/<card>` and opens a PR without you; turn review off in the board's settings to stop that. On a local board, an agent-approved conflict repair merges into local `main` without you. Apart from that, Topiary doesn't push, deploy, or write to an issue tracker unless you turn it on. PRs open only on GitHub pull request boards, and a board can opt in to pushing `main` after each local merge (see [Reviewing and merging](#reviewing-and-merging)).
 
 ## Contents
 
@@ -33,7 +33,7 @@ Topic pages:
 
 ## Quick start
 
-You need Node 24, Git, and [Pi](https://docs.pi.dev/latest/quickstart) 1.0.4 or newer as `pi` on your `PATH`, with a [model provider set up](https://docs.pi.dev/latest/providers).
+You need Node 24.10, Git, and [Pi](https://docs.pi.dev/latest/quickstart) 1.0.4 or newer as `pi` on your `PATH`, with a [model provider set up](https://docs.pi.dev/latest/providers).
 
 ```sh
 npm install
@@ -98,7 +98,7 @@ stateDiagram-v2
   Done --> Archived: archive
 ```
 
-- **A finished run only reaches Review.** Only your approval, or a pull request opened by unattended review merging on GitHub, moves a card to Done.
+- **A finished run only reaches Review.** Only your approval, a pull request opened by unattended review merging on GitHub, or an agent-approved [conflict repair on a local board](automation.md#conflict-repair-on-local-boards) moves a card to Done.
 - **Stop**, the run time limit (60 minutes unless the board's Limits settings change it, from 15 minutes to 24 hours) and the per-run cost limit all end a run as Failed. A run whose reported spend goes over its board's cost limit is stopped at once and fails on that, even if Pi settles or exits cleanly first; its error and tile say "Over cost limit" with what it spent, its attempt keeps the cost, and nothing retries it automatically. A run Topiary stops is Failed even if Pi answers by settling and exiting cleanly. On macOS and Linux, Pi runs in its own process group, and stopping a run signals the whole group, including tool processes Pi started. If the run hasn't closed 5 seconds later, Topiary kills the group. Ten minutes before the time limit, Topiary steers a run that is still going to stop starting new work, commit nothing, and write its report with evidence attached. A run that settles before the timeout keeps that report and reaches Review. Topiary loads `scripts/pi-wrap-up.mjs` into each run with `pi -e` to deliver the message, since Pi's JSON mode reads no input.
 - **Close without merging** moves a Triage, Ready, Failed or Review card to Done, or from the CLI with `topiary close CARD_ID`. The dialog asks why: duplicate, wrong approach, not needed, superseded, or other with a note. One click on a reason closes the card, and **Close without a reason** skips it. The CLI takes `--reason duplicate` (or `wrong-approach`, `not-needed`, `superseded`, `other`) and `--note TEXT`. The reason shows in the card's history, and Statistics counts closes by reason, with closes from before reasons existed counted as not given. The worktree and branch stay, and **Reopen** returns it to Review. It never touches Linear or GitHub.
 - **Mark done** closes a Triage or Ready card that never ran. An unrun Ready card can also go back to Triage.
@@ -121,7 +121,7 @@ A card can depend on other cards on the same board. It doesn't start until every
 - A blocked card stays in Ready and shows **Waiting on N**. Its details list the cards it depends on, each linking to that card, and let you add or remove one. The cards it blocks show under **Needed by**.
 - Automatic pickup skips blocked cards. They don't use a concurrency slot or the daily limit.
 - Starting a blocked card from the UI, API, or CLI fails with an error naming the unfinished cards. Retrying a card that already has attempts isn't blocked, because it already has a worktree.
-- When a card merges (Approve on a local board, or its pull request merging), Topiary brings each card in Review that depends on it up to date with `main` (`origin/main` on a pull-request board), so it doesn't conflict later. The card's work stays uncommitted, and anything staged stays staged. The branch fast-forwards, or gets a merge commit when it has commits of its own. A clean update queues agent review again. A card out of reviewer send-backs whose own changes are exactly as reviewed (the reviewed tree, merged cleanly onto the new main, equals the current one) keeps the reviewer's last hand-off instead of another review, and its history says so. A CI fix or conflict repair that merges newer main in and leaves the card's own changes as they were does the same, and that kept hand-off does not count as an agent review in Statistics or metrics. A manual retry is always reviewed, and a review that failed is never kept. A conflict, or a local file Git ignores that main now tracks, changes nothing and shows as the usual merge conflict, with **Fix conflict with Pi**. A card with an agent review or an approval in progress is updated once that finishes, and then reviewed again. On a pull-request board, an agent approval given while the card waits for that update opens no pull request; the review on the updated card does. Cards with an open pull request are left alone, since GitHub already checks them against main.
+- When a card merges (Approve on a local board, or its pull request merging), Topiary brings each card in Review that depends on it up to date with `main` (`origin/main` on a pull-request board), so it doesn't conflict later. The card's work stays uncommitted, and anything staged stays staged. The branch fast-forwards, or gets a merge commit when it has commits of its own. A clean update queues agent review again. A card out of reviewer send-backs whose own changes are exactly as reviewed (the reviewed tree, merged cleanly onto the new main, equals the current one) keeps the reviewer's last hand-off instead of another review, and its history says so. A CI fix or conflict repair that merges newer main in and leaves the card's own changes as they were does the same, and that kept hand-off does not count as an agent review in Statistics or metrics. A manual retry is always reviewed, and a review that failed is never kept. On a local board a conflict goes to an automatic [conflict repair](automation.md#conflict-repair-on-local-boards). A local file Git ignores that main now tracks changes nothing and shows as the usual merge conflict, with **Fix conflict with Pi**. A card with an agent review or an approval in progress is updated once that finishes, and then reviewed again. On a pull-request board, an agent approval given while the card waits for that update opens no pull request; the review on the updated card does. Cards with an open pull request are left alone, since GitHub already checks them against main.
 - Topiary rejects a card depending on itself, on a card from another board, or on a card that would create a cycle.
 - If a card you depend on is gone from the database, Topiary drops that dependency on startup.
 - The API takes `dependsOn: [ids]` when creating a card, `POST /api/boards/:board/cards/:id/dependencies` with `{ "dependsOn": id }`, and `DELETE .../dependencies/:dependsOn`. Card JSON includes `dependsOn` and `blocked`.
@@ -154,13 +154,16 @@ When you approve:
 
 ```mermaid
 flowchart TD
-  A[Approve and merge into local main] --> B{Worktree or main changed<br/>since the diff loaded?}
+  A[Approve and merge into local main] --> B{Card's work or merge base changed<br/>since the diff loaded?}
   B -->|yes| R[Refuse: refresh the diff]
   B -->|no| C[Commit all unignored changes<br/>on the card branch]
   C --> D[Merge with current main<br/>in a temporary worktree]
   D --> E{Conflicts or<br/>whitespace errors?}
-  E -->|yes| F[Card stays in Review<br/>and shows the conflicting files]
-  F --> G[Fix conflict with Pi,<br/>or resolve it yourself]
+  E -->|conflicts| F[Card shows the conflicting files<br/>and Pi starts a conflict repair]
+  F --> J{Agent reviewer approves and<br/>only conflicting files changed?}
+  J -->|yes| D
+  J -->|no, or after 3 repairs| G[Card waits in Review:<br/>Fix conflict with Pi, or resolve it yourself]
+  E -->|whitespace errors| G
   G --> A
   E -->|no| H[Fast-forward main]
   H --> I[Done]
@@ -171,8 +174,9 @@ In the repository's settings, **Push main to origin after merging** (local-merge
 - Manual approval doesn't run tests or CI, and doesn't push.
 - Topiary commits and merges as you: your Git `user.name` and `user.email`, signed if your config signs commits (`commit.gpgsign`). Only a repository with no name or email configured gets `Topiary <topiary@localhost>` in its place.
 - Your own uncommitted edits on `main` stay in place. Git refuses a merge that would overwrite them.
+- A conflict at Approve starts an automatic repair run, which can merge without a second Approve. See [Conflict repair on local boards](automation.md#conflict-repair-on-local-boards).
 - **Fix conflict with Pi** starts a new attempt in the card's worktree. Pi may merge `main` into the card branch and commit there, but must not touch `main`.
-- After a conflict fix, you review the result again before it merges.
+- After a conflict fix you start yourself, you review the result again before it merges.
 - If approval fails in another way, **Withdraw approval** unlocks the card for revision. It never removes commits or worktrees. If `main` has already moved, Topiary refuses and asks you to inspect.
 - Diffs over 200 files or 2 MB can't be approved in Topiary. Binary files need checking in the worktree.
 - If you merge a card's branch into `main` yourself, Topiary notices on its next tick and marks the card Done. This only applies when the worktree is clean and the merge actually changed `main`.

@@ -59,7 +59,7 @@ The restored database doesn't list attachments added after the backup, and the s
 
 ## After you upgrade
 
-Run `topiary doctor`. A version that needs a newer Pi fails the `pi` check until you run `pi update`. If you moved or upgraded Node, npm, Git, Pi, `wt` or `gh` along the way, run `topiary service install` again, because the service records where each one is. [Troubleshooting](troubleshooting.md) covers every failure.
+Run `topiary doctor`. A version that needs a newer Node or Pi fails the `node` or `pi` check: install Node 24.10 or newer, or run `pi update`. The server also refuses to start on an older Node. If you moved or upgraded Node, npm, Git, Pi, `wt` or `gh` along the way, run `topiary service install` again, because the service records where each one is. [Troubleshooting](troubleshooting.md) covers every failure.
 
 The [desktop](desktop.md) and [iOS](../ios/README.md) clients don't update with the server. On a Mac, `scripts/install-desktop.sh` rebuilds the desktop app when it changed; rebuild the iOS app from Xcode.
 

@@ -9,7 +9,10 @@ import { parseTime, type StatsInput } from "./stats.js";
  * docs/metrics.md lists every metric.
  */
 
-export type LiveCounts = { runs: number; reviews: number; pullRequests: number };
+/** One run, agent review or pull request draft going now. `startedAt` is in Unix milliseconds. */
+export type ActiveWork = { kind: "run" | "agent_review" | "pr_draft"; repo: string; cardId: string; title: string; startedAt: number };
+/** What is going now: the counts behind the `topiary_active_*` totals, and each piece of work for the Running now table. */
+export type Live = { runs: number; reviews: number; pullRequests: number; work: ActiveWork[] };
 
 /** Run duration buckets, in seconds: 1, 2, 5, 10, 15, 30 and 60 minutes, then 2 and 4 hours. */
 const durationBuckets = [60, 120, 300, 600, 900, 1800, 3600, 7200, 14400];
@@ -45,7 +48,7 @@ const histogram = (name: string, buckets: number[], rows: Iterable<HistogramRow>
   { name: `${name}_count`, labels: row.labels, value: row.count },
 ]);
 
-export function renderMetrics(input: StatsInput, live: LiveCounts, version: string, blocking: BlockingStats): string {
+export function renderMetrics(input: StatsInput, live: Live, version: string, blocking: BlockingStats): string {
   const runs = new Sums(), cost = new Sums(), tokens = new Sums(), cacheTasks = new Sums(), cacheHits = new Sums(), cacheSaved = new Sums();
   const durations = new Map<string, HistogramRow>();
   for (const run of input.runs) {
@@ -92,7 +95,10 @@ export function renderMetrics(input: StatsInput, live: LiveCounts, version: stri
     { name: "topiary_cards", help: "Cards per lane.", type: "gauge", samples: cards.samples },
     { name: "topiary_active_runs", help: "Agent runs going now.", type: "gauge", samples: [{ labels: {}, value: live.runs }] },
     { name: "topiary_active_agent_reviews", help: "Agent reviews going now.", type: "gauge", samples: [{ labels: {}, value: live.reviews }] },
-    { name: "topiary_active_pull_request_drafts", help: "Pull request drafts going now.", type: "gauge", samples: [{ labels: {}, value: live.pullRequests }] },
+    { name: "topiary_active_pull_request_drafts", help: "Automatic pull requests being drafted or pushed now.", type: "gauge", samples: [{ labels: {}, value: live.pullRequests }] },
+    { name: "topiary_active_run_started_seconds", help: "Start time, in Unix seconds, of each run, agent review and pull request draft going now.", type: "gauge",
+      // Cut by code point, so an emoji at the limit is kept whole rather than split into a lone surrogate.
+      samples: live.work.map(item => ({ labels: { repo: item.repo, card: item.cardId, title: Array.from(item.title).slice(0, 80).join(""), kind: item.kind }, value: item.startedAt / 1000 })) },
     { name: "topiary_event_loop_delay_seconds", help: "Event-loop delay since the last scrape: quantile 0.5, 0.99, and 1 for the maximum.", type: "gauge", samples: [{ labels: { quantile: "0.5" }, value: blocking.eventLoop.p50 }, { labels: { quantile: "0.99" }, value: blocking.eventLoop.p99 }, { labels: { quantile: "1" }, value: blocking.eventLoop.max }] },
     { name: "topiary_blocking_call_duration_seconds", help: "Time the server was blocked by one synchronous child process (mostly Git), by call site.", type: "histogram", samples: histogram("topiary_blocking_call_duration_seconds", blockingBuckets, blocking.calls.map(row => ({ ...row, labels: { site: row.site } }))) },
   ];

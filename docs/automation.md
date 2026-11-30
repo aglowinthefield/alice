@@ -19,7 +19,7 @@ The server starts Ready cards for you, highest priority first, then oldest first
 
 ## Unattended review
 
-A separate Pi agent reviews finished cards without you. It never merges into local `main`: on a local board an approved card waits for your **Approve**, and on a [GitHub pull request](github.md) board Topiary opens the PR and GitHub decides the merge.
+A separate Pi agent reviews finished cards without you. On a local board an approved card waits for your **Approve**, and on a [GitHub pull request](github.md) board Topiary opens the PR and GitHub decides the merge. The one exception is an automatic [conflict repair on a local board](#conflict-repair-on-local-boards), which merges into local `main` once the reviewer approves it.
 
 ```mermaid
 flowchart LR
@@ -36,4 +36,19 @@ flowchart LR
 - The reviewer reads the repository's `AGENTS.md`, `CLAUDE.md` and review instructions and runs the checks they ask for itself, instead of sending the card back for missing proof. Checks only a person can do, such as device runs, screenshots or staging access, leave the card for you.
 - When it hands a card to you, or approves work a person should still try, the reviewer can list up to 8 checks only a person can do. They show as checkboxes under **Checks for you** on the card's Overview and Reviews tabs. Ticks are saved on that attempt, so a new attempt starts with a fresh list. A re-review of the same attempt, such as one after a restart, replaces the list and clears its ticks. A tick made on a list that has changed since you opened it, by another tick or a re-review, is refused and the card reloads the current list. `topiary show` prints them with `[x]` for ticked.
 - Turning the setting off stops a review in progress from opening a PR.
+- **Approve N** in the Review lane header of a local board (or `topiary approve-approved`, then `topiary approve-approved --yes`) approves every agent-approved card, oldest first. It asks first, naming the count; the CLI's `--yes` approves exactly the cards its preview listed, and if they changed it shows the difference and merges nothing. It then approves the cards one at a time with the normal Approve, which also checks each card's work is what the agent reviewed. It stops at the first card that conflicts, fails or changed since the agent reviewed it, and lists the cards that merged and those that did not. Nothing about the run is kept on the server: if it is interrupted, the cards it approved are ordinary approvals and the rest wait in Review. Cards that aren't agent-approved are left alone, and it isn't offered on boards where Approve can't merge locally.
 - The reviewer is a full Pi agent in the card's worktree, with the same tools, extensions, skills, and context files as a card run. It can read code and run builds or tests, and runs locally with your permissions. It's told not to change anything; if the work changes during review, the card is left for you.
+
+### Conflict repair on local boards
+
+On a local board, a card that conflicts with `main` goes back to Pi without you, as a pull request's conflict does. Pi merges `main` into the card branch, resolves what is mechanical, and commits the merge there. It runs a ciFix=2 repair run, the same kind a pull-request board uses.
+
+- **When it starts.** Approve hits a conflict, or another card merges into local `main` and this card, waiting in Review, would now conflict. After every merge into local `main` (Approve, a merge Topiary notices you made yourself, or a pull request merging), Topiary checks each card in Review against the new `main` with `git merge-tree`, which changes no files. A card that merges cleanly is left alone. A card with an approval or agent review in progress is checked against the `main` of that moment once it finishes.
+- **Limits.** A repair waits for a free agent slot like other automatic work, and the card shows **Rerun queued** meanwhile. A card gets at most 3 automatic repairs, counted with its pull-request repairs. Each version of the card's work is sent once, so a repair that changed nothing is not retried. After that, the card stays in Review under **Merge blocked by conflicts** for you.
+- **Merging without Approve.** The repaired card merges into local `main` as Approve would when all of these hold:
+  - unattended review is on, and still on, unchanged, when the review ends;
+  - the agent reviewer approves the run Topiary started for the repair, without listing checks for a person. A run you start yourself, or one whose queued start you cancelled, never merges this way;
+  - the merge Topiary prepares differs from the original work merged with the same `main` only in files that conflicted. That covers edits Git would carry into a file `main` renamed since.
+
+  If any condition fails, the card waits in Review for your Approve, and its History says why. If the agent reviewer asks for changes to a repair, Topiary does not start another run: the findings wait on the card for you.
+- A card caught in Review this way can reach `main` without any Approve from you, since the agent reviewer approves the repaired card as a whole.

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Decides which `test` jobs a pull request needs. `.github/workflows/ci.yml` runs it on the PR's merge commit and
-// reads `test` and `os` from its output. Pushes to main skip it and run the full matrix.
+// reads `test`, `os` and `windows_tree` from its output. Pushes to main skip it and run the full matrix.
 //
 //   node scripts/ci-changes.mjs            compares HEAD with its first parent (the base branch)
 //   node scripts/ci-changes.mjs a.md b.ts  classifies the given paths
@@ -43,6 +43,16 @@ const macosSensitive = [
   /^scripts\/ci-changes\.mjs$/,
 ];
 
+// Code behind Stop and the run timeout ending a run's whole process tree, which Windows does with a job object.
+// Changes here run the focused process-tree tests on Windows, where they must pass, apart from the full Windows suite.
+const windowsTreePaths = [
+  /^server\/(platform|worker)\.ts$/,
+  /^tests\/(platform|kill-tree-callers)\.test\.ts$/,
+  /^tests\/setup\.ts$/,
+  /^\.github\/workflows\/ci\.yml$/,
+  /^scripts\/ci-changes\.mjs$/,
+];
+
 const linux = "ubuntu-latest";
 const macos = "macos-latest";
 
@@ -63,6 +73,11 @@ export function plan(files) {
   return { test: true, os: needsMacos ? [linux, macos] : [linux] };
 }
 
+/** Whether these changed paths need the process-tree tests on Windows. An empty diff counts, as in `plan`. */
+export function windowsTree(files) {
+  return !files.length || files.some((file) => windowsTreePaths.some((pattern) => pattern.test(file)));
+}
+
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const given = process.argv.slice(2);
   const files = given.length ? given : changedFiles();
@@ -70,4 +85,5 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   console.error(`${files.length} changed file(s): ${result.test ? `test on ${result.os.join(", ")}` : "no tests needed"}`);
   console.log(`test=${result.test}`);
   console.log(`os=${JSON.stringify(result.os)}`);
+  console.log(`windows_tree=${windowsTree(files)}`);
 }

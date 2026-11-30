@@ -24,6 +24,7 @@ import { discuss, discussionPrompt } from "./discuss.js";
 import { Chats, writeTopic } from "./chat.js";
 import { chatImagePath, publishChatImages, rasterType } from "./chat-images.js";
 import { draftPullRequest } from "./pr-draft.js";
+import { runningWork } from "./running.js";
 import { Readiness } from "./readiness.js";
 import { createWithUploads, StagedUploads } from "./staged-uploads.js";
 import { attachmentPath, attachmentsPrompt, removeAttachmentFiles, removeCardAttachmentFiles, safeFileName, storeUpload, sweepOrphanAttachments } from "./attachments.js";
@@ -128,10 +129,15 @@ async function draftForPullRequest(card: Card, fingerprint: string, lead: string
   if (draft.problem) throw new Error(`${lead}: ${draft.problem}. Use Approve and open PR`);
   return draft;
 }
+/** Automatic pushes in progress, by card, with when each started, for `topiary running`. */
+const pushing = new Map<string, number>();
 async function pushDrafted(card: Card, fingerprint: string, draft: { title: string; body: string }, pushedBy: "agent-review" | "auto-pull-request", handoff?: string): Promise<Card> {
-  const opened = await sendBackRefusedPush(card, () => openPullRequest(card, fingerprint, draft, pushedBy, handoff));
-  void githubSync.syncBoard(board.boardForRepo(card.repo)!.id);
-  return opened;
+  pushing.set(card.id, Date.now());
+  try {
+    const opened = await sendBackRefusedPush(card, () => openPullRequest(card, fingerprint, draft, pushedBy, handoff));
+    void githubSync.syncBoard(board.boardForRepo(card.repo)!.id);
+    return opened;
+  } finally { pushing.delete(card.id); }
 }
 // On a github-pr board an agent approval opens the PR (drafted like the Approve dialog's), and the card waits on GitHub.
 const autoReview = new AutoReview(board, integration, piBin, card => worker.start(card, "manual", sendBackReason),
@@ -444,6 +450,9 @@ const server = createServer(async (req, res) => {
       // Every visible board's cards, for the Today view. Removed boards and archived cards stay out.
       const repos = new Set(board.listBoards().map(item => item.repo));
       send(res, 200, worker.withLive(board.listCards().filter(card => repos.has(card.repo) && card.status !== "archived"))); return;
+    }
+    if (path === "/api/running" && req.method === "GET") {
+      send(res, 200, runningWork(board, { runs: worker.activeRuns(), reviews: autoReview.inProgress, drafts: readiness.drafts(), opening: autoPullRequest.inProgress, pushing })); return;
     }
     if (path === "/api/stats" && req.method === "GET") {
       const params = new URL(req.url ?? "/", "http://localhost").searchParams;

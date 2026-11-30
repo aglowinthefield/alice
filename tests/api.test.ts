@@ -114,24 +114,29 @@ test("repository boards expand home paths, inherit roots, and isolate cards", as
     assert.equal((await request(`/repository-root?path=${encodeURIComponent("~/code")}`)).status, 400);
     assert.equal((await request(`/repository-root?path=${encodeURIComponent("~/code/alpha/subfolder")}`)).status, 400);
     assert.equal((await request(`/path-suggestions?path=${"a".repeat(1025)}`)).status, 400);
-    assert.deepEqual(prefs((await request("/settings")).data), { confirmRunStart: false, notifyOnReview: false, cardDetailsLayout: "dialog", theme: "default", density: "default", showCardModels: false, agentModels: emptyAgentModels(), discordWebhookUrl: "", telemetryEnabled: false, telemetryAvailable: false, maxActiveAgents: 0 });
+    assert.deepEqual(prefs((await request("/settings")).data), { confirmRunStart: false, notifyOnReview: false, cardDetailsLayout: "dialog", theme: "default", density: "default", showCardModels: false, agentModels: emptyAgentModels(), webhookUrl: "", webhookFormat: "json", telemetryEnabled: false, telemetryAvailable: false, maxActiveAgents: 0 });
     assert.equal((await request("/settings", "PATCH", { confirmRunStart: "false" })).status, 400);
     assert.equal((await request("/settings", "PATCH", { notifyOnReview: "true" })).status, 400);
-    assert.equal((await request("/settings", "PATCH", { discordWebhookUrl: "https://example.com/hook" })).status, 400);
-    const hook = "https://discord.com/api/webhooks/123/abc-DEF_1";
-    assert.equal((await request("/settings", "PATCH", { discordWebhookUrl: hook })).data.discordWebhookUrl, hook);
-    assert.equal((await request("/settings", "PATCH", { discordWebhookUrl: "", telemetryEnabled: false, telemetryAvailable: false })).data.discordWebhookUrl, "");
+    assert.equal((await request("/settings", "PATCH", { webhookUrl: "ftp://example.com/hook" })).status, 400);
+    assert.equal((await request("/settings", "PATCH", { webhookFormat: "slack" })).status, 400);
+    const withPassword = await request("/settings", "PATCH", { webhookUrl: "https://user:hunter2@example.com/hook" });
+    assert.equal(withPassword.status, 400);
+    assert.match(JSON.stringify(withPassword.data), /without a username or password/);
+    assert.doesNotMatch(JSON.stringify(withPassword.data), /hunter2/);
+    const webhook = (data: any) => ({ webhookUrl: data.webhookUrl, webhookFormat: data.webhookFormat });
+    assert.deepEqual(webhook((await request("/settings", "PATCH", { webhookUrl: "https://example.com/hook", webhookFormat: "discord" })).data), { webhookUrl: "https://example.com/hook", webhookFormat: "discord" });
+    assert.deepEqual(webhook((await request("/settings", "PATCH", { webhookUrl: "", webhookFormat: "json", telemetryEnabled: false, telemetryAvailable: false })).data), { webhookUrl: "", webhookFormat: "json" });
     assert.equal((await request("/settings", "PATCH", { cardDetailsLayout: "drawer" })).status, 400);
     assert.equal((await request("/settings", "PATCH", { theme: "unknown" })).status, 400);
     assert.equal((await request("/settings", "PATCH", { density: "spacious" })).status, 400);
     assert.equal((await request("/settings", "PATCH", { density: "compact" })).data.density, "compact");
     assert.equal((await request("/settings", "PATCH", { density: "default" })).data.density, "default");
-    assert.deepEqual(prefs((await request("/settings", "PATCH", { confirmRunStart: true })).data), { confirmRunStart: true, notifyOnReview: false, cardDetailsLayout: "dialog", theme: "default", density: "default", showCardModels: false, agentModels: emptyAgentModels(), discordWebhookUrl: "", telemetryEnabled: false, telemetryAvailable: false, maxActiveAgents: 0 });
-    assert.deepEqual(prefs((await request("/settings", "PATCH", { notifyOnReview: true })).data), { confirmRunStart: true, notifyOnReview: true, cardDetailsLayout: "dialog", theme: "default", density: "default", showCardModels: false, agentModels: emptyAgentModels(), discordWebhookUrl: "", telemetryEnabled: false, telemetryAvailable: false, maxActiveAgents: 0 });
-    assert.deepEqual(prefs((await request("/settings", "PATCH", { cardDetailsLayout: "side" })).data), { confirmRunStart: true, notifyOnReview: true, cardDetailsLayout: "side", theme: "default", density: "default", showCardModels: false, agentModels: emptyAgentModels(), discordWebhookUrl: "", telemetryEnabled: false, telemetryAvailable: false, maxActiveAgents: 0 });
-    assert.deepEqual(prefs((await request("/settings", "PATCH", { theme: "compline" })).data), { confirmRunStart: true, notifyOnReview: true, cardDetailsLayout: "side", theme: "compline", density: "default", showCardModels: false, agentModels: emptyAgentModels(), discordWebhookUrl: "", telemetryEnabled: false, telemetryAvailable: false, maxActiveAgents: 0 });
-    assert.deepEqual(prefs((await request("/settings", "PATCH", { theme: "light" })).data), { confirmRunStart: true, notifyOnReview: true, cardDetailsLayout: "side", theme: "light", density: "default", showCardModels: false, agentModels: emptyAgentModels(), discordWebhookUrl: "", telemetryEnabled: false, telemetryAvailable: false, maxActiveAgents: 0 });
-    assert.deepEqual(prefs((await request("/settings")).data), { confirmRunStart: true, notifyOnReview: true, cardDetailsLayout: "side", theme: "light", density: "default", showCardModels: false, agentModels: emptyAgentModels(), discordWebhookUrl: "", telemetryEnabled: false, telemetryAvailable: false, maxActiveAgents: 0 });
+    assert.deepEqual(prefs((await request("/settings", "PATCH", { confirmRunStart: true })).data), { confirmRunStart: true, notifyOnReview: false, cardDetailsLayout: "dialog", theme: "default", density: "default", showCardModels: false, agentModels: emptyAgentModels(), webhookUrl: "", webhookFormat: "json", telemetryEnabled: false, telemetryAvailable: false, maxActiveAgents: 0 });
+    assert.deepEqual(prefs((await request("/settings", "PATCH", { notifyOnReview: true })).data), { confirmRunStart: true, notifyOnReview: true, cardDetailsLayout: "dialog", theme: "default", density: "default", showCardModels: false, agentModels: emptyAgentModels(), webhookUrl: "", webhookFormat: "json", telemetryEnabled: false, telemetryAvailable: false, maxActiveAgents: 0 });
+    assert.deepEqual(prefs((await request("/settings", "PATCH", { cardDetailsLayout: "side" })).data), { confirmRunStart: true, notifyOnReview: true, cardDetailsLayout: "side", theme: "default", density: "default", showCardModels: false, agentModels: emptyAgentModels(), webhookUrl: "", webhookFormat: "json", telemetryEnabled: false, telemetryAvailable: false, maxActiveAgents: 0 });
+    assert.deepEqual(prefs((await request("/settings", "PATCH", { theme: "compline" })).data), { confirmRunStart: true, notifyOnReview: true, cardDetailsLayout: "side", theme: "compline", density: "default", showCardModels: false, agentModels: emptyAgentModels(), webhookUrl: "", webhookFormat: "json", telemetryEnabled: false, telemetryAvailable: false, maxActiveAgents: 0 });
+    assert.deepEqual(prefs((await request("/settings", "PATCH", { theme: "light" })).data), { confirmRunStart: true, notifyOnReview: true, cardDetailsLayout: "side", theme: "light", density: "default", showCardModels: false, agentModels: emptyAgentModels(), webhookUrl: "", webhookFormat: "json", telemetryEnabled: false, telemetryAvailable: false, maxActiveAgents: 0 });
+    assert.deepEqual(prefs((await request("/settings")).data), { confirmRunStart: true, notifyOnReview: true, cardDetailsLayout: "side", theme: "light", density: "default", showCardModels: false, agentModels: emptyAgentModels(), webhookUrl: "", webhookFormat: "json", telemetryEnabled: false, telemetryAvailable: false, maxActiveAgents: 0 });
     const beforeAdd = new Date().toISOString();
     assert.equal((await request("/boards", "POST", { repo: "~/code/alpha" })).status, 201);
     const addedAt = new Date().toISOString();
@@ -294,13 +299,21 @@ test("repository boards expand home paths, inherit roots, and isolate cards", as
     assert.equal((await request(`/boards/${first.id}/cards/${card.id}/approve`, "POST")).status, 400);
     assert.ok((await request(`/boards/${first.id}/cards`)).data.some((item: { id: string }) => item.id === card.id));
     assert.equal((await request(`/boards/${first.id}`, "PATCH", { repo: beta })).status, 400);
+    // A client settles a create whose reply it lost; a key that made no card is closed.
+    const settle = async (boardId: string, idempotencyKey: string) => (await request(`/boards/${boardId}/resolve-create`, "POST", { idempotencyKey })).data.card as { id: string; title: string } | null;
+    assert.equal(await settle(first.id, "ui:before-rename"), null);
     const moved = await request(`/boards/${first.id}`, "PATCH", { repo: "~/code/gamma" });
     assert.equal(moved.data.repo, realpathSync.native(gamma));
     assert.equal(moved.status, 200);
     assert.deepEqual([moved.data.icon, moved.data.color], ["cedar", "coral"]);
     assert.equal((await request(`/boards/${first.id}/cards`)).data[0].repo, realpathSync.native(gamma));
+    // The closed key moved with the board, so the late create under it is still refused.
+    const lateAfterRename = await request(`/boards/${first.id}/cards`, "POST", { title: "Late after rename", body: "", origin: "ui", idempotencyKey: "ui:before-rename" });
+    assert.deepEqual([lateAfterRename.status, lateAfterRename.data.code], [409, "card_changed"]);
+    assert.equal(await settle(first.id, "ui:before-rename"), null, "and made no card");
     assert.equal((await request(`/boards/${first.id}`, "DELETE")).status, 200);
     assert.equal((await request(`/boards/${first.id}/cards`)).status, 404);
+    assert.equal((await settle(first.id, "script-1"))?.title, "Keyed", "a removed board keeps its cards, so it still settles a create");
     assert.deepEqual(await everyTitle(), ["Beta keyed"]);
     assert.equal((await request("/boards")).data.length, 1);
     const restored = await request("/boards", "POST", { repo: gamma });
@@ -359,6 +372,44 @@ test("repository boards expand home paths, inherit roots, and isolate cards", as
     assert.match((await request(`/boards/${first.id}/cards`, "POST", { title: "Bad uploads", body: "", uploads: "u1" })).data.error, /uploads must be an array/);
     const titles = [...(await request(`/boards/${first.id}/cards`)).data, ...(await request(`/boards/${second.id}/cards`)).data].map((card: { title: string }) => card.title);
     assert.deepEqual(titles.filter(title => ["Reused", "Elsewhere", "Bad uploads", "Twice"].includes(title)), []);
+    // A file that can't be moved onto the card makes no card, so no Ready card can start without a file it names.
+    const uploads = join(home, "data", "attachments", "uploads");
+    const lost = await stage(first.id, "lost");
+    rmSync(join(uploads, lost), { recursive: true });
+    const missing = await request(`/boards/${first.id}/cards`, "POST", { title: "Missing file", body: "", origin: "ui", idempotencyKey: "ui:missing", uploads: [lost] });
+    assert.equal(missing.status, 400);
+    assert.equal(await settle(first.id, "ui:missing"), null, "no card was made");
+    // Once the card is made, an upload folder that can't be removed doesn't take its file back.
+    const stuck = await stage(first.id, "stuck");
+    chmodSync(uploads, 0o500);
+    try {
+      const made = await request(`/boards/${first.id}/cards`, "POST", { title: "Stuck folder", body: "", origin: "ui", idempotencyKey: "ui:stuck", uploads: [stuck] });
+      assert.deepEqual([made.status, made.data.status], [201, "ready"]);
+      const [kept] = (await request(`/boards/${first.id}/cards/${made.data.id}/attachments`)).data as { id: string }[];
+      assert.equal(await (await fetch(`${url}/api/boards/${first.id}/cards/${made.data.id}/attachments/${kept.id}`)).text(), "stuck", "the Ready card has its file");
+    } finally { chmodSync(uploads, 0o700); }
+    // A client whose reply was lost settles the create before sending an edited draft: it gets the card the key made,
+    // on that key's board only.
+    assert.equal((await settle(first.id, "ui:files"))?.id, withFiles.data.id);
+    assert.equal(await settle(second.id, "ui:files"), null, "keys belong to one board");
+    assert.match((await request(`/boards/${first.id}/resolve-create`, "POST", {})).data.error, /Send the idempotencyKey/);
+    // The original create is still on its way when the retry settles its key: the key is closed, so it makes no card.
+    let finish!: () => void;
+    const late = new Promise<{ status: number; data: { code?: string } }>((resolve, reject) => {
+      const req = httpRequest(`${url}/api/boards/${first.id}/cards`, { method: "POST", headers: { "Content-Type": "application/json" } }, res => {
+        let text = "";
+        res.on("data", chunk => { text += chunk; });
+        res.on("end", () => resolve({ status: res.statusCode!, data: JSON.parse(text) }));
+      });
+      req.on("error", reject);
+      req.write('{"title": "Late original", "body": "", ');
+      finish = () => req.end('"origin": "ui", "idempotencyKey": "ui:late"}');
+    });
+    assert.equal(await settle(first.id, "ui:late"), null, "the original hasn't made its card yet");
+    finish();
+    assert.deepEqual([(await late).status, (await late).data.code], [409, "card_changed"]);
+    assert.equal(await settle(first.id, "ui:late"), null);
+    assert.equal((await request(`/boards/${first.id}/cards`)).data.some((card: { title: string }) => card.title === "Late original"), false);
     assert.equal((await request(`/boards/${first.id}/cards`, "POST", { title: "Typed", body: "", origin: "ui" })).data.source, "ui");
     assert.equal((await request(`/boards/${first.id}/cards`, "POST", { title: "Agent", body: "", source: "hermes" })).data.source, "hermes");
     const followUp = (await request(`/boards/${first.id}/cards`, "POST", { title: "Follow-up", body: "", source: "follow-up", idempotencyKey: "follow-up:run:0" })).data;
@@ -552,11 +603,16 @@ ${event({ type: "agent_settled", aborted: false })}
       assert.deepEqual([item.live?.tool, item.live?.turn], ["tool", 1]);
       assert.ok(!Number.isNaN(Date.parse(item.live.since)));
     }
+    const working = (await request("/running")).data;
+    assert.deepEqual(working.map((item: { kind: string; cardId: string; boardId: string; repo: string; title: string; tool: string; queued: boolean }) => [item.kind, item.cardId, item.boardId, item.repo, item.title, item.tool, item.queued]),
+      [["run", card.id, board.id, board.repo, "Live", "tool", false]], "running lists the run with its latest tool");
+    assert.ok(!Number.isNaN(Date.parse(working[0].startedAt)));
     writeFileSync(release, "");
     const done = Date.now() + 10_000;
     let finished = await lists();
     while (finished[0].status === "running" && Date.now() < done) { await new Promise(resolve => setTimeout(resolve, 50)); finished = await lists(); }
     for (const item of finished) { assert.equal(item.status, "review"); assert.equal(item.live, null); }
+    assert.deepEqual((await request("/running")).data, [], "a finished run leaves the list");
   } finally {
     if (child.exitCode === null) {
       child.kill("SIGTERM");

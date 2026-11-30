@@ -25,17 +25,21 @@ const gate = (): Gate & { reached: Promise<void>; release: () => void } => {
 };
 
 /**
- * A stand-in for the server. Files upload to `/uploads` first; a create claims them and, like the real server, a
- * repeated idempotency key returns the card that key already made. `next` makes the next matching request misbehave.
+ * A stand-in for the server, with boards `board` (repo) and `board2` (other). Files upload to `/uploads` first; a
+ * create claims them and, like the real server, a repeated idempotency key returns the card that key already made.
+ * `resolve-create` returns a key's card or closes the key, so a later create under it is refused. `log` lists every
+ * POST as "METHOD path", and `next` makes the next matching request misbehave.
  */
 function fakeServer() {
-  const cards = new Map<string, ReturnType<typeof card>>(), byKey = new Map<string, string>();
-  const posts: (["upload", string] | ["create", Create])[] = [];
-  const next: { failUpload?: string; holdUpload?: Gate; holdCreate?: Gate; dropCreateReply?: boolean } = {};
+  const cards = new Map<string, ReturnType<typeof card>>(), byKey = new Map<string, string>(), closedKeys = new Set<string>();
+  const posts: (["upload", string] | ["create", Create])[] = [], log: string[] = [];
+  const next: { failUpload?: string; holdUpload?: Gate; holdCreate?: Gate; dropCreateReply?: boolean; failCreate?: boolean; dropSettleReply?: boolean } = {};
   const settings = { autoPickup: false };
   const serve = async (route: Route) => {
     const request = route.request(), url = new URL(request.url()), path = url.pathname;
-    if (request.method() === "POST" && path === "/api/boards/board/uploads") {
+    const [, , action] = path.match(/^\/api\/boards\/(board2?)\/(uploads|cards|resolve-create)$/) ?? [];
+    if (request.method() === "POST") log.push(`POST ${path}`);
+    if (request.method() === "POST" && action === "uploads") {
       const name = url.searchParams.get("name")!;
       posts.push(["upload", name]);
       if (next.failUpload === name) { delete next.failUpload; return route.fulfill({ status: 500, json: { error: "Disk full" } }); }
@@ -44,11 +48,20 @@ function fakeServer() {
       // A request the page aborted while it was held can't be answered any more.
       return route.fulfill({ status: 201, json: { id: `upload-${name}` } }).catch(() => {});
     }
-    if (request.method() === "POST" && path === "/api/boards/board/cards") {
+    if (request.method() === "POST" && action === "resolve-create") {
+      const { idempotencyKey } = request.postDataJSON() as { idempotencyKey: string };
+      if (!byKey.has(idempotencyKey)) closedKeys.add(idempotencyKey);
+      // The key is closed; only the reply is lost.
+      if (next.dropSettleReply) { delete next.dropSettleReply; return route.abort("connectionreset"); }
+      return route.fulfill({ json: { card: byKey.has(idempotencyKey) ? cards.get(byKey.get(idempotencyKey)!) : null } });
+    }
+    if (request.method() === "POST" && action === "cards") {
       const input = request.postDataJSON() as Create;
       posts.push(["create", input]);
       const held = next.holdCreate;
       if (held) { delete next.holdCreate; held.arrived(); await held.gate; }
+      if (next.failCreate) { delete next.failCreate; return route.fulfill({ status: 500, json: { error: "Database is locked" } }); }
+      if (closedKeys.has(input.idempotencyKey)) return route.fulfill({ status: 409, json: { code: "card_changed", error: "Replaced by an edited draft" } });
       const existing = byKey.get(input.idempotencyKey);
       if (!existing) {
         const id = `card${cards.size + 1}`;
@@ -60,7 +73,10 @@ function fakeServer() {
       return route.fulfill({ status: existing ? 200 : 201, json: cards.get(byKey.get(input.idempotencyKey)!) });
     }
     const data: Record<string, unknown> = {
-      "/api/boards": [{ id: "board", repo: "/tmp/repo", autoPickupEnabled: settings.autoPickup, pickupConcurrency: 1 }],
+      "/api/boards": [
+        { id: "board", repo: "/tmp/repo", autoPickupEnabled: settings.autoPickup, pickupConcurrency: 1 },
+        { id: "board2", repo: "/tmp/other", autoPickupEnabled: settings.autoPickup, pickupConcurrency: 1 },
+      ],
       "/api/settings": { confirmRunStart: false, cardDetailsLayout: "dialog", theme: "default" },
       "/api/status": { draining: false, activeRuns: 0 },
       "/api/boards/board/cards": [...cards.values()],
@@ -68,7 +84,7 @@ function fakeServer() {
     // Everything else (the opened card's runs, history and so on) is empty.
     await route.fulfill({ json: path in data ? data[path] : path.endsWith("/approval") ? { pending: false } : path.endsWith("/push-progress") ? null : [] });
   };
-  return { cards, posts, next, settings, serve, creates: () => posts.flatMap(post => (post[0] === "create" ? [post[1]] : [])) };
+  return { cards, posts, log, next, settings, serve, creates: () => posts.flatMap(post => (post[0] === "create" ? [post[1]] : [])) };
 }
 
 async function withBoard(run: (open: () => Promise<Page>, fake: ReturnType<typeof fakeServer>) => Promise<void>) {
@@ -165,6 +181,97 @@ test("Create tried again after a lost reply replays its key and gets the one car
     assert.deepEqual(retry, first, "the retry repeats the same keyed create, with the file it already uploaded");
     assert.deepEqual(fake.posts.map(([kind]) => kind), ["upload", "create", "create"], "the file went up once");
     assert.deepEqual([...fake.cards.values()].map(item => [item.title, item.status]), [["Reply lost", "ready"]], "one Ready card");
+  });
+});
+
+test("Create after a lost reply and edits to the draft names the card the first try made and keeps the edits", async () => {
+  await withBoard(async (open, fake) => {
+    fake.settings.autoPickup = true;
+    const page = await open(), dialog = page.getByRole("dialog"), title = dialog.getByPlaceholder("What needs doing?");
+    const triage = dialog.getByRole("checkbox", { name: "Start in Triage" });
+    await title.fill("Reply lost");
+    await dialog.getByLabel("Attach files").setInputFiles(file("notes.txt"));
+    fake.next.dropCreateReply = true;
+    await createButton(page).click();
+    await failed(page);
+    // Pickup starts the card meanwhile, and the person changes the title and picks Triage before trying again.
+    fake.cards.get("card1")!.status = "running";
+    await title.fill("Edited after the lost reply");
+    await triage.check();
+    await createButton(page).click();
+    await dialog.getByRole("status").filter({ hasText: '"Reply lost" was created before your edits and is in Running now.' }).waitFor();
+    assert.equal(await title.inputValue(), "Edited after the lost reply", "the dialog stays open with the edits");
+    assert.equal(await triage.isChecked(), true);
+    assert.equal(await dialog.getByRole("alert").count(), 0, "the lost reply is no longer reported as a failure");
+    assert.deepEqual(fake.log, ["POST /api/boards/board/uploads", "POST /api/boards/board/cards", "POST /api/boards/board/resolve-create"], "the edited draft first settled the earlier try, and sent nothing");
+    const [first] = fake.creates();
+    // Create again makes the edited draft its own card under a new key, with its file uploaded again, since the first
+    // card holds the earlier upload.
+    await createButton(page).click();
+    await closed(page);
+    const [, second] = fake.creates();
+    assert.notEqual(second.idempotencyKey, first.idempotencyKey);
+    assert.deepEqual(withoutKey(second), { title: "Edited after the lost reply", body: "", priority: 0, origin: "ui", triage: true, uploads: ["upload-notes.txt"] });
+    assert.deepEqual(fake.posts.map(([kind]) => kind), ["upload", "create", "upload", "create"]);
+    assert.deepEqual([...fake.cards.values()].map(item => [item.title, item.status]), [["Reply lost", "running"], ["Edited after the lost reply", "triage"]]);
+  });
+});
+
+test("a lost settlement reply is settled again on the next Create, even after the draft goes back to its first fields", async () => {
+  await withBoard(async (open, fake) => {
+    const page = await open(), dialog = page.getByRole("dialog"), title = dialog.getByPlaceholder("What needs doing?");
+    await title.fill("First fields");
+    fake.next.failCreate = true;
+    await createButton(page).click();
+    await failed(page);
+    await title.fill("Edited fields");
+    fake.next.dropSettleReply = true;
+    await createButton(page).click();
+    await failed(page);
+    // Back to the fields the first try sent, whose key the server has closed.
+    await title.fill("First fields");
+    await createButton(page).click();
+    await closed(page);
+    assert.deepEqual(fake.log, [
+      "POST /api/boards/board/cards",
+      "POST /api/boards/board/resolve-create",
+      "POST /api/boards/board/resolve-create",
+      "POST /api/boards/board/cards",
+    ]);
+    const [first, retry] = fake.creates();
+    assert.notEqual(retry.idempotencyKey, first.idempotencyKey, "the retry uses a fresh key, not the closed one");
+    assert.deepEqual([...fake.cards.values()].map(item => item.title), ["First fields"], "one card");
+  });
+});
+
+test("Create after browser Back changed boards, when the first try made no card, uploads the file to the new board", async () => {
+  await withBoard(async (open, fake) => {
+    const page = await open(), dialog = page.getByRole("dialog");
+    await page.keyboard.press("Escape");
+    await closed(page);
+    await page.getByRole("button", { name: "other", exact: true }).click();
+    await page.keyboard.press("n");
+    await dialog.getByPlaceholder("What needs doing?").fill("Moved boards");
+    await dialog.getByLabel("Attach files").setInputFiles(file("notes.txt"));
+    fake.next.failCreate = true;
+    await createButton(page).click();
+    await failed(page);
+    // Back returns to the first board with the dialog and its file still open.
+    await page.goBack();
+    await dialog.getByText("Work in /tmp/repo.").waitFor();
+    await createButton(page).click();
+    await closed(page);
+    assert.deepEqual(fake.log, [
+      "POST /api/boards/board2/uploads",
+      "POST /api/boards/board2/cards",
+      // Settled on the board the failed try went to, before any file goes to the new board.
+      "POST /api/boards/board2/resolve-create",
+      "POST /api/boards/board/uploads",
+      "POST /api/boards/board/cards",
+    ]);
+    const [failedTry, retry] = fake.creates();
+    assert.notEqual(retry.idempotencyKey, failedTry.idempotencyKey);
+    assert.deepEqual([...fake.cards.values()].map(item => item.title), ["Moved boards"]);
   });
 });
 

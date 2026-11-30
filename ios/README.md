@@ -12,9 +12,9 @@ xcodegen generate
 open Topiary.xcodeproj
 ```
 
-On first launch enter the server address, for example `mochi:4317`. The server only accepts Host names listed in `TOPIARY_ALLOWED_HOSTS`, so add that name there.
+On first launch enter the server address, for example `topiary.example.ts.net:4317`. The server only accepts Host names listed in `TOPIARY_ALLOWED_HOSTS`, so add that name there.
 
-`scripts/sim.sh` builds on a remote Mac over ssh and launches the simulator (`MAC_HOST`, default `visitingstar`). Launch arguments such as `-serverURL`, `-startRoute today|settings|board:<id>` and `-startCard <id>` open a screen directly.
+`scripts/sim.sh` builds on a remote Mac over ssh and launches the simulator (set `MAC_HOST` to the Mac's ssh host). Launch arguments such as `-serverURL`, `-startRoute today|settings|board:<id>` and `-startCard <id>` open a screen directly.
 
 ## Layout
 
@@ -29,8 +29,8 @@ On first launch enter the server address, for example `mochi:4317`. The server o
 
 ## UI tests
 
-`TOPIARY_BOARD=<scratch board id> scripts/sim.sh test` runs `TopiaryUITests` on the simulator against a live server and copies screenshots to `/tmp/topiary-ios-shots`. Use a scratch board: the tests create and move cards.
+`MAC_HOST=<mac> TOPIARY_URL=http://topiary.example.ts.net:4317 TOPIARY_BOARD=<scratch board id> scripts/sim.sh test` runs `TopiaryUITests` on the simulator against a live server and copies screenshots to `/tmp/topiary-ios-shots`. Use a scratch board: the tests create and move cards. Set `TOPIARY_HTTPS_HOST` to the same server's HTTPS-only `host:port`, such as `topiary.example.ts.net:4318` behind Tailscale Serve, to run the HTTPS connect test; without it that test is skipped.
 
 ## TestFlight
 
-`ASC_KEY_ID=... ASC_ISSUER_ID=... scripts/testflight.sh` archives on the Mac and uploads to TestFlight. The key must have the Admin role (App Manager cannot create cloud-managed distribution certificates) and live at `~/.appstoreconnect/private_keys/AuthKey_<id>.p8` on the Mac.
+`MAC_HOST=<mac> ASC_KEY_ID=... ASC_ISSUER_ID=... scripts/testflight.sh` archives on the Mac and uploads to TestFlight. The key must have the Admin role (App Manager cannot create cloud-managed distribution certificates) and live at `~/.appstoreconnect/private_keys/AuthKey_<id>.p8` on the Mac.

@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { Worker } from "../server/worker.js";
 import { Integration, PushHookError, type CommitHookError } from "../server/integration.js";
 import { Readiness } from "../server/readiness.js";
+import { AutoReview } from "../server/auto-review.js";
 import { GitHub, GitHubSync, detectGithubIntegration } from "../server/github.js";
 import { diffSummary, draftPrompt, draftPullRequest, maxDraftPatchChars, readPullRequestRules, type PullRequestRules } from "../server/pr-draft.js";
 import type { Card, Run } from "../server/board.js";
@@ -16,7 +17,7 @@ import { fixture, type Fixture, git, commitArgs, waitFor, reviewedCard, approve,
 // Drafting and pushing the PR: drafts from the repository's PR rules, refused pushes and gh errors, pre-push hooks and
 // readiness at Review, detecting whether a GitHub remote needs PRs, and publishing a card already merged into local main.
 
-// Shaped like silkcx/silk-remix: amannn/action-semantic-pull-request with types and scopes, and a template with
+// Shaped like a real product repo: amannn/action-semantic-pull-request with types and scopes, and a template with
 // Staging QA and Screenshots sections that a separate workflow checks.
 const semanticWorkflow = `name: Semantic PR Title
 on:
@@ -207,7 +208,7 @@ test("github-pr: a failing pre-push hook's stdout and stderr both reach the erro
   const f = fixture();
   try {
     const card = await reviewedCard(f);
-    // Like silk-remix's knip hook: the noise goes to stderr, the actual findings to stdout.
+    // Like a real knip pre-push hook: the noise goes to stderr, the actual findings to stdout.
     writeFileSync(join(f.repo, ".git", "hooks", "pre-push"), "#!/bin/sh\necho 'Missing API environment target' >&2\necho 'Unused exports (1)'\necho 'SETTINGS_TAB_IDS  settingsTabs.ts:9:14'\necho 'Failing command: npm run knip:ci' >&2\nexit 1\n");
     chmodSync(join(f.repo, ".git", "hooks", "pre-push"), 0o755);
     const integration = new Integration(f.board, f.data);
@@ -607,6 +608,81 @@ test("github-pr readiness: at Review Topiary drafts the PR and runs the hooks, s
     assert.equal(hookRuns(log).length, 1, "Approve skipped the hook that already passed on this commit");
     assert.match(integration.pushProgress(card.id)!.step, /Done/);
     assert.equal(git(f.repo, "ls-remote", "origin", `refs/heads/topiary/${card.id}`).split("\t")[0], candidate);
+  } finally { f.cleanup(); }
+});
+
+test("readiness lists PR drafts while their agents write them, and a draft waiting for a slot as queued until it gets one", async () => {
+  const f = fixture();
+  try {
+    const cards = [await reviewedCard(f, "One"), await reviewedCard(f, "Two"), await reviewedCard(f, "Three")];
+    const releases = new Map<string, () => void>();
+    const readiness = new Readiness(f.board, new Integration(f.board, f.data), {
+      draft: async (card, _run, onProgress) => {
+        onProgress("Model is thinking");
+        await new Promise<void>(resolve => releases.set(card.id, resolve));
+        return { title: "feat: add feature", body: "Drafted", source: "agent", problem: "", templatePath: null, semantic: null };
+      },
+      sendBack: () => true,
+    });
+    const state = () => new Map(readiness.drafts().map(item => [item.cardId, item.since === null ? "queued" : item.step]));
+    assert.deepEqual(readiness.drafts(), []);
+    const drafts = cards.map(card => readiness.draft(card));
+    // Two drafting slots: the third draft waits for one.
+    await waitFor(() => releases.size === 2);
+    assert.deepEqual(state(), new Map([[cards[0].id, "Model is thinking"], [cards[1].id, "Model is thinking"], [cards[2].id, "queued"]]));
+    // A new attempt drops the card's job (the server calls cancel when a run starts), but its draft still holds or
+    // waits for a slot, so it stays listed until its promise settles.
+    readiness.cancel(cards[0].id);
+    readiness.cancel(cards[2].id);
+    assert.deepEqual(state(), new Map([[cards[0].id, "Model is thinking"], [cards[1].id, "Model is thinking"], [cards[2].id, "queued"]]), "a rerun during drafting keeps both drafts listed");
+    releases.get(cards[0].id)!();
+    await drafts[0];
+    await waitFor(() => releases.has(cards[2].id));
+    assert.deepEqual(state(), new Map([[cards[1].id, "Model is thinking"], [cards[2].id, "Model is thinking"]]), "the waiting draft got the free slot");
+    assert.ok(readiness.drafts().every(item => typeof item.since === "number"));
+    releases.get(cards[1].id)!(); releases.get(cards[2].id)!();
+    await Promise.all(drafts);
+    assert.deepEqual(readiness.drafts(), [], "finished drafts are no longer listed");
+  } finally { f.cleanup(); }
+});
+
+test("an agent-approved review leaves the running work when its reviewer exits, and its PR draft takes over", async () => {
+  const f = fixture();
+  const release = join(f.dir, "release"), piBin = join(f.dir, "fake-reviewer");
+  const settled = [
+    JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: '{"verdict":"approve","reason":"Looks right"}' }] } }),
+    JSON.stringify({ type: "agent_settled", aborted: false }),
+  ].join("\n");
+  // The fake reviewer calls one tool, then waits to be released before its verdict.
+  writeFileSync(piBin, `#!/bin/sh\necho '{"type":"tool_execution_start","toolCallId":"a","toolName":"read"}'\nwhile [ ! -f '${release}' ]; do sleep 0.05; done\ncat <<'EVENTS'\n${settled}\nEVENTS\n`);
+  chmodSync(piBin, 0o755);
+  try {
+    const enabledAt = f.board.setAutoReview(f.repoBoard.id, true).autoReviewEnabledAt!;
+    while (new Date().toISOString() <= enabledAt) { /* The run must finish after auto-review was enabled. */ }
+    const card = await reviewedCard(f);
+    let finishDraft!: () => void;
+    const integration = new Integration(f.board, f.data);
+    const readiness = new Readiness(f.board, integration, {
+      draft: async () => {
+        await new Promise<void>(resolve => { finishDraft = resolve; });
+        return { title: "feat: add feature", body: "Drafted", source: "agent", problem: "", templatePath: null, semantic: null };
+      },
+      sendBack: () => true,
+    });
+    // Like the server: an approval drafts the PR, then pushes; the push is left out here.
+    const auto = new AutoReview(f.board, integration, piBin, undefined, async current => { await readiness.draft(current); return f.board.getCard(current.id)!; });
+    const ticking = auto.tick();
+    await waitFor(() => auto.inProgress[0]?.tool === "read");
+    assert.deepEqual(auto.inProgress.map(item => item.cardId), [card.id]);
+    assert.deepEqual(readiness.drafts(), []);
+    writeFileSync(release, "");
+    await waitFor(() => readiness.drafts().length === 1);
+    assert.deepEqual(auto.inProgress, [], "the review is not listed while its job drafts the PR");
+    assert.equal(auto.activeCount, 1, "the review still holds its slot");
+    assert.equal(readiness.drafts()[0].cardId, card.id);
+    finishDraft();
+    await ticking;
+    assert.deepEqual([auto.inProgress, readiness.drafts(), auto.activeCount], [[], [], 0]);
   } finally { f.cleanup(); }
 });
 

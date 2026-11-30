@@ -12,6 +12,8 @@ struct NewCardSheet: View {
     @State private var triage = false
     /// One per opened sheet, so pressing Create again after a lost reply can't make a second card.
     @State private var draft = CardDraft()
+    /// Names the card a try from before the edits made. Shown here, since the app's toast sits behind the sheet.
+    @State private var earlier: String?
 
     var body: some View {
         NavigationStack {
@@ -28,6 +30,9 @@ struct NewCardSheet: View {
                         Toggle("Start in Triage", isOn: $triage).font(.ui(14))
                         Text(triage ? "The card waits in Triage until you move it to Ready." : "The card starts in Ready. With auto pickup on, a run may start on it soon.")
                             .font(.ui(13)).foregroundStyle(T.mutedFg)
+                    }
+                    if let earlier {
+                        Text(earlier).font(.ui(14)).foregroundStyle(T.foreground).accessibilityIdentifier("new-card-earlier")
                     }
                 }
                 .padding(16)
@@ -58,12 +63,18 @@ struct NewCardSheet: View {
     private func save() async {
         guard !saving, let api = store.api, let boardId = board?.id ?? store.boards.first?.id else { return }
         saving = true
+        earlier = nil
         struct Edit: Encodable { let title: String; let body: String; let priority: Int }
+        var made: CardDraft.MadeEarlier?
         let ok = await store.act {
             if let c = editing { let _: Card = try await api.patch("/boards/\(boardId)/cards/\(c.id)", Edit(title: title, body: text, priority: priority)) }
-            else { _ = try await draft.create(api, board: boardId, title: title, body: text, priority: priority, triage: triage) }
+            else {
+                // The try before the edits made a card: the sheet stays open with the edits and names that card.
+                do { _ = try await draft.create(api, board: boardId, title: title, body: text, priority: priority, triage: triage) }
+                catch let error as CardDraft.MadeEarlier { made = error }
+            }
         }
         saving = false
-        if ok { dismiss() }
+        if let made { earlier = made.errorDescription } else if ok { dismiss() }
     }
 }

@@ -1,7 +1,7 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { execFileSync } from "./blocking.js";
-import { command, killTree } from "./platform.js";
+import { killTree, spawnTree } from "./platform.js";
 import { Board, RunLimitError, type Attachment, type Card, type RepoBoard, type Run } from "./board.js";
 import { agentsInStream, settledReply, usageInStream } from "./agent.js";
 import { piModelArgs } from "../shared/agent-models.js";
@@ -50,15 +50,15 @@ const replayTimeoutMs = 60_000;
 
 /**
  * `then`'s card changes replayed onto `now`'s base, as a tree, or null when they conflict, Git fails, or it takes longer
- * than `timeoutMs`. Git runs in its own process group so a timeout stops any merge driver it started too.
+ * than `timeoutMs`. Git runs through `spawnTree` so a timeout stops any merge driver it started too.
  */
 function replay(cwd: string, then: ReviewedWork, now: ReviewedWork, timeoutMs: number): Promise<string | null> {
   return new Promise(resolve => {
-    const child = spawn("git", ["-C", cwd, "merge-tree", "--write-tree", `--merge-base=${then.base}`, now.base, then.tree], { stdio: ["ignore", "pipe", "ignore"], detached: process.platform !== "win32" });
+    const child = spawnTree("git", ["-C", cwd, "merge-tree", "--write-tree", `--merge-base=${then.base}`, now.base, then.tree], { stdio: ["ignore", "pipe", "ignore"] });
     let out = "";
     const done = (tree: string | null) => { clearTimeout(timer); resolve(tree); };
     const timer = setTimeout(() => {
-      try { if (process.platform === "win32") killTree(child, "SIGKILL"); else process.kill(-child.pid!, "SIGKILL"); } catch { /* Already gone. */ }
+      try { killTree(child, "SIGKILL"); } catch { /* Already gone. */ }
       // A driver that survived would hold the pipe open, so answer without waiting for `close`.
       child.stdout?.destroy();
       done(null);
@@ -427,7 +427,7 @@ export class AutoReview {
     // The prompt goes on stdin, which Pi reads as the first message: Windows refuses a command line over 32,767
     // characters, and a re-review carrying ten earlier findings can pass that.
     const args = ["--print", "--mode", "json", "--no-session", ...models];
-    const child = spawn(...command(this.piBin, args), { cwd, stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, ...this.board.sharedCacheEnvFor(repo), IMPRESSION_SESSION: "off" } });
+    const child = spawnTree(this.piBin, args, { cwd, stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, ...this.board.sharedCacheEnvFor(repo), IMPRESSION_SESSION: "off" } });
     // A reviewer that exits without reading it fails on its exit code below, not on a broken pipe.
     child.stdin?.on("error", () => {});
     child.stdin?.end(prompt);

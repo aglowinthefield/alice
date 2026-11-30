@@ -1094,7 +1094,7 @@ export class Integration {
    */
   private reviewedOnEarlierMain(repo: string, fingerprint: string, work: string): boolean {
     const [run, tree, base] = work.split(":");
-    return git(repo, "rev-list", "--first-parent", "--max-count=1000", "main").split("\n")
+    return git("integration.reviewedOnEarlierMain.rev-list", repo, "rev-list", "--first-parent", "--max-count=1000", "main").split("\n")
       .some(main => createHash("sha256").update(JSON.stringify({ run, main, base, tree })).digest("hex") === fingerprint);
   }
 }

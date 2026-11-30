@@ -295,6 +295,9 @@ export default function baseline(db: DatabaseSync): void {
   if (!jobColumns.has("interruptions")) db.exec("ALTER TABLE auto_review_jobs ADD COLUMN interruptions INTEGER NOT NULL DEFAULT 0");
   if (!jobColumns.has("changes")) db.exec("ALTER TABLE auto_review_jobs ADD COLUMN changes TEXT NOT NULL DEFAULT ''");
   if (!jobColumns.has("requeued")) db.exec("ALTER TABLE auto_review_jobs ADD COLUMN requeued INTEGER NOT NULL DEFAULT 0");
+  // The run, tree and diff base the reviewer saw (`run:tree:base`). Unlike the fingerprint it ignores main's tip, so
+  // Approve all can tell "main moved" from "the work changed". Older reviews keep '' and fall back to the fingerprint.
+  if (!jobColumns.has("work")) db.exec("ALTER TABLE auto_review_jobs ADD COLUMN work TEXT NOT NULL DEFAULT ''");
   if (!jobColumns.has("humanChecks")) db.exec("ALTER TABLE auto_review_jobs ADD COLUMN humanChecks TEXT NOT NULL DEFAULT ''");
   if (!jobColumns.has("humanChecksTicked")) db.exec("ALTER TABLE auto_review_jobs ADD COLUMN humanChecksTicked TEXT NOT NULL DEFAULT ''");
   if (!jobColumns.has("humanChecksRevision")) db.exec("ALTER TABLE auto_review_jobs ADD COLUMN humanChecksRevision INTEGER NOT NULL DEFAULT 0");
@@ -303,8 +306,6 @@ export default function baseline(db: DatabaseSync): void {
   if (!jobColumns.has("handoffPending")) db.exec("ALTER TABLE auto_review_jobs ADD COLUMN handoffPending INTEGER NOT NULL DEFAULT 0");
   if (!jobColumns.has("reviewedWork")) db.exec("ALTER TABLE auto_review_jobs ADD COLUMN reviewedWork TEXT NOT NULL DEFAULT ''");
   if (!jobColumns.has("reusedFrom")) db.exec("ALTER TABLE auto_review_jobs ADD COLUMN reusedFrom TEXT NOT NULL DEFAULT ''");
-  // Approve all can tell "main moved" from "the work changed". Older reviews keep '' and fall back to the fingerprint.
-  if (!jobColumns.has("work")) db.exec("ALTER TABLE auto_review_jobs ADD COLUMN work TEXT NOT NULL DEFAULT ''");
   if (!jobColumns.has("reviewedBase")) db.exec("ALTER TABLE auto_review_jobs ADD COLUMN reviewedBase TEXT NOT NULL DEFAULT ''");
   if (!jobColumns.has("reviewedTree")) db.exec("ALTER TABLE auto_review_jobs ADD COLUMN reviewedTree TEXT NOT NULL DEFAULT ''");
   // Older attempts and reviews keep NULL usage so the UI shows "—" rather than an invented 0.

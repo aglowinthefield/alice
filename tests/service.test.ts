@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -20,7 +21,7 @@ function home(active: boolean) {
     chmodSync(join(bin, name), 0o755);
   }
   const run = (...args: string[]) => spawnSync(process.execPath, [cli, "service", ...args], {
-    encoding: "utf8", env: { ...process.env, HOME: dir, XDG_CONFIG_HOME: join(dir, "config"), PATH: `${bin}${delimiter}${process.env.PATH}` },
+    encoding: "utf8", env: { ...process.env, HOME: dir, XDG_CONFIG_HOME: join(dir, "config"), TOPIARY_DATA_DIR: join(dir, "data"), PATH: `${bin}${delimiter}${process.env.PATH}` },
   });
   const calls = () => existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [];
   return { dir, run, calls, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
@@ -56,16 +57,34 @@ test("service install writes the units and env file, starts a stopped server, an
   } finally { h.cleanup(); }
 });
 
-test("service install and restart never end the runs of a running server", { skip: process.platform !== "linux" }, () => {
+test("service install and restart never end the runs of a running server", { skip: process.platform !== "linux" }, async () => {
   const h = home(true);
+  // A stand-in server that records SIGUSR2 and says when its handler is in place.
+  const drained = join(h.dir, "drained");
+  const server = spawn(process.execPath, ["-e", `process.on("SIGUSR2", () => { require("fs").writeFileSync(${JSON.stringify(drained)}, ""); process.exit(0); }); console.log("ready"); setInterval(() => {}, 1000);`], { stdio: ["ignore", "pipe", "ignore"] });
   try {
     assert.equal(h.run("install").status, 0);
     const calls = h.calls();
     assert.ok(calls.includes("systemctl --user enable topiary.service"));
     assert.ok(!calls.some(line => /restart|enable --now topiary\.service/.test(line)));
+    mkdirSync(join(h.dir, "data"));
+    writeFileSync(join(h.dir, "data", "server.lock"), String(server.pid));
+    await once(server.stdout!, "data");
     const restart = h.run("restart");
     assert.equal(restart.status, 0, restart.stderr);
-    assert.equal(h.calls().at(-1), "systemctl --user kill --signal=SIGUSR2 topiary.service");
+    await once(server, "exit");
+    assert.ok(existsSync(drained), "the server drains");
+    // `systemctl kill` signals every process in the service, its Pi runs included.
+    assert.ok(!h.calls().some(line => /kill/.test(line)), "nothing signals the whole service");
+  } finally { server.kill(); h.cleanup(); }
+});
+
+test("service restart refuses when no live server holds the lock", { skip: process.platform !== "linux" }, () => {
+  const h = home(true);
+  try {
+    const restart = h.run("restart");
+    assert.notEqual(restart.status, 0);
+    assert.match(restart.stderr, /No running Topiary server holds .*server\.lock/);
   } finally { h.cleanup(); }
 });
 

@@ -1443,7 +1443,7 @@ export class Board {
     if (card.status === "archived") throw new Error("Restore this archived card to Done first");
     if (this.getApproval(id)) throw new Error("Approval is in progress; retry Approve and merge into local main");
     if (status === "triage" && (card.status !== "ready" || this.listRuns(id).length)) throw new Error("Only unstarted Ready cards can move to Triage");
-    if (status === "done" && this.listRuns(id).length) throw new Error("Cards with run work cannot be marked Done without approval and integration");
+    if (status === "done" && this.listRuns(id).length) throw new Error("This card has run work, so Done needs Approve (to merge it) or Close without merging (`topiary close CARD_ID`), which keeps the work and can be reopened");
     // Recover cards closed by the old status-only action without launching another Pi run.
     if (status === "ready" && card.status === "done" && this.listRuns(id)[0]?.status === "review" && !this.wasIntegrated(id)) {
       this.db.prepare("UPDATE cards SET status='review', updatedAt=? WHERE id=?").run(now(), id);

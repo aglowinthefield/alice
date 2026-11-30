@@ -51,14 +51,14 @@ test("a database made by the first release upgrades to the current schema and ke
     assert.deepEqual(schema(upgraded.sqlite), current);
     const recorded = () => (upgraded.sqlite.prepare("SELECT name FROM migrations ORDER BY name").all() as { name: string }[]).map(row => row.name);
     assert.deepEqual(recorded(), migrations.map(migration => migration.name));
-    assert.equal(version(upgraded.sqlite), 4 + migrations.length, "user_version counts each migration after the four legacy backfills");
+    assert.equal(version(upgraded.sqlite), 5 + migrations.length, "user_version counts each migration after the five legacy backfills");
     fresh.close();
     upgraded.close();
 
     const reopened = new Board(path);
     assert.deepEqual(schema(reopened.sqlite), current, "a second start changes nothing");
     assert.equal(reopened.getCard("c1")?.title, "Old card");
-    assert.equal(version(reopened.sqlite), 4 + migrations.length, "reopening does not advance user_version");
+    assert.equal(version(reopened.sqlite), 5 + migrations.length, "reopening does not advance user_version");
     reopened.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
@@ -98,11 +98,11 @@ test("each migration runs once in its own transaction, and a failing one rolls b
   assert.throws(() => migrate(db, [first, broken, later]), /Migration 20990102T0000-second failed: no such table: missing/);
   assert.equal(db.prepare("SELECT 1 FROM sqlite_master WHERE name='half'").get(), undefined, "the failed migration's table is rolled back");
   assert.deepEqual(notes(db), ["first"], "nothing after the failure ran");
-  assert.equal(version(db), 5, "a rolled-back migration does not advance user_version");
+  assert.equal(version(db), 6, "a rolled-back migration does not advance user_version");
   migrate(db, [first, fixed, later]);
-  assert.equal(version(db), 7);
+  assert.equal(version(db), 8);
   migrate(db, [first, fixed, later]);
-  assert.equal(version(db), 7, "running again with nothing pending leaves user_version alone");
+  assert.equal(version(db), 8, "running again with nothing pending leaves user_version alone");
   assert.deepEqual(notes(db), ["first", "second", "third"]);
   assert.deepEqual(names(db), [first.name, fixed.name, later.name]);
 });
@@ -125,7 +125,7 @@ test("a migration that ends the transaction itself keeps its own error and name"
   assert.throws(() => migrate(db, [ledger(), clash]), /^Error: Migration 20990102T0000-clash failed: UNIQUE constraint failed: ids\.id$/);
   assert.deepEqual(notes(db), [], "its writes rolled back");
   assert.deepEqual(names(db), [ledger().name]);
-  assert.equal(version(db), 5);
+  assert.equal(version(db), 6);
 });
 
 test("a migration can't commit early, and nothing it kept can write after it returns", async t => {
@@ -146,7 +146,7 @@ test("a migration can't commit early, and nothing it kept can write after it ret
   assert.throws(() => kept!.run(), /finalized/);
   assert.deepEqual(notes(db), [], "neither the early commit, the promise nor the kept statement wrote anything");
   assert.deepEqual(names(db), [ledger().name, keeper.name]);
-  assert.equal(version(db), 6);
+  assert.equal(version(db), 7);
 });
 
 test("async functions and generators are refused before any migration runs", t => {

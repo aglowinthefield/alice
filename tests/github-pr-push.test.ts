@@ -637,11 +637,13 @@ test("readiness lists PR drafts while their agents write them, and a draft waiti
     assert.deepEqual(state(), new Map([[cards[0].id, "Model is thinking"], [cards[1].id, "Model is thinking"], [cards[2].id, "queued"]]), "a rerun during drafting keeps both drafts listed");
     releases.get(cards[0].id)!();
     await drafts[0];
-    await waitFor(() => releases.has(cards[2].id));
-    assert.deepEqual(state(), new Map([[cards[1].id, "Model is thinking"], [cards[2].id, "Model is thinking"]]), "the waiting draft got the free slot");
+    // The replaced draft that waited takes the free slot, then stops before its agent starts, and leaves the list.
+    await assert.rejects(drafts[2], /newer attempt replaced/);
+    assert.equal(releases.has(cards[2].id), false, "the replaced draft never started its agent");
+    assert.deepEqual(state(), new Map([[cards[1].id, "Model is thinking"]]));
     assert.ok(readiness.drafts().every(item => typeof item.since === "number"));
-    releases.get(cards[1].id)!(); releases.get(cards[2].id)!();
-    await Promise.all(drafts);
+    releases.get(cards[1].id)!();
+    await drafts[1];
     assert.deepEqual(readiness.drafts(), [], "finished drafts are no longer listed");
   } finally { f.cleanup(); }
 });

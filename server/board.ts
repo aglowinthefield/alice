@@ -18,7 +18,8 @@ import { defaultStaleReviewDays, validateStaleReviewDays } from "../src/stale-re
 import { conflictHotspotCards, conflictHotspotDays, type ConflictHotspot } from "../src/model.js";
 import { classifyRuns, type RunKind } from "../src/run-kinds.js";
 import { repoColors, repoIcons, retiredRepoIcons, type RepoColor, type RepoIcon } from "../src/repo-appearance.js";
-import type { StatsInput } from "./stats.js";
+import { parseTime, type StatsInput } from "./stats.js";
+import type { ActiveWork } from "./metrics.js";
 import { waitsOnDependencies } from "../shared/card-state.js";
 import type { Card, CardPriority, CardSource, CardStatus, ReviewAction, ReviewWait, Run, UsageFields } from "../shared/wire.js";
 export type { Card, CardPriority, CardSource, CardStatus, ReviewAction, ReviewWait, Run };
@@ -1067,6 +1068,13 @@ export class Board {
   holdAgentSlot(key: string): void { this.queuedForAgentSlot.delete(key); this.heldAgentSlots.add(key); }
   /** Frees the slot `key` holds, or drops it from the queue. */
   releaseAgentSlot(key: string): void { this.queuedForAgentSlot.delete(key); this.heldAgentSlots.delete(key); }
+  /** The card and start time of each of these runs, for the metrics' Running now table. Reads no transcripts. */
+  runsGoingNow(runIds: string[]): ActiveWork[] {
+    if (!runIds.length) return [];
+    const rows = this.db.prepare(`SELECT runs.cardId, runs.startedAt, cards.repo, cards.title FROM runs JOIN cards ON cards.id=runs.cardId WHERE runs.id IN (${runIds.map(() => "?").join(",")})`)
+      .all(...runIds) as { cardId: string; startedAt: string; repo: string; title: string }[];
+    return rows.map(row => ({ kind: "run", repo: row.repo, cardId: row.cardId, title: row.title, startedAt: parseTime(row.startedAt) ?? Date.now() }));
+  }
   /** The machine's agent slots: the limit in force and how many are taken. */
   machineCapacity(): { limit: number; active: number; setting: number } {
     const setting = this.getSettings().maxActiveAgents;

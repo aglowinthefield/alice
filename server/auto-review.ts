@@ -9,6 +9,7 @@ import { Integration } from "./integration.js";
 import { attachmentPath } from "./attachments.js";
 import { atReviewCapacity, loopGuards, needsPatchSize, reviewDiffRefusal } from "./repo-limits.js";
 import { redact, redactedTail } from "./secrets.js";
+import type { ActiveWork } from "./metrics.js";
 
 // The reviewer is a full Pi agent in the card worktree: it can read code, run builds and tests, and use skills and
 // context files. It is told not to change anything, and the fingerprint checks after review fail closed if it does.
@@ -216,7 +217,7 @@ export function reviewerVerdict(stream: string): ReviewerVerdict {
 
 export class AutoReview {
   /** Reviews in progress, by run id. A board runs at most `autoReviewConcurrency` at once; boards do not share a limit. */
-  private activeReviews = new Map<string, { cardId: string; repo: string; tool: string }>();
+  private activeReviews = new Map<string, ActiveWork & { tool: string }>();
   private reviewers = new Map<string, ChildProcess>();
   private draining = false;
   private timer: ReturnType<typeof setInterval> | undefined;
@@ -246,6 +247,8 @@ export class AutoReview {
   get activeCount(): number { return this.activeReviews.size; }
   /** The cards being reviewed right now. */
   get activeCardIds(): string[] { return [...this.activeReviews.values()].map(item => item.cardId); }
+  /** The reviews in progress, for the metrics' Running now table. */
+  get activeWork(): ActiveWork[] { return [...this.activeReviews.values()].map(({ tool: _tool, ...work }) => work); }
   /**
    * The reviewer agents running now, each with its latest tool ("" before its first). A review is listed only while
    * its reviewer runs, not while the job drafts or pushes the pull request afterwards; its slot is held all along.
@@ -278,7 +281,7 @@ export class AutoReview {
       // A review runs the repository's checks like a card run, so it takes a machine-wide agent slot. The rest wait for
       // a later tick. `process` claims the job before its first await, so the count below includes it next time round.
       if (this.board.atMachineCapacity()) break;
-      this.activeReviews.set(candidate.run.id, { cardId: candidate.card.id, repo: candidate.card.repo, tool: "" });
+      this.activeReviews.set(candidate.run.id, { kind: "agent_review", cardId: candidate.card.id, repo: candidate.card.repo, title: candidate.card.title, startedAt: Date.now(), tool: "" });
       started.push(this.process(candidate.card, candidate.run, candidate.board).finally(() => this.activeReviews.delete(candidate.run.id)));
     }
     await Promise.all(started);

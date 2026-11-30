@@ -68,14 +68,6 @@ export function parsePriority(value: unknown): CardPriority {
 export type CiFeedbackSource = "ci" | "push" | "commit" | "conflict" | "comment";
 /** Sources only Alice itself sets; API callers may not claim them. */
 const serverOnlySources = new Set(["manual", "plan", "sentinel", "pr-comment"]);
-<<<<<<< e599c4bd48cd5d0f3c01fdf02f26ed6989957d35
-const sourceRule = { error: "Source must be a lower-case name of up to 40 letters, digits, dots, dashes or underscores, such as hermes" };
-/** A source from an API caller: a lower-case name of up to 40 letters, digits, dots, dashes or underscores. Absent or null means none. */
-export const cardSource = z.string(sourceRule).regex(/^[a-z0-9][a-z0-9._-]{0,39}$/, sourceRule)
-  .refine(value => !serverOnlySources.has(value), { error: issue => `Source ${String(issue.input)} is set by Alice itself` })
-  .nullish().transform(value => value ?? undefined);
-=======
-/** A source from an API caller: a lower-case name of up to 40 letters, digits, dots, dashes or underscores. */
 /**
  * Sources whose cards start in Triage: a follow-up is an agent's suggestion nobody has decided on, `api` is a caller that
  * did not say who it is, and PR comments and sentinels came from outside. Cards from the board (`ui`), the CLI, an
@@ -83,7 +75,11 @@ export const cardSource = z.string(sourceRule).regex(/^[a-z0-9][a-z0-9._-]{0,39}
  * decide when they run.
  */
 const undecidedSources = new Set(["api", "follow-up", "pr-comment", "sentinel"]);
->>>>>>> c828ce9a2b1a91d316b39a1b74a58b16226f2df4
+const sourceRule = { error: "Source must be a lower-case name of up to 40 letters, digits, dots, dashes or underscores, such as hermes" };
+/** A source from an API caller: a lower-case name of up to 40 letters, digits, dots, dashes or underscores. Absent or null means none. */
+export const cardSource = z.string(sourceRule).regex(/^[a-z0-9][a-z0-9._-]{0,39}$/, sourceRule)
+  .refine(value => !serverOnlySources.has(value), { error: issue => `Source ${String(issue.input)} is set by Alice itself` })
+  .nullish().transform(value => value ?? undefined);
 export function parseCardSource(value: unknown): CardSource | undefined {
   const parsed = cardSource.safeParse(value);
   if (!parsed.success) throw new Error(parsed.error.issues[0].message);

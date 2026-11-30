@@ -2,20 +2,16 @@ import { dataDir as defaultDataDir } from "./data-dir.js";
 import { Discord } from "./discord.js";
 import { readyFlags } from "../src/card-lint.js";
 import { command } from "./platform.js";
-import { createServer, type ServerResponse } from "node:http";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { z } from "zod";
 import { HttpError, matchRoute, route, routeTable, runRoute } from "./router.js";
-import { boardSettingGroup, boardSettings, cardFields, cardIds, chatMessageRule, chatModel, chatView, closeReview, discussionMessage, fingerprint, newCard, newCardDependencies, pullNumber, pullRequestDraft, repoPath, reviewComment, rule, settingsPatch } from "./schemas.js";
+import { boardSettingGroup, boardSettings, cardEdit, cardFields, cardIds, cardSelection, chatMessageRule, chatModel, chatView, closeReview, destructured, discussionMessage, fingerprint, fromTriage, newCard, newCardOnly, pullNumber, pullRequestDraft, repoPath, reviewComment, rule, settingsPatch } from "./schemas.js";
 import { chmodSync, closeSync, createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync } from "node:fs";
 import { execFile, execFileSync } from "node:child_process";
 import { homedir, hostname } from "node:os";
 import { randomUUID } from "node:crypto";
 import { join, extname, isAbsolute, resolve, sep } from "node:path";
-<<<<<<< e599c4bd48cd5d0f3c01fdf02f26ed6989957d35
-import { Board, type Card } from "./board.js";
-=======
-import { Board, closeReasons, isCloseReason, parseCardSource, parsePriority, CardChangedError, type Card } from "./board.js";
->>>>>>> c828ce9a2b1a91d316b39a1b74a58b16226f2df4
+import { Board, CardChangedError, type Card } from "./board.js";
 import { buildStats } from "./stats.js";
 import { renderMetrics } from "./metrics.js";
 import { turboCacheUsage } from "./turbo-summary.js";
@@ -226,48 +222,6 @@ function send(res: ServerResponse, status: number, payload: unknown, errorClass?
   res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" });
   res.end(JSON.stringify(payload));
 }
-<<<<<<< e599c4bd48cd5d0f3c01fdf02f26ed6989957d35
-=======
-async function body(req: IncomingMessage) {
-  if (!req.headers["content-type"]?.startsWith("application/json")) throw new Error("Expected JSON");
-  let text = "";
-  for await (const chunk of req) { text += chunk; if (text.length > 32_000) throw new Error("Request too large"); }
-  return JSON.parse(text || "{}") as Record<string, unknown>;
-}
-/** Like body, but an empty request (no body, no Content-Type) reads as {}, for actions whose fields are all optional. */
-async function optionalBody(req: IncomingMessage) {
-  let text = "";
-  for await (const chunk of req) { text += chunk; if (text.length > 32_000) throw new Error("Request too large"); }
-  if (!text.trim()) return {} as Record<string, unknown>;
-  if (!req.headers["content-type"]?.startsWith("application/json")) throw new Error("Expected JSON");
-  const value: unknown = JSON.parse(text);
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Expected a JSON object");
-  return value as Record<string, unknown>;
-}
-function fields(value: Record<string, unknown>) {
-  const title = value.title, description = value.body;
-  if (typeof title !== "string" || !title.trim() || title.length > 200 || typeof description !== "string" || description.length > 16000) throw new Error("Title and description are required");
-  // Omitted priority keeps the card's current one on edit and means Normal on create.
-  return { title: title.trim(), body: description, ...("priority" in value ? { priority: parsePriority(value.priority) } : {}) };
-}
-/** A change sent with `from: "triage"` applies only while the card is still in Triage (a follow-up decided in review). */
-function fromStatus(value: unknown) {
-  if (value === undefined) return undefined;
-  if (value !== "triage") throw new Error("from must be triage");
-  return value;
-}
-/** The title and body an edit was based on, sent as `checked`; see Board.updateCard. */
-function checkedText(value: unknown) {
-  if (value === undefined) return undefined;
-  const { title, body } = (value ?? {}) as Record<string, unknown>;
-  if (typeof title !== "string" || typeof body !== "string") throw new Error("checked must hold the title and body you checked");
-  return { title, body };
-}
-function idempotencyKey(value: unknown) {
-  if (value === undefined || value === null) return null;
-  if (typeof value !== "string" || !value.trim() || value.length > 200) throw new Error("Idempotency key must be 1 to 200 characters");
-  return value;
-}
 /** The file name (?name=) and media type (Content-Type) of a raw upload. */
 function uploadMeta(req: IncomingMessage) {
   const name = new URL(req.url ?? "/", "http://localhost").searchParams.get("name") ?? "";
@@ -276,17 +230,6 @@ function uploadMeta(req: IncomingMessage) {
   if (!/^[\w.+-]+\/[\w.+-]+$/.test(type)) throw new Error("Content-Type must be a media type such as image/png");
   return { name: safeFileName(name), type };
 }
-function uploadIds(value: unknown) {
-  if (value === undefined || value === null) return [];
-  if (!Array.isArray(value) || value.length > 50 || !value.every(id => typeof id === "string")) throw new Error("uploads must be an array of upload IDs");
-  return value as string[];
-}
-function dependencyIds(value: unknown) {
-  if (value === undefined || value === null) return [];
-  if (!Array.isArray(value) || value.length > 50 || !value.every(id => typeof id === "string" && /^[\w-]+$/.test(id))) throw new Error("dependsOn must be an array of card IDs");
-  return value as string[];
-}
->>>>>>> c828ce9a2b1a91d316b39a1b74a58b16226f2df4
 function repoRoot(value: unknown) {
   if (typeof value !== "string" || !value.trim()) throw new Error("Repository path is required");
   const input = value.trim();
@@ -373,7 +316,7 @@ const routes = routeTable([
     send(res, 200, { ...board.updateSettings({ ...rest, agentModels: agentModels && validateAgentModels(agentModels) }), telemetryAvailable: telemetry.available, ...agentSlots() });
   }),
   // `alice doctor` runs in another process, so it reports its failed check names here. Unknown names are ignored.
-  route("POST", "/api/telemetry/doctor", { body: z.object({ checks: z.unknown().optional() }) }, async ({ res, body }) => {
+  route("POST", "/api/telemetry/doctor", { body: destructured({ checks: z.unknown().optional() }) }, async ({ res, body }) => {
     const { checks } = await body();
     if (Array.isArray(checks)) for (const name of checks.slice(0, 50)) { const check = doctorCheck(name); if (check) telemetry.count("alice.doctor.failures", { "doctor.check": check }); }
     send(res, 202, { ok: true });
@@ -510,15 +453,19 @@ const routes = routeTable([
     board.dismissConflictHotspot(repoBoard.repo, (await body()).file);
     send(res, 200, { ok: true });
   }),
+  // Files for a card that doesn't exist yet. The new-card dialog uploads them here, then one create claims them by ID,
+  // so the card is made with its files in its lane by a single request that its idempotency key makes safe to repeat.
+  route("POST", "/api/boards/:board/uploads", {}, async ({ req, res, params }) => {
+    const repoBoard = boardOf(params.board), { name, type } = uploadMeta(req), id = randomUUID();
+    const size = await storeUpload(req, staged.path(id, name));
+    staged.add({ id, repo: repoBoard.repo, name, type, size });
+    send(res, 201, { id, name, type, size });
+  }),
   // Attachments stream as the raw request body (name in ?name=, type in Content-Type), never through JSON.
   route("GET", "/api/boards/:board/cards/:card/attachments", {}, ({ res, params }) => send(res, 200, board.listAttachments(cardOf(params, "Card not found on this board").item.id))),
-  route("POST", "/api/boards/:board/cards/:card/attachments", {}, async ({ req, res, params, query }) => {
+  route("POST", "/api/boards/:board/cards/:card/attachments", {}, async ({ req, res, params }) => {
     const { item: card } = cardOf(params, "Card not found on this board");
-    const name = query.get("name") ?? "";
-    if (!name.trim() || name.length > 255) throw new Error("Name the file with ?name= (up to 255 characters)");
-    const type = (req.headers["content-type"] ?? "").split(";")[0].trim().toLowerCase() || "application/octet-stream";
-    if (!/^[\w.+-]+\/[\w.+-]+$/.test(type)) throw new Error("Content-Type must be a media type such as image/png");
-    const id = randomUUID(), cleanName = safeFileName(name);
+    const { name: cleanName, type } = uploadMeta(req), id = randomUUID();
     const size = await storeUpload(req, attachmentPath(dataDir, { cardId: card.id, id, name: cleanName }));
     try { send(res, 201, board.addAttachment({ id, cardId: card.id, name: cleanName, type, size })); }
     catch (error) { removeAttachmentFiles(dataDir, { cardId: card.id, id }); throw error; }
@@ -537,11 +484,9 @@ const routes = routeTable([
   }),
   route("DELETE", "/api/boards/:board/cards/:card/comments/:comment", {}, ({ res, params }) => { board.deleteReviewComment(cardOf(params, "Card not found on this board").item.id, params.comment); send(res, 200, { ok: true }); }),
   route("DELETE", "/api/boards/:board/cards/:card/dependencies/:dependency", {}, ({ res, params }) => send(res, 200, board.removeDependency(cardOf(params, "Card not found on this board").item.id, params.dependency))),
-  route("POST", "/api/boards/:board/cards/:change", { params: { change: z.enum(["archive", "unarchive"]) }, body: z.object({ cardIds: cardIds("cardIds must be an array of card IDs") }) }, async ({ res, params, body }) => {
-    const repoBoard = boardOf(params.board);
-    send(res, 200, board.setArchived(repoBoard.repo, (await body()).cardIds, params.change === "archive"));
-  }),
-  route("POST", "/api/boards/:board/cards/purge-attachments", { body: z.object({ cardIds: cardIds("cardIds must be an array of card IDs") }) }, async ({ res, params, body }) => {
+  route("POST", "/api/boards/:board/cards/archive", { body: cardSelection }, async ({ res, params, body }) => send(res, 200, board.setArchived(boardOf(params.board).repo, (await body()).cardIds, true))),
+  route("POST", "/api/boards/:board/cards/unarchive", { body: cardSelection }, async ({ res, params, body }) => send(res, 200, board.setArchived(boardOf(params.board).repo, (await body()).cardIds, false))),
+  route("POST", "/api/boards/:board/cards/purge-attachments", { body: cardSelection }, async ({ res, params, body }) => {
     const repoBoard = boardOf(params.board);
     const purged = board.purgeAttachments(repoBoard.repo, (await body()).cardIds);
     for (const item of purged) removeCardAttachmentFiles(dataDir, item.cardId);
@@ -602,17 +547,28 @@ const routes = routeTable([
     if (viewing && !res.destroyed) chats.watch(chatId, viewing, query.get("looking") === "1");
   }),
   route("GET", "/api/boards/:board/cards", {}, ({ res, params }) => { const repoBoard = boardOf(params.board); send(res, 200, worker.withLive(originMain.annotate(repoBoard, board.listCards(repoBoard.repo)))); }),
-  route("POST", "/api/boards/:board/cards", { body: newCard, checks: { dependencies: newCardDependencies } }, async ({ res, params, body, check }) => {
+  route("POST", "/api/boards/:board/cards", { body: newCard, checks: { created: newCardOnly } }, async ({ res, params, body, check }) => {
     const repoBoard = boardOf(params.board), input = await body(), key = input.idempotencyKey ?? null;
-    // A repeated key returns the board's existing card unchanged, whatever its status, before its dependencies are checked.
+    // A repeated key returns the board's existing card unchanged, whatever its status, before the new card's fields are checked.
     const existing = key === null ? undefined : board.getCardByIdempotencyKey(repoBoard.repo, key);
     if (existing) { send(res, 200, existing); return; }
-    const { dependsOn } = check("dependencies", input);
-    send(res, 201, board.createCard({ ...cardInput(input), repo: repoBoard.repo, idempotencyKey: key, dependsOn: dependsOn ?? [], origin: input.origin === "ui" ? "ui" : "api", source: input.source }));
+    const { dependsOn, triage, uploads: uploadIds } = check("created", input);
+    const uploads = staged.take(uploadIds ?? [], repoBoard.repo);
+    // The files move inside the card's transaction; if the card isn't made they move back for another try.
+    send(res, 201, staged.attach(move => board.createCard({ ...cardInput(input), repo: repoBoard.repo, idempotencyKey: key, dependsOn: dependsOn ?? [], origin: input.origin === "ui" ? "ui" : "api", source: input.source, triage,
+      inTransaction: made => { for (const upload of uploads) {
+        board.addAttachment({ id: upload.id, cardId: made.id, name: upload.name, type: upload.type, size: upload.size });
+        move(upload, attachmentPath(dataDir, { cardId: made.id, id: upload.id, name: upload.name }));
+      } } })));
   }),
-  route("PATCH", "/api/boards/:board/cards/:card", { body: cardFields }, async ({ res, params, body }) => {
-    const { repoBoard, item } = cardOf(params);
-    send(res, 200, board.updateCard(item.id, { ...cardInput(await body()), repo: repoBoard.repo }));
+  route("PATCH", "/api/boards/:board/cards/:card", { body: cardEdit }, async ({ res, params, body }) => {
+    const { repoBoard, item } = cardOf(params), input = await body();
+    send(res, 200, board.updateCard(item.id, { ...cardInput(input), repo: repoBoard.repo, from: input.from, checked: input.checked }));
+  }),
+  route("GET", "/api/boards/:board/cards/:card/follow-ups", {}, ({ res, params, query }) => {
+    const { repoBoard, item } = cardOf(params), runId = query.get("runId");
+    if (!runId || !board.listRuns(item.id).some(run => run.id === runId)) throw new Error("runId must name one of this card's runs");
+    send(res, 200, board.listFollowUps(repoBoard.repo, runId));
   }),
   route("GET", "/api/boards/:board/cards/:card/runs", {}, ({ res, params }) => send(res, 200, board.listRunsWithKinds(cardOf(params).item.id))),
   route("GET", "/api/boards/:board/cards/:card/auto-review", {}, ({ res, params }) => send(res, 200, board.listAutoReviewJobs(cardOf(params).item.id))),
@@ -676,7 +632,7 @@ const routes = routeTable([
     send(res, 200, comments);
   }),
   route("DELETE", "/api/boards/:board/cards/:card/conflict", {}, ({ res, params }) => { board.clearMergeFailure(cardOf(params).item.id); send(res, 200, { ok: true }); }),
-  route("POST", "/api/boards/:board/cards/:card/start", { body: z.object({ currentMain: z.boolean(rule("currentMain must be a boolean")).optional() }), bodyWhen: "ifJson" }, async ({ res, params, body }) => {
+  route("POST", "/api/boards/:board/cards/:card/start", { body: destructured({ currentMain: z.boolean(rule("currentMain must be a boolean")).optional() }), bodyWhen: "ifJson" }, async ({ res, params, body }) => {
     const { item } = cardOf(params), id = item.id;
     if (item.reviewWait === "github") throw new Error("Waiting on GitHub CI; run again once the checks finish");
     // During a restart drain, remember the start and replay it once the new server is up.
@@ -689,7 +645,7 @@ const routes = routeTable([
   }),
   route("DELETE", "/api/boards/:board/cards/:card/start", {}, ({ res, params }) => send(res, 200, { cancelled: board.cancelQueuedStart(cardOf(params).item.id) })),
   route("GET", "/api/boards/:board/cards/:card/pr-draft", {}, ({ res, params }) => { const { progress, hooks } = readiness.status(cardOf(params).item.id); send(res, 200, { ...progress, hooks }); }),
-  route("POST", "/api/boards/:board/cards/:card/pr-draft", { body: z.looseObject({}), checks: { github: z.object({ fingerprint: z.string(rule("Work changed since review; refresh the diff before approving")) }) } }, async ({ res, params, body, check }) => {
+  route("POST", "/api/boards/:board/cards/:card/pr-draft", { body: destructured({}), checks: { github: z.object({ fingerprint: fingerprint("Work changed since review; refresh the diff before approving") }) } }, async ({ res, params, body, check }) => {
     const { repoBoard, item } = cardOf(params), input = await body();
     if (repoBoard.integration !== "github-pr") throw new Error("This board merges locally; it opens no pull request");
     // The body is read before the fingerprint is taken, so work that changes while the request arrives is still caught.
@@ -734,14 +690,14 @@ const routes = routeTable([
   }),
   // Both optional: skipping the reason, or sending no body at all, still closes the card.
   route("POST", "/api/boards/:board/cards/:card/close", { body: closeReview, bodyWhen: "ifPresent" }, async ({ res, params, body }) => {
-    const { item } = cardOf(params), { reason, note } = await body();
-    send(res, 200, board.closeReview(item.id, { reason: reason ?? undefined, note: note ?? undefined }));
+    const { item } = cardOf(params), { reason, note, from } = await body();
+    send(res, 200, board.closeReview(item.id, { reason: reason ?? undefined, note: note ?? undefined, from }));
   }),
-  route("POST", "/api/boards/:board/cards/:card/status", { body: z.object({ status: z.enum(["triage", "ready", "done"], rule("Status must be triage, ready, or done")), withDependencies: z.unknown().optional() }) }, async ({ res, params, body }) => {
-    const { item } = cardOf(params), { status, withDependencies } = await body();
+  route("POST", "/api/boards/:board/cards/:card/status", { body: z.object({ status: z.enum(["triage", "ready", "done"], rule("Status must be triage, ready, or done")), withDependencies: z.unknown().optional(), from: fromTriage }) }, async ({ res, params, body }) => {
+    const { item } = cardOf(params), { status, withDependencies, from } = await body();
     // Drag-to-Ready also brings the Triage cards this one waits on; the reply lists every card that moved, this one first.
-    if (withDependencies === true && status === "ready") { send(res, 200, board.moveToReadyWithDependencies(item.id)); return; }
-    send(res, 200, board.setStatus(item.id, status));
+    if (withDependencies === true && status === "ready" && from === undefined) { send(res, 200, board.moveToReadyWithDependencies(item.id)); return; }
+    send(res, 200, board.setStatus(item.id, status, undefined, from));
   }),
   route("POST", "/api/boards/:board/cards/:card/stop", {}, ({ res, params }) => {
     const run = board.listRuns(cardOf(params).item.id)[0];
@@ -759,604 +715,8 @@ const server = createServer(async (req, res) => {
       // The dev proxy preserves the public Host, which can differ from the internal listening port.
       if (origin && !extraOrigin(origin) && ![`http://${req.headers.host}`, "http://127.0.0.1:5173", "http://localhost:5173", `http://127.0.0.1:${port}`, `http://localhost:${port}`, `http://alice.localhost:${port}`].includes(origin)) { send(res, 403, { error: "Origin rejected" }); return; }
     }
-<<<<<<< e599c4bd48cd5d0f3c01fdf02f26ed6989957d35
     const matched = matchRoute(routes, req.method, path);
     if (matched) { await runRoute(matched, req, res); return; }
-=======
-    // Match these paths before checking methods, then reuse the captures in the handlers.
-    const pullMergeRoute = path.match(/^\/api\/boards\/([\w-]+)\/pull-requests\/(\d{1,9})\/merge$/);
-    const pullsRoute = path.match(/^\/api\/boards\/([\w-]+)\/pull-requests$/);
-    const syncRoute = path.match(/^\/api\/boards\/([\w-]+)\/sync$/);
-    const localMergesRoute = path.match(/^\/api\/boards\/([\w-]+)\/local-merges$/);
-    const mainResetRoute = path.match(/^\/api\/boards\/([\w-]+)\/main\/reset$/);
-    const cardRoute = path.match(/^\/api\/boards\/([\w-]+)\/cards(?:\/([\w-]+)(?:\/(start|status|runs|resolve|stop|review|approve|approval|withdraw|conflict|comments|request-changes|auto-review|push-progress|dependencies|(?<pullRequestAction>pull-request|publish|pr-draft)|accept-findings|create-plan|close|discussion|history|ready-check|follow-ups))?)?$/);
-    // Prometheus metrics for the operator's own monitoring; off unless ALICE_METRICS=1. See docs/metrics.md.
-    if (path === "/metrics" && req.method === "GET") {
-      if (process.env.ALICE_METRICS !== "1") { send(res, 404, { error: "Metrics are off. Set ALICE_METRICS=1 to serve them." }); return; }
-      res.writeHead(200, { "Content-Type": "text/plain; version=0.0.4; charset=utf-8", "Cache-Control": "no-store" });
-      res.end(renderMetrics(board.statsInput(), { runs: worker.activeCount, reviews: autoReview.activeCount, pullRequests: autoPullRequest.activeCount }, version.version));
-      return;
-    }
-    if (path === "/api/status" && req.method === "GET") {
-      // The cards behind the runs still going, so the update notice can say what it is waiting for.
-      const cardIds = new Set<string>();
-      if (draining.on) {
-        for (const runId of worker.activeRunIds) { const run = board.getRun(runId); if (run) cardIds.add(run.cardId); }
-        for (const cardId of autoReview.activeCardIds) cardIds.add(cardId);
-      }
-      const cards = [...cardIds].flatMap(id => { const card = board.getCard(id); return card ? [{ id: card.id, title: card.title, repo: card.repo }] : []; });
-      send(res, 200, { hostname: hostname().split(".")[0], ...agentSlots(), draining: draining.on, activeRuns: worker.activeCount + autoReview.activeCount + autoPullRequest.activeCount, cards, updates: updates?.state ?? null, ...version });
-      return;
-    }
-    if (path === "/api/push/key" && req.method === "GET") { send(res, 200, { publicKey: push.publicKey() }); return; }
-    if (path === "/api/push/subscriptions" && req.method === "POST") { push.subscribe(await body(req)); send(res, 201, { ok: true }); return; }
-    if (path === "/api/push/subscriptions" && req.method === "DELETE") { push.unsubscribe((await body(req)).endpoint); send(res, 200, { ok: true }); return; }
-    if (path === "/api/update" && req.method === "POST") {
-      if (!updates) throw new Error("Only a server started with npm start installs updates");
-      void updates.apply();
-      send(res, 202, updates.state); return;
-    }
-    if (path === "/api/logs" && req.method === "GET") {
-      const after = Number(new URL(req.url ?? "/", "http://localhost").searchParams.get("after") ?? 0);
-      if (!Number.isInteger(after) || after < 0) throw new Error("after must be a whole number");
-      send(res, 200, { startedAt: logs.startedAt, entries: logs.since(after) }); return;
-    }
-    // telemetryAvailable is false without an endpoint, and then the UI hides the toggle.
-    if (path === "/api/settings" && req.method === "GET") { send(res, 200, { ...board.getSettings(), telemetryAvailable: telemetry.available, ...agentSlots() }); return; }
-    // `alice doctor` runs in another process, so it reports its failed check names here. Unknown names are ignored.
-    if (path === "/api/telemetry/doctor" && req.method === "POST") {
-      const { checks } = await body(req);
-      if (Array.isArray(checks)) for (const name of checks.slice(0, 50)) { const check = doctorCheck(name); if (check) telemetry.count("alice.doctor.failures", { "doctor.check": check }); }
-      send(res, 202, { ok: true }); return;
-    }
-    if (path === "/api/settings" && req.method === "PATCH") {
-      const input = await body(req);
-      if (!("confirmRunStart" in input) && !("notifyOnReview" in input) && !("cardDetailsLayout" in input) && !("theme" in input) && !("density" in input) && !("showCardModels" in input) && !("agentModels" in input) && !("discordWebhookUrl" in input) && !("telemetryEnabled" in input) && !("maxActiveAgents" in input)) throw new Error("Specify a setting to update");
-      if ("confirmRunStart" in input && typeof input.confirmRunStart !== "boolean") throw new Error("confirmRunStart must be a boolean");
-      if ("notifyOnReview" in input && typeof input.notifyOnReview !== "boolean") throw new Error("notifyOnReview must be a boolean");
-      if ("cardDetailsLayout" in input && input.cardDetailsLayout !== "dialog" && input.cardDetailsLayout !== "side") throw new Error("cardDetailsLayout must be dialog or side");
-      if ("theme" in input && !isTheme(input.theme)) throw new Error(`theme must be one of: ${themeNames.join(", ")}`);
-      if ("density" in input && input.density !== "compact" && input.density !== "default" && input.density !== "cozy") throw new Error("density must be compact, default, or cozy");
-      if ("discordWebhookUrl" in input && (typeof input.discordWebhookUrl !== "string" || (input.discordWebhookUrl !== "" && !isDiscordWebhookUrl(input.discordWebhookUrl)))) throw new Error("discordWebhookUrl must be empty or a https://discord.com/api/webhooks/ URL");
-      if ("showCardModels" in input && typeof input.showCardModels !== "boolean") throw new Error("showCardModels must be a boolean");
-      if ("telemetryEnabled" in input && typeof input.telemetryEnabled !== "boolean") throw new Error("telemetryEnabled must be a boolean");
-      if ("maxActiveAgents" in input && !Number.isSafeInteger(input.maxActiveAgents)) throw new Error("maxActiveAgents must be an integer, 0 for automatic");
-      // Turning it off forgets what was gathered, so turning it on again starts from zero.
-      if (input.telemetryEnabled === false) telemetry.discard();
-      if (input.telemetryEnabled === true && !telemetry.available) throw new Error("Telemetry needs ALICE_TELEMETRY_ENDPOINT to be set");
-      send(res, 200, { ...board.updateSettings({
-        telemetryEnabled: "telemetryEnabled" in input ? input.telemetryEnabled as boolean : undefined,
-        confirmRunStart: "confirmRunStart" in input ? input.confirmRunStart as boolean : undefined,
-        notifyOnReview: "notifyOnReview" in input ? input.notifyOnReview as boolean : undefined,
-        cardDetailsLayout: "cardDetailsLayout" in input ? input.cardDetailsLayout as "dialog" | "side" : undefined,
-        theme: "theme" in input ? input.theme as ThemeName : undefined,
-        density: "density" in input ? input.density as "compact" | "default" | "cozy" : undefined,
-        showCardModels: "showCardModels" in input ? input.showCardModels as boolean : undefined,
-        agentModels: "agentModels" in input ? validateAgentModels(input.agentModels) : undefined,
-        discordWebhookUrl: "discordWebhookUrl" in input ? input.discordWebhookUrl as string : undefined,
-        maxActiveAgents: "maxActiveAgents" in input ? input.maxActiveAgents as number : undefined,
-      }), telemetryAvailable: telemetry.available, ...agentSlots() }); return;
-    }
-    if (path === "/api/models" && req.method === "GET") { send(res, 200, await listModels()); return; }
-    if (path === "/api/path-suggestions" && req.method === "GET") {
-      const input = new URL(req.url ?? "/", "http://localhost").searchParams.get("path") ?? "";
-      if (input.length > 1024) throw new Error("Path is too long");
-      if (!/^(\/|~[\\/]|[A-Za-z]:[\\/])/.test(input)) { send(res, 200, []); return; }
-      const slash = Math.max(input.lastIndexOf("/"), process.platform === "win32" ? input.lastIndexOf("\\") : -1);
-      const separator = input[slash];
-      const parent = input.slice(0, slash + 1);
-      const prefix = input.slice(slash + 1);
-      const directory = /^~[\\/]/.test(parent) ? join(homedir(), parent.slice(2)) : parent;
-      let suggestions: string[] = [];
-      try {
-        suggestions = readdirSync(directory, { withFileTypes: true })
-          .filter(entry => {
-            if (!entry.name.startsWith(prefix) || (!prefix.startsWith(".") && entry.name.startsWith("."))) return false;
-            if (entry.isDirectory()) return true;
-            try { return entry.isSymbolicLink() && statSync(join(directory, entry.name)).isDirectory(); }
-            catch { return false; }
-          })
-          .map(entry => parent + entry.name + separator)
-          .sort((a, b) => a.localeCompare(b))
-          .slice(0, 20);
-      } catch { /* Missing or unreadable directories have no suggestions. */ }
-      send(res, 200, suggestions); return;
-    }
-    if (path === "/api/repository-root" && req.method === "GET") {
-      send(res, 200, { root: repoRoot(new URL(req.url ?? "/", "http://localhost").searchParams.get("path")) }); return;
-    }
-    if (path === "/api/boards" && req.method === "GET") { const counts = board.cardCounts(), fresh = board.newCardCounts(), unread = board.chatUnreadCounts(), hotspots = board.conflictHotspots(); send(res, 200, board.listBoards().map(item => ({ ...item, conflictHotspots: hotspots[item.repo] ?? [], cardCounts: counts[item.repo] ?? {}, newCards: fresh[item.repo] ?? 0, chatUnread: unread[item.id] ?? 0 }))); return; }
-    if (path === "/api/cards" && req.method === "GET") {
-      // Every visible board's cards, for the Today view. Removed boards and archived cards stay out.
-      const repos = new Set(board.listBoards().map(item => item.repo));
-      send(res, 200, worker.withLive(board.listCards().filter(card => repos.has(card.repo) && card.status !== "archived"))); return;
-    }
-    if (path === "/api/stats" && req.method === "GET") {
-      const params = new URL(req.url ?? "/", "http://localhost").searchParams;
-      const range = params.get("days") ?? "30";
-      const days = range === "all" ? null : Number(range);
-      if (days !== null && (!Number.isInteger(days) || days < 1 || days > 3650)) throw new Error("days must be a whole number from 1 to 3650, or all");
-      const repo = params.get("repo");
-      const visible = new Set(board.listBoards().map(item => item.repo));
-      if (repo && !visible.has(repo)) { send(res, 404, { error: "Board not found" }); return; }
-      const input = board.statsInput();
-      // Removed boards stay out, like the Today view.
-      send(res, 200, buildStats({ runs: input.runs.filter(item => visible.has(item.repo)), reviews: input.reviews.filter(item => visible.has(item.repo)), cards: input.cards.filter(item => visible.has(item.repo)), closes: input.closes.filter(item => visible.has(item.repo)) }, { days, repo })); return;
-    }
-    if (path === "/api/boards" && req.method === "POST") {
-      const root = repoRoot((await body(req)).repo);
-      if (board.listBoards().some(item => item.repo === root)) throw new Error("Repository already has a board");
-      const added = board.addRepo(root);
-      send(res, 201, (await detectGithubIntegration(board, added.id, github, true)) ?? added); return;
-    }
-    const boardRoute = path.match(/^\/api\/boards\/([\w-]+)$/);
-    if (boardRoute) {
-      const item = board.getBoard(boardRoute[1]);
-      if (!item) { send(res, 404, { error: "Board not found" }); return; }
-      if (req.method === "PATCH") { send(res, 200, board.renameBoard(item.id, repoRoot((await body(req)).repo))); return; }
-      if (req.method === "DELETE") { board.archiveBoard(item.id); send(res, 200, { ok: true }); return; }
-    }
-    if (pullMergeRoute && req.method === "POST") {
-      const repoBoard = board.getBoard(pullMergeRoute[1]);
-      if (!repoBoard) { send(res, 404, { error: "Board not found" }); return; }
-      // Trunk's merge queue is driven by this comment.
-      await github.comment(boardGithubRepo(repoBoard), Number(pullMergeRoute[2]), "/trunk merge");
-      send(res, 200, { ok: true }); return;
-    }
-    if (pullsRoute && req.method === "GET") {
-      const repoBoard = board.getBoard(pullsRoute[1]);
-      if (!repoBoard) { send(res, 404, { error: "Board not found" }); return; }
-      // Served from the background feed; only the first view of a repository waits for GitHub.
-      const stored = pullFeed.get(repoBoard.id);
-      if (!stored) await pullFeed.refresh(repoBoard.id);
-      else if (Date.now() - stored.at > 15_000) void pullFeed.refresh(repoBoard.id).catch(() => {});
-      const pulls = pullFeed.get(repoBoard.id)?.pulls ?? [];
-      // Each PR carries the card it belongs to, so the page can link back to the board.
-      const cards = board.listCards(repoBoard.repo).filter(card => card.prNumber && card.status !== "archived");
-      send(res, 200, pulls.map(pr => {
-        const card = cards.find(item => item.prNumber === pr.number);
-        return { ...pr, card: card ? { id: card.id, title: card.title, status: card.status, prChecks: card.prChecks ?? null } : null };
-      })); return;
-    }
-    const pickupResetRoute = path.match(/^\/api\/boards\/([\w-]+)\/auto-pickup\/reset-limit$/);
-    if (pickupResetRoute && req.method === "POST") {
-      const repoBoard = board.getBoard(pickupResetRoute[1]);
-      if (!repoBoard) { send(res, 404, { error: "Board not found" }); return; }
-      send(res, 200, board.resetAutoPickupLimit(repoBoard.id)); return;
-    }
-    if (syncRoute && req.method === "POST") {
-      const repoBoard = board.getBoard(syncRoute[1]);
-      if (!repoBoard) { send(res, 404, { error: "Board not found" }); return; }
-      if (repoBoard.integration !== "github-pr") { send(res, 400, { error: "Only pull-request boards sync with GitHub" }); return; }
-      await githubSync.syncBoard(repoBoard.id);
-      send(res, 200, board.getBoard(repoBoard.id)); return;
-    }
-    const settingsRoute = path.match(/^\/api\/boards\/([\w-]+)\/settings$/);
-    if (settingsRoute && req.method === "PATCH") {
-      const repoBoard = board.getBoard(settingsRoute[1]);
-      if (!repoBoard) { send(res, 404, { error: "Board not found" }); return; }
-      const input = await body(req);
-      if ("icon" in input || "color" in input) {
-        if (Object.keys(input).some(key => key !== "icon" && key !== "color")) throw new Error("Update appearance separately from other board settings");
-        if (typeof input.icon !== "string" || typeof input.color !== "string") throw new Error("Specify icon and color together");
-        send(res, 200, board.setAppearance(repoBoard.id, input.icon, input.color)); return;
-      }
-      if ("agentModels" in input) {
-        if (Object.keys(input).length !== 1) throw new Error("Update agentModels separately from other board settings");
-        send(res, 200, board.setAgentModels(repoBoard.id, input.agentModels)); return;
-      }
-      if ("integration" in input) {
-        if (Object.keys(input).length !== 1) throw new Error("Update integration separately from other board settings");
-        const updated = board.setIntegration(repoBoard.id, input.integration);
-        if (updated.integration === "github-pr") void githubSync.syncBoard(updated.id);
-        send(res, 200, updated); return;
-      }
-      if ("remoteUrl" in input) {
-        if (Object.keys(input).length !== 1 || typeof input.remoteUrl !== "string") throw new Error("Update remoteUrl as a string, separately from other board settings");
-        const updated = board.setRemoteUrl(repoBoard.id, input.remoteUrl);
-        // A new GitHub remote picks the integration mode from whether its main only accepts pull requests.
-        const detected = updated.githubMainProtected === null ? await detectGithubIntegration(board, updated.id, github, true) : updated;
-        if (detected?.integration === "github-pr" && repoBoard.integration !== "github-pr") void githubSync.syncBoard(updated.id);
-        send(res, 200, detected ?? updated); return;
-      }
-      if ("autoPickupEnabled" in input || "pickupConcurrency" in input || "pickupDailyLimit" in input || "pickupCostBudget" in input) {
-        if (typeof input.autoPickupEnabled !== "boolean" || !Number.isSafeInteger(input.pickupConcurrency) ||
-          ("pickupDailyLimit" in input && !Number.isSafeInteger(input.pickupDailyLimit)) ||
-          ("pickupCostBudget" in input && input.pickupCostBudget !== null && typeof input.pickupCostBudget !== "number"))
-          throw new Error("Specify autoPickupEnabled and pickupConcurrency together, with an optional integer pickupDailyLimit and an optional pickupCostBudget (USD or null for off)");
-        send(res, 200, board.setAutoPickup(repoBoard.id, input.autoPickupEnabled, Number(input.pickupConcurrency),
-          "pickupDailyLimit" in input ? Number(input.pickupDailyLimit) : undefined,
-          "pickupCostBudget" in input ? input.pickupCostBudget as number | null : undefined)); return;
-      }
-      if ("sharedCaches" in input) {
-        if (Object.keys(input).length !== 1) throw new Error("Update sharedCaches separately from other board settings");
-        send(res, 200, board.setSharedCaches(repoBoard.id, input.sharedCaches)); return;
-      }
-      if ("pushMainAfterMerge" in input) {
-        if (Object.keys(input).length !== 1 || typeof input.pushMainAfterMerge !== "boolean") throw new Error("Update pushMainAfterMerge as a boolean, separately from other board settings");
-        send(res, 200, board.setPushMainAfterMerge(repoBoard.id, input.pushMainAfterMerge)); return;
-      }
-      if ("autoPullRequestEnabled" in input) {
-        if (Object.keys(input).length !== 1 || typeof input.autoPullRequestEnabled !== "boolean") throw new Error("Update autoPullRequestEnabled as a boolean, separately from other board settings");
-        if (input.autoPullRequestEnabled && repoBoard.integration !== "github-pr") throw new Error("Automatic pull requests need a board that integrates through GitHub pull requests");
-        send(res, 200, board.setAutoPullRequest(repoBoard.id, input.autoPullRequestEnabled)); return;
-      }
-      if ("autoReviewMaxFiles" in input || "autoReviewMaxPatchChars" in input) {
-        const keys = Object.keys(input);
-        if (keys.some(key => key !== "autoReviewMaxFiles" && key !== "autoReviewMaxPatchChars") || [input.autoReviewMaxFiles, input.autoReviewMaxPatchChars].some(value => value !== undefined && !Number.isSafeInteger(value))) throw new Error("Update autoReviewMaxFiles and autoReviewMaxPatchChars as integers (0 for no limit), separately from other board settings");
-        send(res, 200, board.setAutoReviewDiffLimits(repoBoard.id, { maxFiles: input.autoReviewMaxFiles as number | undefined, maxPatchChars: input.autoReviewMaxPatchChars as number | undefined })); return;
-      }
-      if ("staleReviewDays" in input) {
-        if (Object.keys(input).length !== 1) throw new Error("Update staleReviewDays separately from other board settings");
-        send(res, 200, board.setStaleReviewDays(repoBoard.id, input.staleReviewDays)); return;
-      }
-      if ("limitsEnabled" in input) {
-        if (Object.keys(input).length !== 1 || typeof input.limitsEnabled !== "boolean") throw new Error("Update limitsEnabled as a boolean, separately from other board settings");
-        send(res, 200, board.setLimitsEnabled(repoBoard.id, input.limitsEnabled)); return;
-      }
-      if ("autoReviewConcurrency" in input) {
-        if (Object.keys(input).length !== 1 || !Number.isSafeInteger(input.autoReviewConcurrency)) throw new Error("Update autoReviewConcurrency as an integer from 1 to 4, separately from other board settings");
-        send(res, 200, board.setAutoReviewConcurrency(repoBoard.id, Number(input.autoReviewConcurrency))); return;
-      }
-      if ("autoReviewEnabled" in input) {
-        // Older clients still send the removed verificationCommand alongside; it is ignored.
-        if (Object.keys(input).some(key => key !== "autoReviewEnabled" && key !== "verificationCommand") || typeof input.autoReviewEnabled !== "boolean") throw new Error("Update autoReviewEnabled as a boolean, separately from other board settings");
-        send(res, 200, board.setAutoReview(repoBoard.id, input.autoReviewEnabled)); return;
-      }
-      throw new Error(`Unknown board setting: ${Object.keys(input).join(", ") || "none given"}`);
-    }
-    // Done cards Alice merged into local main whose work is not on origin/main, offered as "Publish as PR".
-    if (localMergesRoute && req.method === "GET") {
-      const repoBoard = board.getBoard(localMergesRoute[1]);
-      if (!repoBoard) { send(res, 404, { error: "Board not found" }); return; }
-      send(res, 200, await integration.localMerges(repoBoard.repo)); return;
-    }
-    if (mainResetRoute && req.method === "POST") {
-      const repoBoard = board.getBoard(mainResetRoute[1]);
-      if (!repoBoard) { send(res, 404, { error: "Board not found" }); return; }
-      const { tip } = await body(req);
-      if (typeof tip !== "string" || !/^[a-f0-9]{40,64}$/.test(tip)) throw new Error("Confirm the local main commit to reset (tip)");
-      const main = await integration.resetLocalMain(repoBoard.repo, tip);
-      if (repoBoard.integration === "github-pr") void githubSync.syncBoard(repoBoard.id);
-      send(res, 200, { main }); return;
-    }
-    // Opening the Kanban view: marks the board's new cards seen and returns their ids for the visit's highlight.
-    const seenRoute = path.match(/^\/api\/boards\/([\w-]+)\/cards-seen$/);
-    if (seenRoute && req.method === "POST") {
-      if (!board.getBoard(seenRoute[1])) { send(res, 404, { error: "Board not found" }); return; }
-      const { cardIds } = await body(req);
-      if (!Array.isArray(cardIds) || cardIds.length > 5000 || cardIds.some(item => typeof item !== "string")) { send(res, 400, { error: "cardIds must list the loaded card ids" }); return; }
-      send(res, 200, { cardIds: board.markCardsSeen(seenRoute[1], cardIds as string[]) }); return;
-    }
-    const conflictsRoute = path.match(/^\/api\/boards\/([\w-]+)\/conflicts$/);
-    if (conflictsRoute && req.method === "GET") {
-      const repoBoard = board.getBoard(conflictsRoute[1]);
-      if (!repoBoard) { send(res, 404, { error: "Board not found" }); return; }
-      send(res, 200, board.listMergeFailures(repoBoard.repo)); return;
-    }
-    const hotspotRoute = path.match(/^\/api\/boards\/([\w-]+)\/conflict-hotspots\/dismiss$/);
-    if (hotspotRoute && req.method === "POST") {
-      const repoBoard = board.getBoard(hotspotRoute[1]);
-      if (!repoBoard) { send(res, 404, { error: "Board not found" }); return; }
-      const { file } = await body(req);
-      if (typeof file !== "string" || !file || file.length > 4096) { send(res, 400, { error: "file must name the conflicting file" }); return; }
-      board.dismissConflictHotspot(repoBoard.repo, file);
-      send(res, 200, { ok: true }); return;
-    }
-    // Files for a card that doesn't exist yet. The new-card dialog uploads them here, then one create claims them by ID,
-    // so the card is made with its files in its lane by a single request that its idempotency key makes safe to repeat.
-    const uploadRoute = path.match(/^\/api\/boards\/([\w-]+)\/uploads$/);
-    if (uploadRoute && req.method === "POST") {
-      const repoBoard = board.getBoard(uploadRoute[1]);
-      if (!repoBoard) { send(res, 404, { error: "Board not found" }); return; }
-      const { name, type } = uploadMeta(req), id = randomUUID();
-      const size = await storeUpload(req, staged.path(id, name));
-      staged.add({ id, repo: repoBoard.repo, name, type, size });
-      send(res, 201, { id, name, type, size }); return;
-    }
-    // Attachments stream as the raw request body (name in ?name=, type in Content-Type), never through JSON.
-    const attachmentRoute = path.match(/^\/api\/boards\/([\w-]+)\/cards\/([\w-]+)\/attachments(?:\/([\w-]+))?$/);
-    if (attachmentRoute) {
-      const repoBoard = board.getBoard(attachmentRoute[1]), card = board.getCard(attachmentRoute[2]);
-      if (!repoBoard || card?.repo !== repoBoard.repo) { send(res, 404, { error: "Card not found on this board" }); return; }
-      const attachmentId = attachmentRoute[3];
-      if (!attachmentId && req.method === "GET") { send(res, 200, board.listAttachments(card.id)); return; }
-      if (!attachmentId && req.method === "POST") {
-        const { name: cleanName, type } = uploadMeta(req), id = randomUUID();
-        const size = await storeUpload(req, attachmentPath(dataDir, { cardId: card.id, id, name: cleanName }));
-        try { send(res, 201, board.addAttachment({ id, cardId: card.id, name: cleanName, type, size })); }
-        catch (error) { removeAttachmentFiles(dataDir, { cardId: card.id, id }); throw error; }
-        return;
-      }
-      const attachment = attachmentId ? board.getAttachment(card.id, attachmentId) : undefined;
-      if (!attachment) { send(res, 404, { error: "Attachment not found" }); return; }
-      if (req.method === "GET") {
-        const file = attachmentPath(dataDir, attachment);
-        if (!existsSync(file)) { send(res, 404, { error: "The attachment's file is missing from disk" }); return; }
-        // Only raster images render inline; anything else (SVG, HTML) downloads so an upload cannot run script on this origin.
-        const inline = /^image\/(png|jpeg|gif|webp)$/.test(attachment.type);
-        res.writeHead(200, { "Content-Type": inline ? attachment.type : "application/octet-stream", "Content-Length": attachment.size, "Content-Disposition": `${inline ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(attachment.name)}`, "Cache-Control": "private, max-age=3600", "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "sandbox" });
-        createReadStream(file).on("error", () => res.destroy()).pipe(res);
-        return;
-      }
-      if (req.method === "DELETE") { board.deleteAttachment(card.id, attachment.id); removeAttachmentFiles(dataDir, attachment); send(res, 200, { ok: true }); return; }
-    }
-    const commentRoute = path.match(/^\/api\/boards\/([\w-]+)\/cards\/([\w-]+)\/comments\/([\w-]+)$/);
-    if (commentRoute && req.method === "DELETE") {
-      const repoBoard = board.getBoard(commentRoute[1]), card = board.getCard(commentRoute[2]);
-      if (!repoBoard || card?.repo !== repoBoard.repo) { send(res, 404, { error: "Card not found on this board" }); return; }
-      board.deleteReviewComment(card.id, commentRoute[3]); send(res, 200, { ok: true }); return;
-    }
-    const dependencyRoute = path.match(/^\/api\/boards\/([\w-]+)\/cards\/([\w-]+)\/dependencies\/([\w-]+)$/);
-    if (dependencyRoute && req.method === "DELETE") {
-      const repoBoard = board.getBoard(dependencyRoute[1]), card = board.getCard(dependencyRoute[2]);
-      if (!repoBoard || card?.repo !== repoBoard.repo) { send(res, 404, { error: "Card not found on this board" }); return; }
-      send(res, 200, board.removeDependency(card.id, dependencyRoute[3])); return;
-    }
-    const archiveRoute = path.match(/^\/api\/boards\/([\w-]+)\/cards\/(archive|unarchive)$/);
-    if (archiveRoute && req.method === "POST") {
-      const repoBoard = board.getBoard(archiveRoute[1]);
-      if (!repoBoard) { send(res, 404, { error: "Board not found" }); return; }
-      const { cardIds } = await body(req);
-      if (!Array.isArray(cardIds) || !cardIds.every(id => typeof id === "string")) throw new Error("cardIds must be an array of card IDs");
-      send(res, 200, board.setArchived(repoBoard.repo, cardIds as string[], archiveRoute[2] === "archive")); return;
-    }
-    const purgeRoute = path.match(/^\/api\/boards\/([\w-]+)\/cards\/purge-attachments$/);
-    if (purgeRoute && req.method === "POST") {
-      const repoBoard = board.getBoard(purgeRoute[1]);
-      if (!repoBoard) { send(res, 404, { error: "Board not found" }); return; }
-      const { cardIds } = await body(req);
-      if (!Array.isArray(cardIds) || !cardIds.every(id => typeof id === "string")) throw new Error("cardIds must be an array of card IDs");
-      const purged = board.purgeAttachments(repoBoard.repo, cardIds as string[]);
-      for (const item of purged) removeCardAttachmentFiles(dataDir, item.cardId);
-      send(res, 200, purged); return;
-    }
-    const imageRoute = path.match(/^\/api\/boards\/([\w-]+)\/chats\/([\w-]+)\/images\/([a-f0-9]{64})$/);
-    if (imageRoute && req.method === "GET") {
-      const chat = board.getChat(imageRoute[2]);
-      if (!chat || chat.boardId !== imageRoute[1] || !board.getBoard(imageRoute[1])) { send(res, 404, { error: "Image not found" }); return; }
-      const file = chatImagePath(join(dataDir, "chat-sessions"), chat.id, imageRoute[3]);
-      if (!existsSync(file)) { send(res, 404, { error: "Image not found" }); return; }
-      const bytes = readFileSync(file), type = rasterType(bytes);
-      if (!type) { send(res, 404, { error: "Image not found" }); return; }
-      res.writeHead(200, { "Content-Type": type, "Content-Length": bytes.length, "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "sandbox", "Cache-Control": "private, max-age=3600" });
-      res.end(bytes); return;
-    }
-    const chatRoute = path.match(/^\/api\/boards\/([\w-]+)\/chats(?:\/([\w-]+)(?:\/(messages|stop|events|view|discard))?)?$/);
-    if (chatRoute) {
-      const repoBoard = board.getBoard(chatRoute[1]), chatId = chatRoute[2], action = chatRoute[3];
-      if (!repoBoard) { send(res, 404, { error: "Board not found" }); return; }
-      if (!chatId) {
-        if (req.method === "GET") { send(res, 200, board.listChats(repoBoard.id).map(chat => ({ ...chat, pending: chats.live(chat.id) !== null }))); return; }
-        if (req.method === "POST") {
-          const { model, thinking } = await body(req);
-          send(res, 201, model === undefined && thinking === undefined ? board.createChat(repoBoard.id) : board.createChat(repoBoard.id, "", { model, thinking })); return;
-        }
-      } else {
-        const chat = board.getChat(chatId);
-        if (!chat || chat.boardId !== repoBoard.id) { send(res, 404, { error: "Chat not found on this board" }); return; }
-        if (req.method === "GET" && !action) {
-          const publish = (text: string) => publishChatImages(text, join(dataDir, "chat-sessions"), chatId, repoBoard.id, repoBoard.repo);
-          const messages = board.listChatMessages(chatId).map(message => message.role !== "agent" ? message : ({ ...message, body: publish(message.body), parts: message.parts.map(part => part.type === "text" ? { ...part, text: publish(part.text) } : part) }));
-          send(res, 200, { chat, messages, live: chats.live(chatId) }); return;
-        }
-        if (req.method === "DELETE" && !action) { chats.delete(chatId); send(res, 200, { ok: true }); return; }
-        if (req.method === "PATCH" && !action) {
-          const { model, thinking } = await body(req);
-          send(res, 200, board.setChatModel(chatId, { model, thinking })); return;
-        }
-        if (req.method === "POST" && action === "messages") {
-          const { message } = await body(req);
-          if (typeof message !== "string" || !message.trim() || message.length > 16000) throw new Error("Write a message of up to 16000 characters");
-          send(res, 202, chats.send(repoBoard, chatId, message.trim())); return;
-        }
-        // Automatic cleanup of an abandoned empty chat; unlike DELETE it refuses when a message was saved or a reply is running.
-        if (req.method === "POST" && action === "discard") { send(res, 200, { discarded: chats.discardIfEmpty(chatId) }); return; }
-        if (req.method === "POST" && action === "stop") { chats.stop(chatId); send(res, 200, { ok: true }); return; }
-        // A browser view says whether the operator is looking at this chat; looking marks it read.
-        if (req.method === "POST" && action === "view") {
-          const { viewer, looking, revision } = await body(req);
-          if (typeof viewer !== "string" || !/^[\w-]{1,64}$/.test(viewer) || typeof looking !== "boolean" || typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 1) throw new Error("Send a viewer id, whether it is looking, and the update's revision");
-          // Only a view with an open event stream counts; a late update from a closed one is ignored, and `known`
-          // tells the browser to reconnect.
-          send(res, 200, { ok: true, known: chats.view(chatId, viewer, looking, revision) }); return;
-        }
-        // Server-sent events: the live reply as it is written, and each message once saved.
-        if (req.method === "GET" && action === "events") {
-          // The stream registers its view (an id per stream) and whether it is looking before the browser sees it open,
-          // so a turn finishing right after is judged correctly and the view's later updates are accepted. The view ends
-          // with the stream.
-          const params = new URL(req.url ?? "/", "http://localhost").searchParams, viewer = params.get("viewer");
-          const viewing = viewer && /^[\w-]{1,64}$/.test(viewer) ? viewer : null;
-          const write = (event: unknown) => res.write(`data: ${JSON.stringify(event)}\n\n`);
-          const unsubscribe = chats.subscribe(chatId, write), ping = setInterval(() => res.write(": ping\n\n"), 20_000);
-          req.once("close", () => { unsubscribe(); clearInterval(ping); if (viewing) chats.unview(chatId, viewing); });
-          res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store", "X-Accel-Buffering": "no", "X-Content-Type-Options": "nosniff" });
-          write({ type: "live", live: chats.live(chatId) });
-          if (viewing && !res.destroyed) chats.watch(chatId, viewing, params.get("looking") === "1");
-          return;
-        }
-      }
-    }
-    if (cardRoute) {
-      const repoBoard = board.getBoard(cardRoute[1]), id = cardRoute[2], action = cardRoute[3];
-      if (!repoBoard) { send(res, 404, { error: "Board not found" }); return; }
-      if (!id) {
-        if (req.method === "GET") { send(res, 200, worker.withLive(originMain.annotate(repoBoard, board.listCards(repoBoard.repo)))); return; }
-        if (req.method === "POST") {
-          const input = await body(req), card = fields(input), key = idempotencyKey(input.idempotencyKey), source = parseCardSource(input.source);
-          // A repeated key returns the board's existing card unchanged, whatever its status.
-          const existing = key === null ? undefined : board.getCardByIdempotencyKey(repoBoard.repo, key);
-          if (existing) { send(res, 200, existing); return; }
-          if (input.triage !== undefined && typeof input.triage !== "boolean") throw new Error("triage must be true or false");
-          const uploads = staged.take(uploadIds(input.uploads), repoBoard.repo);
-          // The files move inside the card's transaction; if the card isn't made they move back for another try.
-          send(res, 201, staged.attach(move => board.createCard({ ...card, repo: repoBoard.repo, idempotencyKey: key, dependsOn: dependencyIds(input.dependsOn), origin: input.origin === "ui" ? "ui" : "api", source, triage: input.triage as boolean | undefined,
-            inTransaction: made => { for (const upload of uploads) {
-              board.addAttachment({ id: upload.id, cardId: made.id, name: upload.name, type: upload.type, size: upload.size });
-              move(upload, attachmentPath(dataDir, { cardId: made.id, id: upload.id, name: upload.name }));
-            } } }))); return;
-        }
-      } else {
-        const item = board.getCard(id);
-        if (!item || item.repo !== repoBoard.repo) { send(res, 404, { error: "Card not found on this board" }); return; }
-        if (req.method === "GET" && action === "runs") { send(res, 200, board.listRunsWithKinds(id)); return; }
-        if (req.method === "GET" && action === "auto-review") { send(res, 200, board.listAutoReviewJobs(id)); return; }
-        if (req.method === "GET" && action === "history") { send(res, 200, cardHistory(item, board.listCardEvents(id), board.listRuns(id), board.listAutoReviewJobs(id))); return; }
-        if (req.method === "GET" && action === "push-progress") { send(res, 200, integration.pushProgress(id)); return; }
-        if (req.method === "GET" && action === "approval") { send(res, 200, { pending: !!board.getApproval(id) }); return; }
-        if (req.method === "GET" && action === "review") {
-          if (new URL(req.url ?? "/", "http://localhost").searchParams.has("fingerprint")) { send(res, 200, { fingerprint: integration.reviewFingerprint(item) }); return; }
-          const reviewed = integration.review(item);
-          const reviewedRun = board.listRuns(id)[0];
-          if (reviewedRun) board.recordChangedFiles(reviewedRun.id, reviewed.files.length);
-          send(res, 200, reviewed); return;
-        }
-        // What the UI shows before a Triage card moves to Ready, for the CLI to print. Advice only: /status never checks it.
-        if (req.method === "GET" && action === "ready-check") { send(res, 200, { flags: readyFlags(item) }); return; }
-        if (req.method === "GET" && action === "dependencies") { send(res, 200, board.listDependencies(id)); return; }
-        if (req.method === "POST" && action === "dependencies") {
-          const { dependsOn } = await body(req);
-          if (typeof dependsOn !== "string" || !/^[\w-]+$/.test(dependsOn)) throw new Error("dependsOn must be a card ID");
-          send(res, 200, board.addDependency(id, dependsOn)); return;
-        }
-        if (req.method === "GET" && action === "discussion") { send(res, 200, { messages: board.listDiscussion(id), pending: discussing.has(id) }); return; }
-        if (req.method === "POST" && action === "discussion") {
-          const { message, attachmentIds = [] } = await body(req);
-          if (!Array.isArray(attachmentIds) || attachmentIds.length > 50 || !attachmentIds.every(value => typeof value === "string" && /^[\w-]+$/.test(value))) throw new Error("attachmentIds must be an array of attachment IDs");
-          if (typeof message !== "string" || (!message.trim() && !attachmentIds.length) || message.length > 4000) throw new Error("Write a message of up to 4000 characters, or attach a file");
-          if (discussing.has(id)) throw new Error("The agent is still answering the previous message");
-          const history = board.listDiscussion(id), run = board.listRuns(id)[0];
-          const saved = board.addDiscussionMessage(id, "user", message.trim(), attachmentIds as string[]);
-          const files = attachmentsPrompt(dataDir, board.listAttachments(id));
-          discussing.add(id);
-          void discuss({ prompt: discussionPrompt(item, run, history, message.trim() || "(see the attached files)", files), cwd: run?.worktree ?? item.repo, piBin, models: piModelArgs(board.agentModelFor(item.repo, "work")) })
-            .then(reply => board.addDiscussionMessage(id, "agent", reply), error => board.addDiscussionMessage(id, "error", error instanceof Error ? error.message : String(error)))
-            .finally(() => discussing.delete(id));
-          send(res, 202, saved); return;
-        }
-        if (req.method === "GET" && action === "comments") { send(res, 200, board.listReviewComments(id)); return; }
-        if (req.method === "POST" && action === "comments") {
-          const input = await body(req);
-          if (typeof input.fingerprint !== "string" || !/^[a-f0-9]{64}$/.test(input.fingerprint) ||
-            typeof input.path !== "string" || !Number.isSafeInteger(input.line) || typeof input.body !== "string" ||
-            !input.body.trim() || input.body.length > 1000) throw new Error("Invalid review comment");
-          const diff = integration.review(item);
-          if (diff.fingerprint !== input.fingerprint) throw new Error("Work changed since review; refresh the diff before commenting");
-          if (input.path === "") { send(res, 201, board.addReviewComment(id, board.listRuns(id)[0].id, diff.fingerprint, "", 0, "context", "", input.body)); return; }
-          const line = parseDiff(diff.files.find(file => file.path === input.path)?.patch ?? "")[Number(input.line) - 1];
-          if (!line || line.kind === "meta") throw new Error("Comment on a code line in the current diff");
-          const run = board.listRuns(id)[0];
-          send(res, 201, board.addReviewComment(id, run.id, diff.fingerprint, input.path, Number(input.line), line.kind, line.code, input.body, line.newLine ?? line.oldLine ?? null)); return;
-        }
-        if (req.method === "POST" && action === "request-changes") {
-          const { fingerprint } = await body(req);
-          if (typeof fingerprint !== "string" || !/^[a-f0-9]{64}$/.test(fingerprint)) throw new Error("Open the review diff before requesting changes");
-          if (integration.reviewFingerprint(item) !== fingerprint) throw new Error("Work changed since review; refresh the diff before requesting changes");
-          const comments = board.requestChanges(id, board.listRuns(id)[0].id, fingerprint);
-          // Start the next attempt now so the feedback reaches Pi without a separate Run again.
-          // Same guard as /start: while the pushed PR waits on GitHub, a revision must not run beside it. The comments stay requested for the next run.
-          if (item.reviewWait === "github") board.noteCard(id, "Changes are requested, but the pushed pull request is waiting on GitHub, so no new attempt started. Run it again once the checks finish to send Pi your feedback.");
-          else if (draining.on) board.queueStart(id);
-          else {
-            try { worker.start(board.getCard(id)!, "manual", "", undefined, true); }
-            catch (error) {
-              const message = error instanceof Error ? error.message : String(error);
-              board.noteCard(id, `Changes are requested, but Alice could not start the new attempt: ${message}. Run it again to send Pi your feedback.`);
-            }
-          }
-          send(res, 200, comments); return;
-        }
-        if (req.method === "DELETE" && action === "conflict") { board.clearMergeFailure(id); send(res, 200, { ok: true }); return; }
-        if (req.method === "PATCH" && !action) { const input = await body(req); send(res, 200, board.updateCard(id, { ...fields(input), repo: repoBoard.repo, from: fromStatus(input.from), checked: checkedText(input.checked) })); return; }
-        if (req.method === "GET" && action === "follow-ups") {
-          const runId = new URL(req.url ?? "/", "http://localhost").searchParams.get("runId");
-          if (!runId || !board.listRuns(id).some(run => run.id === runId)) throw new Error("runId must name one of this card's runs");
-          send(res, 200, board.listFollowUps(repoBoard.repo, runId)); return;
-        }
-        if (req.method === "POST" && action === "start") {
-          if (item.reviewWait === "github") throw new Error("Waiting on GitHub CI; run again once the checks finish");
-          // During a restart drain, remember the start and replay it once the new server is up.
-          // "Run again on current main" (a stale Review card): the run first brings the work up to date with main.
-          const { currentMain } = req.headers["content-type"]?.startsWith("application/json") ? await body(req) : {};
-          if (currentMain !== undefined && typeof currentMain !== "boolean") throw new Error("currentMain must be a boolean");
-          if (currentMain && item.status !== "review") throw new Error("Only a Review card can run again on current main");
-          if (draining.on && currentMain) throw new Error("Alice is restarting to load code changes; run again on current main after the restart");
-          if (draining.on) { board.queueStart(id); send(res, 202, { queued: true, cardId: id }); return; }
-          send(res, 202, worker.start(item, "manual", currentMain ? "on current main" : "", undefined, true, !!currentMain)); return;
-        }
-        if (req.method === "POST" && action === "recover") {
-          // Same gates as /start, since a recovery is a paid run.
-          if (draining.on) throw new Error("Alice is restarting to load code changes; recover this card after the restart");
-          send(res, 202, worker.recover(id)); return;
-        }
-        if (req.method === "DELETE" && action === "start") { send(res, 200, { cancelled: board.cancelQueuedStart(id) }); return; }
-        if (req.method === "GET" && action === "pr-draft") { const { progress, hooks } = readiness.status(id); send(res, 200, { ...progress, hooks }); return; }
-        if (req.method === "POST" && action === "pr-draft") {
-          const { fingerprint } = await body(req);
-          if (repoBoard.integration !== "github-pr") throw new Error("This board merges locally; it opens no pull request");
-          if (typeof fingerprint !== "string" || integration.reviewFingerprint(item) !== fingerprint) throw new Error("Work changed since review; refresh the diff before approving");
-          const draft = await readiness.draft(item);
-          send(res, 200, { ...draft, hooks: readiness.status(id).hooks }); return;
-        }
-        if (req.method === "POST" && action === "approve") {
-          const { fingerprint, title, body: prBody } = await body(req);
-          if (typeof fingerprint !== "string" || !/^[a-f0-9]{64}$/.test(fingerprint)) throw new Error("Open the review diff before approving");
-          if (repoBoard.integration === "github-pr") {
-            if ((title !== undefined || prBody !== undefined) && (typeof title !== "string" || !title.trim() || title.length > 250 || typeof prBody !== "string" || prBody.length > 20_000))
-              throw new Error("Pull request title (up to 250 characters) and body (up to 20,000) are required");
-            const card = await sendBackRefusedPush(item, () => openPullRequest(item, fingerprint, typeof title === "string" ? { title, body: prBody as string } : undefined));
-            void githubSync.syncBoard(repoBoard.id);
-            send(res, 200, card); return;
-          }
-          send(res, 200, integration.approve(item, fingerprint)); return;
-        }
-        if (req.method === "POST" && action === "create-plan") { send(res, 201, board.createPlanCards(id)); return; }
-        if (req.method === "POST" && action === "accept-findings") {
-          const { fingerprint } = await body(req);
-          if (typeof fingerprint !== "string" || !/^[a-f0-9]{64}$/.test(fingerprint)) throw new Error("Open the review before accepting findings");
-          send(res, 200, integration.acceptFindings(item, fingerprint)); return;
-        }
-        if (req.method === "POST" && action === "publish") {
-          const result = await integration.publishLocalMerge(item, github);
-          void githubSync.syncBoard(repoBoard.id);
-          send(res, 200, result); return;
-        }
-        if (req.method === "PUT" && action === "pull-request") {
-          const { url } = await body(req);
-          if (typeof url !== "string") throw new Error("url must be a pull request link, or empty to use the alice/<card> branch");
-          const card = board.setPullRequestOverride(id, url);
-          if (repoBoard.integration === "github-pr") void githubSync.syncBoard(repoBoard.id);
-          send(res, 200, card); return;
-        }
-        if (req.method === "POST" && action === "withdraw") { send(res, 200, integration.withdraw(item)); return; }
-        if (req.method === "POST" && action === "resolve") {
-          if ((await body(req)).acknowledged !== true) throw new Error("Confirm that you inspected the interrupted worktree");
-          send(res, 200, board.resolveInterrupted(id)); return;
-        }
-        if (req.method === "POST" && action === "close") {
-          // Both optional: skipping the reason, or sending no body at all, still closes the card.
-          const { reason, note, from } = await optionalBody(req);
-          if (reason != null && !isCloseReason(reason)) throw new Error(`reason must be one of ${closeReasons.join(", ")}`);
-          if (note != null && (typeof note !== "string" || note.length > 500)) throw new Error("note must be text of at most 500 characters");
-          if (typeof note === "string" && note.trim() && reason == null) throw new Error("A note needs a reason; use reason other for free text");
-          send(res, 200, board.closeReview(id, { reason: isCloseReason(reason) ? reason : undefined, note: typeof note === "string" ? note : undefined, from: fromStatus(from) })); return;
-        }
-        if (req.method === "POST" && action === "status") {
-          const { status, withDependencies, from } = await body(req);
-          if (status !== "triage" && status !== "ready" && status !== "done") throw new Error("Status must be triage, ready, or done");
-          // Drag-to-Ready also brings the Triage cards this one waits on; the reply lists every card that moved, this one first.
-          if (withDependencies === true && status === "ready" && from === undefined) { send(res, 200, board.moveToReadyWithDependencies(id)); return; }
-          send(res, 200, board.setStatus(id, status, undefined, fromStatus(from))); return;
-        }
-        if (req.method === "POST" && action === "stop") {
-          const run = board.listRuns(id)[0];
-          if (!run) throw new Error("No run to stop");
-          worker.stop(run.id); send(res, 202, { ok: true }); return;
-        }
-      }
-    }
->>>>>>> c828ce9a2b1a91d316b39a1b74a58b16226f2df4
     if (path.startsWith("/api/")) { send(res, 404, { error: "Not found" }); return; }
     if (req.method !== "GET") { send(res, 405, { error: "Method not allowed" }); return; }
     // Dev runs the UI on Vite (5173); a built dist here goes stale and looks like the app. Serve it only on request.

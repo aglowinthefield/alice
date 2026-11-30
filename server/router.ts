@@ -12,7 +12,7 @@ export class HttpError extends Error {
 export type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 /**
  * When a route reads its body: `always` needs JSON; `ifPresent` reads an empty request as {} (for actions whose
- * fields are all optional); `ifJson` reads {} unless the Content-Type is JSON, whatever was sent.
+ * fields are all optional) and leaves any other JSON value to the schema; `ifJson` reads {} unless the Content-Type is JSON, whatever was sent.
  */
 export type BodyWhen = "always" | "ifPresent" | "ifJson";
 /** The `:name` segments of a path pattern. */
@@ -121,9 +121,7 @@ async function readBody(req: IncomingMessage, when: BodyWhen): Promise<unknown> 
   if (when === "ifPresent") {
     if (!text.trim()) return {};
     if (!isJson) throw new Error("Expected JSON");
-    const value: unknown = JSON.parse(text);
-    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Expected a JSON object");
-    return value;
+    return JSON.parse(text) as unknown;
   }
   // An empty JSON body reads as {}; anything else, whitespace included, must parse.
   return JSON.parse(text || "{}");

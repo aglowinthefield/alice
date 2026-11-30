@@ -16,8 +16,16 @@ import { maxMachineAgents } from "./repo-limits.js";
 export const rule = (error: string) => ({ error });
 export const fingerprint = (message: string) => z.string(rule(message)).regex(/^[a-f0-9]{64}$/, rule(message));
 export const cardIds = (message: string) => z.array(z.string(rule(message)), rule(message));
+/** The cards a bulk action (archive, unarchive, purge attachments) applies to. */
+export const cardSelection = z.object({ cardIds: cardIds("cardIds must be an array of card IDs") });
 export const pullNumber = z.string().regex(/^\d{1,9}$/).transform(Number);
-export const repoPath = z.object({ repo: z.string(rule("Repository path is required")) });
+export const repoPath = z.object({ repo: z.string(rule("Repository path is required")).refine(value => value.trim() !== "", rule("Repository path is required")) });
+/**
+ * A body read by destructuring the fields it names, as these routes always did: any JSON value but null reads as
+ * having none of them, so an array or a number is accepted as no options. Other keys pass through unchecked.
+ */
+export const destructured = <S extends z.core.$ZodLooseShape>(shape: S) =>
+  z.preprocess(value => value !== null && (typeof value !== "object" || Array.isArray(value)) ? {} : value, z.looseObject(shape));
 
 // One model choice: chats, and each phase of the global and board settings.
 const modelName = (label: string) => {
@@ -32,19 +40,31 @@ const agentModelsRule = { error: (issue: z.core.$ZodRawIssue) => issue.code === 
 export const agentModels = z.strictObject(phaseModels, agentModelsRule);
 /** A board's choices, plus the optional retry rung of its model ladder. */
 export const boardAgentModels = z.strictObject({ ...phaseModels, retry: agentModel("agentModels.retry").optional() }, agentModelsRule);
-export const chatModel = z.object({ model: modelName("chat").optional(), thinking: thinkingLevel("chat").optional() });
+export const chatModel = destructured({ model: modelName("chat").optional(), thinking: thinkingLevel("chat").optional() });
 
 const cardText = rule("Title and description are required");
 export const cardFields = z.object({ title: z.string(cardText).max(200, cardText).trim().min(1, cardText), body: z.string(cardText).max(16000, cardText), priority: cardPriority.optional() });
+/** A change sent with `from: "triage"` applies only while the card is still in Triage (a follow-up decided in review). */
+export const fromTriage = z.literal("triage", rule("from must be triage")).optional();
+const checkedRule = rule("checked must hold the title and body you checked");
+/** An edit to a card. `checked` is the title and body the edit was based on; see Board.updateCard. */
+export const cardEdit = cardFields.extend({ from: fromTriage, checked: z.object({ title: z.string(checkedRule), body: z.string(checkedRule) }, checkedRule).optional() });
 const keyRule = rule("Idempotency key must be 1 to 200 characters"), dependsOnRule = rule("dependsOn must be an array of card IDs");
-/** A new card. Its dependencies are checked only once the idempotency key is known to be new, so a replay still returns the card. */
+const uploadsRule = rule("uploads must be an array of upload IDs");
+/** A new card. Its dependencies, Triage choice and uploads are checked only once the idempotency key is known to be new, so a replay still returns the card. */
 export const newCard = cardFields.extend({
   idempotencyKey: z.string(keyRule).max(200, keyRule).refine(value => value.trim() !== "", keyRule).nullish(),
   dependsOn: z.unknown().optional(),
+  triage: z.unknown().optional(),
+  uploads: z.unknown().optional(),
   source: cardSource,
   origin: z.unknown().optional(),
 });
-export const newCardDependencies = z.object({ dependsOn: z.array(z.string(dependsOnRule).regex(/^[\w-]+$/, dependsOnRule), dependsOnRule).max(50, dependsOnRule).nullish() });
+export const newCardOnly = z.object({
+  triage: z.boolean(rule("triage must be true or false")).optional(),
+  uploads: z.array(z.string(uploadsRule), uploadsRule).max(50, uploadsRule).nullish(),
+  dependsOn: z.array(z.string(dependsOnRule).regex(/^[\w-]+$/, dependsOnRule), dependsOnRule).max(50, dependsOnRule).nullish(),
+});
 
 const agentsRule = rule(`Agents at once must be 0 (automatic) or from 1 to ${maxMachineAgents}`);
 const webhookRule = rule("discordWebhookUrl must be empty or a https://discord.com/api/webhooks/ URL");
@@ -104,8 +124,22 @@ const pickupKeysOnly = (input: unknown) => {
   const keys: readonly string[] = settingGroups.find(group => group.name === "pickup")!.keys;
   return Object.fromEntries(Object.entries(input).filter(([key]) => keys.includes(key)));
 };
-// Unknown keys stay until the group check, so it can name them.
-export const boardSettings = z.preprocess(pickupKeysOnly, z.looseObject({
+/**
+ * The group check reads the request's own keys before any field is parsed, so a mix is refused even when a value in
+ * the other group is also invalid, and a key Zod would drop (an own `__proto__`) still counts.
+ */
+const oneSettingGroup = (input: unknown, ctx: z.RefinementCtx) => {
+  // A value that is not an object fails the object schema below.
+  if (input === null || typeof input !== "object") return;
+  const keys = Object.keys(input), group: SettingRule | undefined = groupOf(input);
+  if (!group) { ctx.addIssue({ code: "custom", message: `Unknown board setting: ${keys.join(", ") || "none given"}`, path: keys.slice(0, 1) }); return; }
+  const stray = group.mixed === undefined ? undefined : keys.find(key => !group.keys.includes(key));
+  if (stray !== undefined) { ctx.addIssue({ code: "custom", message: group.mixed, path: [stray] }); return; }
+  const missing = group.required?.find(key => !(key in input));
+  if (missing !== undefined) ctx.addIssue({ code: "custom", message: group.missing, path: [missing] });
+};
+// Unknown keys stay, so verificationCommand reaches the handler untouched.
+export const boardSettings = z.unknown().superRefine(oneSettingGroup).pipe(z.preprocess(pickupKeysOnly, z.looseObject({
   icon: z.enum(repoIcons, appearanceRule).optional(),
   color: z.enum(Object.keys(repoColors) as [keyof typeof repoColors, ...(keyof typeof repoColors)[]], appearanceRule).optional(),
   agentModels: boardAgentModels.optional(),
@@ -124,14 +158,7 @@ export const boardSettings = z.preprocess(pickupKeysOnly, z.looseObject({
   limitsEnabled: z.boolean(alone("limitsEnabled", "a boolean")).optional(),
   autoReviewConcurrency: z.int(alone("autoReviewConcurrency", "an integer from 1 to 4")).min(1, reviewConcurrencyRule).max(4, reviewConcurrencyRule).optional(),
   autoReviewEnabled: z.boolean(alone("autoReviewEnabled", "a boolean")).optional(),
-}).superRefine((input, ctx) => {
-  const keys = Object.keys(input), group: SettingRule | undefined = groupOf(input);
-  if (!group) { ctx.addIssue({ code: "custom", message: `Unknown board setting: ${keys.join(", ") || "none given"}`, path: keys.slice(0, 1) }); return; }
-  const stray = group.mixed === undefined ? undefined : keys.find(key => !group.keys.includes(key));
-  if (stray !== undefined) { ctx.addIssue({ code: "custom", message: group.mixed, path: [stray] }); return; }
-  const missing = group.required?.find(key => !(key in input));
-  if (missing !== undefined) ctx.addIssue({ code: "custom", message: group.missing, path: [missing] });
-}));
+})));
 
 const viewRule = rule("Send a viewer id, whether it is looking, and the update's revision");
 export const chatView = z.object({ viewer: z.string(viewRule).regex(/^[\w-]{1,64}$/, viewRule), looking: z.boolean(viewRule), revision: z.int(viewRule).min(1, viewRule) });
@@ -147,5 +174,5 @@ const prRule = rule("Pull request title (up to 250 characters) and body (up to 2
 /** A pull request's title and body, checked on GitHub boards only; a local board's Approve ignores them. */
 export const pullRequestDraft = z.object({ title: z.string(prRule).max(250, prRule).refine(value => value.trim() !== "", prRule), body: z.string(prRule).max(20_000, prRule) });
 const closeRule = rule("note must be text of at most 500 characters");
-export const closeReview = z.object({ reason: z.enum(closeReasons, rule(`reason must be one of ${closeReasons.join(", ")}`)).nullish(), note: z.string(closeRule).max(500, closeRule).nullish() })
+export const closeReview = z.object({ reason: z.enum(closeReasons, rule(`reason must be one of ${closeReasons.join(", ")}`)).nullish(), note: z.string(closeRule).max(500, closeRule).nullish(), from: fromTriage }, rule("Expected a JSON object"))
   .refine(input => !(input.note?.trim() && input.reason == null), rule("A note needs a reason; use reason other for free text"));

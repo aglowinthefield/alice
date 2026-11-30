@@ -23,7 +23,7 @@ test("the route table checks bodies against their schemas and answers only decla
   const port = await freePort();
   const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
     cwd: process.cwd(),
-    env: { ...process.env, ALICE_HOST: "", ALICE_ALLOWED_HOSTS: "", HOME: home, USERPROFILE: home, ALICE_DATA_DIR: join(home, "data"), ALICE_PORT: String(port), ALICE_PI_BIN: join(home, "no-pi"), ALICE_WT_BIN: "" },
+    env: { ...process.env, ALICE_HOST: "", ALICE_ALLOWED_HOSTS: "", HOME: home, USERPROFILE: home, ALICE_DATA_DIR: join(home, "data"), ALICE_PORT: String(port), ALICE_PI_BIN: join(home, "no-pi"), ALICE_GH_BIN: join(home, "no-gh"), ALICE_WT_BIN: "" },
     stdio: ["ignore", "pipe", "pipe", "ipc"],
   });
   let output = "";
@@ -84,6 +84,12 @@ test("the route table checks bodies against their schemas and answers only decla
     await fails(settings, "PATCH", { staleReviewDays: 3, limitsEnabled: true }, ["limitsEnabled"], "Update staleReviewDays separately from other board settings");
     await fails(settings, "PATCH", { icon: "alice_smile" }, ["color"], "Specify icon and color together");
     await fails(settings, "PATCH", { verificationCommand: "npm test" }, ["verificationCommand"], "Unknown board setting: verificationCommand");
+    // Groups are read from the request's own keys before any value is checked: an own __proto__ still mixes, and an
+    // invalid value in the other group does not hide the mix.
+    await fails(settings, "PATCH", JSON.parse('{"staleReviewDays":3,"__proto__":null}'), ["__proto__"], "Update staleReviewDays separately from other board settings");
+    await fails(settings, "PATCH", { staleReviewDays: 3, limitsEnabled: "x" }, ["limitsEnabled"], "Update staleReviewDays separately from other board settings");
+    await fails("/boards", "POST", { repo: "   " }, ["repo"], "Repository path is required");
+    await fails(`/boards/${board.id}`, "PATCH", { repo: " " }, ["repo"], "Repository path is required");
     // Combinations older clients send still pass: pickup ignores extras, and verificationCommand rides along with autoReviewEnabled.
     assert.equal((await call(settings, "PATCH", { autoPickupEnabled: false, pickupConcurrency: 1, theme: "x", sharedCaches: false })).status, 200);
     assert.equal((await call(settings, "PATCH", { autoReviewEnabled: false, verificationCommand: "npm test" })).status, 200);
@@ -99,6 +105,9 @@ test("the route table checks bodies against their schemas and answers only decla
     assert.deepEqual((await call(`${cards}/${ready.id}/runs`)).data, [], "no run started");
     assert.equal((await call(cards)).data.find((item: { id: string }) => item.id === ready.id).status, "ready", "the card is still Ready");
 
+    // Close's body is optional, but a JSON body that is not an object fails its schema at the root.
+    for (const value of [[], 5, null]) await fails(`${cards}/${card.id}/close`, "POST", value, [], "Expected a JSON object");
+    await fails(`${cards}/${card.id}/close`, "POST", { from: "ready" }, ["from"], "from must be triage");
     // An optional body may be left out entirely.
     assert.equal((await call(`${cards}/${card.id}/close`, "POST")).status, 200);
 
@@ -108,17 +117,31 @@ test("the route table checks bodies against their schemas and answers only decla
     const replay = await call(cards, "POST", { title: "Keyed", body: "", idempotencyKey: "routes-test", dependsOn: "not a list" });
     assert.deepEqual([replay.status, replay.data.id], [200, keyed.data.id]);
     await fails(cards, "POST", { title: "New", body: "", idempotencyKey: "routes-test-2", dependsOn: "not a list" }, ["dependsOn"], "dependsOn must be an array of card IDs");
+    await fails(cards, "POST", { title: "New", body: "", triage: "yes" }, ["triage"], "triage must be true or false");
+    await fails(cards, "POST", { title: "New", body: "", uploads: "x" }, ["uploads"], "uploads must be an array of upload IDs");
+    const edited = (await call(cards, "POST", { title: "Edited", body: "" })).data;
+    await fails(`${cards}/${edited.id}`, "PATCH", { title: "Edited", body: "", from: "ready" }, ["from"], "from must be triage");
+    await fails(`${cards}/${edited.id}`, "PATCH", { title: "Edited", body: "", checked: { title: 1, body: "" } }, ["checked", "title"], "checked must hold the title and body you checked");
 
     // Pull request fields matter only on GitHub boards: a local board says it merges locally, and its Approve ignores them.
     assert.equal((await call(`${cards}/${card.id}/pr-draft`, "POST", {})).data.error, "This board merges locally; it opens no pull request");
     const approve = await call(`${cards}/${card.id}/approve`, "POST", { fingerprint: "a".repeat(64), title: 7, body: 8 });
     assert.equal(approve.status === 200, false);
     assert.doesNotMatch(approve.data.error, /Pull request title/);
+    // On a GitHub board a malformed fingerprint fails its schema before any review fingerprint is taken.
+    const githubRepo = join(home, "github");
+    mkdirSync(githubRepo);
+    execFileSync("git", ["init", "-q", githubRepo]);
+    const github = (await call("/boards", "POST", { repo: githubRepo })).data;
+    assert.equal((await call(`/boards/${github.id}/settings`, "PATCH", { remoteUrl: "https://github.com/example/routes" })).status, 200);
+    assert.equal((await call(`/boards/${github.id}/settings`, "PATCH", { integration: "github-pr" })).status, 200);
+    const githubCard = (await call(`/boards/${github.id}/cards`, "POST", { title: "Drafted", body: "" })).data;
+    await fails(`/boards/${github.id}/cards/${githubCard.id}/pr-draft`, "POST", { fingerprint: "x" }, ["fingerprint"], "Work changed since review; refresh the diff before approving");
 
     // Lookups answer 404 before the body is read, and paths, methods or parameters that match no route answer 404.
     assert.equal((await call(`/boards/missing/cards/${card.id}/status`, "POST", { status: "nope" })).data.error, "Board not found");
     assert.equal((await call(`${cards}/missing/status`, "POST", { status: "nope" })).data.error, "Card not found on this board");
-    for (const [path, method] of [[`/boards/${board.id}/pull-requests/abc/merge`, "POST"], [cards, "PUT"], [`${cards}/${card.id}/nonsense`, "POST"], [`${cards}/${card.id}`, "GET"]]) {
+    for (const [path, method] of [[`/boards/${board.id}/pull-requests/abc/merge`, "POST"], [cards, "PUT"], [`${cards}/restore`, "POST"], [`${cards}/${card.id}/nonsense`, "POST"], [`${cards}/${card.id}`, "GET"]]) {
       const missing = await call(path, method);
       assert.deepEqual([missing.status, missing.data.error], [404, "Not found"], `${method} ${path}`);
     }

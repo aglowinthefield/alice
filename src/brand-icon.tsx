@@ -1,13 +1,10 @@
 import { useEffect, useState } from "react";
 import { repoIcons } from "./repo-appearance.js";
 
-// Alice is the default brand mark; her other expressions are the alternatives. alice_smile is the same face as alice.
-const brandIcons: readonly string[] = [
-  "alice",
-  ...repoIcons.filter((name) => name !== "alice_smile"),
-];
+// The first repository icon is the default brand mark; the rest are the alternatives.
+const brandIcons: readonly string[] = repoIcons;
 
-const storageKey = "alice-icon";
+const storageKey = "topiary-icon";
 
 function readIcon() {
   try {
@@ -58,11 +55,10 @@ export function BrandIcon() {
         onClick={() => setOpen(!open)}
         className="size-10 overflow-hidden rounded-lg border border-primary/20 bg-primary/10 hover:bg-primary/20"
       >
-        {/* Zoomed on her face so the expression reads at this size. */}
         <img
           src={`/icons/${icon}.png`}
           alt=""
-          className="size-full origin-[50%_62%] scale-[1.6] object-cover"
+          className="size-full object-contain p-0.5"
         />
       </button>
       {open && (
@@ -80,7 +76,7 @@ export function BrandIcon() {
                 <img
                   src={`/icons/${name}.png`}
                   alt=""
-                  className="size-full origin-[50%_62%] scale-[1.6] object-cover"
+                  className="size-full object-contain p-0.5"
                 />
               </button>
             ))}

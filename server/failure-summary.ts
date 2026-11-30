@@ -11,35 +11,41 @@ const providerSummaries: Record<ProviderFailureKind, string> = {
   unknown: "Provider request failed",
 };
 
-const KILL = /^(?:Pi exited \([^)]*\)|Worktrunk pre-start hooks stopped); (?:Alice|Bakery) sent SIGTERM: ([^;]*)/;
+const KILL = /^(?:Pi exited \([^)]*\)|Worktrunk pre-start hooks stopped); (?:Topiary|Alice|Bakery) sent SIGTERM: ([^;]*)/;
 const STDERR = "; stderr: ";
+/** The worker leads a run's error with this when the run went over its cost limit, whatever else stopped it. */
+const COST_LIMIT = /^Run cost limit of \$[\d.]+ exceeded: spent (\$[\d.]+)/;
 
 /**
- * Why Alice killed a run, from the line the worker writes when it does: "Pi exited (…); Alice sent SIGTERM: <reason>"
- * ("Bakery" before the rename). That line leads the error, or follows the worker's "[kind: description]; " note after a
- * provider failure, and stderr comes after it. Provider text before it and stderr after it are never read, so a quoted
- * timeout or stop there does not count. Null when Alice did not kill the run.
+ * Why Topiary killed a run, from the line the worker writes when it does: "Pi exited (…); Topiary sent SIGTERM: <reason>"
+ * ("Alice" or "Bakery" before the renames). That line leads the error, or follows the worker's cost-limit note or its
+ * "[kind: description]; " note after a provider failure, and stderr comes after it. Provider text before it and stderr
+ * after it are never read, so a quoted timeout or stop there does not count. Null when Topiary did not kill the run.
  */
 function killReason(error: string | null | undefined): string | null {
   if (!error) return null;
-  const own = KILL.exec(error);
-  if (own || error.startsWith("Pi exited (") || error.startsWith("Worktrunk")) return own?.[1] ?? null;
+  const exit = error.replace(new RegExp(`${COST_LIMIT.source}; `), "");
+  const own = KILL.exec(exit);
+  if (own || exit.startsWith("Pi exited (") || exit.startsWith("Worktrunk")) return own?.[1] ?? null;
   // A provider failure: the worker's exit line is the last one after a note, before the stderr that follows it.
-  const firstNote = error.indexOf("]; Pi exited (");
+  const firstNote = exit.indexOf("]; Pi exited (");
   if (firstNote < 0) return null;
-  const stderr = error.indexOf(STDERR, firstNote);
-  const head = stderr < 0 ? error : error.slice(0, stderr);
+  const stderr = exit.indexOf(STDERR, firstNote);
+  const head = stderr < 0 ? exit : exit.slice(0, stderr);
   return KILL.exec(head.slice(head.lastIndexOf("]; Pi exited (") + 3))?.[1] ?? null;
 }
 
-/** True when Alice killed the run at its run timeout, not for any other failure; the worker continues such a session. */
-export function isRunTimeout(error: string | null | undefined): boolean {
-  return /^\d+-minute run timeout$/.test(killReason(error) ?? "");
-}
-
-/** True when a person stopped the run, and Alice killed it for them. */
+/** True when the operator stopped the run, and Topiary killed it for them. */
 export function isManualStop(error: string | null | undefined): boolean {
   return killReason(error) === "manual stop";
+}
+
+/**
+ * True when Topiary killed the run at its run timeout, not for any other failure; the worker continues such a session. A
+ * run that also went over its cost limit while it shut down counts as over its cost limit, so the next attempt starts afresh.
+ */
+export function isRunTimeout(error: string | null | undefined): boolean {
+  return !!error && !COST_LIMIT.test(error) && /^\d+-minute run timeout$/.test(killReason(error) ?? "");
 }
 
 /**
@@ -48,15 +54,17 @@ export function isManualStop(error: string | null | undefined): boolean {
  */
 export function summarizeFailure(input: { error: string | null; failureKind: string | null; prState?: string | null }): string | null {
   const { error, failureKind } = input;
+  // A Stop explains the card even when the stream also reported a provider failure; the run keeps that kind for Recover.
+  if (isManualStop(error)) return "Stopped by hand";
   if (isProviderFailureKind(failureKind)) return providerSummaries[failureKind];
   if (!error) return input.prState === "CLOSED" ? "PR closed unmerged" : null;
-  const killed = killReason(error);
-  const timeout = killed?.match(/^(\d+)-minute run timeout$/);
+  const overCost = error.match(COST_LIMIT);
+  if (overCost) return `Over cost limit: ${overCost[1]} spent`;
+  const timeout = killReason(error)?.match(/^(\d+)-minute run timeout$/);
   const stuck = error.match(/; stuck in ([\w-]+) for (\d+) min/);
   if (timeout && stuck && Number(stuck[2]) >= 1) return `Timed out: ${stuck[1]} ran ${stuck[2]} min`;
   if (timeout) return `Timed out after ${timeout[1]} min`;
-  if (killed === "manual stop") return "Stopped by hand";
-  if (/Alice sent SIGTERM: server received SIGTERM|^Server restarted while this run was active/.test(error)) return "Server restarted mid-run";
+  if (/Topiary sent SIGTERM: server received SIGTERM|^Server restarted while this run was active/.test(error)) return "Server restarted mid-run";
   if (/termination source unknown/.test(error)) return "Killed by unknown signal";
   if (error.startsWith("Worktrunk pre-start hooks")) return "Worktree setup failed";
   if (error.startsWith("Pi could not start")) return "Pi could not start";

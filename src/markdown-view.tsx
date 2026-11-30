@@ -37,7 +37,7 @@ const cardId =
   /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/g;
 
 /** A short, clickable stand-in for a card's full id. */
-export function CardChip({ id }: { id: string }) {
+function CardChip({ id }: { id: string }) {
   const links = useContext(CardLinks);
   const short = id.slice(0, 8);
   const card = links?.card(id);

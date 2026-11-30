@@ -1,13 +1,13 @@
-// Aggregates what Alice already records per card (runs, agent reviews, usage) for the Statistics page.
+// Aggregates what Topiary already records per card (runs, agent reviews, usage) for the Statistics page.
 import type { ChurnRow, DayPoint, GroupRow, RunKind, SendBackReason, Stats } from "../shared/wire.js";
-export type { ChurnRow, DayPoint, GroupRow, SendBackReason, Stats };
-/** Churn fields, set only by `statsInput({ churn: true })`: `kind` is why the run happened (src/run-kinds.ts), and every kind but "first" is rework; `timedOut` and `stopped` say Alice killed it at the run timeout or for a person's Stop, read from the line Alice wrote then (server/failure-summary.ts). */
+export type { Stats };
+/** Churn fields, set only by `statsInput({ churn: true })`: `kind` is why the run happened (src/run-kinds.ts), and every kind but "first" is rework; `timedOut` and `stopped` say Topiary killed it at the run timeout or for a person's Stop, read from the line Topiary wrote then (server/failure-summary.ts). */
 export type StatsRun = { repo: string; id: string; cardId: string; attempt: number; kind?: RunKind; timedOut?: boolean; stopped?: boolean; status: string; startedBy: string; agent: string; ciFix: number; startedAt: string; finishedAt: string | null; cost: number | null; inputTokens: number | null; outputTokens: number | null; cacheReadTokens: number | null; cacheWriteTokens: number | null; cacheTasks: number; cacheHits: number; cacheSavedMs: number };
 /** Churn field: `sendBack` is the reviewer's reason and requested changes when it sent the card back to the implementer, else null or unset. */
-export type StatsReview = { repo: string; cardId: string; sendBack?: string | null; state: string; agent: string; startedAt: string; finishedAt: string | null; cost: number | null };
-export type StatsCard = { repo: string; id: string; title: string; status: string; createdAt: string; updatedAt: string; attempts: number; reviewRounds: number; ciReworks: number };
+type StatsReview = { repo: string; cardId: string; sendBack?: string | null; state: string; agent: string; startedAt: string; finishedAt: string | null; cost: number | null };
+type StatsCard = { repo: string; id: string; title: string; status: string; createdAt: string; updatedAt: string; attempts: number; reviewRounds: number; ciReworks: number };
 /** One close without merging; reason is '' when the operator skipped it. */
-export type StatsClose = { repo: string; at: string; reason: string };
+type StatsClose = { repo: string; at: string; reason: string };
 export type StatsInput = { runs: StatsRun[]; reviews: StatsReview[]; cards: StatsCard[]; closes: StatsClose[] };
 export type StatsOptions = { days: number | null; repo: string | null; now?: number };
 

@@ -50,7 +50,7 @@ function fixture(board: Board) {
 }
 
 test("the churn panel's numbers match hand queries over a fixture database", () => {
-  const dir = mkdtempSync(join(tmpdir(), "alice-churn-"));
+  const dir = mkdtempSync(join(tmpdir(), "topiary-churn-"));
   const board = new Board(join(dir, "board.sqlite"));
   try {
     fixture(board);
@@ -138,7 +138,7 @@ const waitFor = async (check: () => boolean) => {
 };
 /** A board and worker whose fake Pi writes `stderr`, marks that it did, then hangs until killed. */
 function workerFixture(stderr: string) {
-  const dir = mkdtempSync(join(tmpdir(), "alice-churn-worker-"));
+  const dir = mkdtempSync(join(tmpdir(), "topiary-churn-worker-"));
   const repo = join(dir, "repo"), fakePi = join(dir, "pi-fake"), marker = join(dir, "wrote-stderr");
   execFileSync("git", ["init", "-q", repo]);
   writeFileSync(join(repo, "README.md"), "fixture\n");
@@ -166,14 +166,14 @@ test("a run killed at the run timeout counts as a timeout, though its stderr nam
 });
 
 test("a run the operator stopped counts as stopped, though its stderr names a run timeout", async () => {
-  const f = workerFixture("Pi exited (null); Alice sent SIGTERM: 60-minute run timeout");
+  const f = workerFixture("Pi exited (null); Topiary sent SIGTERM: 60-minute run timeout");
   try {
     const run = f.worker.start(f.board.getCard(f.card.id)!);
     await waitFor(() => existsSync(f.marker));
     f.worker.stop(run.id);
     await waitFor(() => f.board.getRun(run.id)?.status !== "running");
     const finished = f.board.getRun(run.id)!;
-    assert.match(finished.error ?? "", /stderr: Pi exited \(null\); Alice sent SIGTERM: 60-minute run timeout/);
+    assert.match(finished.error ?? "", /stderr: Pi exited \(null\); Topiary sent SIGTERM: 60-minute run timeout/);
     assert.deepEqual([f.churn().timeouts, f.churn().stops], [0, 1]);
   } finally { f.cleanup(); }
 });

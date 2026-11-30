@@ -85,7 +85,7 @@ test("the churn panel shows each board's week and links the cards with the most 
     for (const scheme of ["dark", "light"] as const) {
       await page.emulateMedia({ colorScheme: scheme });
       await page.waitForFunction(theme => document.documentElement.dataset.theme === theme, scheme === "light" ? "light" : "default");
-      if (process.env.BAKERY_EVIDENCE_DIR) await churn.locator("xpath=ancestor::div[@data-slot='card'][1]").screenshot({ path: `${process.env.BAKERY_EVIDENCE_DIR}/churn-panel-${scheme}.png` });
+      if (process.env.TOPIARY_EVIDENCE_DIR) await churn.locator("xpath=ancestor::div[@data-slot='card'][1]").screenshot({ path: `${process.env.TOPIARY_EVIDENCE_DIR}/churn-panel-${scheme}.png` });
     }
     await page.getByRole("link", { name: "Fix flaky login" }).click();
     await page.waitForURL(/\/board\/board-a\/card\/c$/);

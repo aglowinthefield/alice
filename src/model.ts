@@ -42,6 +42,9 @@ export const statusTone: Record<Status, Tone> = {
   done: "neutral",
   archived: "other",
 };
+/** A status as its lane is titled on the board. */
+export const laneName = (status: Status) =>
+  status === "archived" ? "Archive" : status[0].toUpperCase() + status.slice(1);
 export type Board = {
   id: string;
   repo: string;

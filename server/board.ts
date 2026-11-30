@@ -279,6 +279,8 @@ export class Board {
       CREATE TABLE IF NOT EXISTS card_events (id INTEGER PRIMARY KEY AUTOINCREMENT, cardId TEXT NOT NULL, at TEXT NOT NULL, fromStatus TEXT, toStatus TEXT, reason TEXT NOT NULL DEFAULT '');
       CREATE INDEX IF NOT EXISTS card_events_card ON card_events(cardId, id);
       CREATE TABLE IF NOT EXISTS pr_request_acks (commentId TEXT PRIMARY KEY, at TEXT NOT NULL);
+      -- Keys of creates a client gave up on (see resolveIdempotencyKey): a late request under one makes no card.
+      CREATE TABLE IF NOT EXISTS closed_idempotency_keys (repo TEXT NOT NULL, key TEXT NOT NULL, closedAt TEXT NOT NULL, PRIMARY KEY(repo, key));
       -- Every status change lands here, whichever code path made it. The method that made it then fills in the reason (see explain).
       CREATE TRIGGER IF NOT EXISTS card_status_events AFTER UPDATE OF status ON cards WHEN OLD.status IS NOT NEW.status BEGIN
         INSERT INTO card_events(cardId, at, fromStatus, toStatus) VALUES (NEW.id, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), OLD.status, NEW.status);
@@ -611,8 +613,9 @@ export class Board {
     return row.total;
   }
   listBoards(): RepoBoard[] { return (this.db.prepare(`SELECT ${boardFields} FROM boards WHERE archived=0 ORDER BY repo`).all() as BoardRow[]).map(row => this.toBoard(row)); }
-  getBoard(id: string): RepoBoard | undefined {
-    const row = this.db.prepare(`SELECT ${boardFields} FROM boards WHERE id=? AND archived=0`).get(id) as BoardRow | undefined;
+  /** An archived board is left out unless `includeArchived`; it keeps its cards, so a lookup may still need it. */
+  getBoard(id: string, includeArchived = false): RepoBoard | undefined {
+    const row = this.db.prepare(`SELECT ${boardFields} FROM boards WHERE id=?${includeArchived ? "" : " AND archived=0"}`).get(id) as BoardRow | undefined;
     return row && this.toBoard(row);
   }
   addRepo(repo: string, autoReview = true): RepoBoard {
@@ -1400,6 +1403,8 @@ export class Board {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       this.db.prepare("UPDATE cards SET repo=?, updatedAt=? WHERE repo=?").run(repo, now(), board.repo);
+      // Closed keys move with the cards, so a late create under one stays refused on the renamed board.
+      this.db.prepare("UPDATE closed_idempotency_keys SET repo=? WHERE repo=?").run(repo, board.repo);
       this.db.prepare("UPDATE boards SET repo=? WHERE id=?").run(repo, id);
       this.db.exec("COMMIT");
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
@@ -1515,6 +1520,8 @@ export class Board {
     if (key !== null && (!key.trim() || key.length > 200)) throw new Error("Idempotency key must be 1 to 200 characters");
     const existing = key === null ? undefined : this.getCardByIdempotencyKey(input.repo, key);
     if (existing) return existing;
+    if (key !== null && this.db.prepare("SELECT 1 FROM closed_idempotency_keys WHERE repo=? AND key=?").get(input.repo, key))
+      throw new CardChangedError("This create was replaced by an edited draft, so its key makes no card");
     const id = randomUUID(), time = now(), source = input.source ?? sourceFromKey(key) ?? (input.origin === "ui" ? "ui" : "api");
     const ready = !input.triage && !undecidedSources.has(source);
     this.addRepo(input.repo);
@@ -1529,9 +1536,22 @@ export class Board {
       // Created in its lane, so there is no status change to record; a note says why it skipped Triage.
       if (ready) this.noteCard(id, `Created in Ready: cards from ${source} skip Triage`);
       input.inTransaction?.(this.getCard(id)!);
+      // Read before COMMIT: a read that fails after it would report a failure for a card that exists.
+      const made = this.getCard(id)!;
       this.db.exec("COMMIT");
+      return made;
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
-    return this.getCard(id)!;
+  }
+  /**
+   * Settles a create whose reply never arrived: returns the card `key` made, or, when it made none, closes the key so a
+   * request under it that is still on its way makes no card either. A client asks this before it sends an edited draft
+   * under a new key, so the draft can't end up beside the card it replaced.
+   */
+  resolveIdempotencyKey(repo: string, key: string): Card | null {
+    const made = this.getCardByIdempotencyKey(repo, key);
+    if (made) return made;
+    this.db.prepare("INSERT OR IGNORE INTO closed_idempotency_keys(repo, key, closedAt) VALUES (?, ?, ?)").run(repo, key, now());
+    return null;
   }
   /**
    * Creates Ready cards from the plan in the card's latest run report and records their ids on the card. Each waits on

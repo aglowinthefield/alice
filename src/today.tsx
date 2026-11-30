@@ -14,10 +14,11 @@ import { Checkbox } from "./components/ui/checkbox";
 import { Input, Select } from "./components/ui/input";
 import { Circled } from "./components/ui/pen-mark";
 import { cn } from "./lib/utils";
-import { date, newIdempotencyKey } from "./api.js";
+import { CardDraft, date, type Created } from "./api.js";
 import { formatCost } from "./usage.js";
 import { repoName } from "./repo-appearance.js";
 import {
+  laneName,
   needsYouLabels,
   reviewOrder,
   reviewWaitText,
@@ -61,14 +62,8 @@ type Props = {
   /** Starts a run that first brings the card's work up to date with main. */
   onRunAgain: (card: Card) => void;
   onClose: (card: Card) => void;
-  /** Captured cards start in Ready unless `triage` holds them for review. Resolves to the new card, or null on failure. */
-  onCapture: (
-    board: Board,
-    title: string,
-    triage: boolean,
-    /** The same for every try of one capture, so a retry after a lost reply returns the card already made. */
-    key: string,
-  ) => Promise<Card | null>;
+  /** Runs one try of a capture (Ready unless `triage` holds it), reporting a failure on the page. Resolves null on failure. */
+  onCapture: (attempt: () => Promise<Created>) => Promise<Created | null>;
 };
 
 // Topiary and her bubble stand to the right once the page is wide enough that they cover nothing; the column leaves them room.
@@ -365,8 +360,8 @@ function Capture({
   // blocks it at once; the state disables Add.
   const pending = useRef(false);
   const [adding, setAdding] = useState(false);
-  // Kept until a card is confirmed, so trying again after a failure can't make a second one.
-  const key = useRef<string | null>(null);
+  // Keeps one key until a card is confirmed, so trying again after a failure can't make a second one.
+  const [draft] = useState(() => new CardDraft());
   const board =
     boards.find((item) => item.id === boardId) ?? boards[0] ?? undefined;
   if (!board) return null;
@@ -375,24 +370,25 @@ function Capture({
     if (!title.trim() || pending.current) return;
     pending.current = true;
     setAdding(true);
-    key.current ??= newIdempotencyKey();
-    const card = await onCapture(
-      board,
-      title.trim(),
-      triage,
-      key.current,
+    const result = await onCapture(() =>
+      draft.create(board.id, { title: title.trim(), body: "", triage }),
     ).finally(() => {
       pending.current = false;
       setAdding(false);
     });
-    if (!card) return;
-    key.current = null;
+    if (!result) return;
+    const { card, earlier } = result;
+    // The server decides the lane, so a confirmation names the one it reported.
+    if (earlier) {
+      // The capture was edited after a lost reply, and the try before the edits made a card. The edits stay for Add.
+      setAdded(
+        `"${card.title}" was added to ${repoName(card.repo)} before your edits and is in ${laneName(card.status)} now. Add again to add this one too.`,
+      );
+      return;
+    }
     setTitle("");
     setTriage(false);
-    // The server decides the lane, so the confirmation names the one it reported.
-    setAdded(
-      `Added to ${repoName(board.repo)} ${card.status === "triage" ? "Triage" : "Ready"}`,
-    );
+    setAdded(`Added to ${repoName(board.repo)} ${laneName(card.status)}`);
   };
   return (
     <form onSubmit={submit} className={cn(column, "mt-7")}>

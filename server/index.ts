@@ -24,7 +24,7 @@ import { Chats, writeTopic } from "./chat.js";
 import { chatImagePath, publishChatImages, rasterType } from "./chat-images.js";
 import { draftPullRequest } from "./pr-draft.js";
 import { Readiness } from "./readiness.js";
-import { StagedUploads } from "./staged-uploads.js";
+import { createWithUploads, StagedUploads } from "./staged-uploads.js";
 import { attachmentPath, attachmentsPrompt, removeAttachmentFiles, removeCardAttachmentFiles, safeFileName, storeUpload, sweepOrphanAttachments } from "./attachments.js";
 
 import { PullRequestFeed } from "./pull-request-feed.js";
@@ -627,6 +627,19 @@ const server = createServer(async (req, res) => {
       board.dismissConflictHotspot(repoBoard.repo, file);
       send(res, 200, { ok: true }); return;
     }
+    // A client whose create reply was lost settles that create before it sends an edited draft: { card } is the card the
+    // key made, or null once the key is closed, so a late request under it makes no card (409 card_changed).
+    const resolveRoute = path.match(/^\/api\/boards\/([\w-]+)\/resolve-create$/);
+    if (resolveRoute && req.method === "POST") {
+      const key = idempotencyKey((await body(req)).idempotencyKey);
+      if (key === null) throw new Error("Send the idempotencyKey of the create to settle");
+      // Looked up after the body arrives, so a board renamed meanwhile is settled under its new path. An archived board
+      // keeps its cards, so it can still answer for one.
+      const repoBoard = board.getBoard(resolveRoute[1], true);
+      if (!repoBoard) { send(res, 404, { error: "Board not found" }); return; }
+      const card = board.resolveIdempotencyKey(repoBoard.repo, key);
+      send(res, 200, { card: card && worker.withLive(originMain.annotate(repoBoard, [card]))[0] }); return;
+    }
     // Files for a card that doesn't exist yet. The new-card dialog uploads them here, then one create claims them by ID,
     // so the card is made with its files in its lane by a single request that its idempotency key makes safe to repeat.
     const uploadRoute = path.match(/^\/api\/boards\/([\w-]+)\/uploads$/);
@@ -771,17 +784,15 @@ const server = createServer(async (req, res) => {
         if (req.method === "GET") { send(res, 200, worker.withLive(originMain.annotate(repoBoard, board.listCards(repoBoard.repo)))); return; }
         if (req.method === "POST") {
           const input = await body(req), card = fields(input), key = idempotencyKey(input.idempotencyKey), source = parseCardSource(input.source);
+          // Looked up again now the body is here: the board may have been renamed or removed while it arrived.
+          const target = board.getBoard(cardRoute[1]);
+          if (!target) { send(res, 404, { error: "Board not found" }); return; }
           // A repeated key returns the board's existing card unchanged, whatever its status.
-          const existing = key === null ? undefined : board.getCardByIdempotencyKey(repoBoard.repo, key);
+          const existing = key === null ? undefined : board.getCardByIdempotencyKey(target.repo, key);
           if (existing) { send(res, 200, existing); return; }
           if (input.triage !== undefined && typeof input.triage !== "boolean") throw new Error("triage must be true or false");
-          const uploads = staged.take(uploadIds(input.uploads), repoBoard.repo);
-          // The files move inside the card's transaction; if the card isn't made they move back for another try.
-          send(res, 201, staged.attach(move => board.createCard({ ...card, repo: repoBoard.repo, idempotencyKey: key, dependsOn: dependencyIds(input.dependsOn), origin: input.origin === "ui" ? "ui" : "api", source, triage: input.triage as boolean | undefined,
-            inTransaction: made => { for (const upload of uploads) {
-              board.addAttachment({ id: upload.id, cardId: made.id, name: upload.name, type: upload.type, size: upload.size });
-              move(upload, attachmentPath(dataDir, { cardId: made.id, id: upload.id, name: upload.name }));
-            } } }))); return;
+          const uploads = staged.take(uploadIds(input.uploads), target.repo);
+          send(res, 201, createWithUploads(board, staged, dataDir, { ...card, repo: target.repo, idempotencyKey: key, dependsOn: dependencyIds(input.dependsOn), origin: input.origin === "ui" ? "ui" : "api", source, triage: input.triage as boolean | undefined }, uploads)); return;
         }
       } else {
         const item = board.getCard(id);

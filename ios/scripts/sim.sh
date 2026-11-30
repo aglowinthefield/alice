@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# Build the iOS app on the Mac (visitingstar), install it on the booted simulator, launch it,
+# Build the iOS app on the Mac (MAC_HOST), install it on the booted simulator, launch it,
 # and pull a screenshot back. Usage: ios/scripts/sim.sh [build|run|shot NAME] [launch args...]
 set -euo pipefail
-HOST=${MAC_HOST:-visitingstar}
+HOST=${MAC_HOST:?set MAC_HOST to the Mac that builds the app}
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 REMOTE=code/topiary-ios
 mode=${1:-run}; shift || true
+if [ "$mode" = test ]; then : "${TOPIARY_URL:?set TOPIARY_URL}" "${TOPIARY_BOARD:?set TOPIARY_BOARD}"; fi
 rsync -az --delete --exclude build --exclude '*.xcodeproj' "$HERE/" "$HOST:$REMOTE/"
-ssh -o BatchMode=yes "$HOST" env TOPIARY_BOARD="${TOPIARY_BOARD:-}" TOPIARY_CARD="${TOPIARY_CARD:-}" TEST_FILTER="${TEST_FILTER:-}" TOPIARY_URL="${TOPIARY_URL:-}" bash -s -- "$mode" "$@" <<'REMOTE'
+ssh -o BatchMode=yes "$HOST" env TOPIARY_BOARD="${TOPIARY_BOARD:-}" TOPIARY_CARD="${TOPIARY_CARD:-}" TEST_FILTER="${TEST_FILTER:-}" TOPIARY_URL="${TOPIARY_URL:-}" TOPIARY_HTTPS_HOST="${TOPIARY_HTTPS_HOST:-}" bash -s -- "$mode" "$@" <<'REMOTE'
 set -euo pipefail
 export PATH=/opt/homebrew/bin:$PATH
 cd ~/code/topiary-ios
@@ -17,7 +18,7 @@ DEV=$(xcrun simctl list devices booted | grep -m1 -oE '[0-9A-F-]{36}')
 if [ "$mode" = test ]; then
   # TEST_RUNNER_ vars reach the test process; TOPIARY_BOARD names the board the flows use.
   rm -f /tmp/topiary-uitest-*.png
-  TEST_RUNNER_TOPIARY_CARD=${TOPIARY_CARD:-} TEST_RUNNER_TOPIARY_BOARD=${TOPIARY_BOARD:?set TOPIARY_BOARD} TEST_RUNNER_TOPIARY_URL=${TOPIARY_URL:-http://mochi:4317} \
+  TEST_RUNNER_TOPIARY_CARD=${TOPIARY_CARD:-} TEST_RUNNER_TOPIARY_BOARD=$TOPIARY_BOARD TEST_RUNNER_TOPIARY_URL=$TOPIARY_URL TEST_RUNNER_TOPIARY_HTTPS_HOST=${TOPIARY_HTTPS_HOST:-} \
   xcodebuild -project Topiary.xcodeproj -scheme Topiary -sdk iphonesimulator -destination "id=$DEV" \
     -derivedDataPath build CODE_SIGNING_ALLOWED=NO ${TEST_FILTER:+-only-testing:TopiaryUITests/$TEST_FILTER} test 2>&1 \
     | grep -E 'error:|Test Case.*(passed|failed|skipped)|skipped|XCTAssert|TEST (SUCCEEDED|FAILED)' | head -60 || true

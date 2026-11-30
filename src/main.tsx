@@ -61,8 +61,16 @@ import {
 import "highlight.js/styles/github-dark.css";
 import "./style.css";
 import { FilePicker, formatSize, stageUpload } from "./attachments.js";
-import { ago, api, date, listModels, newIdempotencyKey } from "./api.js";
-import { applyOrder, moveId } from "./model.js";
+import {
+  ago,
+  api,
+  CardDraft,
+  date,
+  listModels,
+  newIdempotencyKey,
+  type Created,
+} from "./api.js";
+import { applyOrder, laneName, moveId } from "./model.js";
 import {
   agentPhases,
   emptyAgentModels,
@@ -84,6 +92,7 @@ import { Statistics } from "./statistics.js";
 import { LocalMerges } from "./local-merges.js";
 import { RepoBadge } from "./repo-badge.js";
 import { Today } from "./today.js";
+import { Setup } from "./setup.js";
 import {
   defaultStaleReviewDays,
   isStaleReview,
@@ -682,6 +691,8 @@ export function App() {
   const [boards, setBoards] = useState<Board[]>([]);
   /** True once `/api/boards` has answered (first load or a poll), so an empty `boards` means no repositories rather than still loading. */
   const [boardsLoaded, setBoardsLoaded] = useState(false);
+  /** A board added from the setup screen, which stays up to offer it a first card. */
+  const [setupBoard, setSetupBoard] = useState<Board | null>(null);
   const [boardId, setBoardId] = useState<string | null>(null);
   const [settings, setSettings] = useState<TopiarySettings | null>(null);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>(
@@ -704,19 +715,31 @@ export function App() {
   const [repoPath, setRepoPath] = useState("");
   const [iconDraft, setIconDraft] = useState<RepoIcon>(repoIcons[0]);
   const [colorDraft, setColorDraft] = useState<RepoColor>("violet");
+  const [repoRetry, setRepoRetry] = useState(0);
   const [repoCheck, setRepoCheck] = useState<{
     path: string;
     error?: string;
   } | null>(null);
   useEffect(() => {
-    if ((!addingRepo && !editingBoard) || !repoPath.trim()) return;
+    const settingUp = boardsLoaded && !boards.length;
+    if ((!addingRepo && !editingBoard && !settingUp) || !repoPath.trim())
+      return;
     let current = true;
     const timer = setTimeout(() => {
-      void api<{ root: string }>(
+      void api<{ root: string; hasCommit?: boolean }>(
         `/repository-root?path=${encodeURIComponent(repoPath)}`,
       )
-        .then(() => {
-          if (current) setRepoCheck({ path: repoPath });
+        .then(({ root, hasCommit }) => {
+          if (!current) return;
+          // Card worktrees start from HEAD, so a repository needs its first commit before it gets a board.
+          setRepoCheck(
+            hasCommit === false
+              ? {
+                  path: repoPath,
+                  error: `${root} has no commits yet, and cards run from the latest one. In a terminal inside that repository, make the first commit, for example with git commit --allow-empty -m "First commit", then check again.`,
+                }
+              : { path: repoPath },
+          );
         })
         .catch((err) => {
           if (current) setRepoCheck({ path: repoPath, error: String(err) });
@@ -726,7 +749,14 @@ export function App() {
       current = false;
       clearTimeout(timer);
     };
-  }, [repoPath, addingRepo, editingBoard]);
+  }, [
+    repoPath,
+    repoRetry,
+    addingRepo,
+    editingBoard,
+    boardsLoaded,
+    boards.length,
+  ]);
   const [cards, setCards] = useState<Card[]>([]);
   /** The board whose cards `cards` holds; null until its first fetch lands, so an unloaded board is not shown as empty. */
   const [loadedBoard, setLoadedBoard] = useState<string | null>(null);
@@ -1229,8 +1259,17 @@ export function App() {
     let timer: ReturnType<typeof setTimeout>;
     const poll = async () => {
       try {
-        if (view === "today") {
+        // Any board list that arrives settles whether setup shows, even after the first load failed.
+        const listBoards = async () => {
           const nextBoards = await api<Board[]>("/boards");
+          if (current) {
+            setBoards(unlessSame(nextBoards));
+            setBoardsLoaded(true);
+          }
+          return nextBoards;
+        };
+        if (view === "today") {
+          const nextBoards = await listBoards();
           const [next, ...conflicts] = await Promise.all([
             api<Card[]>("/cards"),
             ...nextBoards.map((item) =>
@@ -1242,12 +1281,13 @@ export function App() {
           setMergeConflicts(
             unlessSame((conflicts as MergeConflict[][]).flat()),
           );
-          setBoards(unlessSame(nextBoards));
-          setBoardsLoaded(true);
           reopenCard(next as Card[]);
           return;
         }
-        if (!boardId) return;
+        if (!boardId) {
+          await listBoards();
+          return;
+        }
         const [next, conflicts, nextBoards] = await Promise.all([
           api<Card[]>(`/boards/${boardId}/cards`),
           api<MergeConflict[]>(`/boards/${boardId}/conflicts`),
@@ -1589,6 +1629,7 @@ export function App() {
       await api(`/boards/${item.id}`, { method: "DELETE" });
       const remaining = boards.filter((board) => board.id !== item.id);
       setBoards(remaining);
+      if (setupBoard?.id === item.id) setSetupBoard(null);
       if (boardId === item.id) {
         const next = remaining[0]?.id ?? null;
         setBoardId(next);
@@ -1603,6 +1644,82 @@ export function App() {
     });
   };
   const active = cards.filter((item) => item.status === "running").length;
+  // The Add repository dialog and the setup screen share this form; `saved` says where the new board opens.
+  const repositoryForm = (label: string, saved: (item: Board) => void) => (
+    <>
+      {repoCheck?.path === repoPath && repoCheck.error && (
+        <div className="mt-3 flex items-start gap-3">
+          <p role="alert" className="text-sm text-destructive">
+            {repoCheck.error}
+          </p>
+          {/* After a fix outside Topiary (a first commit, a created folder), the same path can pass. */}
+          <Button
+            type="button"
+            variant="text"
+            className="shrink-0"
+            onClick={() => setRepoRetry((n) => n + 1)}
+          >
+            Check again
+          </Button>
+        </div>
+      )}
+      <form
+        className="mt-5 flex gap-2"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void action(async () => {
+            let item = await api<Board>(
+              editingBoard ? `/boards/${editingBoard.id}` : "/boards",
+              {
+                method: editingBoard ? "PATCH" : "POST",
+                body: JSON.stringify({ repo: repoPath }),
+              },
+            );
+            if (
+              editingBoard &&
+              (iconDraft !== editingBoard.icon ||
+                colorDraft !== editingBoard.color)
+            ) {
+              item = await api<Board>(`/boards/${item.id}/settings`, {
+                method: "PATCH",
+                body: JSON.stringify({
+                  icon: iconDraft,
+                  color: colorDraft,
+                }),
+              });
+            }
+            setBoards((previous) =>
+              [...previous.filter((board) => board.id !== item.id), item].sort(
+                (a, b) => a.repo.localeCompare(b.repo),
+              ),
+            );
+            saved(item);
+          });
+        }}
+      >
+        <RepositoryPathInput value={repoPath} onChange={setRepoPath} />
+        <Button
+          variant="main"
+          disabled={busy || repoCheck?.path !== repoPath || !!repoCheck.error}
+          type="submit"
+        >
+          {label}
+        </Button>
+      </form>
+    </>
+  );
+  // The board added from setup keeps offering its first card on its own Kanban page until the card or a skip. A board
+  // that has since gone (removed here or elsewhere) offers nothing.
+  const sampleBoard =
+    setupBoard && boards.some((item) => item.id === setupBoard.id)
+      ? setupBoard
+      : null;
+  // With no boards, setup stands in for Today and the empty board.
+  const setup =
+    boardsLoaded &&
+    (!boards.length
+      ? view === "today" || view === "board"
+      : view === "board" && !!sampleBoard && boardId === sampleBoard.id);
   const needsYouCount = boards.reduce(
     (sum, item) =>
       sum +
@@ -2211,7 +2328,9 @@ export function App() {
               className="mt-1 w-full justify-start text-[length:var(--text-sidebar)] font-normal text-muted-foreground hover:text-foreground"
               onClick={() => {
                 setError("");
-                setAddingRepo(true);
+                // The first repository is added from setup, under the checks it should pass first.
+                if (boards.length) setAddingRepo(true);
+                else openToday();
               }}
             >
               <Plus size={15} /> Add repository
@@ -2260,11 +2379,42 @@ export function App() {
           </div>
         </div>
       </aside>
-      {view === "today" && (
+      {setup && (
+        <main className="page-fade min-w-0 flex-1">
+          <Setup
+            board={sampleBoard}
+            busy={busy}
+            repository={repositoryForm("Add", (item) => {
+              setRepoPath("");
+              setSetupBoard(item);
+              openBoard(item.id);
+            })}
+            onCreate={(card) => {
+              const target = sampleBoard;
+              if (!target) return;
+              void action(async () => {
+                const created = await api<Card>(`/boards/${target.id}/cards`, {
+                  method: "POST",
+                  body: JSON.stringify({
+                    ...card,
+                    origin: "ui",
+                    // Triage, so auto pickup (which a restored board keeps) never starts it before you do.
+                    triage: true,
+                    idempotencyKey: newIdempotencyKey(),
+                  }),
+                });
+                setSetupBoard(null);
+                setSelected(created.id);
+              });
+            }}
+            onSkip={() => setSetupBoard(null)}
+          />
+        </main>
+      )}
+      {view === "today" && !setup && (
         <main className="page-fade min-w-0 flex-1">
           <Today
             boards={boards}
-            firstRun={boardsLoaded && !boards.length}
             cards={allCards}
             since={since}
             onOpen={(item) => setSelected(item.id)}
@@ -2311,19 +2461,10 @@ export function App() {
                 }),
               );
             }}
-            onCapture={async (board, title, triage, idempotencyKey) => {
-              let created = null as Card | null;
+            onCapture={async (attempt) => {
+              let created = null as Created | null;
               const ok = await action(async () => {
-                created = await api<Card>(`/boards/${board.id}/cards`, {
-                  method: "POST",
-                  body: JSON.stringify({
-                    title,
-                    body: "",
-                    origin: "ui",
-                    triage,
-                    idempotencyKey,
-                  }),
-                });
+                created = await attempt();
               });
               return ok ? created : null;
             }}
@@ -2459,6 +2600,7 @@ export function App() {
       <main
         className="page-fade min-w-0 flex-1"
         hidden={
+          setup ||
           view === "today" ||
           (view === "visualizer" && !!currentBoard) ||
           (view === "chat" && !!currentBoard) ||
@@ -3458,58 +3600,10 @@ export function App() {
               {error}
             </p>
           )}
-          {repoCheck?.path === repoPath && repoCheck.error && (
-            <p role="alert" className="mt-3 text-sm text-destructive">
-              {repoCheck.error}
-            </p>
-          )}
-          <form
-            className="mt-5 flex gap-2"
-            onSubmit={(event) => {
-              event.preventDefault();
-              void action(async () => {
-                let item = await api<Board>(
-                  editingBoard ? `/boards/${editingBoard.id}` : "/boards",
-                  {
-                    method: editingBoard ? "PATCH" : "POST",
-                    body: JSON.stringify({ repo: repoPath }),
-                  },
-                );
-                if (
-                  editingBoard &&
-                  (iconDraft !== editingBoard.icon ||
-                    colorDraft !== editingBoard.color)
-                ) {
-                  item = await api<Board>(`/boards/${item.id}/settings`, {
-                    method: "PATCH",
-                    body: JSON.stringify({
-                      icon: iconDraft,
-                      color: colorDraft,
-                    }),
-                  });
-                }
-                setBoards((previous) =>
-                  [
-                    ...previous.filter((board) => board.id !== item.id),
-                    item,
-                  ].sort((a, b) => a.repo.localeCompare(b.repo)),
-                );
-                openBoard(item.id);
-                closeRepoDialog();
-              });
-            }}
-          >
-            <RepositoryPathInput value={repoPath} onChange={setRepoPath} />
-            <Button
-              variant="main"
-              disabled={
-                busy || repoCheck?.path !== repoPath || !!repoCheck.error
-              }
-              type="submit"
-            >
-              {editingBoard ? "Save repository" : "Add"}
-            </Button>
-          </form>
+          {repositoryForm(editingBoard ? "Save repository" : "Add", (item) => {
+            openBoard(item.id);
+            closeRepoDialog();
+          })}
           {editingBoard && (
             <div className="mt-8 border-t border-border pt-5">
               <div className="text-sm font-medium">Appearance</div>
@@ -4512,30 +4606,23 @@ export function App() {
                 }
                 // Files go up first and one keyed create makes the card with them, in its lane. No half-made card
                 // exists while uploads run, and a retry after a lost reply gets back the card the first try made.
-                const { key, uploaded, signal } = draft;
+                const { cards, signal } = draft;
                 try {
-                  const uploads: string[] = [];
-                  for (const file of files) {
-                    if (!uploaded.has(file))
-                      uploaded.set(
-                        file,
-                        (await stageUpload(boardId!, file, signal)).id,
-                      );
-                    uploads.push(uploaded.get(file)!);
-                  }
-                  const created = await api<Card>(`/boards/${boardId}/cards`, {
-                    method: "POST",
+                  // The board is read now, not when the dialog opened: browser Back can change it while it is open.
+                  const { card, earlier } = await cards.create(
+                    boardId!,
+                    { ...value, triage, files },
                     signal,
-                    body: JSON.stringify({
-                      ...value,
-                      origin: "ui",
-                      triage,
-                      idempotencyKey: key,
-                      uploads,
-                    }),
-                  });
+                  );
+                  if (earlier) {
+                    // The draft was edited after a lost reply, and the try before the edits made a card. The dialog
+                    // stays open with the edits.
+                    refresh();
+                    // The status is where the card is now: pickup may have started it since.
+                    return `"${card.title}" was created before your edits and is in ${laneName(card.status)} now. Create card again to add this draft as another card.`;
+                  }
                   setCreating(false);
-                  setSelected(created.id);
+                  setSelected(card.id);
                   refresh();
                 } catch (error) {
                   // Closing the dialog cancelled this create; its late result must not touch the next dialog.
@@ -4908,9 +4995,8 @@ const fileKey = (file: File) => {
 };
 /** What one opening of the new-card dialog keeps across retries of Create. */
 type Draft = {
-  key: string;
-  /** The staged upload ID of each file already sent. */
-  uploaded: WeakMap<File, string>;
+  /** Uploads each file once per board and keys the create (see `CardDraft`). */
+  cards: CardDraft;
   /** Aborted when the dialog closes. */
   signal: AbortSignal;
 };
@@ -4921,6 +5007,7 @@ function CardForm({
   initial,
   autoPickup,
 }: {
+  /** Resolves with a note to show in the still-open form, such as which card an earlier try made. */
   onSubmit: (value: {
     title: string;
     body: string;
@@ -4929,7 +5016,7 @@ function CardForm({
     /** Start the new card in Triage instead of Ready. */
     triage: boolean;
     draft: Draft;
-  }) => Promise<unknown>;
+  }) => Promise<string | void>;
   busy: boolean;
   initial?: Card;
   autoPickup: boolean;
@@ -4939,10 +5026,9 @@ function CardForm({
   const [priority, setPriority] = useState<Priority>(initial?.priority ?? 0);
   const [files, setFiles] = useState<File[]>([]);
   const [triage, setTriage] = useState(false);
-  // One key and one upload per file for each time the dialog opens, however often Create is retried. Closing the
+  // One create and one upload per file for each time the dialog opens, however often Create is retried. Closing the
   // dialog aborts what it still has in flight.
-  const [key] = useState(newIdempotencyKey);
-  const uploaded = useRef(new WeakMap<File, string>());
+  const [cards] = useState(() => new CardDraft(stageUpload));
   const open = useRef<AbortController | null>(null);
   useEffect(() => {
     const controller = new AbortController();
@@ -4954,6 +5040,7 @@ function CardForm({
   const pending = useRef(false);
   const [submitting, setSubmitting] = useState(false);
   const [failure, setFailure] = useState("");
+  const [note, setNote] = useState("");
   // A new card takes a pasted image wherever focus is while its modal dialog is open, not only inside the form:
   // after Remove, focus is on the dialog, or on the page body in Safari, which doesn't focus a clicked button.
   useEffect(() => {
@@ -4979,12 +5066,10 @@ function CardForm({
     pending.current = true;
     setSubmitting(true);
     setFailure("");
-    const draft = {
-      key,
-      uploaded: uploaded.current,
-      signal: open.current!.signal,
-    };
+    setNote("");
+    const draft = { cards, signal: open.current!.signal };
     void onSubmit({ title, body, priority, files, triage, draft })
+      .then((note) => setNote(note ?? ""))
       .catch((error: unknown) =>
         setFailure(error instanceof Error ? error.message : String(error)),
       )
@@ -5103,6 +5188,11 @@ function CardForm({
       {failure && (
         <p role="alert" className="text-sm text-destructive">
           {failure}
+        </p>
+      )}
+      {note && (
+        <p role="status" className="text-sm">
+          {note}
         </p>
       )}
       <div className="flex justify-end">

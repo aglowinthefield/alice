@@ -5,6 +5,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, rmSync } from "node:f
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Board } from "../server/board.js";
 
 async function freePort(): Promise<number> {
   const listener = createServer();
@@ -39,43 +40,48 @@ async function stop(child: ChildProcess) {
   await exited;
 }
 
+/** A repository, a fake Pi that runs for 3 seconds, and a server launcher on one data dir under `home`. */
+async function serverFixture(home: string, children: ChildProcess[], options: { commit: boolean }) {
+  const repo = join(home, "code", "alpha"), dataDir = join(home, "data"), fakePi = join(home, "pi-fake");
+  mkdirSync(repo, { recursive: true });
+  execFileSync("git", ["init", "-q", repo]);
+  if (options.commit) {
+    writeFileSync(join(repo, "README.md"), "fixture\n");
+    execFileSync("git", ["-C", repo, "add", "README.md"]);
+    execFileSync("git", ["-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "initial"]);
+  }
+  // Stays alive long enough for the test to observe the run as running.
+  writeFileSync(fakePi, `#!/bin/sh\nprintf '%s\\n' '{"type":"turn_start"}'\nsleep 3\nprintf '%s\\n' '{"type":"agent_settled","aborted":false}'\n`);
+  chmodSync(fakePi, 0o755);
+  const port = await freePort(), url = `http://127.0.0.1:${port}`;
+  const launch = async () => {
+    const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
+      cwd: process.cwd(),
+      env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, TOPIARY_DATA_DIR: dataDir, TOPIARY_PORT: String(port), TOPIARY_PI_BIN: fakePi },
+      stdio: ["ignore", "pipe", "pipe", "ipc"],
+    });
+    children.push(child);
+    let output = "";
+    child.stderr?.on("data", chunk => { output += chunk.toString(); });
+    await until(async () => {
+      if (child.exitCode !== null) throw new Error(`Server exited: ${output}`);
+      try { await fetch(`${url}/api/boards`); return true; } catch { return false; }
+    }, "the server to listen");
+    return child;
+  };
+  const request: Replay["request"] = async (path, method = "GET", input) => {
+    const response = await fetch(`${url}/api${path}`, { method, headers: input ? { "Content-Type": "application/json" } : undefined, body: input ? JSON.stringify(input) : undefined });
+    return { status: response.status, data: await response.json() };
+  };
+  return { repo, dataDir, launch, request };
+}
+
 /** Queues a start while draining, restarts on the same data dir, then runs `check`. Always cleans up. */
 async function withReplay(options: { commit: boolean }, check: (state: Replay) => Promise<void>) {
   const home = mkdtempSync(join(tmpdir(), "topiary-replay-"));
   const children: ChildProcess[] = [];
   try {
-    const repo = join(home, "code", "alpha"), dataDir = join(home, "data"), fakePi = join(home, "pi-fake");
-    mkdirSync(repo, { recursive: true });
-    execFileSync("git", ["init", "-q", repo]);
-    if (options.commit) {
-      writeFileSync(join(repo, "README.md"), "fixture\n");
-      execFileSync("git", ["-C", repo, "add", "README.md"]);
-      execFileSync("git", ["-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "initial"]);
-    }
-    // Stays alive long enough for the test to observe the run as running.
-    writeFileSync(fakePi, `#!/bin/sh\nprintf '%s\\n' '{"type":"turn_start"}'\nsleep 3\nprintf '%s\\n' '{"type":"agent_settled","aborted":false}'\n`);
-    chmodSync(fakePi, 0o755);
-    const port = await freePort(), url = `http://127.0.0.1:${port}`;
-    const launch = async () => {
-      const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
-        cwd: process.cwd(),
-        env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, TOPIARY_DATA_DIR: dataDir, TOPIARY_PORT: String(port), TOPIARY_PI_BIN: fakePi },
-        stdio: ["ignore", "pipe", "pipe", "ipc"],
-      });
-      children.push(child);
-      let output = "";
-      child.stderr?.on("data", chunk => { output += chunk.toString(); });
-      await until(async () => {
-        if (child.exitCode !== null) throw new Error(`Server exited: ${output}`);
-        try { await fetch(`${url}/api/boards`); return true; } catch { return false; }
-      }, "the server to listen");
-      return child;
-    };
-    const request: Replay["request"] = async (path, method = "GET", input) => {
-      const response = await fetch(`${url}/api${path}`, { method, headers: input ? { "Content-Type": "application/json" } : undefined, body: input ? JSON.stringify(input) : undefined });
-      return { status: response.status, data: await response.json() };
-    };
-
+    const { repo, launch, request } = await serverFixture(home, children, options);
     const first = await launch();
     const boardId = (await request("/boards", "POST", { repo })).data.id;
     const card = (await request(`/boards/${boardId}/cards`, "POST", { title: "Queued", body: "" })).data;
@@ -116,4 +122,47 @@ test("a start queued during a drain that cannot run after the restart leaves the
     const notes = JSON.stringify((await request(`/boards/${boardId}/cards/${card.id}/history`)).data);
     assert.match(notes, /A start queued during the last restart could not run/);
   });
+});
+
+test("a restart retry and a start queued during the drain each run once within a one-slot board's limit", async () => {
+  const home = mkdtempSync(join(tmpdir(), "topiary-replay-"));
+  const children: ChildProcess[] = [];
+  try {
+    const { repo, dataDir, launch, request } = await serverFixture(home, children, { commit: true });
+    // The data the previous server left: a run still marked running whose Pi is gone, and a Failed card whose Run
+    // again you asked for while that server drained. Pickup never restarts a Failed card, so only the queue can.
+    mkdirSync(dataDir, { recursive: true });
+    const before = new Board(join(dataDir, "topiary.sqlite"));
+    const repoBoard = before.addRepo(repo, false);
+    const cutOff = before.createCard({ title: "Cut off", body: "", repo });
+    before.setStatus(cutOff.id, "ready");
+    before.attach(before.claim(cutOff.id).id, 4_194_305, join(home, "gone"));
+    const waiting = before.createCard({ title: "Run again", body: "", repo });
+    before.setStatus(waiting.id, "ready");
+    before.finish(before.claim(waiting.id).id, "failed", "boom");
+    before.queueStart(waiting.id);
+    before.setAutoPickup(repoBoard.id, true, 1);
+    before.close();
+
+    await launch();
+    const cards = async () => {
+      const list: { id: string; status: string }[] = (await request(`/boards/${repoBoard.id}/cards`)).data;
+      assert.ok(list.filter(item => item.status === "running").length <= 1, `the one-slot limit holds: ${JSON.stringify(list.map(item => item.status))}`);
+      return Object.fromEntries(list.map(item => [item.id, item.status]));
+    };
+    const runs = async (id: string): Promise<{ attempt: number; status: string }[]> => (await request(`/boards/${repoBoard.id}/cards/${id}/runs`)).data;
+    await until(async () => (await cards())[cutOff.id] === "running" && (await runs(cutOff.id)).length === 2, "the cut-off card to retry");
+    assert.equal((await cards())[waiting.id], "failed", "the queued start waits while the retry uses the slot");
+    await until(async () => (await cards())[waiting.id] === "running", "the queued start to run once the slot frees");
+    assert.equal((await cards())[cutOff.id], "review");
+    await until(async () => (await cards())[waiting.id] === "review", "the queued start to finish");
+    assert.deepEqual((await runs(cutOff.id)).map(run => [run.attempt, run.status]), [[2, "review"], [1, "interrupted"]], "exactly one retry");
+    assert.deepEqual((await runs(waiting.id)).map(run => [run.attempt, run.status]), [[2, "review"], [1, "failed"]], "the queued start ran once");
+    const history = async (id: string) => JSON.stringify((await request(`/boards/${repoBoard.id}/cards/${id}/history`)).data);
+    assert.match(await history(cutOff.id), /Attempt 2 started after a server restart cut off attempt 1/);
+    assert.match(await history(waiting.id), /Attempt 2 started from a start queued during the last restart/);
+  } finally {
+    await Promise.all(children.map(stop));
+    rmSync(home, { recursive: true, force: true });
+  }
 });

@@ -9,6 +9,12 @@ test("a plan is ordered so dependencies come first", () => {
   assert.deepEqual(plan && "subtasks" in plan && plan.subtasks.map(task => task.id), ["a", "b"]);
 });
 
+test("a plan of any size is kept: its cards land in Triage, where a person sees them first", () => {
+  const tasks = Array.from({ length: 30 }, (_, index) => ({ id: `t${index}`, title: `Task ${index}`, body: "b", dependsOn: index ? [`t${index - 1}`] : [] }));
+  const plan = parsePlan(block(JSON.stringify(tasks)));
+  assert.equal(plan && "subtasks" in plan && plan.subtasks.length, 30);
+});
+
 test("no block means no plan; bad plans name the problem", () => {
   assert.equal(parsePlan("## Summary\nDone."), null);
   const error = (json: string) => { const plan = parsePlan(block(json)); return plan && "error" in plan ? plan.error : ""; };

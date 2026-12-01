@@ -46,6 +46,9 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: stable
       CARGO_TERM_COLOR: always
+      # tauri build sets this from bundle.macOS.minimumSystemVersion in tauri.conf.json. The test step
+      # needs the same value, or crates with C build scripts rebuild in both steps on every run.
+      MACOSX_DEPLOYMENT_TARGET: "10.13"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -61,6 +64,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          # Bump to drop a cache saved while the steps disagreed on MACOSX_DEPLOYMENT_TARGET.
+          prefix-key: v1-rust
           workspaces: src-tauri -> target
 
       - name: Install JavaScript dependencies

@@ -89,16 +89,20 @@ test("a database from the last release before migrations upgrades to the same sc
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("each migration runs once in its own transaction, and a failing one rolls back, stops and says which it was", t => {
+test("pending migrations run once in one transaction, and a failing one rolls them all back, stops and says which it was", t => {
   const db = scratch(t);
   const first = ledger("INSERT INTO notes VALUES ('first')");
   const broken = { name: "20990102T0000-second", up: (db: DatabaseSync) => db.exec("CREATE TABLE half (id INTEGER); INSERT INTO notes VALUES ('second'); SELECT * FROM missing") };
   const fixed = { ...broken, up: (db: DatabaseSync) => db.exec("CREATE TABLE half (id INTEGER); INSERT INTO notes VALUES ('second')") };
   const later = { name: "20990103T0000-third", up: (db: DatabaseSync) => db.exec("INSERT INTO notes VALUES ('third')") };
-  assert.throws(() => migrate(db, [first, broken, later]), /Migration 20990102T0000-second failed: no such table: missing/);
-  assert.equal(db.prepare("SELECT 1 FROM sqlite_master WHERE name='half'").get(), undefined, "the failed migration's table is rolled back");
+  // A new database has nothing to back up, so the message names no copy.
+  assert.throws(() => migrate(db, [first, broken, later]), /^Error: Migration 20990102T0000-second failed: no such table: missing$/);
+  assert.equal(db.prepare("SELECT 1 FROM sqlite_master").get(), undefined, "the migration before the failed one is rolled back too");
+  assert.equal(version(db), 0, "rolled-back migrations do not advance user_version");
+  migrate(db, [first]);
+  assert.throws(() => migrate(db, [first, broken, later]), /Migration 20990102T0000-second failed: no such table: missing\. No migration was applied; the copy taken before migrating is .+\.sqlite$/);
   assert.deepEqual(notes(db), ["first"], "nothing after the failure ran");
-  assert.equal(version(db), 6, "a rolled-back migration does not advance user_version");
+  assert.equal(version(db), 6);
   migrate(db, [first, fixed, later]);
   assert.equal(version(db), 8);
   migrate(db, [first, fixed, later]);
@@ -122,7 +126,7 @@ test("a migration that ends the transaction itself keeps its own error and name"
   // INSERT OR ROLLBACK ends the transaction when its constraint fails, so the runner must not roll back a second time.
   const clash = { name: "20990102T0000-clash", up: (db: DatabaseSync) => db.exec("INSERT INTO notes VALUES ('kept'); CREATE TABLE ids (id INTEGER PRIMARY KEY); INSERT INTO ids VALUES (1); INSERT OR ROLLBACK INTO ids VALUES (1)") };
   migrate(db, [ledger()]);
-  assert.throws(() => migrate(db, [ledger(), clash]), /^Error: Migration 20990102T0000-clash failed: UNIQUE constraint failed: ids\.id$/);
+  assert.throws(() => migrate(db, [ledger(), clash]), /^Error: Migration 20990102T0000-clash failed: UNIQUE constraint failed: ids\.id\. It ended the transaction itself, so writes after that may have been kept; the copy taken before migrating is /);
   assert.deepEqual(notes(db), [], "its writes rolled back");
   assert.deepEqual(names(db), [ledger().name]);
   assert.equal(version(db), 6);
@@ -132,7 +136,7 @@ test("a migration can't commit early, and nothing it kept can write after it ret
   const db = scratch(t);
   migrate(db, [ledger()]);
   const committing = { name: "20990102T0000-commit", up: (db: DatabaseSync) => db.exec("INSERT INTO notes VALUES ('early'); COMMIT; INSERT INTO notes VALUES ('after')") };
-  assert.throws(() => migrate(db, [ledger(), committing]), /^Error: Migration 20990102T0000-commit failed: not authorized$/);
+  assert.throws(() => migrate(db, [ledger(), committing]), /^Error: Migration 20990102T0000-commit failed: not authorized\. No migration was applied/);
   let late: Promise<void> | undefined;
   const promised = { name: "20990102T0000-promised", up: (db: DatabaseSync) => {
     db.exec("INSERT INTO notes VALUES ('early')");

@@ -95,10 +95,8 @@ const integration = new Integration(board, dataDir);
 integration.startConflictRepair = (card, why) => worker.start(card, "manual", why);
 // github-pr boards: the PR draft and the repository's hooks run when a run reaches Review, so Approve only pushes.
 const readiness = new Readiness(board, integration, {
-  draft: (card, run, onProgress, signal) => {
-    const patch = integration.review(card).files.map(file => `File: ${file.path}\n${file.patch}`).join("\n");
-    return draftPullRequest({ card, run, worktree: run.worktree!, patch, piBin, models: piModelArgs(board.agentModelFor(card.repo, "draft")), onProgress, signal });
-  },
+  draft: (card, run, onProgress, signal) => draftPullRequest({ card, run, worktree: run.worktree!, diff: chars => integration.draftDiff(card, chars), piBin,
+    models: piModelArgs(board.agentModelFor(card.repo, "draft")), onProgress, signal }),
   sendBack: (card, error) => sendBackHookFailure(card, error),
 });
 /** Approve's push on a github-pr board: skips the pre-push hook for a commit that passed it at Review. */

@@ -16,11 +16,17 @@ import { commitIdentityArgs } from "./git-identity.js";
 import { behindOriginMessage, compareWithOriginMain, fetchOriginBestEffort, hasOrigin, syncMainWithOrigin } from "./origin.js";
 import { redact, redactedTail } from "./secrets.js";
 
+/** Git printed more than the call's buffer holds. Node then reports no stderr, so the output must not become the message. */
+class GitOutputTooLarge extends Error {}
+const overflowed = (error: unknown) => ["ENOBUFS", "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"].includes((error as { code?: string }).code ?? "");
+const tooLarge = (args: string[], maxBuffer: number) => new GitOutputTooLarge(`git ${args[0]} printed more than ${Math.round(maxBuffer / 1024 / 1024)} MB`);
+const reviewTooLarge = "Review diff exceeds 2 MB; inspect the worktree outside Topiary";
 function gitCommand(site: string, repo: string, args: string[], index?: string, raw = false, maxBuffer = 8 * 1024 * 1024): string {
   try {
     const output = execFileSync(site, "git", ["-C", repo, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: index ? { ...process.env, GIT_INDEX_FILE: index } : process.env, maxBuffer });
     return raw ? output : output.trim();
   } catch (error) {
+    if (overflowed(error)) throw tooLarge(args, maxBuffer);
     const result = error as { stderr?: Buffer; stdout?: Buffer };
     const detail = (result.stderr?.toString() || result.stdout?.toString() || "Git command failed").trim();
     const operation = args[0] === "-c" ? args.find(arg => arg === "merge" || arg === "commit") ?? "git" : args[0];
@@ -36,6 +42,7 @@ function gitCommandAsync(repo: string, args: string[], raw = false, index?: stri
   return new Promise((resolve, reject) => {
     execFile("git", ["-C", repo, ...args], { encoding: "utf8", maxBuffer: 8 * 1024 * 1024, env: index ? { ...process.env, GIT_INDEX_FILE: index } : process.env }, (error, stdout, stderr) => {
       if (!error) return resolve(raw ? stdout : stdout.trim());
+      if (overflowed(error)) return reject(tooLarge(args, 8 * 1024 * 1024));
       const detail = (stderr || stdout || "Git command failed").trim();
       reject(Object.assign(new Error(`${args[0]} failed: ${detail.slice(0, 4000)}`), { status: typeof error.code === "number" ? error.code : undefined }));
     });
@@ -443,9 +450,12 @@ export class Integration {
       // One diff for every file, split at each header, instead of one git process per file. Git lists files
       // and emits patches in the same path order; if the counts ever disagree, fall back to per-file diffs.
       const diffArgs = ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color", base, tree];
-      const patches = gitCommand("integration.snapshot.diff-patches", worktree, diffArgs, undefined, true).split(/^(?=diff --git )/m).filter(Boolean);
+      // Past the viewer's 2 MB there is nothing to show, so a 4 MB buffer is enough to tell.
+      let patches: string[];
+      try { patches = gitCommand("integration.snapshot.diff-patches", worktree, diffArgs, undefined, true, 4 * 1024 * 1024).split(/^(?=diff --git )/m).filter(Boolean); }
+      catch (error) { throw error instanceof GitOutputTooLarge ? new Error(reviewTooLarge) : error; }
       const files = paths.map((path, i) => ({ path, patch: patches.length === paths.length ? patches[i].trim() : gitCommand("integration.snapshot.diff-file", worktree, [...diffArgs, "--", path]) }));
-      if (files.reduce((size, file) => size + file.patch.length, 0) > 2_000_000) throw new Error("Review diff exceeds 2 MB; inspect the worktree outside Topiary");
+      if (files.reduce((size, file) => size + file.patch.length, 0) > 2_000_000) throw new Error(reviewTooLarge);
       return { fingerprint, work, base, tree, main, files, paths, patchChars: null as number | null, unsupported: false };
     } finally { rmSync(temp, { recursive: true, force: true }); }
   }

@@ -28,6 +28,15 @@ const prFields = "number,url,state,mergedAt,mergeCommit,headRefName,headRefOid,i
 // statusCheckRollup is expensive: across 200 PRs on a busy repo GitHub's GraphQL API times out (HTTP 504).
 // The batched list leaves it out; checks are fetched per open PR instead.
 const listFields = "number,url,state,mergedAt,mergeCommit,headRefName,headRefOid,isDraft";
+/** GitHub refuses a comment longer than this. */
+const maxCommentChars = 65_536;
+/** A comment body, redacted, and cut to fit GitHub's limit instead of failing to post. */
+export function commentBody(body: string): string {
+  const safe = redact(body);
+  if (safe.length <= maxCommentChars) return safe;
+  const note = "\n\n… (cut to fit GitHub's comment limit; the full text is on the Topiary card)";
+  return safe.slice(0, maxCommentChars - note.length) + note;
+}
 
 type Exec = { stdout: string; stderr: string };
 function run(bin: string, args: string[], cwd?: string, timeout = 60_000): Promise<Exec> {
@@ -263,7 +272,7 @@ export class GitHub {
   }
   /** Posts a comment on a PR. The body may quote an agent's report, so it is redacted. */
   async comment(repo: string, number: number, body: string): Promise<void> {
-    await this.gh(["pr", "comment", String(number), "--repo", repo, "--body", redact(body)]);
+    await this.gh(["pr", "comment", String(number), "--repo", repo, "--body", commentBody(body)]);
   }
   /** A PR's recent comments, reviews and inline review comments, in one GraphQL call. */
   async prComments(repo: string, number: number): Promise<PrComment[]> {
@@ -293,7 +302,7 @@ export class GitHub {
   }
   /** Posts a comment and returns its id. The body is redacted. */
   async createComment(repo: string, number: number, body: string): Promise<string> {
-    return (await this.gh(["api", "-X", "POST", `repos/${repo}/issues/${number}/comments`, "-f", `body=${redact(body)}`, "--jq", ".id"])).trim();
+    return (await this.gh(["api", "-X", "POST", `repos/${repo}/issues/${number}/comments`, "-f", `body=${commentBody(body)}`, "--jq", ".id"])).trim();
   }
   /** A comment's body, or null when it no longer exists (someone deleted it). */
   async getComment(repo: string, commentId: string): Promise<string | null> {
@@ -302,7 +311,7 @@ export class GitHub {
   }
   /** Replaces a comment's body, redacted. */
   async editComment(repo: string, commentId: string, body: string): Promise<void> {
-    await this.gh(["api", "-X", "PATCH", `repos/${repo}/issues/comments/${commentId}`, "-f", `body=${redact(body)}`]);
+    await this.gh(["api", "-X", "PATCH", `repos/${repo}/issues/comments/${commentId}`, "-f", `body=${commentBody(body)}`]);
   }
   /** Opens a PR (a draft one when asked) and returns its URL. The title and body are redacted. `gh` errors (title rules, permissions) are thrown verbatim. */
   async create(repo: string, branch: string, title: string, body: string, draft = false): Promise<string> {

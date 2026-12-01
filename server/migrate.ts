@@ -40,6 +40,7 @@ export const migrations: Migration[] = await Promise.all(migrationOrder(readdirS
 /**
  * Runs every migration the database hasn't recorded, together in one transaction, after copying the database to
  * `backups/` beside it. A failure rolls them all back, so the database is left as it was, and the error names the copy.
+ * Refuses a database whose user_version is above what this code knows, since a newer release changed its schema.
  */
 export function migrate(db: DatabaseSync, list: Migration[] = migrations): void {
   // The runner's transaction guard is setAuthorizer, so on older Node every start would fail inside the first migration.
@@ -50,6 +51,9 @@ export function migrate(db: DatabaseSync, list: Migration[] = migrations): void 
     throw new Error(`Migration ${name} must export a plain synchronous function, not an async function or a generator`);
   const path = db.location();
   if (!path) throw new Error("Migrations need a database file");
+  // Running on a schema this code has never seen could misread or overwrite what a newer release wrote.
+  const found = (db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version, known = legacyVersions + list.length;
+  if (found > known) throw new Error(`The database at ${path} is at schema version ${found}, but this Topiary only knows up to version ${known}. A newer Topiary has upgraded it, so update Topiary rather than run this older release against it.`);
   const applied = (conn: DatabaseSync) => new Set(conn.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='migrations'").get()
     ? (conn.prepare("SELECT name FROM migrations").all() as { name: string }[]).map(row => row.name) : []);
   const pending = list.filter(migration => !applied(db).has(migration.name));

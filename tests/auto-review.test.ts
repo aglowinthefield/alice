@@ -1107,7 +1107,7 @@ test("on a pull-request board the reviewer is told that no pull request exists y
   try {
     pullRequestBoard(item);
     const prompt = join(item.dir, "prompt.txt");
-    writeFileSync(join(item.dir, "fake-pi"), `#!/bin/sh\ncat > ${prompt}\ncat <<'EVENTS'\n${settle('{"verdict":"approve","reason":"ok"}')}EVENTS\n`);
+    writeFileSync(join(item.dir, "fake-pi"), `#!/bin/sh\ncat > '${prompt}'\ncat <<'EVENTS'\n${settle('{"verdict":"approve","reason":"ok"}')}EVENTS\n`);
     await new Promise(resolve => setTimeout(resolve, 5));
     item.reviewedCard();
     await new AutoReview(item.board, new Integration(item.board, item.data), join(item.dir, "fake-pi"), undefined, async card => item.board.getCard(card.id)!).tick();

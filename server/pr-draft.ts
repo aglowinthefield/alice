@@ -13,16 +13,8 @@ export type PullRequestRules = {
   template: { path: string; text: string } | null;
   semantic: SemanticTitleRules | null;
 };
-export type PullRequestDraft = {
-  title: string;
-  body: string;
-  /** "agent" when Pi drafted from the repository rules; "card" when the card text was used as is. */
-  source: "agent" | "card";
-  /** Why the agent draft could not be used, or why its title fails the semantic check; the operator fixes it. */
-  problem: string;
-  templatePath: string | null;
-  semantic: SemanticTitleRules | null;
-};
+export type { PullRequestDraft } from "../shared/api.js";
+import type { PullRequestDraft } from "../shared/api.js";
 
 const textFile = (path: string) => {
   try { return statSync(path).isFile() && statSync(path).size <= 64_000 ? readFileSync(path, "utf8") : null; }

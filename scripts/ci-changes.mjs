@@ -7,8 +7,8 @@
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-// Changes that cannot affect what the tests check.
-const docsOnly = [/\.md$/i, /^docs\//, /^\.github\/ISSUE_TEMPLATE\//];
+// Changes that cannot affect what the tests check. docs/openapi.json is generated, and the build fails when it is stale.
+const docsOnly = [/\.md$/i, /^docs\/(?!openapi\.json$)/, /^\.github\/ISSUE_TEMPLATE\//];
 
 // Code that behaves differently on macOS: platform shims, spawning processes and creating worktrees, and the UI,
 // which the tests drive in WebKit only on macOS (tests/setup.ts), with shared/, which the UI bundles. Their tests and the CI setup count too.

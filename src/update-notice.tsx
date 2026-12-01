@@ -2,26 +2,16 @@ import { useEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronUp } from "lucide-react";
 import { api } from "./api.js";
 import { Button } from "./components/ui/button.js";
+import type { ServerStatus, UpdateState } from "../shared/api.js";
 
-type WaitingCard = { id: string; title: string; repo: string };
-type Updates = {
-  commits: { sha: string; subject: string }[];
-  installing: boolean;
-  error: string | null;
-  /** Installing restarts the server; false when only the browser UI changes. Missing on older servers. */
-  restart?: boolean;
-  /** The commit the served UI was built from. */
-  ui?: string | null;
-};
-type Status = {
-  draining: boolean;
-  activeRuns: number;
-  cards?: WaitingCard[];
-  updates?: Updates | null;
-  version?: string;
-  commit?: string | null;
-  date?: string | null;
-};
+/** Pending updates (shared/api.ts); older servers send neither `restart` nor `ui`. */
+type Updates = Omit<UpdateState, "restart" | "ui"> &
+  Partial<Pick<UpdateState, "restart" | "ui">>;
+/** The server status (shared/api.ts) this notice reads; only the drain fields are on every server version. */
+type Status = Pick<ServerStatus, "draining" | "activeRuns"> &
+  Partial<Pick<ServerStatus, "cards" | "version" | "commit" | "date">> & {
+    updates?: Updates | null;
+  };
 
 const runs = (count: number) => `${count} active run${count === 1 ? "" : "s"}`;
 const installLabel = (updates: Updates) =>
@@ -73,7 +63,7 @@ export function UpdateNotice({
   onOpenCard,
   onOpenSettings,
 }: {
-  onOpenCard?: (card: WaitingCard) => void;
+  onOpenCard?: (card: ServerStatus["cards"][number]) => void;
   onOpenSettings?: () => void;
 }) {
   const [open, setOpen] = useState(false);

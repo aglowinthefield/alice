@@ -146,7 +146,8 @@ function worktreeProblem(facts: WorktreeFacts, repo: string, worktree: string, c
  * `base` (see `Integration.ownBase`, empty when Git cannot tell) and `tree` are kept with a hand-off for `onlyMainMoved` later.
  */
 export type ReviewSummary = { fingerprint: string; work: string; paths: string[]; patchChars: number | null; unsupported: boolean; base: string; tree: string };
-export type ReviewDiff = { fingerprint: string; files: { path: string; patch: string }[] };
+export type { ReviewDiff } from "../shared/api.js";
+import type { LocalMerge, MainRecovery, PushProgress, ReviewDiff } from "../shared/api.js";
 /** `approve`'s `checkMerge` refused the prepared merge; main did not move. */
 class MergeCheckError extends Error {}
 export class IntegrationConflictError extends Error {
@@ -160,10 +161,6 @@ function hasCommit(site: string, repo: string, rev: string) {
   try { execFileSync(site, "git", ["-C", repo, "rev-parse", "--verify", "--quiet", `${rev}^{commit}`], { stdio: "ignore" }); return true; }
   catch { return false; }
 }
-/** A Done card Topiary merged into local main, offered as "Publish as PR". `blocker` says why it cannot be published. */
-export type LocalMerge = { card: Card; candidate: string; commits: number; blocker: string };
-/** Local main has commits origin/main lacks. `resettable` means they are only published card merges. */
-export type MainRecovery = { tip: string; originMain: string; recoveryBranch: string; localCommits: number; resettable: boolean; reason: string };
 /** Why a locally merged card's candidate cannot become a PR as it is, or "". */
 function publishBlocker(repo: string, card: Card, candidate: string): string {
   if (card.prOverrideUrl) return `Linked to ${card.prOverrideUrl}; Topiary only pushes topiary/${card.id}`;
@@ -244,11 +241,6 @@ function mergeMessage(card: Pick<Card, "id" | "title">, branch = `topiary/${card
   return ["-m", subject, "-m", `Card: ${card.id}\nBranch: ${branch}`];
 }
 
-/**
- * What Topiary is doing while it pushes a card to GitHub: the current step and the output Git and the repository's
- * pre-push hooks printed so far. Kept per card after it finishes, so the board can show how the last push ended.
- */
-export type PushProgress = { step: string; log: string[]; startedAt: string; finishedAt: string | null; error: string | null };
 const progressLogLines = 400;
 
 /**

@@ -1,3 +1,4 @@
+import type { ReadyFlag } from "../shared/api.js";
 /**
  * Plain-text checks Topiary runs on a card as it moves from Triage to Ready, before a paid run can start. They look for
  * asks only a person can meet (a physical device, screenshots by hand, staging or production), for a body that never
@@ -5,12 +6,7 @@
  * (many routes, files or surfaces, or a sweep like "migrate the remaining pages"), which takes about twice as many
  * attempts. The flags are advice; the card still moves with one more click, and a wide card can become a plan instead.
  */
-export type ReadyFlag = {
-  rule: "person-only" | "no-acceptance" | "wide";
-  message: string;
-  /** The text that tripped the rule, trimmed to about a line. */
-  quote?: string;
-};
+export type { ReadyFlag };
 
 const device = "Needs a physical device, which the agent does not have";
 const handScreenshots = "Asks for screenshots or recordings made by hand";

@@ -5,6 +5,7 @@ import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { Board } from "../server/board.js";
 
 async function freePort(): Promise<number> {
@@ -16,7 +17,7 @@ async function freePort(): Promise<number> {
   return address.port;
 }
 
-test("POST /start during a drain answers 202 queued, starts no run, and persists the start", async () => {
+test("POST /start during a drain queues any card but Triage, refuses a run on current main and a start beside a PR waiting on GitHub, and persists the queue", async () => {
   const home = mkdtempSync(join(tmpdir(), "topiary-drain-"));
   const repo = join(home, "code", "alpha"), dataDir = join(home, "data");
   mkdirSync(repo, { recursive: true });
@@ -60,12 +61,38 @@ test("POST /start during a drain answers 202 queued, starts no run, and persists
     assert.deepEqual((await request(`/boards/${boardId}/cards/${ready.id}/runs`)).data, [], "no run starts while draining");
     assert.equal((await request(`/boards/${boardId}/cards/${triage.id}/start`, "POST")).status, 400, "a Triage card cannot be queued");
 
+    // The route queues any other card, Done and Running included; the replay at the next listen skips those.
+    const card = async (title: string) => (await request(`/boards/${boardId}/cards`, "POST", { title, body: "" })).data as { id: string };
+    const done = await card("Done"), running = await card("Running"), review = await card("Review"), waiting = await card("Waiting on GitHub");
+    assert.equal((await request(`/boards/${boardId}/cards/${done.id}/status`, "POST", { status: "done" })).status, 200);
+    const db = new DatabaseSync(join(dataDir, "topiary.sqlite"));
+    try {
+      db.prepare("UPDATE cards SET status='running' WHERE id=?").run(running.id);
+      for (const id of [review.id, waiting.id]) {
+        db.prepare("UPDATE cards SET status='review' WHERE id=?").run(id);
+        db.prepare("INSERT INTO runs(id, cardId, attempt, status, sessionId, startedAt, startedBy, turnsIncomplete, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, cost) VALUES (?, ?, 1, 'review', ?, ?, 'manual', 0, 0, 0, 0, 0, 0)")
+          .run(`run-${id}`, id, `topiary-${id}`, new Date().toISOString());
+      }
+      db.prepare("UPDATE boards SET integration='github-pr' WHERE id=?").run(boardId);
+      db.prepare("UPDATE cards SET prState='MERGED' WHERE id=?").run(waiting.id);
+    } finally { db.close(); } // An open handle keeps the database locked on Windows.
+    for (const item of [done, running]) assert.equal((await request(`/boards/${boardId}/cards/${item.id}/start`, "POST")).status, 202);
+    // Refused without queueing: a run on current main during the drain, and any start while the PR waits on GitHub.
+    const refused = async (id: string, input: unknown, error: RegExp) => {
+      const reply = await request(`/boards/${boardId}/cards/${id}/start`, "POST", input);
+      assert.equal(reply.status, 400);
+      assert.match(reply.data.error, error);
+    };
+    await refused(review.id, { currentMain: true }, /run again on current main after the restart/);
+    await refused(waiting.id, undefined, /Waiting on GitHub CI/);
+    await refused(waiting.id, { currentMain: true }, /Waiting on GitHub CI/);
+
     // The queue survives the restart: the next process reads it from the database.
     const exited = new Promise(resolve => child.once("exit", resolve));
     child.kill("SIGTERM");
     await exited;
     const board = new Board(join(dataDir, "topiary.sqlite"));
-    try { assert.deepEqual(board.takeQueuedStarts(), [ready.id]); } finally { board.close(); }
+    try { assert.deepEqual(board.takeQueuedStarts(), [ready.id, done.id, running.id]); } finally { board.close(); }
   } finally {
     child.kill("SIGKILL");
     rmSync(home, { recursive: true, force: true });

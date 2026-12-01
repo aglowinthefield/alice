@@ -8,7 +8,7 @@ import { Board } from "../server/board.js";
 import { Worker } from "../server/worker.js";
 import { Integration } from "../server/integration.js";
 import { AutoReview } from "../server/auto-review.js";
-import { checksState, fastForwardMain, linkedPullRequest, type PullRequest } from "../server/github.js";
+import { checksState, fastForwardMain, findCardPullRequests, type PullRequest } from "../server/github.js";
 import { githubRepo, parsePullRequestUrl } from "../server/github-url.js";
 import { worktrunkVersion } from "../server/platform.js";
 import { fixture, type Fixture, git, commitArgs, waitFor, reviewedCard, approve, externalRow } from "./github-pr-fixture.js";
@@ -54,18 +54,19 @@ test("a card's PR is found by its topiary/<id> branch, and an attached PR link o
       { number: 8, url: "https://github.com/acme/widgets/pull/8", state: "OPEN", mergedAt: null, mergeCommit: null, headRefName: `topiary/${card.id}` },
       { number: 9, url: "https://github.com/acme/widgets/pull/9", state: "OPEN", mergedAt: null, mergeCommit: null, headRefName: "feature/custom-name" },
     ]);
-    assert.equal((await linkedPullRequest(f.github, "acme/widgets", card))?.number, 8, "the newest PR from the branch");
-    assert.deepEqual(f.calls().at(-1)?.slice(0, 6), ["pr", "list", "--repo", "acme/widgets", "--head", `topiary/${card.id}`]);
+    const linked = async (current: typeof card) => (await findCardPullRequests(f.github, "acme/widgets", [current])).get(current.id) as PullRequest | undefined;
+    assert.equal((await linked(card))?.number, 8, "the newest PR from the branch");
+    assert.ok(f.calls().at(-1)?.includes(`p0=topiary/${card.id}`), "looked up by branch");
     assert.throws(() => f.board.setPullRequestOverride(card.id, "https://example.com/pull/9"), /must look like/);
     assert.throws(() => f.board.setPullRequestOverride(card.id, "https://github.com/other/repo/pull/9"), /this board's remote is acme\/widgets/);
-    const linked = f.board.setPullRequestOverride(card.id, "https://github.com/acme/widgets/pull/9");
-    assert.equal(linked.prNumber, 9);
-    assert.equal(linked.prUrl, "https://github.com/acme/widgets/pull/9");
-    assert.equal((await linkedPullRequest(f.github, "acme/widgets", linked))?.headRefName, "feature/custom-name");
-    assert.deepEqual(f.calls().at(-1)?.slice(0, 3), ["pr", "view", "9"]);
+    const overridden = f.board.setPullRequestOverride(card.id, "https://github.com/acme/widgets/pull/9");
+    assert.equal(overridden.prNumber, 9);
+    assert.equal(overridden.prUrl, "https://github.com/acme/widgets/pull/9");
+    assert.equal((await linked(overridden))?.headRefName, "feature/custom-name");
+    assert.ok(f.calls().at(-1)?.includes("p0=9"), "looked up by number");
     const cleared = f.board.setPullRequestOverride(card.id, "");
     assert.equal(cleared.prOverrideUrl, null);
-    assert.equal((await linkedPullRequest(f.github, "acme/widgets", cleared))?.number, 8);
+    assert.equal((await linked(cleared))?.number, 8);
   } finally { f.cleanup(); }
 });
 
@@ -198,6 +199,7 @@ test("github-pr: a card starts from origin/main, Approve pushes and opens a PR, 
 
     // Open: stays in Review with the PR number and checks state; local main catches up with origin.
     f.setPrs([{ ...pr, headRefOid: pushed, statusCheckRollup: [{ status: "IN_PROGRESS", conclusion: "" }] }]);
+    const before = f.calls().length;
     await f.sync.syncBoard(f.repoBoard.id);
     assert.equal(f.board.getBoard(f.repoBoard.id)?.integrationError, "");
     let current = f.board.getCard(card.id)!;
@@ -207,8 +209,7 @@ test("github-pr: a card starts from origin/main, Approve pushes and opens a PR, 
     assert.equal(current.reviewWait, "github", "a pushed PR waiting on CI is not your turn");
     assert.deepEqual(f.board.cardCounts()[f.repo], { reviewWaiting: 1 });
     assert.equal(git(f.repo, "rev-parse", "main"), upstreamTip, "local main fast-forwarded to origin/main");
-    const listCalls = f.calls().filter(call => call[0] === "pr" && call[1] === "list" && !call.includes("--head"));
-    assert.equal(listCalls.length, 1, "one batched gh pr list per board per tick");
+    assert.equal(f.calls().slice(before).filter(call => call[0] === "pr" || call[1] === "graphql").length, 1, "one pull request query per board per tick");
 
     // Merged on GitHub, but the merge commit is not on origin/main yet: stay in Review.
     const elsewhere = join(f.dir, "elsewhere");

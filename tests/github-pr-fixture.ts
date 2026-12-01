@@ -12,9 +12,14 @@ import { GitHub, GitHubSync, type PullRequest } from "../server/github.js";
 // Shared by the github-pr*.test.ts files, which are split by topic so CI's shards can run them in parallel.
 //
 // A local bare repository plays origin and a fake `gh` on PATH plays GitHub. The fake keeps its pull requests
-// in prs.json, logs each call to calls.log, fails every call but --version while auth-fail exists, and fails the batched
-// `pr list` (no --head) with GitHub's 504 while list-fail exists. `gh api` answers main's rulesets from rules.json
-// (none by default) and its branch protection from protection.json (unprotected by default).
+// in prs.json, logs each call to calls.log, and fails every call but --version while auth-fail exists. `gh pr list` keeps
+// gh's --limit (30 by default). `gh api graphql` answers the sync's pull request query from prs.json, where a PR with a
+// `repo` belongs to that repository alone, and gives checks 100 to a page as GitHub does and every PR the thread in
+// pr-comments.json. Per PR, `reviewsError` gets GitHub's error for its reviews, `checksPageFail` fails its later pages of
+// checks, and `commentsTimeout` times out any query asking for its comments. The query fails with GitHub's 504 when it
+// asks for more than one PR while query-fail exists, and graphql-body.json replaces any answer with raw output.
+// `gh api` answers main's rulesets from rules.json (none by default) and its branch protection from protection.json
+// (unprotected by default).
 const fakeGh = `#!/usr/bin/env node
 const fs = require("node:fs"), path = require("node:path");
 const dir = process.env.FAKE_GH_DIR, args = process.argv.slice(2), file = path.join(dir, "prs.json");
@@ -28,8 +33,7 @@ if (fs.existsSync(path.join(dir, "auth-fail"))) { console.error("You are not log
 if (args[0] === "auth" && args[1] === "status") { console.log("Logged in to github.com"); process.exit(0); }
 if (args[0] === "pr" && args[1] === "list") {
   const head = flag("--head");
-  if (!head && fs.existsSync(path.join(dir, "list-fail"))) { console.error("HTTP 504: 504 Gateway Timeout (https://api.github.com/graphql)"); process.exit(1); }
-  console.log(JSON.stringify(prs.filter(pr => !head || pr.headRefName === head).reverse().map(pick)));
+  console.log(JSON.stringify(prs.filter(pr => !head || pr.headRefName === head).reverse().slice(0, Number(flag("--limit") ?? 30)).map(pick)));
   process.exit(0);
 }
 if (args[0] === "pr" && args[1] === "view") {
@@ -61,9 +65,57 @@ if (args[0] === "run" && args[1] === "view") {
   process.stdout.write(fs.readFileSync(log, "utf8")); process.exit(0);
 }
 if (args[0] === "api" && args[1] === "graphql") {
-  const file = path.join(dir, "pr-comments.json");
-  console.log(fs.existsSync(file) ? fs.readFileSync(file, "utf8") : JSON.stringify({ data: { repository: { pullRequest: { comments: { nodes: [] }, reviews: { nodes: [] } } } } }));
-  process.exit(0);
+  if (args.some(arg => arg.startsWith("query=mutation"))) { console.log("{}"); process.exit(0); }
+  // graphql-body.json replaces the answer with { body, repeat, exit }: raw output, as a broken or oversized response.
+  const raw = path.join(dir, "graphql-body.json");
+  if (fs.existsSync(raw)) { const { body, repeat, exit } = JSON.parse(fs.readFileSync(raw, "utf8")); process.exitCode = exit; process.stdout.write(body.repeat(repeat)); return; }
+  const query = args.find(arg => arg.startsWith("query=")) ?? "", variable = name => args.find(arg => arg.startsWith(name + "="))?.slice(name.length + 1);
+  const named = pattern => args.flatMap((arg, i) => /^-[fF]$/.test(args[i - 1] ?? "") && pattern.test(arg) ? [arg.slice(0, arg.indexOf("="))] : []);
+  const check = item => item.context ? { __typename: "StatusContext", context: item.context, state: item.state, targetUrl: item.targetUrl, createdAt: item.startedAt }
+    : { __typename: "CheckRun", name: item.name, status: item.status, conclusion: item.conclusion, startedAt: item.startedAt, completedAt: item.completedAt, detailsUrl: item.detailsUrl,
+      checkSuite: { workflowRun: item.workflowName ? { workflow: { name: item.workflowName } } : null } };
+  // A page's cursor is the index of its first check; a PR's head commit is C_<number>.
+  const page = (pr, from) => { const all = pr.statusCheckRollup ?? []; return { pageInfo: { hasNextPage: all.length > from + 100, endCursor: String(from + 100) }, nodes: all.slice(from, from + 100).map(check) }; };
+  const errors = [], reply = data => {
+    // Like gh, print the partial data and fail when GraphQL reports errors.
+    console.log(JSON.stringify({ data, ...(errors.length ? { errors } : {}) }));
+    if (errors.length) { console.error("gh: " + errors.map(error => error.message).join("\\n")); process.exit(1); }
+    process.exit(0);
+  };
+  // Later pages of checks: c0, c1, ... a commit each, a0, a1, ... its cursor. A PR with checksPageFail fails them.
+  const commits = named(/^c\\d+=/);
+  if (commits.length) {
+    const data = {};
+    for (const alias of commits) {
+      const pr = prs.find(item => "C_" + item.number === variable(alias));
+      data[alias] = pr && !pr.checksPageFail ? { statusCheckRollup: { contexts: page(pr, Number(variable("a" + alias.slice(1)))) } } : null;
+      if (pr?.checksPageFail) errors.push({ path: [alias], message: "Something went wrong while executing your query." });
+    }
+    reply(data);
+  }
+  // The lookups are the p0, p1, ... variables: -F for a PR number, -f for a head branch. A PR with a repo field belongs
+  // to that repository only.
+  const lookups = named(/^p\\d+=/).map(alias => [alias, args[args.indexOf(alias + "=" + variable(alias)) - 1] === "-F" ? Number(variable(alias)) : variable(alias)]);
+  if (lookups.length > 1 && fs.existsSync(path.join(dir, "query-fail"))) { console.error("HTTP 504: 504 Gateway Timeout (https://api.github.com/graphql)"); process.exit(1); }
+  const repo = variable("owner") + "/" + variable("name"), here = prs.filter(pr => !pr.repo || pr.repo === repo);
+  const found = lookups.map(([alias, lookup]) => [alias, lookup, typeof lookup === "string" ? here.filter(pr => pr.headRefName === lookup).reverse()[0] : here.find(pr => pr.number === lookup)]);
+  // A PR with commentsTimeout times out any query that asks for its comments.
+  if (query.includes("comments(last") && found.some(([, , pr]) => pr?.commentsTimeout)) { console.error("HTTP 504: 504 Gateway Timeout (https://api.github.com/graphql)"); process.exit(1); }
+  const thread = fs.existsSync(path.join(dir, "pr-comments.json")) ? JSON.parse(fs.readFileSync(path.join(dir, "pr-comments.json"), "utf8")).data.repository.pullRequest : { comments: { nodes: [] }, reviews: { nodes: [] } };
+  const node = (pr, at) => {
+    if (pr.reviewsError) errors.push({ path: [...at, "reviews"], message: "Something went wrong while executing your query." });
+    return { number: pr.number, url: pr.url, state: pr.state, mergedAt: pr.mergedAt ?? null, mergeCommit: pr.mergeCommit ?? null, headRefName: pr.headRefName,
+      headRefOid: pr.headRefOid ?? "", isDraft: !!pr.isDraft, mergeable: pr.mergeable ?? "UNKNOWN",
+      commits: { nodes: [{ commit: { id: "C_" + pr.number, statusCheckRollup: { contexts: page(pr, 0) } } }] },
+      ...(query.includes("comments(last") ? { ...thread, ...(pr.reviewsError ? { reviews: null } : {}) } : {}) };
+  };
+  const repository = {};
+  for (const [alias, lookup, pr] of found) {
+    if (typeof lookup === "string") { repository[alias] = { nodes: pr ? [node(pr, ["repository", alias, "nodes", 0])] : [] }; continue; }
+    repository[alias] = pr ? node(pr, ["repository", alias]) : null;
+    if (!pr) errors.push({ path: ["repository", alias], message: "Could not resolve to a PullRequest with the number of " + lookup + "." });
+  }
+  reply({ repository });
 }
 // Issue comments made through the REST API (Topiary's status comment) live in issue-comments.json; comment-error fails them too.
 if (args[0] === "api" && /\\/issues\\/(\\d+\\/comments|comments\\/\\d+)$/.test(args.find(arg => arg.startsWith("repos/")) ?? "")) {

@@ -40,7 +40,7 @@ Besides Pi, the server runs these as your user:
 - **Repository hooks**: `pre-commit` and `commit-msg` when Topiary commits, and `pre-push` when it pushes. Hooks are code from the repository, which the agent may have edited.
 - **A `pre-push` dry run at Review**, on pull-request boards without unattended review or automatic pull requests (those push at Review anyway). A later push of that exact commit skips the hook with `--no-verify`.
 - **`wt`** ([Worktrunk](https://worktrunk.dev)), when installed: `wt hook pre-start` and `post-start` in each new worktree, `wt step rebase`, and `wt remove`. Those hooks run commands from the repository's `.config/wt.toml`. Set `TOPIARY_WT_BIN=` (empty) to skip them.
-- **`gh`**, for boards with a GitHub remote: reads (`gh api` for branch rules and protection, `gh pr list`, `gh pr view`, `gh run view --log-failed`, PR comments over GraphQL) and writes (`gh pr create`, `gh pr comment`, `gh pr ready`, and a reaction on `/topiary` comments it acts on).
+- **`gh`**, for boards with a GitHub remote: reads (`gh api` for branch rules and protection, `gh pr list`, `gh pr view`, `gh run view --log-failed`, card PRs with their checks and comments over GraphQL) and writes (`gh pr create`, `gh pr comment`, `gh pr ready`, and a reaction on `/topiary` comments it acts on).
 - **`pi --list-models`**, to fill the model pickers.
 - **`scripts/update.sh`**, under `topiary service`: a `git fetch` of Topiary's own checkout every 2 minutes. Installing (fast-forward, `npm install`, and a UI build) runs on its own when every pending change is UI-only or nothing is running, and otherwise waits for **Update and restart** when the update needs a restart.
 

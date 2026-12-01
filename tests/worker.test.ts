@@ -1422,7 +1422,9 @@ test("a normal long run that keeps changing files is not flagged", async () => {
   const f = stuckFixture("long");
   try {
     const run = f.worker.start(f.board.getCard(f.card.id)!);
-    await waitFor(() => f.board.getRun(run.id)?.status !== "running", 15_000);
+    // Past IDLE_TURNS_BEFORE_CHANGE, so a worker that never saw a change would flag it. Each turn waits for Topiary's
+    // three Git calls on the worktree, about 240 ms a turn on a Windows CI runner, so 80 turns take about 20 s there.
+    await waitFor(() => f.board.getRun(run.id)?.status !== "running", 60_000);
     const finished = f.board.getRun(run.id)!;
     assert.equal(finished.status, "review", finished.error ?? "");
     assert.ok(finished.turns >= 80, `ran ${finished.turns} turns`);

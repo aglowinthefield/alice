@@ -2,8 +2,10 @@ import { mkdirSync, renameSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { Board, Card } from "./board.js";
 import { attachmentPath } from "./attachments.js";
+import type { StagedUpload as StagedUploadWire } from "../shared/api.js";
 
-export type StagedUpload = { id: string; repo: string; name: string; type: string; size: number };
+/** A staged upload as the API answers it, and the board's repository it was uploaded to. */
+export type StagedUpload = StagedUploadWire & { repo: string };
 
 /**
  * Files uploaded for a card that doesn't exist yet. The new-card dialog uploads them first, then the create that lists

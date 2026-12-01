@@ -520,4 +520,4 @@ v0.2.0 lands through a pull request that sets the version and adds the written `
 
 Don't run `npm run release -- 0.2.0` for this release. It inserts a second `## 0.2.0` section, built from merge commit subjects, above the written one, and the workflow publishes the first match.
 
-For a later release, `npm run release -- <version>` on a clean checkout of `main` sets the version in `package.json`, `package-lock.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml` and `src-tauri/Cargo.lock`. It adds a `CHANGELOG.md` section from the merge commit subjects since the last `v*` tag, commits, and creates the tag. It doesn't push.
+For a later release, `npm run release -- <version>` on a clean checkout of `main` sets the version in `package.json`, `package-lock.json`, `docs/openapi.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml` and `src-tauri/Cargo.lock`. It adds a `CHANGELOG.md` section from the merge commit subjects since the last `v*` tag, commits, and creates the tag. It doesn't push.

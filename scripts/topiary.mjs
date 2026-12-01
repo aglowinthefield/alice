@@ -77,6 +77,9 @@ async function request(origin, path, method = "GET", input, timeoutMs = 10000) {
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (error) {
+    // Node's fetch also gives up on response headers after 5 minutes, whatever the signal allows.
+    if (error?.name === "TimeoutError" || error?.cause?.code === "UND_ERR_HEADERS_TIMEOUT")
+      throw Object.assign(new Error(`Topiary at ${origin.origin} did not answer within ${Math.round(Math.min(timeoutMs, 300_000) / 1000)} s; it may still be working`), { timedOut: true });
     throw new Error(`Cannot reach Topiary at ${origin.origin}: ${plain(error instanceof Error ? error.message : error)}`);
   }
   const data = await response.json().catch(() => null);
@@ -455,8 +458,10 @@ async function main() {
     // One confirmation per preview: a second --yes needs a new list.
     await savePreview(key, null);
     const result = await approveInOrder(cards, async card => {
-      // Merges can take minutes.
-      const reply = await request(origin, `${path}/cards/${card.id}/approve`, "POST", { agentApproved: true }, 10 * 60_000);
+      // Merges can take minutes, and commit hooks run in them; 5 minutes is as long as Node's fetch waits.
+      let reply;
+      try { reply = await request(origin, `${path}/cards/${card.id}/approve`, "POST", { agentApproved: true }, 5 * 60_000); }
+      catch (error) { throw error.timedOut ? new Error(`${error.message}. The merge may still finish: check this card before approving the rest`) : error; }
       // Anything but this card, now Done, means the approval did not land as expected: stop rather than carry on.
       if (reply?.id !== card.id || reply.status !== "done") throw new Error("Topiary's reply did not show this card approved and Done; check it before approving the rest");
     });

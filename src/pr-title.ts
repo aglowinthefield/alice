@@ -1,14 +1,11 @@
+import type { SemanticTitleRules } from "../shared/api.js";
+
 /**
  * The semantic-PR title rules a repository enforces, read from its amannn/action-semantic-pull-request workflow
  * or a Semantic Pull Requests app config. Shared by the server (which refuses a bad title before pushing) and the
  * Approve dialog (which flags it while the operator edits).
  */
-export type SemanticTitleRules = {
-  types: string[];
-  scopes: string[];
-  requireScope: boolean;
-  source: string;
-};
+export type { SemanticTitleRules };
 
 // amannn/action-semantic-pull-request's default types when the workflow lists none.
 export const defaultSemanticTypes = [

@@ -31,10 +31,13 @@ Topiary's first tagged release. Later releases upgrade from this one. If you run
 - A free agent slot goes to a waiting agent review or automatic pull request before pickup starts another card, so finished cards no longer pile up in Review with nothing reviewing them. Pull request drafts outside an agent review take an agent slot while Pi writes them and wait for one when the machine is full. A draft you ask for in the pull request dialog starts at once.
 - A failed or interrupted automatic run no longer pauses pickup. Its card waits for you and the next Ready card starts. Only an authentication or billing refusal from the provider still pauses pickup, since every card would fail the same way.
 - A run cut off by a server restart whose Pi process is gone no longer waits in Interrupted for you to click Release. Its card moves to Failed and starts again once, waiting for a free run slot; if the attempt before it was also interrupted, the card stays in Failed. Only a run whose Pi may still be running keeps the Interrupted banner.
+- A work prompt over 15,000 characters goes to Pi as a file Pi reads, so a long card or many review comments no longer stop a run from starting on Windows or Linux. The limit of 25 review comments per request is gone.
 
 ### Agent review
 
 - The agent reviewer runs the repository's checks itself instead of sending a card back for missing proof. It gets the implementer's report and the card's attachments, and opens attached screenshots to judge them.
+- The agent reviewer has the board's run time limit, 60 minutes by default, instead of a fixed 20 minutes, so a repository with a long test suite gets a verdict.
+- A finished review counts whatever the length of its reason, change comments or checks; only a malformed verdict is refused. A comment past GitHub's 65,536-character limit is cut to fit, with a note.
 - When the reviewer hands a card to you, it lists the checks only a person can do (a device run, a look at both themes, staging) as checkboxes on the card. Ticks are saved per attempt, a re-review that replaces the list starts it fresh, and `topiary show` prints the list.
 - A second agent review starts from the first one's findings: it checks each change it asked for as fixed, partly fixed, not fixed or not a real problem, then reviews what changed since and the rest of the diff. When several findings are one kind of problem, it names the kind, and the implementer is asked to fix every instance.
 - Cards show how often the reviewer sent them back, for example 1/2, and say when the next request for changes goes to you.
@@ -53,12 +56,13 @@ Topiary's first tagged release. Later releases upgrade from this one. If you run
 - The Review tab opens with the files the run saved with `topiary attach`, above the diff: screenshots as thumbnails that open at their natural size, other files as download links.
 - Topiary's commits and merges use your Git name and email instead of `Topiary <topiary@localhost>`, so a commit signed with your key shows as verified.
 - A file that conflicts on 3 or more cards within 14 days gets a notice on its board, with a structural fix such as generating the file, ordering the cards with dependencies, or `merge=union` for prose and list files. **Dismiss** hides it until the file conflicts again.
+- A review diff whose Git output overflows says which command printed too much, and a patch over 8 MB shows the viewer's usual 2 MB refusal.
 
 ### Pull requests
 
 - Pull-request boards draft the PR and run the repository's commit and pre-push hooks when a run reaches Review, so **Approve and open PR** opens with the draft ready and pushes without running the hooks again. A hook that fails at Review goes back to the agent, up to 2 times in a row.
 - A card the agent reviewer hands to you, or sends back too often, still gets a draft pull request with its findings.
-- The pull request drafter works on diffs of any size. Before, a run that changed more than 200 files or 2 MB failed to open a pull request.
+- The pull request drafter works on diffs of any size. Before, a run that changed more than 200 files or 2 MB failed to open a pull request. It sends Pi its prompt on stdin, so a long template and patch no longer stop it on Windows.
 - **Approve and update PR #N** pushes to the open PR without a confirmation prompt.
 - Topiary keeps one status comment per pull request and edits it in place. Its PR comments end in a plain-text "Posted by Topiary" line instead of an icon loaded from GitHub.
 - A Failed card whose pull request someone fixes and merges on GitHub goes to Done.
@@ -74,11 +78,13 @@ Topiary's first tagged release. Later releases upgrade from this one. If you run
 - Closing a card without merging asks why: duplicate, wrong approach, not needed, superseded, or other with a note. `topiary close CARD --reason duplicate` and the iOS app do the same, and Statistics counts closes by reason.
 - Marking a card with run work Done points you to **Close without merging** or `topiary close CARD_ID`, which works from Triage, Ready, Failed and Review.
 - You decide a run's follow-ups while you review its card: **Start** makes one a Ready card and **Drop** closes it without a run. A row shows the follow-up's current title and acts only on that card, and an open report checks the list every 4 seconds.
+- A plan keeps all its subtasks. Before, a plan of more than 20 was refused after the planning run had finished.
 
 ### Boards and the web app
 
 - With no boards, Topiary opens a setup screen. It runs the `topiary doctor` checks with the fix for each problem, asks for a repository, and offers a first card with its expected cost (about $0.10 to $0.50). The card waits in Triage, so nothing paid starts until you move it.
-- Topiary takes its look from the @house registry: ink on paper, with a blue pen for Topiary's own marks. Today has one title over dense rows with Approve, Run again and Close, and card statuses share the house's seven tones.
+- Topiary has its own look, house-topiary, as the Default palette: faint sage paper in light, Everforest's dark hard in dark, a Fraunces display title, and cards edged in hairlines, with only failed cards keeping a status stripe.
+- Today has two columns. Stale reviews, the rest of Needs you and Agent approved, each with Approve, Run again and Close, sit on the left. In progress and Finished since your last visit sit on the right, and a running card shows a small growing hedge.
 - Topiary's mark and repository icons are pixel trees and wild plants, in the web app, on iOS and in the favicon. Each board moves to a tree once, and the old icon images stay in `public/icons` so old PR comments still show theirs.
 - Empty lanes stay collapsed, and lanes holding only Done or archived cards start collapsed. The Auto-collapse checkbox and its `autoCollapseEmptySwimlanes` setting are gone.
 - Statistics has a **Churn** panel with one row per board and week: runs, runs per card, rework's share of spend by reason, agent reviewer send-backs by reason, runs that timed out or that you stopped, and the cards with the most runs.
@@ -94,6 +100,7 @@ Topiary's first tagged release. Later releases upgrade from this one. If you run
 - `topiary tui` looks like the web board and fills the terminal, with a board sidebar, Today on `0`, mouse support, and `/` to find a card.
 - `topiary running [--watch]` shows what Topiary is doing on every board, sized for a terminal pane about 40 columns wide. A Herdr plugin in `herdr/` opens it as a narrow split; see the CLI section of `docs/reference.md` to install it.
 - `topiary open [CARD_ID]` opens the board, or a card, in the browser and prints the URL.
+- A CLI request that times out says Topiary didn't answer in time and may still be working, instead of "Cannot reach Topiary".
 - `topiary doctor` names the server it reached and whether it's local or remote, checks Node, Git, your Git identity, Pi and its models, gh, Worktrunk and the data directory side by side, and ends with `INFO` rows on the CLI and server. It fails `pi models` when Pi prints "No models available".
 
 ### Security
@@ -112,6 +119,7 @@ Topiary's first tagged release. Later releases upgrade from this one. If you run
 ### API and development
 
 - Every API route is declared once in a route table in `server/index.ts`, with Zod schemas for its path parameters and request body. A body that fails its schema answers 400 with an `issues` list naming each field that failed.
+- `docs/openapi.json` (OpenAPI 3.1) is the API's contract for other clients, generated by `npm run openapi` from `server/contract.ts`. It covers every route's parameters, request body and responses, including the chat event stream. The build fails when it is out of date, and a test checks every route's answer against its schema.
 - `npm run build`, and so CI, runs [knip](https://knip.dev) and fails on unused files, dependencies and exports.
 - CI splits the test files into three jobs per OS, with the build in the first, so a pull request's checks finish in about 9 minutes instead of 15.
 - Docs and examples use generic host names such as `topiary.example.ts.net`. The iOS scripts need `MAC_HOST` and `TOPIARY_URL` set.

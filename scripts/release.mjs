@@ -85,6 +85,10 @@ function main() {
   if (existsSync(join(root, "package-lock.json"))) {
     bump("package-lock.json", bumpJson("package-lock.json", version, [(d) => d, (d) => d.packages?.[""]]));
   }
+  // The API contract carries the package version; the build fails when the two differ.
+  if (existsSync(join(root, "docs/openapi.json"))) {
+    bump("docs/openapi.json", bumpJson("docs/openapi.json", version, [(d) => d.info]));
+  }
   if (existsSync(join(root, "src-tauri/tauri.conf.json"))) {
     bump("src-tauri/tauri.conf.json", bumpJson("src-tauri/tauri.conf.json", version, [(d) => d]));
   }

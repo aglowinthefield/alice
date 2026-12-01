@@ -22,6 +22,7 @@ What this domain refuses. Each id is written in full as `delivery/I1` elsewhere.
 ## Proposed invariants
 
 - One card has at most one open pull request. A squash merge on GitHub once led to a duplicate (card bf84a44b); promote once sync refuses to open a second.
+- On a card with acceptance criteria, the agent reviewer sends work back only for an unmet criterion, a regression, a broken persona invariant, a failing check or a bug the diff introduces; anything else it finds is a follow-up. On a re-review, a new finding about code unchanged since the previous review is a follow-up too. An open-ended card was sent back twice and handed off 4 more times for scope it never asked for (card cf67c9dd, $33); promote once reviews on such cards stop going round. Source: `reviewerPrompt` in `server/auto-review.ts`.
 
 ## Standing questions
 

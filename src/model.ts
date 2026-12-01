@@ -133,6 +133,8 @@ export type AutoReviewJob = {
   changes: string;
   /** JSON list of checks only a person can do, left by an approving or handing-off reviewer; empty when none. */
   humanChecks?: string;
+  /** JSON list of `{ title, body, key }` the agent reviewer left as follow-ups; empty when none. */
+  followUps?: string;
   /** JSON list of the indexes into `humanChecks` a person has ticked for this run; empty when none. */
   humanChecksTicked?: string;
   /** Goes up on every saved tick and every re-review; a save names the revision it was made on. */

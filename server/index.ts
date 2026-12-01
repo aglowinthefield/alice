@@ -611,9 +611,10 @@ const routes = routeTable([
     send(res, 200, board.updateCard(item.id, { ...cardInput(input), repo: repoBoard.repo, from: input.from, checked: input.checked }));
   }),
   route("GET", "/api/boards/:board/cards/:card/follow-ups", {}, ({ res, params, query }) => {
-    const { repoBoard, item } = cardOf(params), runId = query.get("runId");
-    if (!runId || !board.listRuns(item.id).some(run => run.id === runId)) throw new Error("runId must name one of this card's runs");
-    send(res, 200, board.listFollowUps(repoBoard.repo, runId));
+    // One runId per run whose follow-ups are shown: a reviewer suggestion carried over from an earlier attempt keeps its key.
+    const { repoBoard, item } = cardOf(params), runIds = [...new Set(query.getAll("runId"))], runs = new Set(board.listRuns(item.id).map(run => run.id));
+    if (!runIds.length || runIds.some(runId => !runs.has(runId))) throw new Error("runId must name one of this card's runs");
+    send(res, 200, runIds.flatMap(runId => board.listFollowUps(repoBoard.repo, runId)));
   }),
   route("GET", "/api/boards/:board/cards/:card/runs", {}, ({ res, params }) => send(res, 200, board.listRunsWithKinds(cardOf(params).item.id))),
   route("GET", "/api/boards/:board/cards/:card/auto-review", {}, ({ res, params }) => send(res, 200, board.listAutoReviewJobs(cardOf(params).item.id))),

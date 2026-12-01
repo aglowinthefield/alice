@@ -95,6 +95,11 @@ function revParseOrEmpty(cwd: string, ref: string): string {
 }
 const RECOVERY = "The earlier Pi session for this card was rejected by the model provider (invalid message history), so this is a fresh session that has none of its conversation. The card's worktree, branch and uncommitted edits are untouched and may hold that session's partial work: check `git status` and `git diff` first and build on them rather than starting over. Do not discard or reset existing changes. ";
 
+/**
+ * A longer work prompt goes to Pi in a file. Windows caps a whole command line at 32,767 characters and its quoting can
+ * double a prompt's length, so this leaves about 2,000 for the other arguments; Linux allows 128 KiB per argument.
+ */
+const maxInlinePromptChars = 15_000;
 /** Sent instead of the task prompt to the attempt that continues a timed-out run's session, which already holds the task. */
 export function continuationMessage(timedOut: Run): string {
   return `You ran out of time on the previous attempt: Topiary stopped attempt ${timedOut.attempt} at its run time limit. This attempt continues the same session with a fresh time limit, so the earlier instruction to stop starting new work no longer applies. Check \`git status\` and \`git diff\` to see where the work stands, then finish the remaining work and write your report as the first message of this session describes: what changed, what you verified, what remains, and any Follow-ups.`;
@@ -415,12 +420,15 @@ export class Worker {
     // The wrap-up extension watches this file; Topiary writes it once, shortly before the run timeout.
     const wrapUpFile = join(this.dataDir, "wrap-up", run.id);
     // The extension writes Pi's session file path here at startup.
-    const sessionRecord = `${wrapUpFile}.session`;
+    const sessionRecord = `${wrapUpFile}.session`, promptFile = `${wrapUpFile}.prompt.md`;
     try {
       mkdirSync(join(this.dataDir, "wrap-up"), { recursive: true });
       const models = piModelArgs(this.board.agentModelFor(card.repo, phase, run.attempt));
+      // Pi reads an `@file` argument into the first message, inside a <file> tag; see maxInlinePromptChars.
+      if (prompt.length > maxInlinePromptChars) writeFileSync(promptFile, prompt);
+      const promptArg = prompt.length > maxInlinePromptChars ? `@${promptFile}` : prompt;
       // IMPRESSION_SESSION=read: the agent gets Impression's memories, but its transcript is never uploaded or extracted.
-      child = spawnTree(this.piBin, ["--mode", "json", "--session-id", run.sessionId, ...models, "-e", wrapUpExtension, "--", prompt], { cwd: worktree, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...this.board.sharedCacheEnvFor(card.repo), ...(this.attach && { ...this.attach.env, TOPIARY_RUN_ID: run.id }), IMPRESSION_SESSION: "read", TOPIARY_WRAP_UP_FILE: wrapUpFile, TOPIARY_SESSION_RECORD: sessionRecord } });
+      child = spawnTree(this.piBin, ["--mode", "json", "--session-id", run.sessionId, ...models, "-e", wrapUpExtension, "--", promptArg], { cwd: worktree, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...this.board.sharedCacheEnvFor(card.repo), ...(this.attach && { ...this.attach.env, TOPIARY_RUN_ID: run.id }), IMPRESSION_SESSION: "read", TOPIARY_WRAP_UP_FILE: wrapUpFile, TOPIARY_SESSION_RECORD: sessionRecord } });
     } catch (error) { this.board.finish(run.id, "failed", String(error)); return this.board.getRun(run.id)!; }
     this.active.set(run.id, child);
     if (child.pid) this.board.attach(run.id, child.pid, worktree);
@@ -535,7 +543,7 @@ export class Worker {
     const cleanUpWrapUp = () => {
       try { const file = readFileSync(sessionRecord, "utf8").trim(); if (file) this.board.recordSessionFile(run.id, file); }
       catch { /* Pi never started its session, or an older extension ran; the next attempt after a timeout starts fresh. */ }
-      for (const path of [wrapUpFile, `${wrapUpFile}.tmp`, `${wrapUpFile}.delivered`, sessionRecord]) rmSync(path, { force: true });
+      for (const path of [wrapUpFile, `${wrapUpFile}.tmp`, `${wrapUpFile}.delivered`, sessionRecord, promptFile]) rmSync(path, { force: true });
     };
     child.on("error", (error) => { clearTimeout(wrapUpTimer); cleanUpWrapUp(); this.live.delete(run.id); this.board.finish(run.id, "failed", `Pi could not start: ${error.message}`); });
     child.on("close", (code, signal) => {

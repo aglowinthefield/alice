@@ -154,9 +154,14 @@ function progressLine(line: string): string {
 function runPi(piBin: string, prompt: string, cwd: string, models: string[], onProgress: (step: string) => void, signal?: AbortSignal): Promise<string> {
   // One turn, no tools: the prompt already carries the diff and the writing style, so skills, MCP and
   // AGENTS.md would only add startup time. Extensions stay on: the Anthropic OAuth and multi-pass plugins are extensions.
-  const args = ["--print", "--mode", "json", "--no-session", "--no-tools", "--no-mcp", "--no-skills", "--no-context-files", "--thinking", "low", ...models, "--", prompt];
+  // The prompt goes on stdin, as the reviewer's does: with a template and a full diff it can pass the 32,767 characters
+  // Windows allows on a command line.
+  const args = ["--print", "--mode", "json", "--no-session", "--no-tools", "--no-mcp", "--no-skills", "--no-context-files", "--thinking", "low", ...models];
   return new Promise((resolve, reject) => {
-    const child = spawnTree(piBin, args, { cwd, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, IMPRESSION_SESSION: "off" } });
+    const child = spawnTree(piBin, args, { cwd, stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, IMPRESSION_SESSION: "off" } });
+    // A drafter that exits without reading it fails on its exit code below, not on a broken pipe.
+    child.stdin?.on("error", () => {});
+    child.stdin?.end(prompt);
     let stdout = "", stderr = "", exceeded = false, replaced = false, stopped = false;
     // Stops Pi and what it started; killTree forces them if they outlast SIGTERM. The promise settles on `close`, once Pi is gone.
     const stop = () => {

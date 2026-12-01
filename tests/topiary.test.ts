@@ -888,7 +888,7 @@ test("running lists work on every board, then what waits for you, then the queue
     assert.equal(result.code, 0, result.stderr);
     const lines = result.stdout.trimEnd().split("\n").map(line => line.replace(/\t(\d+h \d+m|\d+m)\t/, "\tELAPSED\t"));
     assert.deepEqual(lines, [
-      "running\trun\tcard-run\t/tmp/topiary-project\tELAPSED\tbash\tFix the login redirect",
+      `running\trun\tcard-run\t${board.repo}\tELAPSED\tbash\tFix the login redirect`,
       "running\treview\tcard-review\t/tmp/other-project\tELAPSED\tread\tRaise small labels",
       "running\trun\tcard-run2\t/tmp/other-project\tELAPSED\tedit\tTab here and a line",
       "running\tdraft\tcard-draft\t/tmp/other-project\tELAPSED\t-\tDraft me",
@@ -897,7 +897,7 @@ test("running lists work on every board, then what waits for you, then the queue
       "waiting\tcard-approved\t/tmp/other-project\tAgent approved\tAgent liked it",
       "waiting\tcard-draft\t/tmp/other-project\tPR ready\tDraft me",
       "waiting\tcard-pr-failed\t/tmp/other-project\tPR ready\tOpen failed",
-      "waiting\tcard-broken\t/tmp/topiary-project\tfailed\tBroken build",
+      `waiting\tcard-broken\t${board.repo}\tfailed\tBroken build`,
       "queued\t8\truns:5\treviews:1\tdrafts:1\tprs:1",
     ]);
     assert.ok(lines.every(line => line.split("\t").length === { running: 7, waiting: 5, queued: 6 }[line.split("\t")[0]]), "every record keeps its column count");

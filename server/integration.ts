@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { Board, RunLimitError, type Card } from "./board.js";
+import { Board, RunLimitError, type AutoReviewJob, type Card } from "./board.js";
 import { loopGuards } from "./repo-limits.js";
 import { mergesLocally } from "../shared/card-state.js";
 import { boardGithubRepo, fetchOrigin, type GitHub, postPullRequestComment, updatePullRequestStatus } from "./github.js";
@@ -491,6 +491,21 @@ export class Integration {
   // Cheap staleness check: the fingerprint alone, without building any patches.
   reviewFingerprint(card: Card): string { return this.snapshot(card, false).fingerprint; }
 
+  /**
+   * The card's latest agent review when it stopped without a verdict (see `Board.reviewAgainJob`) and the work is
+   * unchanged since, so another review sees exactly what it did. Git runs only for such a card.
+   */
+  reviewAgainJob(card: Card): AutoReviewJob | undefined {
+    const job = this.board.reviewAgainJob(card.id);
+    try { return job && this.reviewFingerprint(card) === job.fingerprint ? job : undefined; }
+    catch { return undefined; } // A missing or moved worktree has nothing to review.
+  }
+  /** Review again: queues `reviewAgainJob`'s run for another agent review and returns the card, or throws when it no longer may. */
+  reviewAgain(card: Card): Card {
+    this.board.reviewAgain(card.id, this.reviewAgainJob(card)?.runId ?? "");
+    return this.board.getCard(card.id)!;
+  }
+
   /** The fingerprint and the work it covers (run, tree and diff base), from one snapshot. */
   reviewState(card: Card): { fingerprint: string; work: string } {
     const { fingerprint, work } = this.snapshot(card, false);
@@ -954,6 +969,16 @@ export class Integration {
       if (pushedBy === "operator" && this.board.autoReviewHandoff(run.id) !== null) {
         await github.ready(slug, pr.number);
         this.board.resolveHandoff(run.id);
+      }
+      // An agent approval of a run whose PR is still the draft Topiary opened for an earlier hand-off on it (a review
+      // that stopped without a verdict, then Review again) makes that draft ready, as Approve would. If GitHub refuses,
+      // the error leaves the card in Review for a person, whose Approve marks it ready, instead of waiting on GitHub.
+      // Only a draft whose branch is now exactly the approved commit is marked ready: if origin had commits the reviewer
+      // never saw ("on-origin", which fast-forwarded the worktree to them), the draft stays for a person to review.
+      if (pushedBy === "agent-review" && existing?.state === "OPEN" && existing.isDraft && card.prPushedRunId === run.id) {
+        if (state !== "push") throw new Error(`The agent reviewer approved, but draft pull request #${pr.number} has commits on origin that it did not review, so Topiary left it a draft. Refresh the diff and review the work`);
+        try { await github.ready(slug, pr.number); }
+        catch (error) { throw new Error(`The agent reviewer approved, but Topiary could not mark draft pull request #${pr.number} ready for review: ${error instanceof Error ? error.message : String(error)}. Approve marks it ready`); }
       }
       this.board.recordPullRequest(card.id, { number: pr.number, url: pr.url, state: "OPEN" });
       this.board.recordPullRequestPush(card.id, run.id);

@@ -173,6 +173,9 @@ class PublicReviewError extends Error {}
 /** A reviewer process or verdict failure; its message may hold reviewer stderr, so it stays local. */
 class ReviewerError extends Error {}
 
+/** A person's Review again found work other than its stopped review saw; see `AutoReview.process`. */
+class RetryCancelled extends Error {}
+
 /** The reviewer's findings as text for a person: the reason, then each requested change. */
 function findingsText(verdict: ReviewerVerdict): string {
   const changes = verdict.changes?.map(change => `- \`${change.path}${change.line ? `:${change.line}` : ""}\`: ${change.comment}`).join("\n");
@@ -305,12 +308,22 @@ export class AutoReview {
     return now.onlyMainMoved && this.board.keepAutoReview(card.id, run.id, previous.runId, now.fingerprint);
   }
   private async process(card: Card, run: Run, repoBoard: RepoBoard): Promise<void> {
+    /**
+     * A person's Review again (see `Board.reviewAgain`) is for the work its stopped review saw, kept with the job so a
+     * restart does not lose it. The work is checked against it at the snapshot below and again after the last await,
+     * just before Pi starts; on any difference the retry is cancelled, nothing is spent or pushed, and the job goes back
+     * to the stopped review. Topiary's own requeue for work it updated clears it, so that review always runs.
+     */
+    const retry = this.board.queuedRetry(run.id)?.fingerprint ?? "";
+    const sameRetryWork = (now: string) => { if (retry && now !== retry) throw new RetryCancelled(); };
     if (this.keepHandoff(card, run)) return;
     try { this.board.beginAutoReview(card.id, run.id); }
     catch { return; } // Another action changed the candidate before it could be claimed.
     let fingerprint = "", work = "", reviewedWork = "";
     /** Whether the hand-off below comes from the work alone, so `keepHandoff` may reuse it; never a reviewer failure. */
     let fromWorkAlone = false;
+    /** Whether the reviewer gave a verdict. A review that stops before one may be queued again by a person. */
+    let verdictGiven = false;
     /** Why the approval may no longer act on its own: unattended review was turned off, or back on, during the review. */
     const settingsChanged = () => {
       const current = this.board.getBoard(repoBoard.id);
@@ -332,6 +345,7 @@ export class AutoReview {
     try {
       const diff = this.integration.reviewSummary(card, needsPatchSize(repoBoard));
       fingerprint = diff.fingerprint;
+      sameRetryWork(fingerprint);
       work = diff.work;
       reviewedWork = diff.base ? JSON.stringify({ base: diff.base, tree: diff.tree, text: cardText(card) }) : "";
       if (!diff.paths.length) throw new PublicReviewError("Nothing changed on this card, so there is nothing to review");
@@ -354,12 +368,15 @@ export class AutoReview {
       const reviewed: ReviewedWork = { base: replayBase, tree: work.split(":")[1] ?? "" };
       const evidence: ReviewEvidence = { report: run.report, files: attachments.map(item => ({ path: attachmentPath(this.integration.dataDir, item), name: item.name, type: item.type })), previous: await this.previousReview(card.id, run, worktree, reviewed) };
       const prompt = reviewerPrompt(card, promptDiff(diff.paths, base), evidence, pullRequests, personaPaths(worktree));
+      // Nothing awaits between here and Pi starting in the worktree, so a retry reviews exactly the work checked here.
+      if (retry) sameRetryWork(this.currentFingerprint(card.id));
       this.board.setAutoReviewProgress(run.id, "The reviewer agent is reading the diff and running checks…");
       let verdict: ReviewerVerdict;
       try {
         const stream = await this.review(prompt, card.repo, run.worktree, run.id, piModelArgs(this.board.agentModelFor(card.repo, "review")));
         verdict = reviewerVerdict(stream);
       } catch (error) { throw new ReviewerError(error instanceof Error ? error.message : String(error)); }
+      verdictGiven = true;
       const latest = this.board.getCard(card.id);
       if (!latest || latest.title !== card.title || latest.body !== card.body) throw new PublicReviewError("Card changed during agent review");
       stillSameWork(latest, "agent review");
@@ -426,11 +443,18 @@ export class AutoReview {
         this.board.finishAutoReview(run.id, "needs_human", `Agent approved, but the push did not reach a pull request (the pre-push hook may have sent it back to the implementer): ${verdict.reason}`, fingerprint, undefined, "", checks);
       }
     } catch (error) {
+      if (error instanceof RetryCancelled) {
+        this.board.cancelReviewAgain(card.id, run.id);
+        console.log(`Auto-review cancelled Review again on card ${card.id}: the work changed after it was queued`);
+        return;
+      }
       const reason = error instanceof Error ? error.message : "Unknown auto-review failure";
       // Reviewer stderr can hold secrets, so the public pull request note never carries it. Only errors Topiary wrote
       // for this purpose are published; push, hook, git and reviewer failures stay local.
       const publicReason = error instanceof PublicReviewError ? reason : error instanceof ReviewerError ? "the agent reviewer failed or gave no usable verdict" : "Topiary hit an error; see the card's auto-review details";
-      this.board.finishAutoReview(run.id, "needs_human", reason, fingerprint, undefined, `The agent review stopped before a verdict: ${publicReason}`, { humanChecks: approvedChecks, reviewedWork: fromWorkAlone ? reviewedWork : "" });
+      // Topiary's own refusals (nothing changed, too big, binary, no worktree) would refuse the same work again.
+      const noVerdict = !verdictGiven && !(error instanceof PublicReviewError);
+      this.board.finishAutoReview(run.id, "needs_human", reason, fingerprint, undefined, `The agent review stopped before a verdict: ${publicReason}`, { humanChecks: approvedChecks, reviewedWork: fromWorkAlone ? reviewedWork : "", noVerdict });
       console.error(`Auto-review left card ${card.id} for a human: ${reason}`);
     }
   }
@@ -438,6 +462,11 @@ export class AutoReview {
    * The agent reviewer's send-back of the last attempt before `run` that reached review, as the worker handed it to the
    * implementer: not when a person requested changes on that attempt, since those went instead. `now` is this review's work.
    */
+  /** The card's work fingerprint now, or "" when the card left Review or its worktree cannot be read: never the work a retry expects. */
+  private currentFingerprint(cardId: string): string {
+    const card = this.board.getCard(cardId);
+    try { return card ? this.integration.reviewFingerprint(card) : ""; } catch { return ""; }
+  }
   private async previousReview(cardId: string, run: Run, cwd: string, now: ReviewedWork): Promise<PreviousReview | undefined> {
     const previous = this.board.listRuns(cardId).find(item => item.attempt < run.attempt && item.status === "review");
     if (!previous || this.board.hasRequestedChanges(cardId, previous.id)) return undefined;

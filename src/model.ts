@@ -139,6 +139,8 @@ export type AutoReviewJob = {
   humanChecksRevision?: number;
   /** Goes up only when a re-review replaces the list, so ticks still saving never show on the new one. */
   humanChecksGeneration?: number;
+  /** True on the latest review when it stopped without a verdict and the work is unchanged since: Review again queues another. */
+  reviewAgain?: boolean;
 } & UsageFields;
 export type TopiarySettings = {
   confirmRunStart: boolean;

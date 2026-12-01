@@ -94,6 +94,12 @@ export const COMMANDS = [
     options: [BOARD, ["--yes", "confirm the paid run"]],
   },
   {
+    name: "review-again", group: "Runs", args: "CARD_ID --yes", summary: "queue another agent review of a Review card",
+    full: "CARD_ID [--board ID|PATH] --yes [--json]",
+    details: "For a Review card whose latest agent review stopped without a verdict (a time or output limit, a crash, an unusable reply) on work unchanged since. It reviews the same attempt without a new run, and waits for a free reviewer slot like any agent review. show prints the command when it applies.",
+    options: [BOARD, ["--yes", "confirm the paid review"], JSON_OUT],
+  },
+  {
     name: "running", group: "Runs", summary: "what agents are doing on every board, and what waits for you",
     full: "[--watch] [--json]",
     details: "Lists the runs, agent reviews, PR drafts and automatic PR openings going now (card, repository, kind, time so far, current tool), then the cards waiting for you, then how many will start without you. Sized for a terminal pane about 40 columns wide; --watch keeps it open, as the Herdr plugin does (docs/reference.md). In a short pane the counts stay at the top and j/k scroll the list.\nPiped, each item is one tab-separated line led by running, waiting or queued.",

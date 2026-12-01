@@ -12,7 +12,8 @@ import { GitHub, GitHubSync, type PullRequest } from "../server/github.js";
 // Shared by the github-pr*.test.ts files, which are split by topic so CI's shards can run them in parallel.
 //
 // A local bare repository plays origin and a fake `gh` on PATH plays GitHub. The fake keeps its pull requests
-// in prs.json, logs each call to calls.log, fails every call but --version while auth-fail exists, and fails the batched
+// in prs.json, logs each call to calls.log, fails every call but --version while auth-fail exists, fails `pr ready` while
+// ready-error exists, and fails the batched
 // `pr list` (no --head) with GitHub's 504 while list-fail exists. `gh api` answers main's rulesets from rules.json
 // (none by default) and its branch protection from protection.json (unprotected by default).
 const fakeGh = `#!/usr/bin/env node
@@ -46,6 +47,7 @@ if (args[0] === "pr" && args[1] === "create") {
   console.log(url); process.exit(0);
 }
 if (args[0] === "pr" && args[1] === "ready") {
+  if (fs.existsSync(path.join(dir, "ready-error"))) { console.error("GraphQL: ready failed"); process.exit(1); }
   const pr = prs.find(item => item.number === Number(args[2]));
   if (pr) pr.isDraft = false;
   fs.writeFileSync(file, JSON.stringify(prs)); process.exit(0);

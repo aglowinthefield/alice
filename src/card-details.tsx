@@ -1395,6 +1395,31 @@ export function CardDetails({
                 <Square size={13} /> Stop run
               </Button>
             )}
+            {card?.status === "review" && latestJob?.reviewAgain && (
+              <Button
+                variant="secondary"
+                disabled={busy}
+                title="The agent review stopped without a verdict. Queue another agent review of the same work, without a new attempt."
+                onClick={async () => {
+                  if (
+                    settings?.confirmRunStart &&
+                    !(await confirmRun(
+                      "Queue another agent review of this attempt? The review may use paid model tokens.",
+                      "Review again",
+                    ))
+                  )
+                    return;
+                  void action(() =>
+                    api<Card>(
+                      `/boards/${boardId}/cards/${card.id}/review-again`,
+                      { method: "POST" },
+                    ),
+                  );
+                }}
+              >
+                Review again
+              </Button>
+            )}
             {card?.status === "review" && currentReview?.files.length === 0 && (
               <Button
                 variant="secondary"

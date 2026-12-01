@@ -64,6 +64,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          # Bump to drop a cache saved while the steps disagreed on MACOSX_DEPLOYMENT_TARGET.
+          prefix-key: v1-rust
           workspaces: src-tauri -> target
 
       - name: Install JavaScript dependencies

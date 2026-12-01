@@ -1,16 +1,15 @@
 # Topiary
 
+![Clipped box hedges in rows and blocks on a hillside](docs/images/hedges.jpg)
+
 <img src="docs/images/topiary.png" alt="Topiary" width="96" align="right" />
 
 A local kanban board that hands coding tasks to [Pi](https://pi.dev) agents, one Git worktree per card. Topiary merges nothing into your `main` branch until you approve it, apart from a card the agent reviewer approves after Pi repairs its conflict with `main`.
-
-![The Topiary board: cards in Triage and Ready lanes](docs/images/board.png)
 
 - [Why Topiary](#why-topiary)
 - [Problems it solves](#problems-it-solves)
 - [How to use](#how-to-use)
 - [Platforms](#platforms)
-- [A tour](#a-tour)
 - [What's next](#whats-next)
 - [Contributing](#contributing)
 - [Documentation](#documentation)
@@ -24,18 +23,7 @@ You write down tasks. Agents work on them in the background, each in its own che
 - **Local.** One server on `127.0.0.1`, one SQLite file, no account.
 - **Parallel.** Several cards can run at once, and cards can wait on other cards.
 
-```mermaid
-flowchart LR
-  you([You]) -->|browser| ui[Board UI]
-  you -->|terminal| cli[topiary]
-  ui --> server
-  cli --> server
-  server[Topiary server<br/>127.0.0.1:4317] --> db[(SQLite)]
-  server -->|one per card| wt[Git worktree<br/>branch topiary/CARD_ID]
-  server -->|spawns| pi[pi agent]
-  pi -->|edits| wt
-  wt -->|Approve and merge into local main| main[local main]
-```
+![You reach the Topiary server from the board or the topiary CLI. The server keeps cards in SQLite, gives each card its own Git worktree, and spawns a pi agent that edits it. Only your approval merges a worktree into local main.](docs/images/architecture.svg)
 
 ## Problems it solves
 
@@ -80,22 +68,6 @@ Everything else (the card lifecycle, dependencies, the visualizer, GitHub pull r
 
 Both clients connect to a Topiary server you already run. The Tauri desktop client has no Electron or bundled backend: run `npm run desktop:dev` after installing the Tauri platform prerequisites, and see the desktop guide for server access, builds, tests and platform limits.
 
-## A tour
-
-These screenshots come from a demo board with real runs. Pi finished one card and you merged it. Another waits in Review, and two cards wait on it.
-
-**Review.** The diff shows what the agent changed against `main`. Comment on lines, send the card back with **Request changes**, or approve.
-
-![The Review tab: approve, request changes, and a unified diff of src/fetch.js](docs/images/review-diff.png)
-
-**Attempts.** Each run keeps its worktree path, a transcript grouped by turn, and its token cost. A retry continues the same Pi session.
-
-![The Attempts tab: one attempt with its transcript and cost](docs/images/card-attempt.png)
-
-**Visualizer.** Dependencies drawn as a graph. Dashed cards are blocked until the card they depend on is Done.
-
-![The Visualizer: one card in Review with two blocked cards depending on it](docs/images/visualizer.png)
-
 ## What's next
 
 - Read-only Linear import into local cards, keyed by issue ID. Topiary won't write to Linear.
@@ -114,7 +86,7 @@ npm run format         # fixes formatting in the covered frontend files
 
 - Found a bug? Open an issue with the [bug report form](.github/ISSUE_TEMPLATE/bug.yml); it asks for your version, OS, `topiary doctor` output and logs.
 - Keep a change focused on one thing, and add or update a test for behavior you change.
-- A schema change is a new file in `server/migrations`, named by the current UTC time (`20261128T1530-add-priority.ts`), whose default export is a plain synchronous function that changes the database. It imports only `node:` modules and copies any app value it needs, such as a default, so a later app change can't change what it writes. Each runs once, in its own transaction, in filename order, after `00000000T0000-baseline.ts`. Never edit one that has shipped.
+- A schema change is a new file in `server/migrations`, named by the current UTC time (`20261128T1530-add-priority.ts`), whose default export is a plain synchronous function that changes the database. It imports only `node:` modules and copies any app value it needs, such as a default, so a later app change can't change what it writes. Each runs once, in filename order, after `00000000T0000-baseline.ts`. A start runs every pending one in a single transaction, after copying the database to `<data dir>/backups/`, so a failure leaves the database as it was and the server refuses to start, naming the copy. Never edit one that has shipped.
 - The formatter check covers the board, card details, review, attempts, usage, API, and model modules. It doesn't cover server or test files yet.
 - Tests never touch repositories you've added to Topiary.
 - By contributing, you agree that your work is licensed under the [Functional Source License, Version 1.1, ALv2 Future License](LICENSE) (FSL-1.1-ALv2).

@@ -106,7 +106,7 @@ export const COMMANDS = [
     options: [BOARD, JSON_OUT],
   },
   {
-    name: "close", group: "Runs", args: "CARD_ID", summary: "move a Review card to Done without merging",
+    name: "close", group: "Runs", args: "CARD_ID", summary: "move a Triage, Ready, Failed or Review card to Done without merging",
     full: "CARD_ID [--reason REASON [--note TEXT]] [--board ID|PATH] [--json]",
     details: "The worktree and branch stay. To merge agent-approved cards instead, use approve-approved. The reason is optional and shows in the card's history and on the Statistics page.",
     options: [["--reason REASON", "duplicate, wrong-approach, not-needed, superseded or other"], ["--note TEXT", "free text with the reason, up to 500 characters"], BOARD, JSON_OUT],
@@ -191,6 +191,16 @@ export const COMMANDS = [
     details: "install runs this checkout as a systemd user service (Linux) or launchd agent (macOS) that starts at login, restarts on failure and checks for updates every 2 minutes. Settings go in ~/.config/topiary/topiary.env, which install creates once and never overwrites. restart waits for active runs to finish first. stop and uninstall end active runs at once, so they need --yes. Run install again after moving node, npm or pi.",
     options: [["--host HOST", "the bind address written to a new topiary.env (default: 127.0.0.1)"], ["--yes", "confirm stop or uninstall"]],
     examples: [["topiary service install", ""], ["topiary service install --host 100.64.0.10", "listen on a tailnet address"], ["topiary service restart", "after editing topiary.env"]],
+  },
+  {
+    name: "backup", group: "Setup", summary: "copy the database into the data directory's backups folder",
+    details: "Copies <data dir>/topiary.sqlite to <data dir>/backups/topiary-<schema version>-<UTC time>.sqlite and prints the path. The server may keep running. Topiary also takes one before every migration, and keeps the newest five.",
+  },
+  {
+    name: "restore-backup", group: "Setup", args: "FILE", summary: "replace the database with a backup",
+    full: "FILE",
+    details: "Stop the server first. The current database is backed up before it is replaced, so a restore can be undone the same way. On its next start the server migrates an older backup to the current schema.",
+    examples: [["topiary restore-backup ~/.local/share/topiary/backups/topiary-6-20261201T093000000Z.sqlite", ""]],
   },
   {
     name: "doctor", group: "Setup", summary: "check tools, data, server and boards",

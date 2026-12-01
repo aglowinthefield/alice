@@ -64,9 +64,10 @@
                   "**/server",
                   "!**/server/data-dir.ts",
                   "!**/server/platform.ts",
-                  "!**/server/doctor.ts"
+                  "!**/server/doctor.ts",
+                  "!**/server/backup.ts"
                 ],
-                "message": "The CLI must not pull in server code. Move what both sides need into shared/. Only server/data-dir.ts, which says where the board's data lives, and server/platform.ts, whose command() gives the TUI's openUrl the same per-OS opener the server uses, and server/doctor.ts, the machine checks topiary doctor and the setup screen share, are allowed."
+                "message": "The CLI must not pull in server code. Move what both sides need into shared/. Only server/data-dir.ts, which says where the board's data lives, server/platform.ts, whose command() gives the TUI's openUrl the same per-OS opener the server uses, server/doctor.ts, the machine checks topiary doctor and the setup screen share, and server/backup.ts, the database copies topiary backup and the migration runner share, are allowed."
               }
             ]
           }

@@ -1383,7 +1383,9 @@ const step = () => {
   }
   emit({ type: "turn_end" });
   if (steered && existsSync(${JSON.stringify(release)})) settle("I was rerunning a flaky test; the failure is in the fixture, not the code.");
-  else if (turn >= ${turns}) settle("Done.");
+  // A looping run keeps looping until it is steered: the extension checks for the message once a second, and a fast
+  // machine finishes 80 turns sooner than that.
+  else if (mode !== "loop" && turn >= ${turns}) settle("Done.");
   setTimeout(step, 0);
 };
 step();

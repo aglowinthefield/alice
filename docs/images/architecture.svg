@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 310" width="1000" height="310" role="img" aria-labelledby="title">
+  <title id="title">You reach the Topiary server from the board or the topiary CLI. The server keeps cards in SQLite, gives each card its own Git worktree, and spawns a pi agent that edits it. Only your approval merges a worktree into local main.</title>
+  <style>
+    svg { --ink: #151417; --muted: #5D5966; --line: #8E8A96; --pen: #3049B8; --leaf: #38684A; --leaf-top: #4E8360; --leaf-side: #284D36; --on-leaf: #FFFFFF; }
+    @media (prefers-color-scheme: dark) {
+      svg { --ink: #EEEDF0; --muted: #A6A3B0; --line: #77737F; --pen: #8C9BEA; --leaf: #3F7350; --leaf-top: #568C66; --leaf-side: #2C5139; }
+    }
+    text { font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 14px; fill: var(--ink); text-anchor: middle; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+    .small { font-size: 12px; fill: var(--muted); }
+    .box { fill: none; stroke: var(--ink); stroke-width: 1.25; }
+    .edge { fill: none; stroke: var(--line); stroke-width: 1.25; }
+    .head { fill: var(--line); }
+    .pen { stroke: var(--pen); stroke-width: 1.75; fill: none; }
+    .pen-head { fill: var(--pen); }
+    .pen-text { fill: var(--pen); font-size: 13px; font-weight: 500; }
+    .top { fill: var(--leaf-top); }
+    .front { fill: var(--leaf); }
+    .side { fill: var(--leaf-side); }
+    .on-leaf { fill: var(--on-leaf); }
+  </style>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path class="head" d="M0 0L10 5L0 10z"/>
+    </marker>
+    <marker id="pen-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path class="pen-head" d="M0 0L10 5L0 10z"/>
+    </marker>
+  </defs>
+
+  <!-- You -->
+  <rect class="box" x="16" y="140" width="88" height="40" rx="20"/>
+  <text x="60" y="165">You</text>
+
+  <!-- Clients -->
+  <rect class="box" x="160" y="72" width="130" height="40" rx="4"/>
+  <text x="225" y="97">Board UI</text>
+  <rect class="box" x="160" y="208" width="130" height="40" rx="4"/>
+  <text class="mono" x="225" y="232">topiary</text>
+  <path class="edge" d="M104 152 C130 140 135 100 158 94" marker-end="url(#arrow)"/>
+  <text class="small" x="112" y="112">browser</text>
+  <path class="edge" d="M104 168 C130 180 135 220 158 226" marker-end="url(#arrow)"/>
+  <text class="small" x="112" y="218">terminal</text>
+
+  <!-- Server -->
+  <rect class="box" x="340" y="130" width="170" height="60" rx="4"/>
+  <text x="425" y="156">Topiary server</text>
+  <text class="mono small" x="425" y="176">127.0.0.1:4317</text>
+  <path class="edge" d="M290 92 C318 96 318 140 338 148" marker-end="url(#arrow)"/>
+  <path class="edge" d="M290 228 C318 224 318 180 338 172" marker-end="url(#arrow)"/>
+
+  <!-- SQLite -->
+  <path class="box" d="M380 254 V288 A45 8 0 0 0 470 288 V254"/>
+  <ellipse class="box" cx="425" cy="254" rx="45" ry="8"/>
+  <text x="425" y="282">SQLite</text>
+  <path class="edge" d="M425 190 V243" marker-end="url(#arrow)"/>
+
+  <!-- pi agent -->
+  <rect class="box" x="600" y="20" width="150" height="40" rx="4"/>
+  <text x="675" y="45">pi agent</text>
+  <path class="edge" d="M510 140 C550 120 560 50 598 42" marker-end="url(#arrow)"/>
+  <text class="small" x="522" y="96">spawns</text>
+
+  <!-- Worktrees: clipped hedge blocks, one per card -->
+  <g>
+    <polygon class="top" points="628,118 778,118 794,106 644,106"/>
+    <polygon class="side" points="778,118 794,106 794,142 778,154"/>
+    <rect class="front" x="628" y="118" width="150" height="36"/>
+  </g>
+  <g>
+    <polygon class="top" points="614,138 764,138 780,126 630,126"/>
+    <polygon class="side" points="764,138 780,126 780,162 764,174"/>
+    <rect class="front" x="614" y="138" width="150" height="36"/>
+  </g>
+  <g>
+    <polygon class="top" points="600,158 750,158 766,146 616,146"/>
+    <polygon class="side" points="750,158 766,146 766,194 750,206"/>
+    <rect class="front" x="600" y="158" width="150" height="48"/>
+    <text class="mono on-leaf" x="675" y="186">topiary/CARD_ID</text>
+  </g>
+  <text class="small" x="683" y="232">a Git worktree per card</text>
+  <path class="edge" d="M510 170 C545 172 560 182 598 182" marker-end="url(#arrow)"/>
+  <path class="edge" d="M675 60 V102" marker-end="url(#arrow)"/>
+  <text class="small" x="700" y="86">edits</text>
+
+  <!-- Local main, reached only through approval -->
+  <rect class="box" x="880" y="160" width="104" height="40" rx="4"/>
+  <text x="932" y="185">local <tspan class="mono">main</tspan></text>
+  <path class="pen" d="M772 190 C810 178 845 178 878 180" marker-end="url(#pen-arrow)"/>
+  <text class="pen-text" x="825" y="214">you approve</text>
+</svg>

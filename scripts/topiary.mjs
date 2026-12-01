@@ -10,6 +10,8 @@ import { commandHelp, overview, suggest, usageLine } from "./cli-help.mjs";
 import { c, columns, layout, paint, plain, pretty, watch } from "./cli-style.mjs";
 import { renderBoard, renderRunning, runningLines, runningScreen, runningView } from "./cli-board.mjs";
 import { agentApproved, approveAllOrder, approveInOrder, mergesLocally } from "../shared/card-state.ts";
+import { backupDatabase, restoreDatabase } from "../server/backup.ts";
+import { dataDir } from "../server/data-dir.ts";
 import { ACTIONS as SERVICE_ACTIONS, service } from "./service.mjs";
 import { openUrl, runTui } from "./cli-tui.mjs";
 import { formatVersion, readVersion } from "./version.mjs";
@@ -218,7 +220,7 @@ async function main() {
     return;
   }
   const variadic = ["start", "recover", "archive", "add", "purge-attachments", "attach"];
-  const expected = { "approve-approved": 0, service: 1, doctor: 0, open: 0, limits: 0, agents: 0, board: 0, "board-add": 0, pr: 1, boards: 0, cards: 0, running: 0, tui: 0, create: 0, ready: 1, triage: 1, runs: 1, conflicts: 0, show: 1, edit: 1, restore: 1, close: 1, stats: 0, depend: 1, undepend: 1 };
+  const expected = { "approve-approved": 0, service: 1, backup: 0, "restore-backup": 1, doctor: 0, open: 0, limits: 0, agents: 0, board: 0, "board-add": 0, pr: 1, boards: 0, cards: 0, running: 0, tui: 0, create: 0, ready: 1, triage: 1, runs: 1, conflicts: 0, show: 1, edit: 1, restore: 1, close: 1, stats: 0, depend: 1, undepend: 1 };
   if (!(command in expected) && command !== "pickup" && !variadic.includes(command)) throw unknown(command);
   if ((command === "board" || command === "board-add" || command === "open") && args.length > 1 || command === "pr" && args.length > 2) throw new Error(`Invalid arguments for ${command}\n${usageLine(command)}`);
   if (command === "attach" && args.length < 2) throw new Error(`attach needs a card ID and at least one file\n${usageLine(command)}`);
@@ -257,6 +259,15 @@ async function main() {
     if (opts.board || opts.json) throw new Error("--board and --json are not valid with service");
     // The server may not be running yet, so this never contacts it.
     service(args[0], { host: opts.host, yes: opts.yes });
+    return;
+  }
+  if (command === "backup" || command === "restore-backup") {
+    if (opts.board || opts.json) throw new Error(`--board and --json are not valid with ${command}`);
+    // Both work on this machine's data directory, so neither contacts the server, which restore needs stopped.
+    const database = join(dataDir(), "topiary.sqlite");
+    if (command === "backup") { console.log(backupDatabase(database)); return; }
+    const file = resolve(args[0]), saved = await restoreDatabase(file, database);
+    console.log(`Restored ${file}.${saved ? ` The database it replaced is saved as ${saved}.` : ""} Start the server to use it.`);
     return;
   }
   if (command === "purge-attachments" && !opts.yes) throw new Error("Purging deletes the attached files from disk and cannot be undone, even if the card is restored. Repeat with --yes to confirm.");

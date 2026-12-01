@@ -24,7 +24,8 @@ What this domain refuses. Each id is written in full as `server/I1` elsewhere. I
 - Binding beyond loopback requires a token (card 9fa8c13b).
 - The CLI never follows a redirect from its server to another host. Today it checks only the configured URL, and fetch follows redirects.
 - Secrets never reach logs, transcripts or pull request bodies (card b1082f8b).
-- Each schema migration runs once, in its own transaction, and a failed one stops startup (card ae5e6723, PR #116).
+- Each schema migration runs once, and a failed one stops startup (card ae5e6723, PR #116). A start copies the database to `backups/` and then runs every pending migration in one transaction, so a failure leaves the database as it was and the startup error names the copy (card acfb78cf).
+- Restoring a backup takes the data-directory lock, so it never replaces the database under a running server (card acfb78cf, extends I4).
 - Startup refuses a database whose `user_version` is above what the code knows, naming both versions, before any migration runs (card 61de31fe).
 
 ## Standing questions

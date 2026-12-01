@@ -210,9 +210,12 @@ test("the chat list resizes by its divider up to its longest label, keeps the wi
       { id: "c2", topic: "Short", unread: 0 },
     ];
     await unreadHarness(page, list);
+    // Open the short chat, so the longest label keeps its badge (see the wide-glyph test below).
+    await page.addInitScript(() => sessionStorage.setItem("topiary-chat-b1", "c2"));
     await page.goto(`${server.resolvedUrls!.local[0]}board/b1/chat`);
     const nav = page.getByRole("navigation", { name: "Chats" });
     await nav.getByRole("button", { name: /^Why is card B/ }).waitFor();
+    await nav.getByLabel("3 unread", { exact: true }).waitFor();
     const divider = page.getByRole("separator", { name: "Resize chat list" });
     const width = async () => Math.round((await nav.boundingBox())!.width);
     const value = async (name: string) => Number(await divider.getAttribute(name));

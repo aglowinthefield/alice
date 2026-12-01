@@ -140,6 +140,7 @@ export class Chats {
   private turns = new Map<string, Turn>();
   private listeners = new Map<string, Set<(event: ChatEvent) => void>>();
   private naming = new Set<string>();
+  private idleWaiters: (() => void)[] = [];
   /** Per chat, each open browser view and whether the operator is looking at it (the page visible and focused). */
   private viewers = new Map<string, Map<string, { looking: boolean; revision: number }>>();
   /** `topic` writes a chat's few-word topic from its first message; without it chats keep only their title. */
@@ -231,6 +232,7 @@ export class Chats {
       if (this.turns.get(chatId) !== turn) return;
       clearTimeout(flush);
       this.turns.delete(chatId);
+      if (!this.turns.size) for (const resolve of this.idleWaiters.splice(0)) resolve();
       const parts = turn.live.parts.map(part => part.type === "tool" && part.status === "running" ? { ...part, status: "error" as const } : part);
       for (const part of parts) if (part.type === "text") part.text = publishChatImages(part.text, this.options.sessionDir, chatId, repoBoard.id, repoBoard.repo);
       const text = replyText(parts);
@@ -295,4 +297,8 @@ export class Chats {
   }
 
   shutdown() { for (const id of this.turns.keys()) this.stop(id); }
+  /** Replies in progress, which a planned restart waits for. */
+  get activeCount() { return this.turns.size; }
+  /** Resolves once no reply is running. The caller stops new messages first. */
+  drain(): Promise<void> { return this.turns.size ? new Promise(resolve => this.idleWaiters.push(resolve)) : Promise.resolve(); }
 }

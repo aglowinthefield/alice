@@ -2,7 +2,7 @@ import { dataDir as defaultDataDir } from "./data-dir.js";
 import { Discord, isDiscordWebhookUrl } from "./discord.js";
 import { readyFlags } from "../src/card-lint.js";
 import { isTheme, themeNames, type ThemeName } from "../src/themes.js";
-import { command } from "./platform.js";
+import { command, runScope } from "./platform.js";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { chmodSync, closeSync, createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync } from "node:fs";
 import { execFile, execFileSync } from "node:child_process";
@@ -59,7 +59,7 @@ const lockPath = join(dataDir, "server.lock");
 const lock = acquireLock(lockPath);
 if (promoteStagedUi(process.cwd())) console.log("Serving the UI built by the last update.");
 let board: Board;
-try { board = new Board(join(dataDir, "topiary.sqlite")); board.recoverInterruptedRuns(); board.recoverAutoReviews(); sweepOrphanAttachments(dataDir, board.allAttachmentKeys()); }
+try { board = new Board(join(dataDir, "topiary.sqlite")); board.recoverAutoReviews(); sweepOrphanAttachments(dataDir, board.allAttachmentKeys()); }
 catch (error) { closeSync(lock); unlinkSync(lockPath); throw error; }
 const piBin = process.env.TOPIARY_PI_BIN ?? "pi";
 const staged = new StagedUploads(join(dataDir, "attachments", "uploads"));
@@ -75,13 +75,15 @@ const cliHost = bindHost === "0.0.0.0" || bindHost === "::" ? "127.0.0.1" : bind
 const chats = new Chats(board, {
   piBin, sessionDir: join(dataDir, "chat-sessions"), cli: `node ${join(import.meta.dirname, "..", "scripts", "topiary.mjs")}`,
   env: { ...process.env, TOPIARY_URL: `http://${cliHost.includes(":") ? `[${cliHost}]` : cliHost}:${port}`, TOPIARY_ALLOW_REMOTE: "1" },
-  topic: (repoBoard, message) => writeTopic(piBin, repoBoard.repo, piModelArgs(board.agentModelFor(repoBoard.repo, "draft")), message),
+  // Started only with a chat message, which a drain refuses; one already running counts toward the drain.
+  topic: (repoBoard, message) => drained(writeTopic(piBin, repoBoard.repo, piModelArgs(board.agentModelFor(repoBoard.repo, "draft")), message)),
 });
 // Work agents save screenshots and other evidence as card attachments through the CLI, which finds this server through its environment.
 const worker = new Worker(board, dataDir, piBin, process.env.TOPIARY_WT_BIN ?? "wt", {
   cli: join(import.meta.dirname, "..", "scripts", "topiary.mjs"),
   env: { TOPIARY_URL: `http://${cliHost.includes(":") ? `[${cliHost}]` : cliHost}:${port}`, TOPIARY_ALLOW_REMOTE: "1" },
 });
+worker.scope = runScope();
 const integration = new Integration(board, dataDir);
 // github-pr boards: the PR draft and the repository's hooks run when a run reaches Review, so Approve only pushes.
 const readiness = new Readiness(board, integration, {
@@ -90,7 +92,11 @@ const readiness = new Readiness(board, integration, {
     return draftPullRequest({ card, run, worktree: run.worktree!, patch, piBin, models: piModelArgs(board.agentModelFor(card.repo, "draft")), onProgress });
   },
   sendBack: (card, error) => sendBackHookFailure(card, error),
+  // A draft runs Pi in the server, so a restart drain waits for it.
+  track: draft => void drained(draft),
 });
+/** Starts a Review card's draft and hook check, unless a restart drain has begun: the next server starts them instead. */
+const prepareReadiness = (card: Card) => { if (!draining.on) readiness.prepare(card); };
 /** Approve's push on a github-pr board: skips the pre-push hook for a commit that passed it at Review. */
 const openPullRequest = (card: Card, fingerprint: string, draft?: { title: string; body: string }, pushedBy?: "operator" | "ci-fix" | "agent-review" | "auto-pull-request", handoff?: string) =>
   integration.openPullRequest(card, fingerprint, github, draft, pushedBy, () => readiness.passedCommit(card.id), handoff);
@@ -102,10 +108,10 @@ board.onRun((event, run) => {
   }
   const card = event === "finished" && run.status === "review" ? board.getCard(run.cardId) : undefined;
   if (card) integration.recordChangedFiles(card);
-  if (card) setImmediate(() => readiness.prepare(board.getCard(card.id) ?? card));
+  if (card) setImmediate(() => prepareReadiness(board.getCard(card.id) ?? card));
 });
 // Review cards whose readiness a restart interrupted, or that reached Review before Topiary prepared it.
-setImmediate(() => { for (const card of board.listCards().filter(item => item.status === "review")) readiness.prepare(card); });
+setImmediate(() => { for (const card of board.listCards().filter(item => item.status === "review")) prepareReadiness(card); });
 // Runs that reached Review before the count was kept; one at a time so a big backlog does not hold the server up.
 void (async () => {
   for (const card of board.listCards().filter(item => item.status === "review" && board.listRuns(item.id)[0]?.changedFiles === null)) {
@@ -169,7 +175,9 @@ const github = new GitHub(process.env.TOPIARY_GH_BIN || "gh");
 const pullFeed = new PullRequestFeed(board, github);
 const githubSync = new GitHubSync(board, dataDir, github, process.env.TOPIARY_WT_BIN ?? "wt", Number(process.env.TOPIARY_GITHUB_SYNC_MS) || 60_000,
   card => worker.start(card, "manual", board.getCiFeedback(card.id)?.source === "comment" ? "to make the changes requested on the pull request" : "to fix failing CI on the pull request"),
-  card => sendBackRefusedPush(card, () => openPullRequest(card, integration.reviewFingerprint(card), undefined, "ci-fix")));
+  // A CI fix's push counts toward a restart drain. Once one has begun no push starts, and the sync leaves the card for
+  // the next server's, which pushes it.
+  card => draining.on ? Promise.resolve() : drained(sendBackRefusedPush(card, () => openPullRequest(card, integration.reviewFingerprint(card), undefined, "ci-fix"))));
 githubSync.onMerged = cardId => integration.updateDependents(cardId);
 /** The machine-wide agent limit in force and how many agents run now, for Settings and the CLI. */
 const agentSlots = () => { const { limit, active } = board.machineCapacity(); return { activeAgentsLimit: limit, activeAgents: active }; };
@@ -342,7 +350,7 @@ const server = createServer(async (req, res) => {
         for (const cardId of autoReview.activeCardIds) cardIds.add(cardId);
       }
       const cards = [...cardIds].flatMap(id => { const card = board.getCard(id); return card ? [{ id: card.id, title: card.title, repo: card.repo }] : []; });
-      send(res, 200, { hostname: hostname().split(".")[0], ...agentSlots(), draining: draining.on, activeRuns: worker.activeCount + autoReview.activeCount + autoPullRequest.activeCount, cards, updates: updates?.state ?? null, ...version });
+      send(res, 200, { hostname: hostname().split(".")[0], ...agentSlots(), draining: draining.on, activeRuns: drainCount(), cards, updates: updates?.state ?? null, ...version });
       return;
     }
     if (path === "/api/push/key" && req.method === "GET") { send(res, 200, { publicKey: push.publicKey() }); return; }
@@ -591,7 +599,8 @@ const server = createServer(async (req, res) => {
       if (!repoBoard) { send(res, 404, { error: "Board not found" }); return; }
       const { tip } = await body(req);
       if (typeof tip !== "string" || !/^[a-f0-9]{40,64}$/.test(tip)) throw new Error("Confirm the local main commit to reset (tip)");
-      const main = await integration.resetLocalMain(repoBoard.repo, tip);
+      refuseWhileDraining();
+      const main = await drained(integration.resetLocalMain(repoBoard.repo, tip));
       if (repoBoard.integration === "github-pr") void githubSync.syncBoard(repoBoard.id);
       send(res, 200, { main }); return;
     }
@@ -725,6 +734,7 @@ const server = createServer(async (req, res) => {
         if (req.method === "POST" && action === "messages") {
           const { message } = await body(req);
           if (typeof message !== "string" || !message.trim() || message.length > 16000) throw new Error("Write a message of up to 16000 characters");
+          refuseWhileDraining();
           send(res, 202, chats.send(repoBoard, chatId, message.trim())); return;
         }
         // Automatic cleanup of an abandoned empty chat; unlike DELETE it refuses when a message was saved or a reply is running.
@@ -808,11 +818,12 @@ const server = createServer(async (req, res) => {
           if (!Array.isArray(attachmentIds) || attachmentIds.length > 50 || !attachmentIds.every(value => typeof value === "string" && /^[\w-]+$/.test(value))) throw new Error("attachmentIds must be an array of attachment IDs");
           if (typeof message !== "string" || (!message.trim() && !attachmentIds.length) || message.length > 4000) throw new Error("Write a message of up to 4000 characters, or attach a file");
           if (discussing.has(id)) throw new Error("The agent is still answering the previous message");
+          refuseWhileDraining();
           const history = board.listDiscussion(id), run = board.listRuns(id)[0];
           const saved = board.addDiscussionMessage(id, "user", message.trim(), attachmentIds as string[]);
           const files = attachmentsPrompt(dataDir, board.listAttachments(id));
           discussing.add(id);
-          void discuss({ prompt: discussionPrompt(item, run, history, message.trim() || "(see the attached files)", files), cwd: run?.worktree ?? item.repo, piBin, models: piModelArgs(board.agentModelFor(item.repo, "work")) })
+          void drained(discuss({ prompt: discussionPrompt(item, run, history, message.trim() || "(see the attached files)", files), cwd: run?.worktree ?? item.repo, piBin, models: piModelArgs(board.agentModelFor(item.repo, "work")) }))
             .then(reply => board.addDiscussionMessage(id, "agent", reply), error => board.addDiscussionMessage(id, "error", error instanceof Error ? error.message : String(error)))
             .finally(() => discussing.delete(id));
           send(res, 202, saved); return;
@@ -884,7 +895,8 @@ const server = createServer(async (req, res) => {
           const { fingerprint } = await body(req);
           if (repoBoard.integration !== "github-pr") throw new Error("This board merges locally; it opens no pull request");
           if (typeof fingerprint !== "string" || integration.reviewFingerprint(item) !== fingerprint) throw new Error("Work changed since review; refresh the diff before approving");
-          const draft = await readiness.draft(item);
+          refuseWhileDraining();
+          const draft = await drained(readiness.draft(item));
           send(res, 200, { ...draft, hooks: readiness.status(id).hooks }); return;
         }
         if (req.method === "POST" && action === "approve") {
@@ -893,10 +905,12 @@ const server = createServer(async (req, res) => {
           if (repoBoard.integration === "github-pr") {
             if ((title !== undefined || prBody !== undefined) && (typeof title !== "string" || !title.trim() || title.length > 250 || typeof prBody !== "string" || prBody.length > 20_000))
               throw new Error("Pull request title (up to 250 characters) and body (up to 20,000) are required");
-            const card = await sendBackRefusedPush(item, () => openPullRequest(item, fingerprint, typeof title === "string" ? { title, body: prBody as string } : undefined));
+            refuseWhileDraining();
+            const card = await drained(sendBackRefusedPush(item, () => openPullRequest(item, fingerprint, typeof title === "string" ? { title, body: prBody as string } : undefined)));
             void githubSync.syncBoard(repoBoard.id);
             send(res, 200, card); return;
           }
+          refuseWhileDraining();
           send(res, 200, integration.approve(item, fingerprint)); return;
         }
         if (req.method === "POST" && action === "create-plan") { send(res, 201, board.createPlanCards(id)); return; }
@@ -906,7 +920,8 @@ const server = createServer(async (req, res) => {
           send(res, 200, integration.acceptFindings(item, fingerprint)); return;
         }
         if (req.method === "POST" && action === "publish") {
-          const result = await integration.publishLocalMerge(item, github);
+          refuseWhileDraining();
+          const result = await drained(integration.publishLocalMerge(item, github));
           void githubSync.syncBoard(repoBoard.id);
           send(res, 200, result); return;
         }
@@ -970,6 +985,9 @@ const server = createServer(async (req, res) => {
   }
 });
 server.on("error", (error) => { board.close(); closeSync(lock); unlinkSync(lockPath); console.error(error); process.exitCode = 1; });
+// Card runs the last server left running carry on: follow the live ones again, finish the ones that ended while it was
+// down, and mark the rest Interrupted. After every run listener above is registered, so a finish here notifies them.
+worker.reattach();
 // TOPIARY_PORT=0 takes any free port; the log line names the one bound.
 server.listen(port, bindHost, () => { console.log(`Topiary listening on http://${bindHost}:${(server.address() as { port: number }).port}`); process.send?.({ type: "listening" }); autoReview.start(); autoPickup.start(); telemetry.start(); push.start();
   autoPullRequest.start(); githubSync.start(); pullFeed.start();
@@ -996,6 +1014,22 @@ server.listen(port, bindHost, () => { console.log(`Topiary listening on http://$
 });
 // Set once the dev supervisor asks for a drain. /api/status reports it so the UI can say a restart is coming.
 const draining = { on: false };
+/**
+ * Chat topics, card discussion replies, pull request drafts (Review's own included), CI fix pushes and the operator's
+ * Git work (Approve, Publish, local main reset) in progress, which a restart waits for.
+ */
+const inFlight = new Set<Promise<unknown>>();
+/** Counts `work` toward the drain until it settles. Call `refuseWhileDraining` first, in the same synchronous step. */
+function drained<T>(work: Promise<T>): Promise<T> {
+  inFlight.add(work);
+  void work.catch(() => {}).finally(() => inFlight.delete(work));
+  return work;
+}
+function refuseWhileDraining() {
+  if (draining.on) throw new Error("Topiary is restarting to load code changes; try again after the restart");
+}
+/** Work a planned restart waits for. Card runs whose shim outlives the server are not among it. */
+function drainCount() { return worker.blockingCount + autoReview.activeCount + autoPullRequest.activeCount + chats.activeCount + inFlight.size; }
 let shuttingDown = false;
 const shutdown = (signal: "SIGINT" | "SIGTERM" | "SIGBREAK" | "SIGHUP") => {
   // A second signal (systemctl restart after an update already began shutdown) must not close the database twice.
@@ -1004,16 +1038,19 @@ const shutdown = (signal: "SIGINT" | "SIGTERM" | "SIGBREAK" | "SIGHUP") => {
   // Open keep-alive and event-stream connections would keep the process alive, and their requests would hit a closed database.
   server.close(); server.closeAllConnections(); clearInterval(updateTimer); push.stop(); autoPickup.shutdown(); githubSync.shutdown(); pullFeed.shutdown(); chats.shutdown();
   // No new runs from here on: a push refused by a hook would otherwise start a fix run after the workers were stopped. The refusal stays recorded for the next start.
-  worker.stopStarts(); void Promise.all([autoReview.shutdown(), autoPullRequest.drain()]).then(() => worker.shutdown(`server received ${signal}`)).then(() => telemetry.shutdown()).then(() => { board.close(); closeSync(lock); unlinkSync(lockPath); if (process.connected) process.disconnect(); process.exit(); }); };
-// The dev supervisor (scripts/dev-server.mjs) asks for a drain before reloading code, so
-// integrating one card into this checkout does not kill other cards' Pi runs.
+  worker.stopStarts(); void Promise.all([autoReview.shutdown(), autoPullRequest.drain()]).then(() => worker.shutdown(`server received ${signal}`, true)).then(() => telemetry.shutdown()).then(() => { board.close(); closeSync(lock); unlinkSync(lockPath); if (process.connected) process.disconnect(); process.exit(); }); };
+// The dev supervisor (scripts/dev-server.mjs) asks for a drain before reloading code, so integrating one card into
+// this checkout does not kill other work. Card runs outlive the restart in their own shims and the next server
+// reattaches to them, so the drain waits for agent reviews, automatic and operator pull request work, chat and
+// discussion replies, and only those card runs a restart would end (in Worktrunk hooks, every run on Windows, and
+// under a systemd service where systemd-run scopes don't work).
 const startDrain = (onDrained: () => void) => {
   if (draining.on) return;
   draining.on = true;
   autoPickup.shutdown();
-  // Agent reviews count too: a restart would kill the reviewer mid-review.
-  process.send?.({ type: "draining", activeRuns: worker.activeCount + autoReview.activeCount + autoPullRequest.activeCount });
-  void Promise.all([worker.drain(), autoReview.drain(), autoPullRequest.drain()]).then(onDrained);
+  process.send?.({ type: "draining", activeRuns: drainCount() });
+  // New work of each kind is refused from here on, so each settles once.
+  void Promise.all([worker.drain(), autoReview.drain(), autoPullRequest.drain(), chats.drain(), Promise.allSettled(inFlight)]).then(onDrained);
 };
 process.on("message", (message: unknown) => {
   const type = (message as { type?: unknown } | null)?.type;
@@ -1021,8 +1058,8 @@ process.on("message", (message: unknown) => {
   if (type === "shutdown") shutdown("SIGTERM");
   if (type === "drain") startDrain(() => process.send?.({ type: "drained" }));
 });
-// Without the supervisor (npm start under systemd), SIGUSR2 drains and then exits so the service manager restarts
-// the server with whatever is on disk. scripts/update.sh sends it after pulling.
+// Without the supervisor (npm start under systemd or launchd), SIGUSR2 drains and then exits so the service manager
+// restarts the server with whatever is on disk. `topiary service restart` sends it to this process alone.
 process.on("SIGUSR2", () => { console.log("Update requested: draining active runs, then exiting."); startDrain(() => shutdown("SIGTERM")); });
 process.once("SIGINT", () => shutdown("SIGINT")); process.once("SIGTERM", () => shutdown("SIGTERM"));
 // Windows never delivers SIGTERM. Ctrl+Break arrives as SIGBREAK and closing the console window as SIGHUP, so those

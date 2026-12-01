@@ -149,7 +149,16 @@ export type Run = {
   cardId: string;
   attempt: number;
   status: "running" | "review" | "failed" | "interrupted";
+  /** The run's process: Topiary's run shim (server/pi-shim.mjs) that owns Pi, or the Worktrunk hooks before Pi starts. */
   pid: number | null;
+  /** When `pid` started, as the OS reports it, so a restarted server tells the run's shim from a process that reused its pid. */
+  pidStart: string | null;
+  /** Bytes of the run's Pi event log the board has applied; a reattaching server replays up to here with effects off. */
+  eventsOffset: number;
+  /** Characters of transcript the board holds back now, while they might start a secret. */
+  heldOutput: number;
+  /** The worker's state for what it writes to the transcript next, as of `eventsOffset` (JSON; see server/worker.ts). */
+  followState: string | null;
   worktree: string | null;
   sessionId: string;
   output: string;

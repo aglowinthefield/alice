@@ -10,6 +10,9 @@ delete process.env.TOPIARY_ALLOWED_HOSTS;
 // A Topiary agent on a board with shared caches inherits them too; the worker tests check that only an enabled board sets them.
 delete process.env.TURBO_CACHE_DIR;
 delete process.env.TURBO_RUN_SUMMARY;
+// Inside a Topiary systemd service, a test server would start card runs in real systemd scopes; tests that want
+// that set the worker's scope themselves.
+delete process.env.INVOCATION_ID;
 
 // Loaded by `npm test` before every test file. Playwright waits 30s by default for a locator that never appears,
 // and a UI test can wait several times, so one missing element stalled the suite for minutes. A wait that takes

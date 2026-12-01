@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -10,13 +10,14 @@ const cli = fileURLToPath(new URL("../scripts/topiary.mjs", import.meta.url));
 const service = await import(new URL("../scripts/service.mjs", import.meta.url).href);
 
 /** A temporary home with fake systemctl, loginctl and journalctl that log their arguments. */
-function home(active: boolean) {
+/** `systemctl` runs `extra` (sh `case` arms on its arguments) before logging and answering. */
+function home(active: boolean, extra = "") {
   const dir = mkdtempSync(join(tmpdir(), "topiary-service-"));
   const bin = join(dir, "bin");
   mkdirSync(bin);
   const log = join(dir, "calls.log");
   for (const name of ["systemctl", "loginctl", "journalctl", "npx"]) {
-    writeFileSync(join(bin, name), `#!/bin/sh\necho "${name} $*" >> "${log}"\ncase "$*" in *is-active*) exit ${active ? 0 : 3};; *Linger*) echo no;; esac\n`);
+    writeFileSync(join(bin, name), `#!/bin/sh\n${name === "systemctl" && extra ? `case "$*" in ${extra} esac\n` : ""}echo "${name} $*" >> "${log}"\ncase "$*" in *is-active*) exit ${active ? 0 : 3};; *Linger*) echo no;; esac\n`);
     chmodSync(join(bin, name), 0o755);
   }
   const run = (...args: string[]) => spawnSync(process.execPath, [cli, "service", ...args], {
@@ -56,17 +57,68 @@ test("service install writes the units and env file, starts a stopped server, an
   } finally { h.cleanup(); }
 });
 
-test("service install and restart never end the runs of a running server", { skip: process.platform !== "linux" }, () => {
+/** A process that looks like the server in `ps` and writes `flag` when it gets SIGUSR2. */
+async function fakeServer(flag: string) {
+  const child = spawn(process.execPath, ["-e", `process.on("SIGUSR2", () => { require("node:fs").writeFileSync(${JSON.stringify(flag)}, ""); process.exit(0); }); setInterval(() => {}, 1000); require("node:fs").writeFileSync(${JSON.stringify(`${flag}.ready`)}, "");`, "server/index.ts"], { stdio: "ignore" });
+  const end = Date.now() + 10_000;
+  while (!existsSync(`${flag}.ready`) && Date.now() < end) await new Promise(resolve => setTimeout(resolve, 20));
+  return child;
+}
+const waitForFile = async (path: string) => {
+  const end = Date.now() + 10_000;
+  while (!existsSync(path) && Date.now() < end) await new Promise(resolve => setTimeout(resolve, 20));
+  return existsSync(path);
+};
+
+test("service install and restart never end the runs of a running server; restart signals the server process alone", { skip: process.platform !== "linux" }, async () => {
   const h = home(true);
+  const flag = join(h.dir, "usr2");
+  const server = await fakeServer(flag);
   try {
     assert.equal(h.run("install").status, 0);
     const calls = h.calls();
     assert.ok(calls.includes("systemctl --user enable topiary.service"));
     assert.ok(!calls.some(line => /restart|enable --now topiary\.service/.test(line)));
+    // The server's lock in its data directory names its pid; SIGUSR2 to the whole unit would also kill npm and chats.
+    const data = join(h.dir, ".local", "share", "topiary");
+    mkdirSync(data, { recursive: true });
+    writeFileSync(join(data, "server.lock"), `${server.pid}\n`);
     const restart = h.run("restart");
     assert.equal(restart.status, 0, restart.stderr);
-    assert.equal(h.calls().at(-1), "systemctl --user kill --signal=SIGUSR2 topiary.service");
-  } finally { h.cleanup(); }
+    assert.ok(await waitForFile(flag), "the server got SIGUSR2");
+    assert.ok(!h.calls().some(line => /kill|restart/.test(line)), h.calls().join("\n"));
+    // Without a live server process behind the lock, systemd restarts the unit at once.
+    const fallback = h.run("restart");
+    assert.equal(fallback.status, 0, fallback.stderr);
+    assert.equal(h.calls().at(-1), "systemctl --user restart topiary.service");
+    assert.match(fallback.stdout, /restarted at once/);
+  } finally { server.kill(); h.cleanup(); }
+});
+
+for (const action of ["stop", "uninstall"]) test(`service ${action} stops the server, then ends the card runs it left, in the running service's data directory`, { skip: process.platform !== "linux" }, async () => {
+  const scratch = mkdtempSync(join(tmpdir(), "topiary-service-runs-"));
+  // The running service's data directory, from its main process's environment; the env file was edited since.
+  const data = join(scratch, "data"), runs = join(data, "runs"), standIn = join(scratch, "shim.cjs");
+  mkdirSync(join(runs, "live"), { recursive: true }); mkdirSync(join(runs, "done"));
+  writeFileSync(join(runs, "done", "exit.json"), "{}");
+  // A shim stand-in that records Pi's exit once told to stop, as server/pi-shim.mjs does.
+  writeFileSync(standIn, `const fs = require("node:fs"), dir = process.argv[2]; setInterval(() => { if (fs.existsSync(dir + "/stop-reason")) { fs.writeFileSync(dir + "/exit.json", "{}"); process.exit(0); } }, 50);`);
+  const main = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore", env: { ...process.env, TOPIARY_DATA_DIR: data } });
+  const live = spawn(process.execPath, [standIn, join(runs, "live")], { stdio: "ignore" });
+  // A run that starts just before the server stops is still ended: runs are collected only once it is down.
+  const h = home(true, `*MainPID*) echo ${main.pid}; exit 0;; *"stop topiary.service"*|*"--now topiary.service"*) mkdir -p '${join(runs, "late")}'; '${process.execPath}' '${standIn}' '${join(runs, "late")}' >/dev/null 2>&1 & ;;`);
+  try {
+    assert.equal(h.run("install").status, 0);
+    writeFileSync(join(h.dir, "config", "topiary", "topiary.env"), `TOPIARY_DATA_DIR="${join(scratch, "elsewhere")}"\n`);
+    const result = h.run(action, "--yes");
+    assert.equal(result.status, 0, result.stderr);
+    for (const run of ["live", "late"]) {
+      assert.equal(readFileSync(join(runs, run, "stop-reason"), "utf8"), "Topiary service stopped", run);
+      assert.ok(existsSync(join(runs, run, "exit.json")), `the command waited for ${run} to end`);
+    }
+    assert.ok(!existsSync(join(runs, "done", "stop-reason")), "a run that already ended is left alone");
+    assert.match(result.stdout, /Ending 2 card runs/);
+  } finally { main.kill(); live.kill(); h.cleanup(); rmSync(scratch, { recursive: true, force: true }); }
 });
 
 test("service stop and uninstall need --yes; uninstall keeps the env file", { skip: process.platform !== "linux" }, () => {

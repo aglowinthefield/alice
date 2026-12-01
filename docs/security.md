@@ -42,6 +42,7 @@ Besides Pi, the server runs these as your user:
 - **`wt`** ([Worktrunk](https://worktrunk.dev)), when installed: `wt hook pre-start` and `post-start` in each new worktree, `wt step rebase`, and `wt remove`. Those hooks run commands from the repository's `.config/wt.toml`. Set `TOPIARY_WT_BIN=` (empty) to skip them.
 - **`gh`**, for boards with a GitHub remote: reads (`gh api` for branch rules and protection, `gh pr list`, `gh pr view`, `gh run view --log-failed`, PR comments over GraphQL) and writes (`gh pr create`, `gh pr comment`, `gh pr ready`, and a reaction on `/topiary` comments it acts on).
 - **`pi --list-models`**, to fill the model pickers.
+- **`systemd-run --user --scope`**, when Topiary runs as a systemd user service: once at the first run to check it works, then for each card run, so the run's Pi gets its own transient scope (`topiary-run-<run id>.scope`, in the service's slice) and a service restart doesn't end it.
 - **`scripts/update.sh`**, under `topiary service`: a `git fetch` of Topiary's own checkout every 2 minutes. Installing (fast-forward, `npm install`, and a UI build) runs on its own when every pending change is UI-only, and waits for **Update and restart** when the update needs a restart.
 
 Topiary no longer runs a separate verification command. The agent reviewer runs the checks the repository's `AGENTS.md` and `CLAUDE.md` ask for, with all of its tools.
@@ -79,7 +80,7 @@ Everything sits in `~/.local/share/topiary/` (`TOPIARY_DATA_DIR` changes it):
 
 - `topiary.sqlite`: boards, cards, attempts, run reports, assistant text from transcripts, costs, review and discussion comments, chat messages, settings, and Web Push subscriptions. The Discord webhook URL is stored here in plain text.
 - Board chat messages store an excerpt of each tool call the chat agent made: up to 500 characters of its input and 4,000 of its output. The full chat session is separate, under `chat-sessions/`.
-- For card runs, Topiary doesn't keep Pi's raw tool event stream, but failure and stuck records can quote part of a tool call, such as the command or path a run was stuck on.
+- `runs/<run id>/`, while a card run is active, readable only by your account: the run's log (`events.jsonl`), which keeps only what Topiary reads from Pi's events (text, tool names and arguments, turn ends, usage, the report) and no tool results or prompts, with known secrets replaced before it is written, keys and text split across events included; the redacted tail of Pi's stderr and of the shim's own errors; Pi's exit; and the run's limits (`run.json`), which hold no prompt or command line. Pi's command and the secrets to hide reach the shim on stdin, never on disk. A restarted server reads these to pick the run up again; its checkpoint in the database holds hashes of the worktree listing and of the tool calls stuck detection compares, never the names. Topiary deletes the directory when the run finishes; it keeps only the transcript text above, and failure and stuck records can quote part of a tool call, such as the command or path a run was stuck on.
 - `worktrees/<card>/`: each card's checkout. Pull request boards remove it once the PR merges; local-merge boards keep it.
 - `attachments/<card>/`: files attached to cards and discussions, kept until you purge them.
 - `chat-sessions/`: Pi sessions and images for board chats.

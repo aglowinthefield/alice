@@ -376,26 +376,32 @@ A repository can also set **Card retries**, a model ladder for card runs: a card
 - Files attached to cards and discussion messages live in `<data dir>/attachments/<card id>/`. Clicking an image thumbnail opens it in a lightbox: the arrow keys, the side buttons or the thumbnail strip step through the other images in the same list, **Full size** shows the image at its natural size (scroll to pan), and **Open original** opens the file in a new tab. Cmd- or Ctrl-click on a thumbnail still opens the file in a new tab directly. Deleting an attachment removes its file. Archiving a card or removing its board keeps the files, because both can be undone. To reclaim the space, use **Purge attachments** on an archived card or `topiary purge-attachments CARD_ID... --yes`. It deletes the card's folder and its attachment records, and it cannot be undone, even if you restore the card.
 - Agents keep evidence as attachments too. A work run's prompt tells the agent to save screenshots and other generated files with `topiary attach CARD_ID FILE... --board ID` instead of reporting `/tmp` paths. The command reads each file as the agent's own user, uploads it through the normal attachment route (nothing leaves Topiary), and prints a markdown line such as `![before.png](/api/boards/…/cards/…/attachments/…)` to paste into the report. The report shows attached images inline and falls back to a link when a file is missing. Only Topiary's own attachment and chat-image URLs render as images; a local path in report text is never read. In a GitHub pull request body or comment, Topiary rewrites those relative links to plain text saying the file is kept in Topiary, because screenshots are never published to GitHub. A work run's agent gets `TOPIARY_RUN_ID` in its environment, and `topiary attach` sends it, so Topiary records which run saved each file. The Review tab shows the files from the run under review above the diff, and its images open at natural size. Files saved before run IDs were recorded appear there, under **Linked in this run's report**, only when that run's report links them on the same card.
 - Only one server can own a data directory, which it locks with `server.lock`. If the PID in the lock is no longer running, the next server takes over the lock.
-- **Stop** ends a run and marks it Failed. Runs time out after 30 minutes.
+- **Stop** ends a run and marks it Failed. A run stops at its board's run time limit, 60 minutes unless **Limits** says otherwise.
 
-In `npm run dev`, code changes don't kill running agents. This matters because approving a Topiary card changes Topiary's own server code:
+A restart doesn't end card runs, so it never waits for them. This matters because approving a Topiary card changes Topiary's own server code. Each run's Pi belongs to a small shim (`server/pi-shim.mjs`) that Topiary starts detached in its own session. Under a systemd user service, the shim also gets its own transient scope, `topiary-run-<run id>.scope` in the service's slice, because restarting the service ends every process left in the service's cgroup. If `systemd-run` doesn't work there, Topiary logs a warning and a service restart ends runs as before. Chats, agent reviews and Git commands stay in the service, so a crash still cleans them up. The shim writes Pi's events to `<data dir>/runs/<run id>/events.jsonl` and Pi's exit to `exit.json` beside it, once nothing of Pi's process group is left. It also enforces the run's time limit, wrap-up message and cost limit from `run.json`, written when the run started, so they hold while no server is running.
 
 ```mermaid
 sequenceDiagram
-  participant S as dev supervisor
+  participant S as dev supervisor or systemd
   participant B as Topiary server
-  participant P as running Pi agents
-  Note over S: server file changes,<br/>for example after a merge
-  S->>B: drain
-  B->>B: refuse new runs and reviews, pause pickup
-  P-->>B: runs and the agent review in progress finish on their own
-  B->>S: drained
-  S->>B: restart with the new code
+  participant P as run shim and Pi
+  Note over S: server file changes, an update,<br/>or systemctl --user restart
+  S->>B: drain (or SIGTERM)
+  B->>B: refuse new runs, pause pickup
+  Note over B: agent reviews, pushes and runs<br/>still in Worktrunk hooks finish
+  B->>S: drained, exits
+  P->>P: keeps running, appends events
+  S->>B: start with the new code
+  B->>P: replay events.jsonl to the saved offset with effects off, then follow it
 ```
+
+When the new server starts, it looks at each run still marked running. If the shim has exited, Pi exited while no server was reading, and the run finishes from the log and `exit.json` with the status it would have had, including a Stop sent before the restart. If the shim is still alive and its process start time matches the one recorded when the run started, the server replays the log up to the offset the old server had applied, without writing anything again, then applies the rest as it arrives. Each batch of events and its offset are written in one transaction, so no transcript line, turn or cost is lost or counted twice. Any other running run (its shim gone, or a run still in Worktrunk hooks) becomes Interrupted, but only once whatever its shim left of Pi (Pi's process group, and under systemd the run's scope) is gone: Topiary sends SIGTERM, then SIGKILL until nothing is left. A run's time limit and wrap-up count from when it started, so a restart doesn't give it more time; once Pi has exited, neither applies, however long the shim takes to end a leftover tool.
+
+On Windows, a run can't outlive the server: a restart waits for runs to finish, and stopping the server ends them.
 
 If the server stops during an agent review anyway (a crash, or stopping `npm run dev`), the review is queued again when it starts. A second interruption of the same review leaves the card for you.
 
-If the server crashes, the supervisor restarts it after 1 second, backing off to 30 seconds while it keeps failing. A file change restarts it immediately. Stopping `npm run dev` stops running agents.
+If the server crashes, the supervisor restarts it after 1 second, backing off to 30 seconds while it keeps failing. A file change restarts it immediately. Stopping `npm run dev` leaves card runs going; the next server picks them up.
 
 The browser takes UI changes from a merge as hot updates, so the board and an open card stay where they were. When Vite has to reload the page instead, each tab reopens its own view, repository and open card.
 
@@ -428,8 +434,8 @@ Then open `https://<machine>.<tailnet>.ts.net`. Add that name to `TOPIARY_ALLOWE
 `topiary service install` runs this checkout in the background: a systemd user service on Linux, or a launchd agent on macOS. It starts at login, restarts after a crash, and checks for updates every 2 minutes. It builds the UI first if `dist/` is missing.
 
 - Settings go in `~/.config/topiary/topiary.env`. Install creates the file once with `TOPIARY_SERVE_UI=1` and `TOPIARY_HOST` (`--host`, default `127.0.0.1`) and never overwrites.
-- `topiary service restart` applies a changed env file. It waits for active runs to finish, as an update does.
-- `status` and `logs` show the server's state and its last 200 log lines. `stop` and `uninstall` end active runs at once, so they need `--yes`. Uninstall keeps the env file and the data directory.
+- `topiary service restart` applies a changed env file. Like an update, it waits for agent reviews, chats and pull request work in progress; card runs keep going through it. It sends SIGUSR2 to the server process alone, found through the lock in its data directory.
+- `status` and `logs` show the server's state and its last 200 log lines. `stop` and `uninstall` end every active run at once, card runs included, so they need `--yes`. They stop the server first, so no run can start meanwhile, then stop each card run's Pi and wait up to 30 seconds for it to exit; the next server to start records those runs as stopped. They use the data directory the running service was started with. Uninstall keeps the env file and the data directory.
 - On Linux the service starts at login. To start it at boot and keep it running after logout, run `loginctl enable-linger`; install says so when it is off.
 - The unit records where node, npm, `pi`, `wt`, `gh` and git are. After moving any of them, run install again. `topiary doctor` fails while the recorded npm is missing.
 - Install rewrites `~/.config/systemd/user/topiary.service`. Keep your own changes in drop-ins under `topiary.service.d/`.
@@ -439,7 +445,7 @@ Then open `https://<machine>.<tailnet>.ts.net`. Add that name to `TOPIARY_ALLOWE
 
 `npm start` has no file watcher. The service's update check runs `scripts/update.sh` every 2 minutes, which only fetches `origin/main`.
 
-When the fetch brings new commits, a notice in the bottom-left corner says how many and opens their subjects as a changelog. **Update and restart** runs `scripts/update.sh install` (fast-forward `main`, `npm install`, build the UI into `dist-next`). The server then refuses new runs, pauses pickup, waits for active runs and the agent review to finish, and exits. Until then it keeps serving the UI that matches its own API; the restarted server moves `dist-next` over `dist`. When every pending change is UI-only (under `src/`, `public/` or `index.html`, outside the modules the server imports, plus tests and docs), the server installs them by itself within 30 seconds of the fetch (the button reads **Update interface** if you get there first): it swaps the new build over `dist` at once without draining or restarting, keeps the old build's chunks so open pages still work, and open pages offer **Reload**. Updates that need a restart install only when you ask. Run it under a service manager that restarts it, such as a systemd user unit with `Restart=always`. A server under `npm run dev` never updates itself.
+When the fetch brings new commits, a notice in the bottom-left corner says how many and opens their subjects as a changelog. **Update and restart** runs `scripts/update.sh install` (fast-forward `main`, `npm install`, build the UI into `dist-next`). The server then refuses new runs, chat messages, Approve, Publish and pull request drafts, pauses pickup, waits for agent reviews, chat replies and pull request work in progress to finish, and exits; card runs keep going and the restarted server picks them up. Until then it keeps serving the UI that matches its own API; the restarted server moves `dist-next` over `dist`. When every pending change is UI-only (under `src/`, `public/` or `index.html`, outside the modules the server imports, plus tests and docs), the server installs them by itself within 30 seconds of the fetch (the button reads **Update interface** if you get there first): it swaps the new build over `dist` at once without draining or restarting, keeps the old build's chunks so open pages still work, and open pages offer **Reload**. Updates that need a restart install only when you ask. Run it under a service manager that restarts it, such as a systemd user unit with `Restart=always`. A server under `npm run dev` never updates itself.
 
 ## Safety
 

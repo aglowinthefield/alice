@@ -117,6 +117,59 @@ export function posixShell(
 }
 
 /**
+ * When process `pid` started, as an opaque string, or null when it is gone, a zombie, or the platform can't say. Two
+ * processes with the same pid never share a start time, so this tells a run's shim from a later process reusing its pid.
+ */
+export function processStartTime(pid: number, platform: string = process.platform): string | null {
+  try {
+    if (platform === "linux") {
+      // Fields after the command name, which may hold spaces, start at the state (field 3); field 22 is the start time.
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+      return fields[0] === "Z" ? null : fields[19] ?? null;
+    }
+    if (platform === "darwin") return execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000 }).trim() || null;
+  } catch { /* Gone. */ }
+  return null;
+}
+
+/**
+ * Whether card runs need their own systemd scope to outlive a server restart, and how to make one.
+ * - `required`: this server runs as a systemd service, whose restart ends every process left in its cgroup.
+ * - `slice`: the user service's slice, when `systemd-run --user --scope` works here; null when it doesn't, and then a
+ *   restart ends runs, so they count as runs a restart has to wait for.
+ * - `flags`: `--expand-environment=no` where systemd-run knows it (systemd 254 and later, which expand `$` in the
+ *   command line), so paths reach the shim literally.
+ */
+export type RunScope = { required: boolean; slice: string | null; flags: string[] };
+
+/** `probe` runs systemd-run with the given arguments and says whether it succeeded. */
+export function detectRunScope(env: NodeJS.ProcessEnv, cgroup: () => string, probe: (args: string[]) => boolean, platform: string = process.platform): RunScope {
+  const none: RunScope = { required: false, slice: null, flags: [] };
+  if (platform !== "linux" || !env.INVOCATION_ID) return none;
+  let parts: string[];
+  try { parts = (/^0::(.*)$/m.exec(cgroup())?.[1] ?? "").split("/"); } catch { return none; }
+  if (!parts.at(-1)?.endsWith(".service")) return none;
+  const slice = parts.at(-2) ?? "";
+  // A system service would need root for its scopes; only a service under the user's manager gets one.
+  if (!slice.endsWith(".slice") || !parts.some(part => /^user@\d+\.service$/.test(part))) return { required: true, slice: null, flags: [] };
+  const base = ["--user", "--scope", "--quiet", "--collect", `--slice=${slice}`];
+  for (const flags of [["--expand-environment=no"], []]) if (probe([...base, ...flags, "--", "true"])) return { required: true, slice, flags };
+  return { required: true, slice: null, flags: [] };
+}
+
+let scope: RunScope | undefined;
+/** `detectRunScope` for this process, checked once. */
+export function runScope(): RunScope {
+  if (scope) return scope;
+  scope = detectRunScope(process.env, () => readFileSync("/proc/self/cgroup", "utf8"), args => {
+    try { execFileSync("systemd-run", args, { stdio: "ignore", timeout: 10_000 }); return true; } catch { return false; }
+  });
+  if (scope.required && !scope.slice) console.warn("systemd-run --user --scope does not work for this service, so a restart ends card runs and waits for them first.");
+  return scope;
+}
+
+/**
  * Every process descended from `root`, found through the parent ids Windows keeps on orphans. The root may already be
  * gone: a parent that exits while its descendants hold the output pipes is exactly the case that needs this.
  */

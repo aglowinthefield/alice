@@ -37,6 +37,8 @@ export class Readiness {
     draft: (card: Card, run: Run, onProgress: (step: string) => void) => Promise<PullRequestDraft>;
     /** Sends a refused hook's output to the agent as a new run. False when no run can start yet. */
     sendBack: (card: Card, error: PushHookError | CommitHookError) => boolean;
+    /** Told of each draft as it starts, slot wait included, so a restart drain can wait for it. */
+    track?: (draft: Promise<unknown>) => void;
   }) {}
 
   private latest(card: Card): Run | undefined {
@@ -108,6 +110,7 @@ export class Readiness {
       } finally { this.releaseDraftSlot(); }
     })();
     job.draft = pending;
+    this.deps.track?.(pending);
     // A failed or unkept draft is retried by the next request.
     pending.then(draft => { if (job.draft === pending && draft.source === "card" && draft.problem) job.draft = undefined; },
       () => { if (job.draft === pending) job.draft = undefined; });

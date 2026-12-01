@@ -1,4 +1,5 @@
 import { api } from "./api.js";
+import type { PushKey } from "../shared/api.js";
 
 // Browser side of Web Push (server/push.ts). public/sw.js shows the notifications; this registers it, subscribes the
 // browser with the server's key, and routes a clicked notification into an open tab.
@@ -37,7 +38,7 @@ export async function enablePush(): Promise<void> {
     throw new Error(
       "Notification permission was not granted. Allow notifications for Topiary in your browser.",
     );
-  const { publicKey } = await api<{ publicKey: string }>("/push/key");
+  const { publicKey } = await api<PushKey>("/push/key");
   const registration = await navigator.serviceWorker.register("/sw.js");
   await navigator.serviceWorker.ready;
   const subscription =

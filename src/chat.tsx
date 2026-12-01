@@ -19,7 +19,12 @@ import { Select } from "./components/ui/input";
 import { CardLinks, Markdown } from "./markdown-view.js";
 import { formatRoute } from "./route.js";
 import type { Card, Chat, ChatLive, ChatMessage, ChatPart } from "./model.js";
-import type { ChatEvent } from "../shared/api.js";
+import type {
+  ChatDetail,
+  ChatDiscarded,
+  ChatEvent,
+  ChatViewed,
+} from "../shared/api.js";
 import { confirmAction } from "./confirm.js";
 import {
   chatGroupings,
@@ -202,7 +207,8 @@ export function ChatView({
     if (!current?.open || current.looking === looking) return;
     current.looking = looking;
     const revision = ++current.revision;
-    void api<{ known?: boolean }>(`${current.url}/view`, {
+    // Older servers answer without `known`.
+    void api<Partial<ChatViewed>>(`${current.url}/view`, {
       method: "POST",
       body: JSON.stringify({ viewer: current.viewer, looking, revision }),
     }).then(
@@ -216,10 +222,10 @@ export function ChatView({
   const discard = async (id: string) => {
     if (sendsInFlight.current.has(id)) return; // send() retries once its request settles
     try {
-      const result = await api<{ discarded: boolean }>(
-        `${base}/${id}/discard`,
-        { method: "POST", body: "{}" },
-      );
+      const result = await api<ChatDiscarded>(`${base}/${id}/discard`, {
+        method: "POST",
+        body: "{}",
+      });
       if (result.discarded)
         setChats(
           (previous) => previous?.filter((c) => c.id !== id) ?? previous,
@@ -373,7 +379,7 @@ export function ChatView({
     let current = true;
     const url = `${base}/${chatId}`;
     const load = () =>
-      api<{ messages: ChatMessage[]; live: ChatLive }>(url)
+      api<ChatDetail>(url)
         .then((data) => {
           if (!current) return;
           setState((previous) => {

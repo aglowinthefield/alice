@@ -5,6 +5,9 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { api, pathId, type Endpoint, type Media } from "./contract.js";
+import { MAX_ATTACHMENT_BYTES } from "./attachments.js";
+import { maxBodyText } from "./router.js";
+import { mediaType } from "./schemas.js";
 import { apiError } from "../shared/api.js";
 
 type JsonSchema = Record<string, unknown>;
@@ -30,7 +33,11 @@ function jsonSchema(schema: z.ZodType, io: "input" | "output"): JsonSchema {
     $schema: _,
     $defs,
     ...converted
-  } = z.toJSONSchema(schema, { io, unrepresentable: "any" }) as JsonSchema & {
+  } = z.toJSONSchema(schema, {
+    io,
+    unrepresentable: "any",
+    override,
+  }) as JsonSchema & {
     $defs?: Record<string, JsonSchema>;
   };
   for (const [name, definition] of Object.entries($defs ?? {})) {
@@ -43,6 +50,15 @@ function jsonSchema(schema: z.ZodType, io: "input" | "output"): JsonSchema {
     components[name] = named;
   }
   return refs(converted);
+}
+/** Zod's names for startsWith, endsWith and includes are no JSON Schema formats; the pattern it writes beside them carries the rule. */
+function override({ jsonSchema }: { jsonSchema: JsonSchema }) {
+  if (
+    ["starts_with", "ends_with", "includes"].includes(
+      jsonSchema.format as string,
+    )
+  )
+    delete jsonSchema.format;
 }
 const refs = (value: JsonSchema): JsonSchema =>
   JSON.parse(
@@ -61,20 +77,26 @@ function response(status: number, value: z.ZodType | Media) {
       description: described[status],
       content: { "application/json": { schema: jsonSchema(value, "output") } },
     };
-  // OpenAPI 3.1 has no schema for a stream's items, so each event's data is described beside it.
-  const content = value.events
-    ? {
-        schema: {
-          type: "string",
-          description:
-            "Server-sent events. Each `data:` line holds one JSON object matching x-event-data.",
-        },
-        "x-event-data": jsonSchema(value.events, "output"),
-      }
-    : {};
+  // OpenAPI 3.1 has no schema for a stream's items, so each event's data is described beside it. Text is a string;
+  // other bytes take no schema, as OpenAPI 3.1 describes binary content.
+  const content = (media: string) =>
+    value.events
+      ? {
+          schema: {
+            type: "string",
+            description:
+              "Server-sent events. Each `data:` line holds one JSON object matching x-event-data.",
+          },
+          "x-event-data": jsonSchema(value.events, "output"),
+        }
+      : media.startsWith("text/")
+        ? { schema: { type: "string" } }
+        : {};
   return {
-    description: described[status],
-    content: { [value.media]: content },
+    description: value.description ?? described[status],
+    content: Object.fromEntries(
+      value.media.map((media) => [media, content(media)]),
+    ),
   };
 }
 
@@ -101,8 +123,7 @@ function operation(key: string, endpoint: Endpoint) {
   const requestBody = endpoint.upload
     ? {
         required: true,
-        description:
-          "The file's bytes, sent with the file's own media type as Content-Type (image/png, application/pdf and so on). Without one the file is stored as application/octet-stream.",
+        description: `The file's bytes, at most ${MAX_ATTACHMENT_BYTES / 1024 ** 3} GiB, sent with the file's own media type as Content-Type (image/png, application/pdf and so on). The server drops any parameters after a semicolon, lower-cases the rest and needs it to match ${mediaType.source}. Without one the file is stored as application/octet-stream.`,
         content: { "*/*": {} },
       }
     : endpoint.body && {
@@ -150,8 +171,7 @@ const document = {
   info: {
     title: "Topiary API",
     version,
-    description:
-      "The HTTP API of a Topiary server. Generated from server/contract.ts by npm run openapi; do not edit.",
+    description: `The HTTP API of a Topiary server. Generated from server/contract.ts by npm run openapi; do not edit. String lengths count Unicode code points, as JSON Schema does, except where a field says it counts UTF-16 code units. A JSON request body is at most ${maxBodyText.toLocaleString("en-US")} UTF-16 code units of text.`,
   },
   servers: [{ url: "http://127.0.0.1:4317" }],
   paths,

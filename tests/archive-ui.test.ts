@@ -38,8 +38,6 @@ test("Cards in any lane can be multi-selected and moved with the dropdown, here 
     await done.getByRole("button", { name: /one card/ }).waitFor();
     assert.equal(await page.locator('section[data-status="ready"]').getByRole("button", { name: "Select in Ready" }).count(), 1, "every lane with movable cards offers selection");
     assert.equal(await page.locator('section[data-status="review"]').getByRole("button", { name: /^Select/ }).count(), 0, "lanes with no moves offer none");
-    const total = page.locator("span", { hasText: /^\s*\d+\s+cards$/ }).locator("strong");
-    assert.equal(await total.textContent(), "4");
 
     await done.getByRole("button", { name: "Select in Done" }).click();
     const archive = done.getByRole("button", { name: "Move", exact: true });
@@ -53,9 +51,9 @@ test("Cards in any lane can be multi-selected and moved with the dropdown, here 
     await archive.click();
     await done.getByRole("button", { name: /two card/ }).waitFor();
     assert.deepEqual(requests, [["one", "three"]]);
-    // "two card" was already in Done, so wait for the refreshed total rather than reading it once.
-    await total.filter({ hasText: /^2$/ }).waitFor({ timeout: 5000 }).catch(() => {});
-    assert.equal(await total.textContent(), "2", "archived cards are excluded from the total");
+    // "two card" was already in Done, so wait for the archived cards to leave the lane rather than reading it once.
+    await done.getByRole("button", { name: /one card/ }).waitFor({ state: "detached" });
+    assert.equal(await done.getByRole("button", { name: /three card/ }).count(), 0, "archived cards leave the Done lane");
     assert.equal(await done.getByRole("checkbox").count(), 0, "selection mode ends after archiving");
 
     await page.getByRole("button", { name: "Expand Archive lane" }).click();

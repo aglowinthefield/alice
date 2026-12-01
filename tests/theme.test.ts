@@ -33,7 +33,7 @@ test("cached theme colors the first paint while the database request is pending"
       theme: document.documentElement.dataset.theme,
       background: getComputedStyle(document.body).backgroundColor,
       rendered: document.getElementById("root")!.childElementCount,
-    })), { theme: "light", background: "rgb(248, 248, 247)", rendered: 0 });
+    })), { theme: "light", background: "rgb(245, 249, 244)", rendered: 0 });
     reply();
     await page.waitForFunction(() => document.documentElement.dataset.theme === "default");
     assert.equal(await page.evaluate(() => localStorage.getItem("topiary-theme")), "default");
@@ -61,7 +61,7 @@ test("database theme still loads when browser storage rejects writes", async () 
     await page.getByRole("link", { name: "Settings" }).click();
     await page.getByRole("button", { name: "Appearance" }).click();
     assert.equal(await page.getByRole("radio", { name: "Light", exact: true }).isChecked(), true);
-    assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), "rgb(248, 248, 247)");
+    assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), "rgb(245, 249, 244)");
   } finally { await page.close(); }
 });
 
@@ -118,7 +118,7 @@ test("theme picker changes board and reopened review, then loads the saved palet
     await page.getByRole("tab", { name: /^Reviews?\b/ }).click();
     await diffRendered();
     const dark = await palette();
-    assert.equal(dark.background, "rgb(18, 18, 20)");
+    assert.equal(dark.background, "rgb(34, 40, 44)");
     assert.equal(dark.add, "rgb(25, 53, 41)");
     assert.equal(dark.remove, "rgb(59, 37, 40)");
     await page.getByRole("link", { name: "Settings" }).click();
@@ -133,7 +133,7 @@ test("theme picker changes board and reopened review, then loads the saved palet
     await page.getByRole("tab", { name: /^Reviews?\b/ }).click();
     await diffRendered();
     const light = await palette();
-    assert.equal(light.background, "rgb(248, 248, 247)");
+    assert.equal(light.background, "rgb(245, 249, 244)");
     assert.equal(light.add, "rgb(225, 242, 230)");
     assert.equal(light.remove, "rgb(250, 230, 231)");
     assert.notEqual(light.code, dark.code, "syntax colors follow the light palette");

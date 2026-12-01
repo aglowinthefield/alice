@@ -6,7 +6,7 @@
    since pen also sets text; pen-wash is the old hover surface. Gruvbox and Nord use their published colors,
    nudged where the status colors needed 4.5:1 contrast. */
 :root {
-  --code-background: #efeef0;
+  --code-background: #eef1ed;
   --selection: #c8d6e0;
   --diff-add: #e1f2e6;
   --diff-add-foreground: #184a30;
@@ -36,7 +36,7 @@
   --repo-slate: #5b6778;
 }
 .dark {
-  --code-background: #1b1b1f;
+  --code-background: #2e383c;
   --selection: #676d77;
   --diff-add: #193529;
   --diff-add-foreground: #b6e5c5;

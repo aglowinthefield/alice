@@ -370,8 +370,20 @@ test("at the maximum a wide-glyph label with a badge fits with fractional widths
     await nav.getByRole("button", { name: /^WWWWWW/ }).waitFor();
     await fontsLoaded(page);
     await waitUntil(async () => Number(await divider.getAttribute("aria-valuemax")) > 180);
+    const snap = () => nav.evaluate(el => {
+      const label = el.querySelector<HTMLElement>("[data-chat-label]")!, row = el.querySelector<HTMLElement>("[data-chat-row]")!;
+      const range = document.createRange(); range.selectNodeContents(label);
+      const sep = document.querySelector('[aria-label="Resize chat list"]')!, style = getComputedStyle(label);
+      return { now: sep.getAttribute("aria-valuenow"), max: sep.getAttribute("aria-valuemax"), nav: el.getBoundingClientRect().width, row: row.getBoundingClientRect().width, label: label.getBoundingClientRect().width, text: range.getBoundingClientRect().width, textRects: range.getClientRects().length, pad: style.paddingLeft + "/" + style.paddingRight, font: style.font, ws: style.whiteSpace, html: row.outerHTML.slice(0, 600) };
+    });
+    console.log("DIAG before", JSON.stringify(await snap()));
     await divider.focus();
     await page.keyboard.press("End");
+    console.log("DIAG after", JSON.stringify(await snap()));
+    await new Promise(resolve => setTimeout(resolve, 1000));
+    console.log("DIAG later", JSON.stringify(await snap()));
+    await page.keyboard.press("End");
+    console.log("DIAG again", JSON.stringify(await snap()));
     const gap = await nav.evaluate(el => {
       const label = el.querySelector<HTMLElement>("[data-chat-label]")!;
       const range = document.createRange();

@@ -1,6 +1,6 @@
 import { BrandIcon } from "./brand-icon";
 import { WindowControls } from "./window-controls";
-import { sharedCaches } from "../shared/shared-caches.js";
+import { sharedCaches, type SharedCache } from "../shared/shared-caches.js";
 import { Fragment, useEffect, useRef, useState, type FormEvent } from "react";
 import {
   Archive,
@@ -3895,7 +3895,12 @@ export function App() {
                   </span>
                 </span>
               </label>
-              {Object.entries(sharedCaches).map(([name, cache]) => (
+              {(
+                Object.entries(sharedCaches) as [
+                  SharedCache,
+                  (typeof sharedCaches)[SharedCache],
+                ][]
+              ).map(([name, cache]) => (
                 <label
                   key={name}
                   className="mt-4 flex items-start gap-2 text-xs"

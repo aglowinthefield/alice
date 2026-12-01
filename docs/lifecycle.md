@@ -53,7 +53,9 @@ flowchart LR
 
 ### Review sub-stages today
 
-The wire values (`reviewWait`, `reviewAction` in `shared/wire.ts`) come from this rule today, in `Board.reviewWait`, `reviewWaitBesidesRerun` and `reviewAction`. c5 pins it, and `toReviewWait` and `toReviewAction` must reproduce it until a planned change says otherwise.
+The wire values (`reviewWait`, `reviewAction` in `shared/wire.ts`) come from this rule today, in `Board.reviewWait`, `reviewWaitBesidesRerun` and `reviewAction`. c5 pins it in `tests/lifecycle-c5.test.ts`, with a row where each guard alone decides the result, and `toReviewWait` and `toReviewAction` must reproduce it until a planned change says otherwise.
+
+A card gets no wait and no action unless `status='review'` and its latest run is in `review`. A Review card whose board is archived gets no wait, but `reviewAction` is still worked out below.
 
 First a base wait, tested in order. On a pull-request board:
 
@@ -67,6 +69,11 @@ First a base wait, tested in order. On a pull-request board:
 
 On a local board, step 1 without the `prState` condition, otherwise no wait.
 
+The two helpers these steps name:
+
+- `awaitsAutoReview`: agent review is on, the latest run finished after it was turned on, its job is missing or `requeued=1`, and the card has no pending approval, no `merge_failures` row, and no draft or requested comments on that run.
+- `autoReviewHandoff` is not null when the job is `needs_human` with no reviewer changes or with handoff text. A send-back whose rerun could not start keeps its changes and gains handoff text (`handOffSendBack`), so it is a handoff and not a send-back.
+
 Then the rerun override: if the base wait is not `github`, a `queued_starts` row with `untilSlot=1` turns it into `rerun_queued` when any of these holds:
 
 - a reviewer send-back is waiting (no `prState`, `state='needs_human'`, `changes<>''`, `handoff=''`);
@@ -75,7 +82,7 @@ Then the rerun override: if the base wait is not `github`, a `queued_starts` row
 
 The override beats `agent_review`, `ci_fix` and the handoff draft.
 
-`reviewAction` is set only with no wait. It is null when `changedFiles` is null, an approval is pending, or a `merge_failures` row exists. It is `accept_findings` for zero changed files. It is null for `prState='CLOSED'` or failing checks. Otherwise it is `agent_approved` (job `approved`), `needs_you` (job `needs_human`), or `pr_ready`.
+`reviewAction` is set only with no wait. It is null when `changedFiles` is null, an approval is pending, or a `merge_failures` row exists. It is `accept_findings` for zero changed files, even with a closed PR or failing checks. Otherwise it is null for `prState='CLOSED'` or failing checks. Otherwise it is `agent_approved` (job `approved`), `needs_you` (job `needs_human`), or `pr_ready`.
 
 ### Refinements
 
@@ -498,7 +505,7 @@ Each subtask is one card and one pull request. The c cards only add tests that p
 | 1 | c2 | Pin review on any board | L20 to L30 | none | none | `tests/lifecycle-c2.test.ts` passes on main |
 | 1 | c3 | Pin review on a local board | L31 to L43 | none | none | `tests/lifecycle-c3.test.ts` passes on main |
 | 1 | c4 | Pin review on a pull-request board and automatic PR feedback | L50 to L66, "Automatic PR feedback" | none | none | `tests/lifecycle-c4.test.ts` passes on main, plus the existing negative tests listed above |
-| 1 | c5 | Pin the review sub-stage rule | `reviewWait`, `reviewAction` | none | none | a table test over every branch of "Review sub-stages today" |
+| 1 | c5 | Pin the review sub-stage rule | `reviewWait`, `reviewAction` | none | none | `tests/lifecycle-c5.test.ts`, a table test over every branch of "Review sub-stages today" |
 | 1 | c6 | Pin queued starts and after-Done moves | "Queued starts", L70 to L74 | none | none | `tests/lifecycle-c6.test.ts`, including a drain start that hits a GitHub wait |
 | 2 | m0 | Add `server/lifecycle.ts` with `readFacts`, `deriveStage`, the `LifecycleEvent` union, `apply`, the operation slot (`begin`, `end`, `whenFree`) with its policy table, and an empty transition table, plus `tests/lifecycle.test.ts` with the model check | none moved yet | c5 | none | `deriveStage` reproduces c5 on every case; the model check runs on the empty table and reads the policy table; a mutation that drops a release fails E4, and a stale token's outcome is dropped |
 | 3 | m1 | Person moves and card creation | `createCard`, `setStatus`, `moveToReadyWithDependencies`, `closeReview`, `setArchived`, `resolveInterrupted` | m0, c1 | P1 | c1 with the P1 rows updated |

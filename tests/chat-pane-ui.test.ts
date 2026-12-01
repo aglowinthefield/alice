@@ -364,10 +364,14 @@ test("at the maximum a wide-glyph label with a badge fits with fractional widths
     const page = await (await browser.newContext({ viewport: { width: 1400, height: 800 } })).newPage();
     const list = [{ id: "c1", topic: "WWWWWW multi word title", unread: 2 }, { id: "c2", topic: "Short", unread: 0 }];
     await unreadHarness(page, list);
+    // Open the short chat. Opening c1 would mark it read whenever the page has focus, which drops its badge and bold
+    // weight at a moment that depends on the machine's speed.
+    await page.addInitScript(() => sessionStorage.setItem("topiary-chat-b1", "c2"));
     await page.goto(`${server.resolvedUrls!.local[0]}board/b1/chat`);
     const nav = page.getByRole("navigation", { name: "Chats" });
     const divider = page.getByRole("separator", { name: "Resize chat list" });
     await nav.getByRole("button", { name: /^WWWWWW/ }).waitFor();
+    await nav.getByLabel("2 unread", { exact: true }).waitFor();
     await fontsLoaded(page);
     await waitUntil(async () => Number(await divider.getAttribute("aria-valuemax")) > 180);
     await divider.focus();

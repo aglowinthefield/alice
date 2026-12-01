@@ -577,17 +577,35 @@ export class GitHubSync {
       this.board.closePullRequestUnmerged(card.id, `Pull request #${pr.number} was closed without merging. Reopen it on GitHub, or run the card again and approve to open a new one.`);
       return;
     }
+    // `card` is what this sync read before it awaited GitHub and Git. Every write below first checks that the card's
+    // status, PR link, pushed run and latest run still match; if not, it writes nothing and the next sync decides
+    // again, so a merged PR the card no longer stands behind cannot settle it or delete its work (delivery/I3).
+    const seen = this.mergeState(card);
+    const stale = () => {
+      const fresh = this.board.getCard(card.id);
+      if (fresh && this.mergeState(fresh) === seen) return false;
+      console.log(`[sync ${repo}] card ${card.id.slice(0, 8)} changed while merged PR #${pr.number} was checked; the next sync settles it`);
+      return true;
+    };
     const merge = pr.mergeCommit?.oid;
-    if (!merge) { this.board.recordPullRequest(card.id, { ...pr, checks, error: "GitHub reports the pull request merged but gave no merge commit" }); return; }
+    if (!merge) { if (!stale()) this.board.recordPullRequest(card.id, { ...pr, checks, error: "GitHub reports the pull request merged but gave no merge commit" }); return; }
     // The merge must be on origin/main, not just reported by GitHub: local main fast-forwards from there.
     let onMain = false;
     try { onMain = await isAncestor(repoBoard.repo, merge, "refs/remotes/origin/main"); }
     catch { onMain = false; /* The merge commit is not fetched yet. */ }
-    if (!onMain) { this.board.recordPullRequest(card.id, { ...pr, checks, error: `Merged on GitHub; waiting for ${merge.slice(0, 12)} to reach origin/main` }); return; }
+    if (!onMain) { if (!stale()) this.board.recordPullRequest(card.id, { ...pr, checks, error: `Merged on GitHub; waiting for ${merge.slice(0, 12)} to reach origin/main` }); return; }
+    // Check the worktree before the card goes Done. From the check below to the start of cleanup nothing is awaited,
+    // and the card stays held (no reopen, so no new run) until cleanup ends.
+    const unmerged = await this.unmergedWork(card, pr.number);
+    if (stale()) return;
     this.board.recordPullRequest(card.id, { ...pr, checks });
     console.log(`[sync ${repo}] card ${card.id.slice(0, 8)} PR #${pr.number} merged as ${merge.slice(0, 12)}`);
-    this.board.recordPullRequestMerge(card.id, pr.headRefOid || merge, merge);
-    await this.removeWorktree(repoBoard.repo, card);
+    this.board.recordPullRequestMerge(card.id, pr.headRefOid || merge, merge, !unmerged);
+    if (unmerged) this.board.noteCard(card.id, `${unmerged} Topiary kept the worktree and branch topiary/${card.id}; recover that work from there, then remove them by hand.`);
+    else {
+      try { await this.removeWorktree(repoBoard.repo, card); }
+      finally { this.board.endCleanup(card.id); }
+    }
     try { await this.onMerged(card.id); }
     catch (error) { console.error(`[sync ${repo}] could not update the cards that depend on ${card.id.slice(0, 8)}: ${error instanceof Error ? error.message : String(error)}`); }
   }
@@ -780,9 +798,37 @@ export class GitHubSync {
     const rework = this.rework!;
     return { rework: () => { const fresh = this.board.getCard(card.id); return fresh?.status === "review" ? rework(fresh) : undefined; } };
   }
+  /** What `unmergedWork` decides from: the card's status, PR link, pushed run and latest run. */
+  private mergeState(card: Card): string {
+    return JSON.stringify([card.status, card.prOverrideUrl, card.prPushedRunId, this.board.listRuns(card.id)[0]?.id]);
+  }
   /**
-   * Removes a Done card's worktree and branch. A squash merge leaves the branch unmerged by Git ancestry, so
-   * the branch is force-deleted, which is safe only because GitHub confirmed the PR merged. A dirty worktree is kept.
+   * The note for a merged card whose worktree or branch may hold work the merge does not include (delivery/I3), or
+   * undefined when cleanup may run. That work is an attempt newer than the one Topiary pushed, or uncommitted or
+   * untracked files in the worktree. A PR found by the card's branch with no pushed run was pushed by someone else:
+   * it may hold the latest attempt, but Topiary cannot tell, so the work is kept. A card linked by override with no
+   * pushed run points at a PR a person chose as the card's work, so it is cleaned up as before.
+   */
+  private async unmergedWork(card: Card, number: number): Promise<string | undefined> {
+    if (card.prOverrideUrl && !card.prPushedRunId) return undefined;
+    const latest = this.board.listRuns(card.id)[0];
+    if (!latest) return undefined;
+    if (!card.prPushedRunId) return `Pull request #${number} merged, but Topiary never pushed this card's work, so it could not verify that the merge includes attempt ${latest.attempt}.`;
+    if (latest.id !== card.prPushedRunId) {
+      const pushed = this.board.getRun(card.prPushedRunId)?.attempt;
+      return `Pull request #${number} merged without attempt ${latest.attempt}, which is newer than the attempt Topiary pushed${pushed ? ` (attempt ${pushed})` : ""}.`;
+    }
+    const worktree = join(this.dataDir, "worktrees", card.id);
+    if (!existsSync(worktree)) return undefined;
+    try { if (await git(worktree, "status", "--porcelain", "--untracked-files=all")) return `Pull request #${number} merged without the uncommitted or untracked changes in attempt ${latest.attempt}'s worktree.`; }
+    catch (error) { return `Pull request #${number} merged, but Topiary could not check attempt ${latest.attempt}'s worktree (${error instanceof Error ? error.message : String(error)}), so it could not verify that the merge includes it.`; }
+    return undefined;
+  }
+  /**
+   * Removes a Done card's worktree and branch once `unmergedWork` finds nothing the merge left out. A squash merge
+   * leaves the branch unmerged by Git ancestry, so the branch is force-deleted, which is safe only because GitHub
+   * confirmed the PR merged. The caller holds the card (`recordPullRequestMerge` with `cleanup`) until this returns,
+   * so no reopened run can write to the worktree while Git or Worktrunk deletes it.
    */
   private async removeWorktree(repo: string, card: Card): Promise<void> {
     const branch = `topiary/${card.id}`, worktree = join(this.dataDir, "worktrees", card.id);

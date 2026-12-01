@@ -208,7 +208,7 @@ Each transition writes in one `BEGIN IMMEDIATE` transaction (a savepoint inside 
 | L62 | `review.github` | out of fixes or repairs | none | `review.person` with `prError` | `markCiHandled`, `markConflictHandled` |
 | L63 | any linked card | PR observed | none: overwrites PR fields from what the sync read | re-derived | `recordPullRequest` |
 | L64 | `review.*` | PR closed unmerged | card in Review, PR not the one in `prClosedNumber` | `failed` | `closePullRequestUnmerged` |
-| L65 | `review.*`, `failed` | PR merged, merge on `origin/main` | not integrated; the latest run is named integrated | `done.merged_external`, then cleanup | `recordPullRequestMerge`, `removeWorktree` |
+| L65 | `review.*`, `failed` | PR merged, merge on `origin/main` | not integrated; the latest run is named integrated | `done.merged_external`, then cleanup unless `unmergedWork` finds work the merge may lack; skipped if the card changed during the check; no reopen until cleanup ends | `unmergedWork`, `recordPullRequestMerge`, `removeWorktree`, `endCleanup` |
 | L66 | any but `done.*` and `archived` | link or clear a PR | none | re-derived, PR fields reset | `setPullRequestOverride` |
 
 ### After Done
@@ -352,6 +352,8 @@ m4b tests a restart during publish, and a PR that merged before the push outcome
 ## PR settlement and cleanup (`delivery/I3`)
 
 Today `settle` reads each card at the start of a sync, awaits GitHub, then writes. `recordPullRequest` overwrites the PR fields. `recordPullRequestMerge` names the latest run as integrated. `removeWorktree` then removes the worktree and force-deletes the branch (`wt remove --force-delete`, or `git branch -D`).
+
+A guard (`unmergedWork`) runs before the card goes Done. It keeps the worktree and branch, and notes the attempt, when the latest run is not `prPushedRunId`, the worktree has uncommitted or untracked files, or the PR was found by the card's branch and Topiary never pushed it. In that last case a person pushed the branch, so the merge may hold the attempt, and the note says Topiary could not verify it. A card linked by override with no pushed run is cleaned up as before, because a person chose that PR as the card's work. Before each write for a merged PR (no merge commit, waiting for `origin/main`, and Done), `settle` re-reads the card's status, PR link, pushed run and latest run. If any changed since the sync read the card, it writes nothing and the next sync decides again. From the last re-read, nothing is awaited until cleanup has started. `recordPullRequestMerge` then holds the card in memory until `removeWorktree` returns, with Git or Worktrunk, and `setStatus` refuses to reopen it meanwhile. A Done card can't start a run without a reopen. This is the reopen part of the `cleanup` hold below; m5b makes it the full hold.
 
 On a pull-request board, readiness commits each new run at Review. So an older PR that merges after a newer run can delete committed, unpushed work.
 
@@ -515,7 +517,7 @@ After m5b, redo "Push every attempt to its open PR" (card fddf0bdd, PR #168 clos
 
 ### Cases seen since the plan was written
 
-- A conflict repair on an open PR merged main into the worktree and pushed nothing. On 1 December, PR #172 then merged on GitHub with that attempt unpushed, and the card went Done. m5b covers it: proved by push, the integrated run is `prPushedRunId`, the note names the attempt the merge left out, and cleanup is skipped.
+- A conflict repair on an open PR merged main into the worktree and pushed nothing. On 1 December, PR #172 then merged on GitHub with that attempt unpushed, and the card went Done. A guard (`unmergedWork`) now keeps the worktree and branch when the latest run is not the pushed one, or the worktree is dirty, and notes the attempt. m5b covers the rest: proved by push, the integrated run is `prPushedRunId`, the note names the attempt the merge left out, and cleanup is skipped.
 - While a reviewer handoff waited on a person, each automatic repair attempt got a fresh paid review that repeated the handoff (card cf67c9dd: three reviews, nobody had read the first). P13 in m7 covers it.
 
 ### Open questions from the last review

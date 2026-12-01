@@ -534,8 +534,11 @@ export class Board {
   listPullRequestCards(repo: string): Card[] {
     return this.listCards(repo).filter(card => card.attempts > 0 && (card.status === "review" || (card.status === "failed" && card.prNumber !== null)));
   }
-  /** The PR merged and its merge commit is on origin/main: the card is Done. */
-  recordPullRequestMerge(cardId: string, candidate: string, mergeCommit: string): Card {
+  /**
+   * The PR merged and its merge commit is on origin/main: the card is Done. With `cleanup`, the caller is about to
+   * remove the worktree and branch, and the card cannot be reopened (or so run again) until it calls `endCleanup`.
+   */
+  recordPullRequestMerge(cardId: string, candidate: string, mergeCommit: string, cleanup: boolean): Card {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const card = this.getCard(cardId), run = this.listRuns(cardId)[0];
@@ -546,9 +549,12 @@ export class Board {
       this.explain(cardId, `Pull request #${card.prNumber ?? "?"} merged; ${mergeCommit.slice(0, 7)} is on origin/main`);
       this.clearMergeFailure(cardId);
       this.db.exec("COMMIT");
+      if (cleanup) this.cleaningUp.add(cardId);
       return this.getCard(cardId)!;
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
   }
+  /** The merged card's worktree and branch are removed, or removal gave up: it can be reopened again. */
+  endCleanup(cardId: string): void { this.cleaningUp.delete(cardId); }
   /** Done cards on this board that Topiary merged into local main (`approvals.merged=1`), with the approved candidate. */
   listLocalMerges(repo: string): { card: Card; candidate: string }[] {
     const rows = this.db.prepare(`SELECT approvals.cardId, approvals.candidate FROM approvals JOIN cards ON cards.id=approvals.cardId
@@ -1362,6 +1368,7 @@ export class Board {
     expectCard(card, expected);
     if (card.status === "running" || card.status === "interrupted") throw new Error("Resolve the active or interrupted run first");
     if (card.status === "archived") throw new Error("Restore this archived card to Done first");
+    if (this.cleaningUp.has(id)) throw new Error("Topiary is removing this merged card's worktree and branch; reopen it once that finishes");
     if (this.getApproval(id)) throw new Error("Approval is in progress; retry Approve and merge into local main");
     if (status === "triage" && (card.status !== "ready" || this.listRuns(id).length)) throw new Error("Only unstarted Ready cards can move to Triage");
     if (status === "done" && this.listRuns(id).length) throw new Error("This card has run work, so Done needs Approve (to merge it) or Close without merging (`topiary close CARD_ID`), which keeps the work and can be reopened");
@@ -1862,6 +1869,11 @@ export class Board {
   }
   /** Listeners run after a run starts and after it finishes (review or failed). Their errors never reach the run. */
   private runListeners: ((event: "started" | "finished", run: Run) => void | Promise<void>)[] = [];
+  /**
+   * Done cards whose merged worktree and branch GitHub sync is removing (delivery/I3). A Done card runs again only
+   * after a reopen, and `setStatus` refuses that while the card is here. In memory: a restart ends the removal too.
+   */
+  private readonly cleaningUp = new Set<string>();
   onRun(listener: (event: "started" | "finished", run: Run) => void | Promise<void>): void { this.runListeners.push(listener); }
   private notifyRun(event: "started" | "finished", run: Run): void {
     const card = this.getCard(run.cardId);

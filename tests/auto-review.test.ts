@@ -1423,7 +1423,7 @@ test("the reviewer prompt reaches Pi whole on stdin, past Windows' command-line 
   const changes = Array.from({ length: 10 }, (_, index) => ({ path: `file${index}.ts`, comment: `${"x".repeat(1900)} END${index}` }));
   const item = fixture();
   try {
-    // A long card and report, as the reviewer reads up to 8,000 and 6,000 characters of them.
+    // A long card and report: the reviewer reads the whole body and up to 6,000 characters of the report.
     const { prompt } = await sentBackOnce(item, JSON.stringify({ verdict: "request_changes", reason: "Many problems", changes }), worktree => {
       const card = item.board.listCards(item.repo).find(entry => worktree.endsWith(entry.id))!;
       item.board.updateCard(card.id, { title: card.title, body: "b".repeat(8000), repo: card.repo });

@@ -22,12 +22,8 @@ export type Check = {
   conclusion?: string | null; state?: string | null; status?: string | null;
   name?: string; context?: string; workflowName?: string; startedAt?: string; completedAt?: string; detailsUrl?: string; targetUrl?: string;
 };
-/** One open PR as the Pull requests page shows it. */
-export type RepoPullRequest = {
-  number: number; title: string; url: string; headRefName: string; isDraft: boolean; updatedAt: string;
-  author?: { login?: string } | null; createdAt?: string; mergeable?: "MERGEABLE" | "CONFLICTING" | "UNKNOWN" | null;
-  labels?: { name: string; color?: string }[]; assignees?: { login: string }[]; additions?: number; deletions?: number; reviewDecision?: string | null; checks?: string | null;
-};
+import type { RepoPullRequest } from "../shared/api.js";
+export type { RepoPullRequest };
 const prFields = "number,url,state,mergedAt,mergeCommit,headRefName,headRefOid,isDraft,statusCheckRollup";
 // statusCheckRollup is expensive: across 200 PRs on a busy repo GitHub's GraphQL API times out (HTTP 504).
 // The batched list leaves it out; checks are fetched per open PR instead.

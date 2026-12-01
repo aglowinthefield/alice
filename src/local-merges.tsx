@@ -1,24 +1,10 @@
 import { useEffect, useState } from "react";
 import { Button } from "./components/ui/button";
 import { api } from "./api.js";
-import type { Card } from "./model.js";
 import { confirmAction } from "./confirm.js";
+import type { LocalMerge, MainRecovery } from "../shared/api.js";
 
-/** Local main has commits origin/main lacks. `resettable` means they are only published card merges. */
-export type MainRecovery = {
-  tip: string;
-  originMain: string;
-  recoveryBranch: string;
-  localCommits: number;
-  resettable: boolean;
-  reason: string;
-};
-type LocalMerge = {
-  card: Card;
-  candidate: string;
-  commits: number;
-  blocker: string;
-};
+export type { MainRecovery };
 
 /**
  * Offers to reset local main to origin/main after saving its tip as

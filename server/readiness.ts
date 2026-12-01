@@ -5,15 +5,8 @@ import type { ActiveWork } from "./metrics.js";
 import { loopGuards } from "./repo-limits.js";
 import { redact, redactValue } from "./secrets.js";
 
-/**
- * How the repository's hooks went on the card's work when its run reached Review. "passed" names the commit whose
- * pre-push hook passed; Approve pushes exactly that commit without running the hook again. "unchecked" means Topiary
- * could not tell (no network, origin's branch moved), so Approve runs the hooks as before. A "failed" check names the
- * `hook` that refused: "commit" (pre-commit or commit-msg, nothing was committed) or "push". `sentBack` is set when
- * the refusal went back to the agent from here.
- */
-export type HookCheck = { state: "queued" | "running" | "passed" | "failed" | "unchecked"; candidate: string | null; detail: string; hook?: "commit" | "push"; sentBack?: boolean };
-export type ReadinessProgress = { startedAt: number; steps: { at: number; text: string }[] };
+export type { HookCheck, ReadinessProgress } from "../shared/api.js";
+import type { HookCheck, ReadinessProgress } from "../shared/api.js";
 type Stored = { draft?: PullRequestDraft; hooks?: HookCheck };
 type Job = { runId: string; abort: AbortController; progress: ReadinessProgress; draft?: Promise<PullRequestDraft>; hooks?: Promise<void>; hookState?: HookCheck };
 /** A draft from its request until its promise settles: when its agent started (null while it waits for a slot) and its latest step. */

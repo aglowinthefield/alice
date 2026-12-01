@@ -21,6 +21,7 @@ What this domain refuses. Each id is written in full as `delivery/I1` elsewhere.
 
 ## Proposed invariants
 
+- An agent review judges the work merged with current main, fetching origin first on a pull-request board (a failed fetch stops the review), and pins that commit for its diff, limits, personas and recorded base. Work that doesn't merge cleanly is a request for changes naming the conflicting files, never an approval. `tests/fresh-base.test.ts` covers both outcomes on both board kinds; promote once a person confirms it.
 - One card has at most one open pull request. A squash merge on GitHub once led to a duplicate (card bf84a44b); promote once sync refuses to open a second.
 - Discrepancy with I1, shipped in #163: Topiary's automatic repair of a local card's conflict with main can merge into local main without any human Approve.
   - `Integration.checkReviewConflict` starts the repair run after another card merges, before a person has approved anything.

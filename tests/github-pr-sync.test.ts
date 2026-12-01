@@ -381,7 +381,7 @@ test("github-pr: a CI fix run starts from origin/main merged in, and hears about
     const run = f.board.listRuns(card.id)[0];
     f.board.recordChangedFiles(run.id, 1);
     assert.equal(run.status, "review", `${run.error} ${run.output}`);
-    assert.match(run.output, /Merging origin\/main into the card branch so the fix run sees what CI tested/);
+    assert.match(run.output, /Merged origin\/main into the card branch \(/);
     const worktree = join(f.data, "worktrees", card.id);
     assert.match(readFileSync(treeFile, "utf8"), /from-main\.txt/, "Pi started on a tree that includes main");
     assert.equal(git(worktree, "rev-parse", "HEAD^2"), tip, "main is merged, not rebased in");
@@ -523,7 +523,7 @@ test("github-pr: conflicts from CI-fix merges and PR conflict repairs count towa
     await waitFor(() => cards.every(card => { const [run] = f.board.listRuns(card.id); return run.attempt === 2 && run.status !== "running"; }));
 
     const ciRun = f.board.listRuns(ciFix.id)[0];
-    assert.match(ciRun.output, /The merge conflicted in notes ü\.md; the card branch is unchanged/);
+    assert.match(ciRun.output, /merging it conflicts in notes ü\.md\. The branch is unchanged/);
     assert.equal(f.board.getMergeFailure(ciFix.id), undefined, "the CI-fix merge leaves the card's merge-failure state alone");
     for (const card of repairs) assert.equal(f.board.listRuns(card.id)[0].ciFix, 2, "a conflict repair run");
     const hotspots = f.board.conflictHotspots()[f.repoBoard.repo];

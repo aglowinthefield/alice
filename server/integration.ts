@@ -85,15 +85,6 @@ function mergeTreeAsync(repo: string, sides: string[]): Promise<{ tree: string; 
     });
   });
 }
-/** The tree `mergeTreeAsync` writes, synchronously, for checks inside Approve. Conflicted files keep their markers in it. */
-function mergedTree(repo: string, sides: string[]): string {
-  try { return execFileSync("integration.mergedTree.merge-tree", "git", ["-C", repo, "merge-tree", "--write-tree", "-z", ...sides], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024 }).split("\0")[0].trim(); }
-  catch (error) {
-    const failed = error as { status?: number; stdout?: string; stderr?: string };
-    if (failed.status === 1 && failed.stdout) return failed.stdout.split("\0")[0].trim();
-    throw new Error(`merge-tree failed: ${(failed.stderr || failed.stdout || String(error)).trim().slice(0, 4000)}`);
-  }
-}
 /**
  * Paths an update from tree `from` to tree `to` would create in `worktree` where a local file already sits that Git
  * does not track, such as an ignored `.env` that main starts tracking. `from` holds every file Git sees (`add -A`),
@@ -124,6 +115,16 @@ async function workTree(worktree: string, index: string): Promise<string> {
   catch { await gitCommandAsync(worktree, ["read-tree", "HEAD"], false, index); }
   await gitCommandAsync(worktree, ["add", "-A"], false, index);
   return gitCommandAsync(worktree, ["write-tree"], false, index);
+}
+/** A review's fingerprint and the work it covers (run, tree and diff base); see `Integration.snapshot`. */
+function reviewIdentity(runId: string, base: string, tree: string) {
+  return { fingerprint: createHash("sha256").update(JSON.stringify({ run: runId, base, tree })).digest("hex"), work: `${runId}:${tree}:${base}` };
+}
+/** Approve's last check of the prepared merge's tree against the main tip it was made on; a reason refuses it. */
+type MergeCheck = (mergedTree: string, main: string) => Promise<string>;
+/** The branch checked out at `repo`, or "" for a detached HEAD. */
+function rootBranch(repo: string): string {
+  try { return git("integration.rootBranch.symbolic-ref", repo, "symbolic-ref", "--quiet", "--short", "HEAD"); } catch { return ""; }
 }
 /** What happened to one card that depends on a card that just merged; see `Integration.updateDependents`. */
 export type DependentUpdate = { cardId: string; outcome: "updated" | "current" | "conflict" | "deferred" | "skipped"; detail: string };
@@ -242,6 +243,7 @@ function mergeMessage(card: Pick<Card, "id" | "title">, branch = `topiary/${card
 }
 
 const progressLogLines = 400;
+const pushOutputLines = 2000, pushLineChars = 8000;
 
 /**
  * `git push` without blocking the server, streaming stdout and stderr together into `onLine`. A pre-push hook's own
@@ -268,21 +270,26 @@ function killGroup(child: ChildProcess) {
   catch { child.kill(); }
 }
 
-/** Git without blocking the server, for commands that run hooks. Rejects with the end of their output; aborting kills them. */
-function gitAsync(cwd: string, args: string[], signal = new AbortController().signal): Promise<string> {
+/**
+ * Git without blocking the server, for commands that run hooks or filters. Only the last 8,000 characters of their
+ * output are kept, for the error when they fail, so a hook that prints without end cannot fill memory. Commands whose
+ * output is read go through `gitCommandAsync`, which caps it. Aborting kills Git and what it started.
+ */
+function gitAsync(cwd: string, args: string[], signal = new AbortController().signal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) { reject(new Error("Cancelled")); return; }
     const child = spawn("git", ["-C", cwd, ...args], { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, GIT_TERMINAL_PROMPT: "0" }, detached: process.platform !== "win32" });
-    let stdout = "", output = "";
+    let output = "";
     const abort = () => killGroup(child);
     signal.addEventListener("abort", abort, { once: true });
-    child.stdout.on("data", (chunk: Buffer) => { stdout += chunk.toString(); output = redactedTail(output + chunk.toString(), 8000); });
-    child.stderr.on("data", (chunk: Buffer) => { output = redactedTail(output + chunk.toString(), 8000); });
+    const keep = (chunk: Buffer) => { output = redactedTail(output + chunk.toString(), 8000); };
+    child.stdout.on("data", keep);
+    child.stderr.on("data", keep);
     child.on("error", error => { signal.removeEventListener("abort", abort); reject(error); });
     child.on("close", code => {
       signal.removeEventListener("abort", abort);
       if (signal.aborted) reject(new Error("Cancelled"));
-      else if (code === 0) resolve(stdout.trim());
+      else if (code === 0) resolve();
       else reject(new Error(`${args.find(arg => !arg.includes("=") && arg !== "-c") ?? "git"} failed: ${output.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "").trim() || `exit code ${code}`}`));
     });
   });
@@ -298,19 +305,27 @@ function pushBranch(cwd: string, refspec: string, onLine: (line: string, replace
     const child = spawn("git", ["-C", cwd, "push", "--progress", ...(options.flags ?? []), "origin", refspec], { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, GIT_TERMINAL_PROMPT: "0" }, detached: !!options.signal && process.platform !== "win32" });
     const abort = () => killGroup(child);
     options.signal?.addEventListener("abort", abort, { once: true });
+    // The last `pushOutputLines` lines, for the error. A hook prints whatever it likes, as much as it likes.
     const output: string[] = [];
+    // Git prints "! [rejected]" lines when the remote refuses and "fatal:" when it cannot connect. A hook failing
+    // prints neither: only the hook's own output, then "error: failed to push some refs".
+    let remoteRefused = false;
     // Per stream: text not yet ended by a newline, and whether the next line redraws the last (after a bare \r).
     const state = { stdout: { pending: "", redraw: false }, stderr: { pending: "", redraw: false } };
-    // A hook prints whatever it likes, so each line is redacted before it reaches push progress or the error.
+    // Each line is redacted before it reaches push progress or the error.
     const emit = (line: string, replace: boolean) => {
       const text = redact(line.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "").trimEnd());
+      if (/^\s*! \[|^(fatal|remote):/.test(text)) remoteRefused = true;
       if (replace && output.length) output[output.length - 1] = text; else output.push(text);
+      if (output.length > pushOutputLines) output.splice(0, output.length - pushOutputLines);
       onLine(text, replace);
     };
     const read = (stream: "stdout" | "stderr") => (chunk: Buffer) => {
       const current = state[stream];
       const parts = (current.pending + chunk.toString("utf8")).split(/(\r\n|\r|\n)/);
       current.pending = parts.pop() ?? "";
+      // A line that never ends is cut into lines of `pushLineChars`.
+      while (current.pending.length > pushLineChars) { parts.push(current.pending.slice(0, pushLineChars), "\n"); current.pending = current.pending.slice(pushLineChars); }
       for (let i = 0; i < parts.length; i += 2) {
         emit(parts[i], current.redraw);
         current.redraw = parts[i + 1] === "\r";
@@ -326,9 +341,7 @@ function pushBranch(cwd: string, refspec: string, onLine: (line: string, replace
       if (code === 0) { resolve(); return; }
       const detail = output.filter(line => line.trim()).join("\n") || `git push exited with code ${code}`;
       // The end of the output names the failing check; keep it when the output is long.
-      // Git prints "! [rejected]" lines when the remote refuses and "fatal:" when it cannot connect. A hook failing
-      // prints neither: only the hook's own output, then "error: failed to push some refs".
-      const hookFailed = !output.some(line => /^\s*! \[|^(fatal|remote):/.test(line));
+      const hookFailed = !remoteRefused;
       const body = (detail.length > 6000 ? "…" + detail.slice(-6000) : detail);
       reject(new PushError(`push failed: ${hookFailed ? "the repository's pre-push hook refused it.\n\n" : ""}${body}`, detail, hookFailed));
     });
@@ -340,8 +353,6 @@ export class Integration {
   private progress = new Map<string, PushProgress>();
   /** Each repository's last queued Approve, settled or not; see `inTurn`. */
   private turns = new Map<string, Promise<void>>();
-  /** Cards whose Approve holds its repository's turn. Their worktree and approval are Approve's until it finishes. */
-  private approving = new Set<string>();
   /** Non-blocking problems seen while approving, such as an offline fetch. Kept for inspection; also logged. */
   readonly warnings: string[] = [];
   /** Called with "merge" or "pr" when Topiary merges a card into local main or opens or updates its pull request. Used for usage telemetry. */
@@ -449,10 +460,9 @@ export class Integration {
       catch { gitCommand("integration.snapshot.read-tree", worktree, ["read-tree", "HEAD"], index); }
       gitCommand("integration.snapshot.add", worktree, ["add", "-A"], index);
       const tree = gitCommand("integration.snapshot.write-tree", worktree, ["write-tree"], index);
-      const fingerprint = createHash("sha256").update(JSON.stringify({ run: run.id, base, tree })).digest("hex");
+      const { fingerprint, work } = reviewIdentity(run.id, base, tree);
       // The run, the tree and the base the diff is taken from. Main moving on keeps the base; a branch moved onto another
       // base does not, since the same tree on a new base is a different diff (it can delete what the new base added).
-      const work = `${run.id}:${tree}:${base}`;
       if (!includeFiles && !summary) return { fingerprint, work, base, tree, main, files: [] as ReviewDiff["files"], paths: [] as string[], patchChars: null as number | null, unsupported: false };
       const paths = gitCommand("integration.snapshot.diff-names", worktree, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", base, tree], undefined, true).split("\0").filter(Boolean);
       if (summary) {
@@ -483,9 +493,8 @@ export class Integration {
 
   // Git refuses a fast-forward that would overwrite uncommitted edits at the repository root. Name the overlap
   // before approval starts so it fails early and clearly instead of as a raw "merge failed" after verification.
-  localConflicts(card: Card): string[] {
-    const { repo, worktree } = this.location(card);
-    const fields = gitCommand("integration.localConflicts.status", repo, ["status", "--porcelain", "-z", "--untracked-files=all"], undefined, true).split("\0");
+  private localConflicts(rootStatus: string, worktree: string, work: { base: string; tree: string }): string[] {
+    const fields = rootStatus.split("\0");
     const dirty: string[] = [];
     for (let i = 0; i < fields.length; i++) {
       const entry = fields[i];
@@ -494,11 +503,24 @@ export class Integration {
       if (entry[0] === "R" || entry[0] === "C") dirty.push(fields[++i]); // Renames and copies carry their source path next.
     }
     if (!dirty.length) return [];
-    const { tree } = this.snapshot(card, false);
-    const base = git("integration.localConflicts.merge-base", worktree, "merge-base", git("integration.localConflicts.main", repo, "rev-parse", "main"), git("integration.localConflicts.head", worktree, "rev-parse", "HEAD"));
-    const changed = gitCommand("integration.localConflicts.diff", worktree, ["diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", base, tree], undefined, true).split("\0").filter(Boolean);
+    const changed = gitCommand("integration.localConflicts.diff", worktree, ["diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", work.base, work.tree], undefined, true).split("\0").filter(Boolean);
     const overlaps = (a: string, b: string) => a === b || a.startsWith(b.endsWith("/") ? b : b + "/") || b.startsWith(a.endsWith("/") ? a : a + "/");
     return [...new Set(dirty.filter(path => changed.some(file => overlaps(path, file))))];
+  }
+
+  /**
+   * `snapshot` without files, off the event loop: `git add -A` runs the repository's clean filters and `fsmonitor`
+   * for as long as they take. Approve reads the work this way.
+   */
+  private async workState(card: Card) {
+    const { repo, worktree, run } = await this.locationAsync(card);
+    const [main, head] = await Promise.all([readGit(repo, "rev-parse", "main"), readGit(worktree, "rev-parse", "HEAD")]);
+    const base = await readGit(worktree, "merge-base", main, head);
+    const temp = mkdtempSync(join(tmpdir(), "topiary-review-"));
+    try {
+      const tree = await workTree(worktree, join(temp, "index"));
+      return { ...reviewIdentity(run.id, base, tree), base, tree, main };
+    } finally { rmSync(temp, { recursive: true, force: true }); }
   }
 
   // Cheap staleness check: the fingerprint alone, without building any patches.
@@ -709,7 +731,7 @@ export class Integration {
     if (run?.status !== "review") return result("current", "");
     // GitHub already tests an open pull request against main, and Topiary sends its conflicts back from there.
     if (card.prState === "OPEN" || card.prOverrideUrl) return result("current", "");
-    const busy = () => this.approving.has(card.id) || this.board.getApproval(card.id) ? "an approval is in progress" : this.board.getAutoReviewJob(run.id)?.state === "running" ? "an agent review is in progress" : "";
+    const busy = () => this.board.approvalPending(card.id) ? "an approval is in progress" : this.board.getAutoReviewJob(run.id)?.state === "running" ? "an agent review is in progress" : "";
     // Its worktree is in use. It is brought up to date once that finishes; see `retryDeferredDependents`.
     const defer = () => {
       const why = busy();
@@ -792,7 +814,7 @@ export class Integration {
   private async checkReviewConflict(card: Card, main: string): Promise<void> {
     const run = this.board.listRuns(card.id)[0];
     if (run?.status !== "review") return;
-    const busy = () => this.approving.has(card.id) || !!this.board.getApproval(card.id) || this.board.getAutoReviewJob(run.id)?.state === "running";
+    const busy = () => this.board.approvalPending(card.id) || this.board.getAutoReviewJob(run.id)?.state === "running";
     // Its worktree is in use: the auto-review tick checks it against the main of that moment once it is free.
     if (busy()) { this.board.deferConflictCheck(card.id); return; }
     this.board.clearDeferredConflictCheck(card.id);
@@ -864,9 +886,10 @@ export class Integration {
     if (blocked) return wait(blocked);
     const conflicted = new Set(record.files);
     // Measured on what would land: Git can carry a repair's edits into paths main renamed since the conflict.
-    const outsideConflicts = (merged: string, main: string) => {
-      const expected = mergedTree(card.repo, [record.candidate, main]);
-      const outside = gitCommand("integration.mergeRepairedConflict.diff", card.repo, ["diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", expected, merged], undefined, true).split("\0").filter(path => path && !conflicted.has(path));
+    // `merge-tree` runs any merge driver the repository configures, so it runs off the event loop.
+    const outsideConflicts: MergeCheck = async (merged, main) => {
+      const expected = (await mergeTreeAsync(card.repo, [record.candidate, main])).tree;
+      const outside = (await gitCommandAsync(card.repo, ["diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", expected, merged], true)).split("\0").filter(path => path && !conflicted.has(path));
       return outside.length ? `it also changed ${outside.slice(0, 10).join(", ")}${outside.length > 10 ? ", …" : ""}, which did not conflict` : "";
     };
     try {
@@ -881,7 +904,7 @@ export class Integration {
   }
 
   withdraw(card: Card): Card {
-    if (this.approving.has(card.id)) throw new Error("Approve is still merging this card; wait for it to finish");
+    if (this.board.held(card.id)) throw new Error("Approve is still merging this card; wait for it to finish");
     const approval = this.board.getApproval(card.id);
     if (card.status !== "review" || !approval) throw new Error("No pending approval to withdraw");
     if (approval.preparedHead && isAncestor("integration.withdraw.is-ancestor", card.repo, approval.preparedHead, "main")) throw new Error("This approval reached main; inspect it before withdrawing");
@@ -986,7 +1009,7 @@ export class Integration {
   async checkHooks(card: Card, signal: AbortSignal, step: (text: string) => void): Promise<{ candidate: string; state: "passed" | "unchecked"; detail: string }> {
     const { worktree } = this.location(card);
     await gitAsync(worktree, ["add", "-A"], signal);
-    if (await gitAsync(worktree, ["diff", "--cached", "--name-only"], signal)) {
+    if (await readGit(worktree, "diff", "--cached", "--name-only")) {
       await gitAsync(worktree, ["diff", "--cached", "--check"], signal);
       step("Committing the card's work (the repository's pre-commit hooks run)");
       try { await gitAsync(worktree, [...commitIdentityArgs(worktree), "commit", "-m", `Topiary card: ${card.title.slice(0, 70)}`], signal); }
@@ -1157,13 +1180,14 @@ export class Integration {
    * commit runs the repository's commit hooks, for as long as they take, so it does not block the server.
    */
   private async commitReviewed(card: Card, worktree: string, reviewedTree: string): Promise<string> {
-    git("integration.commitReviewed.add", worktree, "add", "-A");
+    // `add` and `status` run clean filters and `fsmonitor`, so they run off the event loop too.
+    await gitCommandAsync(worktree, ["add", "-A"]);
     if (git("integration.commitReviewed.write-tree", worktree, "write-tree") !== reviewedTree) throw new Error("Worktree changed since review; refresh the diff before approving");
     if (git("integration.commitReviewed.diff-names", worktree, "diff", "--cached", "--name-only")) {
       git("integration.commitReviewed.diff-check", worktree, "diff", "--cached", "--check");
       await gitAsync(worktree, [...commitIdentityArgs(worktree), "commit", "-m", `Topiary card: ${card.title.slice(0, 70)}`]);
     }
-    if (!clean("integration.commitReviewed.status", worktree)) throw new Error("Card worktree changed while committing; inspect it and retry");
+    if (await readGit(worktree, "status", "--porcelain")) throw new Error("Card worktree changed while committing; inspect it and retry");
     const candidate = git("integration.commitReviewed.head", worktree, "rev-parse", "HEAD");
     if (git("integration.commitReviewed.tree", worktree, "rev-parse", "HEAD^{tree}") !== reviewedTree) throw new Error("Committed work changed since review; refresh the diff before approving");
     return candidate;
@@ -1179,9 +1203,12 @@ export class Integration {
     if (!hasOrigin(repo)) return;
     const warning = await fetchOriginBestEffortAsync(repo, this.fetchTimeoutMs);
     if (warning) { this.warnings.push(warning); this.warnings.splice(0, this.warnings.length - 20); console.warn(`${repo}: ${warning}`); }
+    const tip = git("integration.requireMainCurrent.main", repo, "rev-parse", "refs/heads/main");
     const state = compareWithOriginMain(repo);
     if (!state) return;
-    const synced = await syncMainWithOrigin(repo, state);
+    const synced = await syncMainWithOrigin(repo, state, () => this.requireRootUnchanged(repo, tip));
+    if (synced && git("integration.requireMainCurrent.main-synced", repo, "rev-parse", "refs/heads/main") === tip)
+      throw new Error(`Topiary could not bring main level with origin/main: the repository root left main while Git updated it, so Git may have moved ${rootBranch(repo) || "the detached HEAD"} instead. Check the repository at ${repo}, check out main, then approve again`);
     if (synced) throw new Error(`${synced}. Refresh the diff and approve again`);
     const blocked = behindOriginMessage(repo, state);
     if (blocked) throw new Error(blocked);
@@ -1217,28 +1244,53 @@ export class Integration {
     }
     return done;
   }
+  /** Why Topiary must not merge into `repo`'s local main, or "". */
+  private localMergeBlocker(repo: string): string {
+    if (this.board.integrationFor(repo) === "github-pr") return "This board integrates through GitHub pull requests; Approve opens a pull request instead of merging locally";
+    const repoBoard = this.board.boardForRepo(repo);
+    if (repoBoard && !mergesLocally(repoBoard))
+      return `main on ${githubRepo(repoBoard.remoteUrl) ?? repoBoard.remoteUrl} only accepts pull requests, so merging into local main would leave it ahead of GitHub. Switch Integration to GitHub pull requests in the board's settings, or choose Local merge there to merge locally anyway`;
+    return "";
+  }
+  /**
+   * Called with no await between it and Approve's next change to the repository root: refuses unless the board still
+   * merges locally, the root still has main checked out, and main is still at `tip`. Every await before it lets the
+   * board's settings or the root checkout change, and Git updates whatever branch the root has checked out.
+   */
+  private requireRootUnchanged(repo: string, tip: string): void {
+    const notLocal = this.localMergeBlocker(repo);
+    if (notLocal) throw new Error(notLocal);
+    const head = rootBranch(repo);
+    if (head !== "main") throw new Error(`The repository root left main during Approve (it is ${head ? `on ${head}` : "in detached HEAD"}), so Topiary changed nothing there. Check out main at ${repo}, then approve again`);
+    if (git("integration.requireRootUnchanged.main", repo, "rev-parse", "refs/heads/main") !== tip) throw new Error("Main changed during approval; approve again");
+  }
+  /**
+   * Runs `work` with the card held (see `Board.hold`) from before its first Git call until it settles, so no run,
+   * close, comment or agent review can change the card while Approve awaits Git.
+   */
+  private async holding<T>(cardId: string, work: () => Promise<T>): Promise<T> {
+    this.board.hold(cardId);
+    try { return await work(); }
+    finally { this.board.release(cardId); }
+  }
   /**
    * `checkMerge` sees the prepared merge's tree and the main tip it was made on before main moves; a reason it returns
    * cancels the approval and throws `MergeCheckError` with it.
-   * Git's hooks and the push run off the event loop; approves on one repository take turns (see `inTurn`).
+   * Git's hooks, filters and the push run off the event loop. Approves on one repository take turns (see `inTurn`), and
+   * each holds its card while it runs.
    */
-  approve(card: Card, reviewedFingerprint: string, checkMerge?: (mergedTree: string, main: string) => string): Promise<Card> {
-    return this.inTurn(card.repo, () => this.approveInTurn(card.id, reviewedFingerprint, checkMerge));
+  approve(card: Card, reviewedFingerprint: string, checkMerge?: MergeCheck): Promise<Card> {
+    return this.inTurn(card.repo, () => {
+      // Read again: the card can change while Approve waits for its turn.
+      const fresh = this.board.getCard(card.id);
+      if (!fresh) throw new Error("Card not found");
+      return this.holding(card.id, () => this.mergeLocally(fresh, reviewedFingerprint, checkMerge));
+    });
   }
-  /** `approve` once it holds the repository's turn. The card is read again: it can change while Approve waits. */
-  private async approveInTurn(cardId: string, reviewedFingerprint: string, checkMerge?: (mergedTree: string, main: string) => string): Promise<Card> {
-    const card = this.board.getCard(cardId);
-    if (!card) throw new Error("Card not found");
-    this.approving.add(cardId);
-    try { return await this.mergeLocally(card, reviewedFingerprint, checkMerge); }
-    finally { this.approving.delete(cardId); }
-  }
-  /** Approve's checks, commit, merge and push; see `approve`. */
-  private async mergeLocally(card: Card, reviewedFingerprint: string, checkMerge?: (mergedTree: string, main: string) => string): Promise<Card> {
-    if (this.board.integrationFor(card.repo) === "github-pr") throw new Error("This board integrates through GitHub pull requests; Approve opens a pull request instead of merging locally");
-    const repoBoard = this.board.boardForRepo(card.repo);
-    if (repoBoard && !mergesLocally(repoBoard))
-      throw new Error(`main on ${githubRepo(repoBoard.remoteUrl) ?? repoBoard.remoteUrl} only accepts pull requests, so merging into local main would leave it ahead of GitHub. Switch Integration to GitHub pull requests in the board's settings, or choose Local merge there to merge locally anyway`);
+  /** Approve's checks, commit, merge and push, with the card held; see `approve`. */
+  private async mergeLocally(card: Card, reviewedFingerprint: string, checkMerge?: MergeCheck): Promise<Card> {
+    const notLocal = this.localMergeBlocker(card.repo);
+    if (notLocal) throw new Error(notLocal);
     const { repo, worktree, run } = this.location(card);
     const job = this.board.getAutoReviewJob(run.id);
     if (job?.state === "running") throw new Error("Agent review is in progress; wait for its result");
@@ -1247,15 +1299,16 @@ export class Integration {
     if (git("integration.approve.symbolic-ref", repo, "symbolic-ref", "--short", "HEAD") !== "main") throw new Error("Check out main at the repository root before approving");
     const pending = this.board.getApproval(card.id);
     if (!(pending?.preparedHead && isAncestor("integration.approve.pending-merged", repo, pending.preparedHead, "main"))) await this.requireMainCurrent(repo);
-    const localStatus = gitCommand("integration.approve.main-status", repo, ["status", "--porcelain", "-z", "--untracked-files=all"], undefined, true);
-    const blocked = this.localConflicts(card);
+    const rootStatus = () => gitCommandAsync(repo, ["status", "--porcelain", "-z", "--untracked-files=all"], true);
+    const localStatus = await rootStatus();
+    const inspected = await this.workState(card);
+    const blocked = this.localConflicts(localStatus, worktree, inspected);
     if (blocked.length) throw new Error(`Uncommitted changes on main would be overwritten: ${blocked.slice(0, 10).join(", ")}${blocked.length > 10 ? ", …" : ""}. Commit or stash them at ${repo}, then approve again`);
-    const inspected = this.snapshot(card, false);
     if (!reviewedFingerprint || inspected.fingerprint !== reviewedFingerprint) throw new Error("Work changed since review; refresh the diff before approving");
 
     let approved = this.board.getApproval(card.id);
     if (approved) {
-      if (approved.runId !== run.id || git("integration.approve.head", worktree, "rev-parse", "HEAD") !== approved.candidate || !clean("integration.approve.clean", worktree)) throw new Error("Card worktree changed after approval; inspect it before retrying");
+      if (approved.runId !== run.id || git("integration.approve.head", worktree, "rev-parse", "HEAD") !== approved.candidate || await readGit(worktree, "status", "--porcelain")) throw new Error("Card worktree changed after approval; inspect it before retrying");
     } else {
       const candidate = await this.commitReviewed(card, worktree, inspected.tree);
       // A card must contribute a commit, not merely close an unchanged run.
@@ -1286,6 +1339,8 @@ export class Integration {
         this.board.cancelApproval(card.id, run.id);
         if (files.length) {
           const details = error instanceof Error ? error.message : String(error);
+          // Approve is over for this card, and the repair run `recordConflict` starts must be able to claim it.
+          this.board.release(card.id);
           this.recordConflict(card, { candidate: approved.candidate, key: inspected.tree, files, details });
           throw new IntegrationConflictError(card.id, files, details);
         }
@@ -1293,14 +1348,20 @@ export class Integration {
       }
       const merged = git("integration.approve.merged-head", scratch, "rev-parse", "HEAD");
       git("integration.approve.diff", repo, "diff", "--check", base, merged);
-      const refused = checkMerge?.(git("integration.approve.merged-tree", scratch, "rev-parse", "HEAD^{tree}"), base);
+      const refused = await checkMerge?.(git("integration.approve.merged-tree", scratch, "rev-parse", "HEAD^{tree}"), base);
       if (refused) {
         this.board.cancelApproval(card.id, run.id);
         throw new MergeCheckError(refused);
       }
-      if (git("integration.approve.main-recheck", repo, "rev-parse", "main") !== base || gitCommand("integration.approve.main-status-recheck", repo, ["status", "--porcelain", "-z", "--untracked-files=all"], undefined, true) !== localStatus) throw new Error("Main or its local changes changed during approval; retry before merging");
+      if (git("integration.approve.main-recheck", repo, "rev-parse", "main") !== base || await rootStatus() !== localStatus) throw new Error("Main or its local changes changed during approval; retry before merging");
+      this.requireRootUnchanged(repo, base);
       this.board.recordPreparedMerge(card.id, run.id, approved.candidate, merged);
       await gitAsync(repo, ["merge", "--no-overwrite-ignore", "--ff-only", merged]);
+      // Git fast-forwards whatever the root has checked out. Done only once the merge is on main.
+      if (git("integration.approve.reached-main", repo, "rev-parse", "refs/heads/main") !== merged) {
+        this.board.cancelApproval(card.id, run.id, true);
+        throw new Error(`The merge did not reach main: the repository root left main while Git fast-forwarded it, so Git may have moved ${rootBranch(repo) || "the detached HEAD"} to ${merged.slice(0, 12)} instead. Main is unchanged and the card stays in Review. Check the repository at ${repo}, check out main, then approve again`);
+      }
       // Git refuses to overwrite local changes; unrelated edits may remain after the fast-forward.
       return this.delivered("merge", await this.completeAndPush(card, run.id, approved.candidate, repo));
     } finally {
@@ -1316,20 +1377,22 @@ export class Integration {
    * the cards approve one after another.
    */
   async approveAgentApproved(cardId: string): Promise<Card> {
+    const notApproved = "This card is not agent-approved; review the diff and approve it yourself";
     const repo = this.board.getCard(cardId)?.repo;
-    if (!repo) throw new Error("This card is not agent-approved; review the diff and approve it yourself");
-    return this.inTurn(repo, () => this.approveAgentApprovedInTurn(cardId));
-  }
-  private async approveAgentApprovedInTurn(cardId: string): Promise<Card> {
-    const card = this.board.getCard(cardId);
-    if (!card || card.reviewAction !== "agent_approved") throw new Error("This card is not agent-approved; review the diff and approve it yourself");
-    const { repo, run } = this.reviewedRun(card, false), job = this.board.getAutoReviewJob(run.id);
-    if (job?.state !== "approved") throw new Error("This card is not agent-approved; review the diff and approve it yourself");
-    const now = this.reviewState(card);
-    if (job.work ? job.work !== now.work : !this.reviewedOnEarlierMain(repo, job.fingerprint, now.work))
-      throw new Error(job.work ? "The work or its diff base changed since the agent reviewed it; review the diff and approve it yourself"
-        : "The agent review is from an older version of Topiary and its work cannot be matched any more. Run the agent review again, or review the diff and approve it yourself");
-    return this.approveInTurn(card.id, now.fingerprint);
+    if (!repo) throw new Error(notApproved);
+    return this.inTurn(repo, () => {
+      const card = this.board.getCard(cardId);
+      if (!card || card.reviewAction !== "agent_approved") throw new Error(notApproved);
+      const { run } = this.reviewedRun(card, false), job = this.board.getAutoReviewJob(run.id);
+      if (job?.state !== "approved") throw new Error(notApproved);
+      return this.holding(cardId, async () => {
+        const now = await this.workState(card);
+        if (job.work ? job.work !== now.work : !this.reviewedOnEarlierMain(card.repo, job.fingerprint, now.work))
+          throw new Error(job.work ? "The work or its diff base changed since the agent reviewed it; review the diff and approve it yourself"
+            : "The agent review is from an older version of Topiary and its work cannot be matched any more. Run the agent review again, or review the diff and approve it yourself");
+        return this.mergeLocally(card, now.fingerprint);
+      });
+    });
   }
 
   /**

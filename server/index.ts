@@ -623,7 +623,7 @@ const routes = routeTable([
   }),
   route("GET", "/api/boards/:board/cards/:card/history", {}, ({ res, params }) => { const { item } = cardOf(params); send(res, 200, cardHistory(item, board.listCardEvents(item.id), board.listRuns(item.id), board.listAutoReviewJobs(item.id))); }),
   route("GET", "/api/boards/:board/cards/:card/push-progress", {}, ({ res, params }) => send(res, 200, integration.pushProgress(cardOf(params).item.id))),
-  route("GET", "/api/boards/:board/cards/:card/approval", {}, ({ res, params }) => send(res, 200, { pending: !!board.getApproval(cardOf(params).item.id) })),
+  route("GET", "/api/boards/:board/cards/:card/approval", {}, ({ res, params }) => send(res, 200, { pending: board.approvalPending(cardOf(params).item.id) })),
   route("GET", "/api/boards/:board/cards/:card/review", {}, ({ res, params, query }) => {
     const { item } = cardOf(params);
     if (query.has("fingerprint")) { send(res, 200, { fingerprint: integration.reviewFingerprint(item) }); return; }

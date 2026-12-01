@@ -918,7 +918,7 @@ export class Board {
   private awaitsAutoReview(repoBoard: RepoBoard, cardId: string, run: Run): boolean {
     return repoBoard.autoReviewEnabled &&
       run.status === "review" && !!run.finishedAt && !!repoBoard.autoReviewEnabledAt && run.finishedAt > repoBoard.autoReviewEnabledAt &&
-      !(this.getAutoReviewJob(run.id)?.requeued === 0) && !this.getApproval(cardId) && !this.getMergeFailure(cardId) &&
+      !(this.getAutoReviewJob(run.id)?.requeued === 0) && !this.approvalPending(cardId) && !this.getMergeFailure(cardId) &&
       !this.hasRequestedChanges(cardId, run.id) && !this.hasDraftReviewComments(cardId, run.id);
   }
   /** See `ReviewWait`. Anything this does not recognize as someone else's turn is the person's turn. */
@@ -956,7 +956,7 @@ export class Board {
   /** See `ReviewAction`. Mirrors when card details offer Approve or Accept findings. */
   private reviewAction(card: Omit<Card, "reviewWait" | "reviewQueue" | "reviewAction" | "startQueued" | "startQueuedForSlot">, wait: ReviewWait | null, run: Run | undefined): ReviewAction | null {
     if (card.status !== "review" || wait || run?.status !== "review" || run.changedFiles === null) return null;
-    if (this.getApproval(card.id) || this.getMergeFailure(card.id)) return null;
+    if (this.approvalPending(card.id) || this.getMergeFailure(card.id)) return null;
     if (run.changedFiles === 0) return "accept_findings";
     if (card.prState === "CLOSED" || card.prChecks === "failing") return null;
     const job = this.getAutoReviewJob(run.id);
@@ -1164,6 +1164,7 @@ export class Board {
     const board = this.getBoard(id);
     if (!board) throw new Error("Board not found");
     if (this.db.prepare("SELECT 1 FROM cards WHERE repo=? AND status IN ('running', 'interrupted') LIMIT 1").get(board.repo)) throw new Error("Resolve running or interrupted cards before removing this board");
+    if ([...this.holds].some(cardId => this.getCard(cardId)?.repo === board.repo)) throw new Error("Approval is in progress on this board; remove it once Approve finishes");
     this.db.prepare("UPDATE boards SET archived=1 WHERE id=?").run(id);
   }
   /** Per repo, how many cards created outside the board UI the operator has not seen yet. Archived cards are left out. */
@@ -1362,7 +1363,7 @@ export class Board {
     expectCard(card, expected);
     if (card.status === "running" || card.status === "interrupted") throw new Error("Resolve the active or interrupted run first");
     if (card.status === "archived") throw new Error("Restore this archived card to Done first");
-    if (this.getApproval(id)) throw new Error("Approval is in progress; retry Approve and merge into local main");
+    if (this.approvalPending(id)) throw new Error("Approval is in progress; retry Approve and merge into local main");
     if (status === "triage" && (card.status !== "ready" || this.listRuns(id).length)) throw new Error("Only unstarted Ready cards can move to Triage");
     if (status === "done" && this.listRuns(id).length) throw new Error("This card has run work, so Done needs Approve (to merge it) or Close without merging (`topiary close CARD_ID`), which keeps the work and can be reopened");
     // Recover cards closed by the old status-only action without launching another Pi run.
@@ -1381,7 +1382,7 @@ export class Board {
     if (!card) throw new Error("Card not found");
     expectCard(card, why);
     if (!["triage", "ready", "failed", "review"].includes(card.status)) throw new Error("Only Triage, Ready, Failed and Review cards can be closed without merging");
-    if (this.getApproval(id)) throw new Error("Approval is in progress; retry Approve and merge into local main");
+    if (this.approvalPending(id)) throw new Error("Approval is in progress; retry Approve and merge into local main");
     // The status change, its reason text and the picked reason land together or not at all.
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -1539,7 +1540,7 @@ export class Board {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const card = this.getCard(cardId), run = this.listRuns(cardId)[0];
-      if (card?.status !== "review" || run?.id !== runId || run.status !== "review" || this.getApproval(cardId)) throw new Error("Only the latest unapproved review accepts comments");
+      if (card?.status !== "review" || run?.id !== runId || run.status !== "review" || this.approvalPending(cardId)) throw new Error("Only the latest unapproved review accepts comments");
       if (this.hasRequestedChanges(cardId, runId)) throw new Error("Changes already requested for this review; run Pi again to revise it");
       const id = randomUUID();
       this.db.prepare("INSERT INTO review_comments(id,cardId,runId,fingerprint,path,line,fileLine,kind,code,body,createdAt) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
@@ -1549,6 +1550,7 @@ export class Board {
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
   }
   deleteReviewComment(cardId: string, id: string): void {
+    if (this.approvalPending(cardId)) throw new Error("Approval is in progress; its review can no longer change");
     const result = this.db.prepare("DELETE FROM review_comments WHERE id=? AND cardId=? AND state='draft'").run(id, cardId);
     if (!result.changes) throw new Error("Only draft comments can be removed");
   }
@@ -1562,7 +1564,7 @@ export class Board {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const card = this.getCard(cardId), run = this.listRuns(cardId)[0];
-      if (card?.status !== "review" || run?.id !== runId || run.status !== "review" || this.getApproval(cardId)) throw new Error("Only the latest unapproved review can request changes");
+      if (card?.status !== "review" || run?.id !== runId || run.status !== "review" || this.approvalPending(cardId)) throw new Error("Only the latest unapproved review can request changes");
       if (this.hasRequestedChanges(cardId, runId)) throw new Error("Changes already requested for this review");
       if (this.db.prepare("SELECT 1 FROM review_comments WHERE cardId=? AND runId=? AND fingerprint<>? AND state='draft'").get(cardId, runId, fingerprint)) throw new Error("Remove draft comments on older diffs before requesting changes");
       const result = this.db.prepare("UPDATE review_comments SET state='requested' WHERE cardId=? AND runId=? AND fingerprint=? AND state='draft'").run(cardId, runId, fingerprint);
@@ -1644,6 +1646,20 @@ export class Board {
     return (this.db.prepare("SELECT cardId FROM conflict_checks ORDER BY deferredAt, rowid").all() as { cardId: string }[]).map(row => row.cardId);
   }
   clearDeferredConflictCheck(cardId: string): void { this.db.prepare("DELETE FROM conflict_checks WHERE cardId=?").run(cardId); }
+  /**
+   * Cards Approve holds while it awaits Git, from before its first Git call until it finishes, kept in memory (one
+   * server owns the data directory). The approval row is written only after the reviewed work is committed, so until
+   * then the hold is what stops a run, a close, comments or an agent review from changing the card under it.
+   */
+  private holds = new Set<string>();
+  hold(cardId: string): void {
+    if (this.holds.has(cardId)) throw new Error("Approval is already in progress");
+    this.holds.add(cardId);
+  }
+  release(cardId: string): void { this.holds.delete(cardId); }
+  held(cardId: string): boolean { return this.holds.has(cardId); }
+  /** Approve holds the card or has recorded its approval. Every guard that refuses during an approval reads this. */
+  approvalPending(cardId: string): boolean { return this.holds.has(cardId) || !!this.getApproval(cardId); }
   getApproval(cardId: string): Approval | undefined {
     return this.db.prepare("SELECT * FROM approvals WHERE cardId=? AND merged=0").get(cardId) as Approval | undefined;
   }
@@ -1663,7 +1679,7 @@ export class Board {
     try {
       const card = this.getCard(cardId), run = this.listRuns(cardId)[0];
       if (!card || !['review', 'failed'].includes(card.status) || run?.id !== runId ||
-        this.getApproval(cardId) || this.wasIntegrated(cardId)) throw new Error("Card changed during external merge reconciliation");
+        this.approvalPending(cardId) || this.wasIntegrated(cardId)) throw new Error("Card changed during external merge reconciliation");
       this.db.prepare("INSERT INTO external_integrations(cardId, runId, candidate, mergeCommit, integratedAt) VALUES (?, ?, ?, ?, ?)")
         .run(cardId, runId, candidate, mergeCommit, now());
       this.db.prepare("UPDATE cards SET status='done', updatedAt=? WHERE id=?").run(now(), cardId);
@@ -1730,7 +1746,7 @@ export class Board {
       if (card.status === "triage") throw new Error("Move this card to Ready before starting a run");
       // Manual and automatic starts both claim here, so neither can skip the dependency gate.
       if (waitsOnDependencies(card)) throw this.blockedError(cardId);
-      if (this.getApproval(cardId)) throw new Error("Approval is in progress; retry Approve and merge into local main");
+      if (this.approvalPending(cardId)) throw new Error("Approval is in progress; retry Approve and merge into local main");
       if (this.db.prepare("SELECT 1 FROM auto_review_jobs WHERE cardId=? AND state='running' LIMIT 1").get(cardId))
         throw new Error("Agent review is in progress; wait for its result before running Pi again");
       const repoBoard = this.listBoards().find(item => item.repo === card.repo);
@@ -1810,7 +1826,7 @@ export class Board {
     try {
       const card = this.getCard(cardId), run = this.listRuns(cardId)[0];
       if (card?.status !== "review" || run?.id !== runId || run.status !== "review") throw new Error("Card changed since review; refresh and try again");
-      if (this.getApproval(cardId)) throw new Error("Approval is in progress; retry or withdraw it first");
+      if (this.approvalPending(cardId)) throw new Error("Approval is in progress; retry or withdraw it first");
       this.db.prepare("UPDATE cards SET status='done', updatedAt=? WHERE id=?").run(now(), cardId);
       this.explain(cardId, "Findings accepted; the run changed no files, so nothing was merged");
       this.db.exec("COMMIT");

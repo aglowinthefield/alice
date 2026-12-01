@@ -46,16 +46,22 @@ export function compareWithOriginMain(repo: string, ref = "main"): { ahead: numb
  * Brings local main level with origin/main when it is behind: a fast-forward, or a rebase of unpushed local commits
  * onto it. Only from a clean tracked checkout. A rebase that conflicts is aborted so main is left as it was.
  * Returns what it did, or null when it did not touch main (the caller then reports `behindOriginMessage`).
+ * `beforeWrite` runs with no await before the merge or rebase, and throws to stop it.
  */
-export async function syncMainWithOrigin(repo: string, state: { ahead: number; behind: number }): Promise<string | null> {
+export async function syncMainWithOrigin(repo: string, state: { ahead: number; behind: number }, beforeWrite: () => void): Promise<string | null> {
   if (!state.behind) return null;
-  try {
-    if (await gitAsync(repo, ["status", "--porcelain", "--untracked-files=no"])) return null;
-    if (!state.ahead) { await gitAsync(repo, ["merge", "--ff-only", "--quiet", "refs/remotes/origin/main"]); return `Fast-forwarded main over ${state.behind} commit${state.behind === 1 ? "" : "s"} from origin/main`; }
-    try { await gitAsync(repo, ["rebase", "refs/remotes/origin/main"]); }
-    catch { try { await gitAsync(repo, ["rebase", "--abort"]); } catch { /* Nothing in progress. */ } return null; }
-    return `Rebased ${state.ahead} local commit${state.ahead === 1 ? "" : "s"} on main onto origin/main`;
-  } catch { return null; }
+  try { if (await gitAsync(repo, ["status", "--porcelain", "--untracked-files=no"])) return null; }
+  catch { return null; }
+  // Git updates whatever the root has checked out, and the checkout can change during the await above. A refusal throws.
+  beforeWrite();
+  if (!state.ahead) {
+    try { await gitAsync(repo, ["merge", "--ff-only", "--quiet", "refs/remotes/origin/main"]); }
+    catch { return null; }
+    return `Fast-forwarded main over ${state.behind} commit${state.behind === 1 ? "" : "s"} from origin/main`;
+  }
+  try { await gitAsync(repo, ["rebase", "refs/remotes/origin/main"]); }
+  catch { try { await gitAsync(repo, ["rebase", "--abort"]); } catch { /* Nothing in progress. */ } return null; }
+  return `Rebased ${state.ahead} local commit${state.ahead === 1 ? "" : "s"} on main onto origin/main`;
 }
 
 /** Why approving into local main must wait, or null. Ahead of origin/main is fine; behind or diverged is not. */

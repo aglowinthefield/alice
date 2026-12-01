@@ -22,7 +22,7 @@ What this domain refuses. Each id is written in full as `delivery/I1` elsewhere.
 ## Proposed invariants
 
 - One card has at most one open pull request. A squash merge on GitHub once led to a duplicate (card bf84a44b); promote once sync refuses to open a second.
-- Approves into one repository's local main run one at a time. Approve awaits Git's hooks and the push, so `Integration.inTurn` queues every Approve, Approve all and repaired-conflict merge per repository; two at once would merge onto the same main tip (card 06f222e2).
+- Approves into one repository's local main run one at a time, and each holds its card from before its first Git call. Approve awaits Git's hooks, filters and the push, so `Integration.inTurn` queues every Approve, Approve all and repaired-conflict merge per repository (two at once would merge onto the same main tip), and `Board.hold` makes run claims, closes, status changes, comments, agent reviews and dependent updates refuse or defer meanwhile. Each write to the repository root first rechecks that the board still merges locally and main is still checked out at the tip Approve read (card 06f222e2). This is the `approve` hold the [lifecycle plan](../lifecycle.md) describes, kept in Board until that plan's `Lifecycle.begin` replaces it.
 - Discrepancy with I1, shipped in #163: Topiary's automatic repair of a local card's conflict with main can merge into local main without any human Approve.
   - `Integration.checkReviewConflict` starts the repair run after another card merges, before a person has approved anything.
   - `Integration.mergeRepairedConflict` merges it once the agent reviewer approves with no checks for a person, if the repair changed only conflicted files.

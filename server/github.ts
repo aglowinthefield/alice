@@ -763,7 +763,7 @@ export class GitHubSync {
       return false;
     }
     if (!this.autoApprove) return false;
-    if (this.board.hasRequestedChanges(card.id, run.id) || this.board.hasDraftReviewComments(card.id, run.id) || this.board.getApproval(card.id)) return false;
+    if (this.board.hasRequestedChanges(card.id, run.id) || this.board.hasDraftReviewComments(card.id, run.id) || this.board.approvalPending(card.id)) return false;
     try {
       await this.autoApprove(card);
       return true;

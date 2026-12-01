@@ -1,24 +1,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawn, execFileSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { startServer } from "./server.js";
 
 // Every API route answers a valid body and the invalid bodies main already rejected with main's status code. The
 // table was recorded against main's hand-written handlers, so it passes there unchanged; a difference is a regression
 // in the route table or its schemas. Where a valid body still fails on the card's state, the expected error shows the
 // body got past validation.
 
-async function freePort(): Promise<number> {
-  const listener = createServer();
-  await new Promise<void>(resolve => listener.listen(0, "127.0.0.1", resolve));
-  const address = listener.address();
-  if (!address || typeof address === "string") throw new Error("No test port");
-  await new Promise<void>(resolve => listener.close(() => resolve()));
-  return address.port;
-}
 function gitRepo(path: string) {
   mkdirSync(path, { recursive: true });
   execFileSync("git", ["init", "-q", path]);
@@ -42,15 +34,7 @@ test("every route accepts and rejects request bodies as main did", async () => {
   for (const name of ["pi", "gh"]) { writeFileSync(join(bin, name), "#!/bin/sh\nexit 1\n"); chmodSync(join(bin, name), 0o755); }
   const repos = Object.fromEntries(["local", "github", "renamed", "rename-target", "added"].map(name => [name, join(home, name)]));
   for (const path of Object.values(repos)) gitRepo(path);
-  const port = await freePort();
-  const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
-    cwd: process.cwd(),
-    env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, USERPROFILE: home, TOPIARY_DATA_DIR: join(home, "data"), TOPIARY_PORT: String(port), TOPIARY_PI_BIN: join(bin, "pi"), TOPIARY_GH_BIN: join(bin, "gh"), TOPIARY_WT_BIN: "", TOPIARY_METRICS: "" },
-    stdio: ["ignore", "pipe", "pipe", "ipc"],
-  });
-  let output = "";
-  child.stderr?.on("data", chunk => { output += chunk.toString(); });
-  const base = `http://127.0.0.1:${port}`;
+  const { child, url: base } = await startServer({ HOME: home, USERPROFILE: home, TOPIARY_DATA_DIR: join(home, "data"), TOPIARY_PI_BIN: join(bin, "pi"), TOPIARY_GH_BIN: join(bin, "gh"), TOPIARY_WT_BIN: "", TOPIARY_METRICS: "" });
   const call = async (method: string, path: string, body?: unknown) => {
     const sent = body === undefined ? {} : isRaw(body) ? { headers: { "Content-Type": body.type }, body: body.raw } : { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
     const response = await fetch(base + (path.startsWith("/metrics") ? path : "/api" + path), { method, ...sent });
@@ -60,14 +44,6 @@ test("every route accepts and rejects request bodies as main did", async () => {
     return { status: response.status, data };
   };
   try {
-    const deadline = Date.now() + 60_000;
-    while (true) {
-      try { await fetch(base + "/api/boards"); break; }
-      catch {
-        if (child.exitCode !== null || Date.now() > deadline) throw new Error("Server did not start: " + output);
-        await new Promise(resolve => setTimeout(resolve, 25));
-      }
-    }
     // Fixtures: a local board with cards and chats, a GitHub board, and a board to rename.
     const board = async (repo: string) => (await call("POST", "/boards", { repo })).data.id as string;
     const A = await board(repos.local), G = await board(repos.github), R = await board(repos.renamed);

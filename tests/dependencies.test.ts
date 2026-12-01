@@ -1,13 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Board } from "../server/board.js";
 import { Worker } from "../server/worker.js";
 import { AutoPickup } from "../server/auto-pickup.js";
+import { startServer } from "./server.js";
 
 function fixture() {
   const dir = mkdtempSync(join(tmpdir(), "topiary-deps-")), repo = join(dir, "repo"), other = join(dir, "other"), data = join(dir, "data"), fakePi = join(dir, "fake-pi");
@@ -39,7 +39,7 @@ test("auto-pickup skips a blocked card without spending a slot, and picks it up 
     item.board.setAutoPickup(item.repoBoard.id, true, 1, 2);
     assert.deepEqual(item.board.listAutoPickupCandidates().map(candidate => candidate.card.id), [free.id]);
     item.pickup.tick();
-    assert.equal(item.board.listRuns(child.id).length, 0, "blocked card did not start");
+    assert.equal(item.board.listRuns(child.id).length, 0, "a blocked card starts no run");
     assert.equal(item.board.listRuns(free.id)[0]?.status, "running");
     assert.equal(item.board.getBoard(item.repoBoard.id)!.autoPickupEnabled, true, "a blocked card does not pause pickup");
     item.release();
@@ -153,36 +153,17 @@ test("an edge to a card that no longer exists is dropped", async () => {
   } finally { rmSync(item.dir, { recursive: true, force: true }); }
 });
 
-async function freePort(): Promise<number> {
-  const listener = createServer();
-  await new Promise<void>(resolve => listener.listen(0, "127.0.0.1", resolve));
-  const address = listener.address();
-  if (!address || typeof address === "string") throw new Error("No test port");
-  await new Promise<void>(resolve => listener.close(() => resolve()));
-  return address.port;
-}
-
 test("the HTTP API creates cards with dependencies, adds and removes them, and refuses a blocked start", async () => {
   const home = mkdtempSync(join(tmpdir(), "topiary-deps-api-")), repo = join(home, "repo");
   mkdirSync(repo); execFileSync("git", ["init", "-q", "-b", "main", repo]);
   writeFileSync(join(repo, "README.md"), "fixture\n");
   execFileSync("git", ["-C", repo, "add", "."]);
   execFileSync("git", ["-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "initial"]);
-  const port = await freePort();
-  const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
-    cwd: process.cwd(),
-    env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, TOPIARY_DATA_DIR: join(home, "data"), TOPIARY_PORT: String(port), TOPIARY_PI_BIN: "/bin/false", TOPIARY_WT_BIN: "" },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+  const { child, url } = await startServer({ HOME: home, TOPIARY_DATA_DIR: join(home, "data"), TOPIARY_PI_BIN: "/bin/false", TOPIARY_WT_BIN: "" });
   try {
-    const url = `http://127.0.0.1:${port}`;
     async function request(path: string, method = "GET", input?: unknown) {
       const response = await fetch(`${url}/api${path}`, { method, headers: input ? { "Content-Type": "application/json" } : undefined, body: input ? JSON.stringify(input) : undefined });
       return { status: response.status, data: await response.json() };
-    }
-    const deadline = Date.now() + 5000;
-    while (true) {
-      try { await request("/boards"); break; } catch { if (Date.now() > deadline) throw new Error("Server did not start"); await new Promise(resolve => setTimeout(resolve, 50)); }
     }
     const boardId = (await request("/boards", "POST", { repo })).data.id as string;
     const cards = `/boards/${boardId}/cards`;

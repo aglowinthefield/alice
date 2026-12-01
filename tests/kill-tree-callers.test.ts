@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { mock } from "node:test";
@@ -12,6 +11,7 @@ import { Board } from "../server/board.js";
 import { Worker } from "../server/worker.js";
 import { AutoReview } from "../server/auto-review.js";
 import { Integration } from "../server/integration.js";
+import { startServer } from "./server.js";
 
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 const realSetTimeout = setTimeout;
@@ -51,7 +51,7 @@ const descendantRecorded = (dir: string) => existsSync(join(dir, "descendant.pid
 /** A committed repository, a board with one Ready card in it, and a worker whose Pi is `hangingPi`. */
 function cardRun(dir: string, stubborn = false) {
   const repo = join(dir, "repo");
-  execFileSync("git", ["init", "-q", repo]);
+  execFileSync("git", ["init", "-q", "-b", "main", repo]);
   writeFileSync(join(repo, "README.md"), "fixture\n");
   execFileSync("git", ["-C", repo, "add", "README.md"]);
   execFileSync("git", ["-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "initial"]);
@@ -98,20 +98,31 @@ test("a discussion that runs past ten minutes stops Pi and what Pi started", () 
 
 test("an agent review runs for its board's run time limit, then stops Pi and what Pi started", () => withDir(async dir => {
   const { pi, board, card } = cardRun(dir);
-  board.setRunLimits(board.boardForRepo(card.repo)!.id, { timeoutMinutes: 30 });
-  // review() is private; this calls it directly to time the reviewer process alone.
-  const reviewer = new AutoReview(board, new Integration(board, join(dir, "data")), pi.path) as unknown as { review: (prompt: string, repo: string, cwd: string, runId: string, models: string[]) => Promise<string> };
-  mock.timers.enable({ apis: ["setTimeout"] });
+  const repoBoard = board.boardForRepo(card.repo)!, data = join(dir, "data");
+  board.setRunLimits(repoBoard.id, { timeoutMinutes: 30 });
+  const auto = new AutoReview(board, new Integration(board, data), pi.path);
+  // Date is mocked too, so the run can finish after auto-review was turned on without a real wait.
+  mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
   try {
-    let settled: Error | undefined;
-    const result = reviewer.review("review this", card.repo, dir, "run-1", []).catch(error => { settled = error as Error; });
+    board.setAutoReview(repoBoard.id, true);
+    mock.timers.tick(1);
+    // The card's run reached Review with one changed file, which the agent reviewer picks up on its next tick.
+    const run = board.claim(card.id), worktree = join(data, "worktrees", card.id);
+    execFileSync("git", ["-C", card.repo, "worktree", "add", "-qb", `topiary/${card.id}`, worktree, "HEAD"]);
+    board.attach(run.id, process.pid, worktree);
+    writeFileSync(join(worktree, "README.md"), "changed\n");
+    board.finish(run.id, "review");
+    board.recordChangedFiles(run.id, 1);
+    const reviewed = auto.tick();
     await until(() => descendantRecorded(dir));
     mock.timers.tick(20 * 60_000);
     await realSleep(200);
-    assert.equal(settled, undefined, "still reviewing after the old fixed 20 minutes");
+    assert.equal(board.getAutoReviewJob(run.id)?.state, "running", "still reviewing after the old fixed 20 minutes");
     mock.timers.tick(10 * 60_000);
-    await result;
-    assert.equal((settled as Error | undefined)?.message, "Agent review timed out after 30 min, the board's run time limit");
+    await reviewed;
+    const job = board.getAutoReviewJob(run.id);
+    assert.equal(job?.state, "needs_human");
+    assert.equal(job?.details, "Agent review timed out after 30 min, the board's run time limit");
   } finally { mock.timers.reset(); board.close(); }
   await checkDescendant(pi);
 }));
@@ -157,15 +168,6 @@ test("the run timeout ends a card run's whole process tree, force-killing what i
   await checkDescendant(pi);
 }));
 
-async function freePort(): Promise<number> {
-  const listener = createServer();
-  await new Promise<void>(resolve => listener.listen(0, "127.0.0.1", resolve));
-  const address = listener.address();
-  if (!address || typeof address === "string") throw new Error("No test port");
-  await new Promise<void>(resolve => listener.close(() => resolve()));
-  return address.port;
-}
-
 // The run's Pi ends on SIGTERM, but a descendant ignores it and holds no pipe the server waits on, so the run closes at
 // once. Without waiting for the pending SIGKILL the server would exit inside the grace period and leave it running.
 test("a shutdown during a run's grace period still force-kills a descendant that ignores SIGTERM", async () => {
@@ -180,25 +182,10 @@ test("a shutdown during a run's grace period still force-kills a descendant that
   const descendant = `process.on("SIGTERM",()=>{});require("fs").writeFileSync(${JSON.stringify(pidFile)},String(process.pid));setInterval(()=>{},1000)`;
   writeFileSync(fakePi, `#!/usr/bin/env node\nrequire("child_process").spawn(process.execPath, ["-e", ${JSON.stringify(descendant)}], { stdio: "ignore", detached: process.platform === "win32" });\nsetInterval(() => {}, 1000);\n`);
   chmodSync(fakePi, 0o755);
-  const port = await freePort();
-  const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
-    cwd: process.cwd(),
-    env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, USERPROFILE: home, TOPIARY_DATA_DIR: dataDir, TOPIARY_PORT: String(port), TOPIARY_PI_BIN: fakePi, TOPIARY_WT_BIN: join(home, "no-wt") },
-    stdio: ["ignore", "pipe", "pipe", "ipc"],
-  });
-  let output = "", pid = 0;
-  child.stderr?.on("data", chunk => { output += chunk.toString(); });
+  const { child, url, output } = await startServer({ HOME: home, USERPROFILE: home, TOPIARY_DATA_DIR: dataDir, TOPIARY_PI_BIN: fakePi, TOPIARY_WT_BIN: join(home, "no-wt") });
+  let pid = 0;
   try {
-    const url = `http://127.0.0.1:${port}`;
     const post = async (path: string, input?: unknown) => (await fetch(`${url}/api${path}`, { method: "POST", headers: input ? { "Content-Type": "application/json" } : undefined, body: input ? JSON.stringify(input) : undefined })).json();
-    const deadline = Date.now() + 10_000;
-    while (true) {
-      try { await fetch(`${url}/api/boards`); break; }
-      catch {
-        if (Date.now() > deadline || child.exitCode !== null) throw new Error(`Server did not start: ${output}`);
-        await new Promise(resolve => setTimeout(resolve, 25));
-      }
-    }
     const boardId = (await post("/boards", { repo })).id;
     const card = await post(`/boards/${boardId}/cards`, { title: "Hang", body: "" });
     await post(`/boards/${boardId}/cards/${card.id}/status`, { status: "ready" });
@@ -210,7 +197,7 @@ test("a shutdown during a run's grace period still force-kills a descendant that
     const exited = new Promise<number | null>(resolve => child.once("exit", code => resolve(code)));
     if (process.platform === "win32") child.send({ type: "shutdown" }); else child.kill("SIGTERM");
     const result = await Promise.race([exited, new Promise<"hung">(resolve => setTimeout(() => resolve("hung"), 20_000))]);
-    assert.equal(result, 0, `server exited with ${result}: ${output}`);
+    assert.equal(result, 0, `server exited with ${result}: ${output()}`);
     for (let i = 0; i < 50 && alive(pid); i++) await new Promise(resolve => setTimeout(resolve, 100));
     assert.equal(alive(pid), false, "the descendant is gone once the server has exited");
   } finally {

@@ -2,13 +2,14 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { spawn } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { Worker } from "../server/worker.js";
 import { Integration } from "../server/integration.js";
 import { GitHub, GitHubSync, topiaryRequests, checksState, fixableFailures, maxCiReworks, trimFailedLog, updatePullRequestStatus, type PullRequest } from "../server/github.js";
 import type { Card } from "../server/board.js";
 import { fixture, type Fixture, git, commitArgs, waitFor, reviewedCard, approve, externalRow } from "./github-pr-fixture.js";
+import { startServer } from "./server.js";
 
 // After the PR is open: syncing its state back to the card, sending CI failures and conflicts to the agent, and
 // /topiary comments on the PR.
@@ -717,7 +718,7 @@ test("github-pr: a PR comment that fails to post does not stop a CI send-back", 
 
 test("github-pr: a manual start is refused while the card waits on GitHub CI", async () => {
   const f = fixture();
-  let child: ReturnType<typeof spawn> | undefined;
+  let child: ChildProcess | undefined;
   try {
     const card = await reviewedCard(f);
     await approve(f, card.id);
@@ -732,25 +733,12 @@ test("github-pr: a manual start is refused while the card waits on GitHub CI", a
     mkdirSync(f.data, { recursive: true });
     const db = new DatabaseSync(join(f.dir, "board.sqlite"));
     try { db.exec(`VACUUM INTO '${join(f.data, "topiary.sqlite").replace(/'/g, "''")}'`); } finally { db.close(); }
-    // The server binds a free port itself and names it in its log, so no other process can take the port between a
-    // probe and the server's listen. Its output goes into any failure, since it is the only record of a CI flake.
-    child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
-      cwd: process.cwd(),
-      env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: f.dir, TOPIARY_DATA_DIR: f.data, TOPIARY_PORT: "0", TOPIARY_PI_BIN: f.fakePi },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    let output = "";
-    child.stdout!.on("data", chunk => output += chunk);
-    child.stderr!.on("data", chunk => output += chunk);
-    const end = Date.now() + 10_000;
-    let port: string | undefined;
-    while (!(port = /Topiary listening on http:\/\/127\.0\.0\.1:(\d+)/.exec(output)?.[1])) {
-      if (Date.now() > end || child.exitCode !== null) throw new Error(`Server did not start:\n${output}`);
-      await new Promise(resolve => setTimeout(resolve, 25));
-    }
-    const response = await fetch(`http://127.0.0.1:${port}/api/boards/${f.repoBoard.id}/cards/${card.id}/start`, { method: "POST" });
+    // The server's output goes into any failure, since it is the only record of a CI flake.
+    const server = await startServer({ HOME: f.dir, TOPIARY_DATA_DIR: f.data, TOPIARY_PI_BIN: f.fakePi });
+    child = server.child;
+    const response = await fetch(`${server.url}/api/boards/${f.repoBoard.id}/cards/${card.id}/start`, { method: "POST" });
     const reply = await response.text();
-    assert.equal(response.status, 400, `${reply}\n${output}`);
+    assert.equal(response.status, 400, `${reply}\n${server.output()}`);
     assert.match((JSON.parse(reply) as { error: string }).error, /Waiting on GitHub CI/);
     const after = new DatabaseSync(join(f.data, "topiary.sqlite"));
     try { assert.equal((after.prepare("SELECT COUNT(*) AS n FROM runs WHERE cardId=?").get(card.id) as { n: number }).n, runs, "no new run started"); }

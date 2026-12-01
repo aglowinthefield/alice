@@ -18,7 +18,9 @@ test("the suggested merge=union line matches exactly its file, whatever the name
   const repo = mkdtempSync(join(tmpdir(), "topiary-gitattributes-"));
   try {
     execFileSync("git", ["init", "-q", repo]);
-    const files = ["README.md", "docs/agent-map/api.md", "notes ü.md", "a b.md", "weird[1]*?.md", 'say "hi".md', "back\\slash.md"];
+    // Git for Windows reads a backslash in the queried path as a directory separator, so it asks about back/slash.md
+    // and no checkout there can hold a file named back\slash.md. The case only means something on macOS and Linux.
+    const files = ["README.md", "docs/agent-map/api.md", "notes ü.md", "a b.md", "weird[1]*?.md", 'say "hi".md', ...(process.platform === "win32" ? [] : ["back\\slash.md"])];
     writeFileSync(join(repo, ".gitattributes"), files.map(unionMergeLine).join("\n") + "\n");
     const merge = (path: string) => execFileSync("git", ["-C", repo, "check-attr", "-z", "merge", "--", path], { encoding: "utf8" }).split("\0")[2];
     for (const file of files) assert.equal(merge(file), "union", `${file}: ${unionMergeLine(file)}`);

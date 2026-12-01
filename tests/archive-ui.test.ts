@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { chromium } from "playwright";
-import { createServer } from "vite";
+import { createServer } from "./vite.js";
 
 test("Cards in any lane can be multi-selected and moved with the dropdown, here Done into the Archive lane", async () => {
   const server = await createServer({ server: { host: "127.0.0.1", port: 0, strictPort: false } });

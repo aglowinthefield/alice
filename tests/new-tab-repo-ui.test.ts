@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { chromium, type BrowserContext, type Page } from "playwright";
-import { createServer } from "vite";
+import { createServer } from "./vite.js";
 
 const boards = [
   { id: "one", repo: "/tmp/one" },

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { chromium, type Locator, type Page } from "playwright";
-import { createServer } from "vite";
+import { createServer } from "./vite.js";
 import { boards, chat, messages, unreadHarness, fontsLoaded, waitUntil } from "./chat-ui-fixture.js";
 
 // The chat pane: the model picker, timestamps and date grouping, the list's resizable width, the phone layout, and

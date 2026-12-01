@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { chromium } from "playwright";
-import { createServer } from "vite";
+import { createServer } from "./vite.js";
 
 test("a blocked Ready card shows a waiting badge, and details list, link, add and remove dependencies", async () => {
   const server = await createServer({ server: { host: "127.0.0.1", port: 0, strictPort: false } });

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { chromium } from "playwright";
-import { createServer } from "vite";
+import { createServer } from "./vite.js";
 
 test("repository path suggestions can be picked by keyboard or pointer without submitting", async () => {
   const server = await createServer({ server: { port: 0, strictPort: false } });

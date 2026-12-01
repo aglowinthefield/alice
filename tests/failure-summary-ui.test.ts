@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { chromium } from "playwright";
-import { createServer } from "vite";
+import { createServer } from "./vite.js";
 
 test("a Failed card's tile shows why it failed", async () => {
   const server = await createServer({ server: { host: "127.0.0.1", port: 0, strictPort: false } });

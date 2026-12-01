@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { chromium } from "playwright";
-import { createServer } from "vite";
+import { createServer } from "./vite.js";
 
 const repo = "/Users/example/projects/repo";
 const card = { id: "card", title: "Count tokens", body: "", repo, source: "manual", status: "failed", createdAt: "2025-01-01T10:00:00Z", updatedAt: "2025-01-01T10:00:00Z", turns: 0, turnsIncomplete: 0, runAgent: "", reviewAgent: "",

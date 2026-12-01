@@ -4,7 +4,7 @@ import { chromium } from "playwright";
 
 // The focus-ring check relies on Chromium's Tab order; Safari skips radios and buttons by default.
 process.env.TOPIARY_TEST_BROWSER = "chromium";
-import { createServer } from "vite";
+import { createServer } from "./vite.js";
 
 test("Settings switches between the preserved default and Compline after reload", async () => {
   const server = await createServer({ server: { host: "127.0.0.1", port: 0, strictPort: false } });

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { chromium } from "playwright";
-import { createServer } from "vite";
+import { createServer } from "./vite.js";
 
 test("cards show how often the agent reviewer sent them back, and say when the next request for changes goes to you", async () => {
   const server = await createServer({ server: { host: "127.0.0.1", port: 0, strictPort: false } });

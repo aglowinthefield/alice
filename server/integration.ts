@@ -8,7 +8,7 @@ import { Board, RunLimitError, type Card } from "./board.js";
 import { loopGuards } from "./repo-limits.js";
 import { mergesLocally } from "../shared/card-state.js";
 import { boardGithubRepo, fetchOrigin, type GitHub, postPullRequestComment, updatePullRequestStatus } from "./github.js";
-import { cardTitle, pullRequestBody, readPullRequestRules } from "./pr-draft.js";
+import { cardTitle, pullRequestBody, readPullRequestRules, type DraftDiff } from "./pr-draft.js";
 import { semanticTitleProblem } from "../src/pr-title.js";
 import { githubMarkdown } from "./github-markdown.js";
 import { githubRepo } from "./github-url.js";
@@ -42,6 +42,22 @@ function gitCommandAsync(repo: string, args: string[], raw = false, index?: stri
   });
 }
 const readGit = (repo: string, ...args: string[]) => gitCommandAsync(repo, args);
+/** The first `chars` characters of a Git command's output. Stops Git once it has them, so a huge diff is never held whole. */
+function gitHeadAsync(repo: string, args: string[], chars: number): Promise<{ text: string; truncated: boolean }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn("git", ["-C", repo, ...args], { stdio: ["ignore", "pipe", "pipe"] });
+    let text = "", stderr = "", truncated = false;
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      if (truncated) return;
+      text += chunk;
+      if (text.length > chars) { truncated = true; text = text.slice(0, chars); child.kill(); }
+    });
+    child.stderr.on("data", chunk => { stderr = (stderr + String(chunk)).slice(-4000); });
+    child.once("error", reject);
+    child.once("close", code => truncated || code === 0 ? resolve({ text, truncated }) : reject(new Error(`${args[0]} failed: ${stderr.trim() || "Git command failed"}`)));
+  });
+}
 async function isAncestorAsync(repo: string, ancestor: string, descendant: string): Promise<boolean> {
   try { await readGit(repo, "merge-base", "--is-ancestor", ancestor, descendant); return true; }
   catch (error) { if ((error as { status?: number }).status === 1) return false; throw error; }
@@ -417,7 +433,7 @@ export class Integration {
       // The run, the tree and the base the diff is taken from. Main moving on keeps the base; a branch moved onto another
       // base does not, since the same tree on a new base is a different diff (it can delete what the new base added).
       const work = `${run.id}:${tree}:${base}`;
-      if (!includeFiles && !summary) return { fingerprint, work, tree, main, files: [] as ReviewDiff["files"], paths: [] as string[], patchChars: null as number | null, unsupported: false };
+      if (!includeFiles && !summary) return { fingerprint, work, base, tree, main, files: [] as ReviewDiff["files"], paths: [] as string[], patchChars: null as number | null, unsupported: false };
       const paths = gitCommand("integration.snapshot.diff-names", worktree, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", base, tree], undefined, true).split("\0").filter(Boolean);
       if (summary) {
         let patchChars: number | null = null;
@@ -429,7 +445,7 @@ export class Integration {
         // Binary files, symlinks and submodules need a person; modes and numstat show them without reading patches.
         const raw = paths.length ? gitCommand("integration.snapshot.diff-stat", worktree, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--raw", "--numstat", "--no-color", base, tree], undefined, true, 64 * 1024 * 1024) : "";
         const unsupported = /^:(120000|160000) |^:\d+ (120000|160000) |^-\t-\t/m.test(raw);
-        return { fingerprint, work, tree, main, files: [] as ReviewDiff["files"], paths, patchChars, unsupported };
+        return { fingerprint, work, base, tree, main, files: [] as ReviewDiff["files"], paths, patchChars, unsupported };
       }
       if (paths.length > 200) throw new Error("Review has more than 200 changed files; inspect the worktree outside Topiary");
       // One diff for every file, split at each header, instead of one git process per file. Git lists files
@@ -438,7 +454,7 @@ export class Integration {
       const patches = gitCommand("integration.snapshot.diff-patches", worktree, diffArgs, undefined, true).split(/^(?=diff --git )/m).filter(Boolean);
       const files = paths.map((path, i) => ({ path, patch: patches.length === paths.length ? patches[i].trim() : gitCommand("integration.snapshot.diff-file", worktree, [...diffArgs, "--", path]) }));
       if (files.reduce((size, file) => size + file.patch.length, 0) > 2_000_000) throw new Error("Review diff exceeds 2 MB; inspect the worktree outside Topiary");
-      return { fingerprint, work, tree, main, files, paths, patchChars: null as number | null, unsupported: false };
+      return { fingerprint, work, base, tree, main, files, paths, patchChars: null as number | null, unsupported: false };
     } finally { rmSync(temp, { recursive: true, force: true }); }
   }
 
@@ -477,6 +493,23 @@ export class Integration {
     if (run !== nextRun || !from || !to) return [];
     try { return gitCommand("integration.workChanges.diff", this.location(card).worktree, ["diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", from, to], undefined, true).split("\0").filter(Boolean); }
     catch { return []; }
+  }
+
+  /**
+   * What the pull request drafter reads: a `path (+added -removed)` line per changed file and the first `chars`
+   * characters of the patch. Unlike `review` it has no file-count or size cap, since the drafter never shows the diff.
+   */
+  async draftDiff(card: Card, chars: number): Promise<DraftDiff> {
+    const { base, tree } = this.snapshot(card, false), { worktree } = this.reviewedRun(card, false);
+    const diffArgs = ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color", base, tree];
+    const numstat = gitCommand("integration.draftDiff.numstat", worktree, [...diffArgs, "--numstat", "-z"], undefined, true, 64 * 1024 * 1024);
+    // With -z and no renames, each file is `added\tremoved\tpath\0`; a binary file counts `-` for both.
+    const files = numstat.split("\0").filter(Boolean).map(record => {
+      const [added, removed, ...path] = record.split("\t");
+      return added === "-" ? `${path.join("\t")} (binary)` : `${path.join("\t")} (+${added} -${removed})`;
+    });
+    const { text, truncated } = await gitHeadAsync(worktree, diffArgs, chars);
+    return { files, patch: text, truncated };
   }
 
   /** Changed paths, and the patch size when `measureChars`, without the diff viewer's 200-file and 2 MB caps. */

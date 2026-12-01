@@ -447,6 +447,13 @@ test("reviewer can request changes with concrete items, and malformed requests a
   assert.throws(() => reviewerVerdict(settle('{"verdict":"request_changes","reason":"Off by one"}')), /invalid or ambiguous/);
   assert.throws(() => reviewerVerdict(settle('{"verdict":"request_changes","reason":"x","changes":[]}')), /invalid or ambiguous/);
   assert.throws(() => reviewerVerdict(settle('{"verdict":"approve","reason":"x","changes":[{"path":"a","comment":"b"}]}')), /invalid or ambiguous/);
+  // Length and count are prompt guidance: a finished review over them is used whole, not thrown away.
+  const changes = Array.from({ length: 12 }, (_, index) => ({ path: `file${index}.ts`, comment: "c".repeat(3000) }));
+  const long = reviewerVerdict(settle(JSON.stringify({ verdict: "request_changes", reason: "r".repeat(5000), changes })));
+  assert.equal(long.reason.length, 5000);
+  assert.deepEqual(long.changes, changes);
+  const checks = Array.from({ length: 9 }, (_, index) => `${index} ${"x".repeat(300)}`);
+  assert.deepEqual(reviewerVerdict(settle(JSON.stringify({ verdict: "needs_human", reason: "x", humanChecks: checks }))).humanChecks, checks);
 });
 
 test("reviewer can leave a checklist only a person can do, and malformed lists are rejected", () => {
@@ -459,12 +466,7 @@ test("reviewer can leave a checklist only a person can do, and malformed lists a
     '"humanChecks":"check the screenshots"',
     '"humanChecks":[1]',
     '"humanChecks":["  "]',
-    `"humanChecks":${JSON.stringify(["x".repeat(200)])}`,
-    // Padding counts: a 200-character item is too long even though it trims to 190.
-    `"humanChecks":${JSON.stringify([`     ${"x".repeat(190)}     `])}`,
-    `"humanChecks":${JSON.stringify(Array.from({ length: 9 }, (_, index) => `check ${index}`))}`,
   ]) assert.throws(() => reviewerVerdict(settle(`{"verdict":"needs_human","reason":"x",${bad}}`)), /invalid or ambiguous/, bad);
-  assert.equal(reviewerVerdict(settle(JSON.stringify({ verdict: "approve", reason: "x", humanChecks: ["x".repeat(199)] }))).humanChecks?.[0].length, 199);
   assert.throws(() => reviewerVerdict(settle('{"verdict":"request_changes","reason":"x","changes":[{"path":"a","comment":"b"}],"humanChecks":["y"]}')), /invalid or ambiguous/,
     "a send-back goes to the implementer, not a person");
   assert.match(reviewerPrompt({ title: "t", body: "b" }, "diff"), /"humanChecks"/);
@@ -1105,7 +1107,7 @@ test("on a pull-request board the reviewer is told that no pull request exists y
   try {
     pullRequestBoard(item);
     const prompt = join(item.dir, "prompt.txt");
-    writeFileSync(join(item.dir, "fake-pi"), `#!/bin/sh\ncat > ${prompt}\ncat <<'EVENTS'\n${settle('{"verdict":"approve","reason":"ok"}')}EVENTS\n`);
+    writeFileSync(join(item.dir, "fake-pi"), `#!/bin/sh\ncat > '${prompt}'\ncat <<'EVENTS'\n${settle('{"verdict":"approve","reason":"ok"}')}EVENTS\n`);
     await new Promise(resolve => setTimeout(resolve, 5));
     item.reviewedCard();
     await new AutoReview(item.board, new Integration(item.board, item.data), join(item.dir, "fake-pi"), undefined, async card => item.board.getCard(card.id)!).tick();
@@ -1423,7 +1425,7 @@ test("the reviewer prompt reaches Pi whole on stdin, past Windows' command-line 
   const changes = Array.from({ length: 10 }, (_, index) => ({ path: `file${index}.ts`, comment: `${"x".repeat(1900)} END${index}` }));
   const item = fixture();
   try {
-    // A long card and report, as the reviewer reads up to 8,000 and 6,000 characters of them.
+    // A long card and report: the reviewer reads the whole body and up to 6,000 characters of the report.
     const { prompt } = await sentBackOnce(item, JSON.stringify({ verdict: "request_changes", reason: "Many problems", changes }), worktree => {
       const card = item.board.listCards(item.repo).find(entry => worktree.endsWith(entry.id))!;
       item.board.updateCard(card.id, { title: card.title, body: "b".repeat(8000), repo: card.repo });

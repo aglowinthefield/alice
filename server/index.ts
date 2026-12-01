@@ -5,7 +5,7 @@ import { command, finishTreeKills } from "./platform.js";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { z } from "zod";
 import { HttpError, matchRoute, route, routeTable, runRoute } from "./router.js";
-import { boardSettingGroup, boardSettings, cardEdit, cardFields, cardIds, cardSelection, chatMessageRule, chatModel, chatView, closeReview, destructured, discussionMessage, fingerprint, humanCheck, newCard, newCardOnly, pullNumber, resolveCreate, pullRequestDraft, repoPath, reviewComment, rule, settingsPatch, statusMove } from "./schemas.js";
+import { boardSettingGroup, cardFields } from "./schemas.js";
 import { chmodSync, closeSync, createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { blockingStats, execFileSync } from "./blocking.js";
@@ -39,7 +39,7 @@ import { parseDiff } from "../src/diff-lines.js";
 import { parseModelList, piModelArgs, validateAgentModels } from "../shared/agent-models.js";
 import { LogBuffer } from "./logs.js";
 import { Updates, installScript, promoteStagedUi } from "./updates.js";
-import { PushNotifications, pushSubscription } from "./push.js";
+import { PushNotifications } from "./push.js";
 import { Telemetry, doctorCheck, errorType, runOutcome } from "./telemetry.js";
 import { machineChecks, sharedRun } from "./doctor.js";
 import { addEnvSecrets, addWebhookSecret } from "./secrets.js";
@@ -95,10 +95,8 @@ const integration = new Integration(board, dataDir);
 integration.startConflictRepair = (card, why) => worker.start(card, "manual", why);
 // github-pr boards: the PR draft and the repository's hooks run when a run reaches Review, so Approve only pushes.
 const readiness = new Readiness(board, integration, {
-  draft: (card, run, onProgress, signal) => {
-    const patch = integration.review(card).files.map(file => `File: ${file.path}\n${file.patch}`).join("\n");
-    return draftPullRequest({ card, run, worktree: run.worktree!, patch, piBin, models: piModelArgs(board.agentModelFor(card.repo, "draft")), onProgress, signal });
-  },
+  draft: (card, run, onProgress, signal) => draftPullRequest({ card, run, worktree: run.worktree!, diff: chars => integration.draftDiff(card, chars), piBin,
+    models: piModelArgs(board.agentModelFor(card.repo, "draft")), onProgress, signal }),
   sendBack: (card, error) => sendBackHookFailure(card, error),
 });
 /** Approve's push on a github-pr board: skips the pre-push hook for a commit that passed it at Review. */
@@ -297,7 +295,7 @@ function cardInput({ title, body: text, priority }: z.output<typeof cardFields>)
   return { title, body: text, ...(priority !== undefined ? { priority } : {}) };
 }
 
-// Every API route, one entry each: method, path, request schema and handler. A path that matches no entry answers 404.
+// Every route in the API contract (server/contract.ts) with its handler. A path that matches no entry answers 404.
 const routes = routeTable([
   // Prometheus metrics for the operator's own monitoring; off unless TOPIARY_METRICS=1. See docs/metrics.md.
   route("GET", "/metrics", { disabled: () => process.env.TOPIARY_METRICS === "1" ? undefined : "Metrics are off. Set TOPIARY_METRICS=1 to serve them." }, ({ res }) => {
@@ -316,8 +314,8 @@ const routes = routeTable([
     send(res, 200, { hostname: hostname().split(".")[0], ...agentSlots(), draining: draining.on, activeRuns: worker.activeCount + autoReview.activeCount + autoPullRequest.activeCount, cards, updates: updates?.state ?? null, ...version });
   }),
   route("GET", "/api/push/key", {}, ({ res }) => send(res, 200, { publicKey: push.publicKey() })),
-  route("POST", "/api/push/subscriptions", { body: pushSubscription }, async ({ res, body }) => { push.subscribe(await body()); send(res, 201, { ok: true }); }),
-  route("DELETE", "/api/push/subscriptions", { body: z.object({ endpoint: z.string(rule("endpoint is required")) }) }, async ({ res, body }) => { push.unsubscribe((await body()).endpoint); send(res, 200, { ok: true }); }),
+  route("POST", "/api/push/subscriptions", {}, async ({ res, body }) => { push.subscribe(await body()); send(res, 201, { ok: true }); }),
+  route("DELETE", "/api/push/subscriptions", {}, async ({ res, body }) => { push.unsubscribe((await body()).endpoint); send(res, 200, { ok: true }); }),
   route("POST", "/api/update", {}, ({ res }) => {
     if (!updates) throw new Error("Only a server started with npm start installs updates");
     void updates.apply();
@@ -330,7 +328,7 @@ const routes = routeTable([
   }),
   // telemetryAvailable is false without an endpoint, and then the UI hides the toggle.
   route("GET", "/api/settings", {}, ({ res }) => send(res, 200, { ...board.getSettings(), telemetryAvailable: telemetry.available, ...agentSlots() })),
-  route("PATCH", "/api/settings", { body: settingsPatch }, async ({ res, body }) => {
+  route("PATCH", "/api/settings", {}, async ({ res, body }) => {
     const input = await body();
     // Turning it off forgets what was gathered, so turning it on again starts from zero.
     if (input.telemetryEnabled === false) telemetry.discard();
@@ -340,7 +338,7 @@ const routes = routeTable([
     send(res, 200, { ...board.updateSettings({ ...rest, agentModels: agentModels && validateAgentModels(agentModels) }), telemetryAvailable: telemetry.available, ...agentSlots() });
   }),
   // `topiary doctor` runs in another process, so it reports its failed check names here. Unknown names are ignored.
-  route("POST", "/api/telemetry/doctor", { body: destructured({ checks: z.unknown().optional() }) }, async ({ res, body }) => {
+  route("POST", "/api/telemetry/doctor", {}, async ({ res, body }) => {
     const { checks } = await body();
     if (Array.isArray(checks)) for (const name of checks.slice(0, 50)) { const check = doctorCheck(name); if (check) telemetry.count("topiary.doctor.failures", { "doctor.check": check }); }
     send(res, 202, { ok: true });
@@ -383,7 +381,7 @@ const routes = routeTable([
     const counts = board.cardCounts(), fresh = board.newCardCounts(), unread = board.chatUnreadCounts(), hotspots = board.conflictHotspots();
     send(res, 200, board.listBoards().map(item => ({ ...item, conflictHotspots: hotspots[item.repo] ?? [], cardCounts: counts[item.repo] ?? {}, newCards: fresh[item.repo] ?? 0, chatUnread: unread[item.id] ?? 0 })));
   }),
-  route("POST", "/api/boards", { body: repoPath }, async ({ res, body }) => {
+  route("POST", "/api/boards", {}, async ({ res, body }) => {
     const root = repoRoot((await body()).repo);
     if (board.listBoards().some(item => item.repo === root)) throw new Error("Repository already has a board");
     const added = board.addRepo(root);
@@ -408,9 +406,9 @@ const routes = routeTable([
     // Removed boards stay out, like the Today view.
     send(res, 200, buildStats({ runs: input.runs.filter(item => visible.has(item.repo)), reviews: input.reviews.filter(item => visible.has(item.repo)), cards: input.cards.filter(item => visible.has(item.repo)), closes: input.closes.filter(item => visible.has(item.repo)) }, { days, repo }));
   }),
-  route("PATCH", "/api/boards/:board", { body: repoPath }, async ({ res, params, body }) => { const item = boardOf(params.board); send(res, 200, board.renameBoard(item.id, repoRoot((await body()).repo))); }),
+  route("PATCH", "/api/boards/:board", {}, async ({ res, params, body }) => { const item = boardOf(params.board); send(res, 200, board.renameBoard(item.id, repoRoot((await body()).repo))); }),
   route("DELETE", "/api/boards/:board", {}, ({ res, params }) => { board.archiveBoard(boardOf(params.board).id); send(res, 200, { ok: true }); }),
-  route("POST", "/api/boards/:board/pull-requests/:number/merge", { params: { number: pullNumber } }, async ({ res, params }) => {
+  route("POST", "/api/boards/:board/pull-requests/:number/merge", {}, async ({ res, params }) => {
     // Trunk's merge queue is driven by this comment.
     await github.comment(boardGithubRepo(boardOf(params.board)), params.number, "/trunk merge");
     send(res, 200, { ok: true });
@@ -436,7 +434,7 @@ const routes = routeTable([
     await githubSync.syncBoard(repoBoard.id);
     send(res, 200, board.getBoard(repoBoard.id));
   }),
-  route("PATCH", "/api/boards/:board/settings", { body: boardSettings }, async ({ res, params, body }) => {
+  route("PATCH", "/api/boards/:board/settings", {}, async ({ res, params, body }) => {
     // The schema has already checked that the request names one group of settings, complete and unmixed.
     const repoBoard = boardOf(params.board), input = await body();
     switch (boardSettingGroup(input)) {
@@ -472,26 +470,26 @@ const routes = routeTable([
   }),
   // Done cards Topiary merged into local main whose work is not on origin/main, offered as "Publish as PR".
   route("GET", "/api/boards/:board/local-merges", {}, async ({ res, params }) => send(res, 200, await integration.localMerges(boardOf(params.board).repo))),
-  route("POST", "/api/boards/:board/main/reset", { body: z.object({ tip: z.string(rule("Confirm the local main commit to reset (tip)")).regex(/^[a-f0-9]{40,64}$/, rule("Confirm the local main commit to reset (tip)")) }) }, async ({ res, params, body }) => {
+  route("POST", "/api/boards/:board/main/reset", {}, async ({ res, params, body }) => {
     const repoBoard = boardOf(params.board), { tip } = await body();
     const main = await integration.resetLocalMain(repoBoard.repo, tip);
     if (repoBoard.integration === "github-pr") void githubSync.syncBoard(repoBoard.id);
     send(res, 200, { main });
   }),
   // Opening the Kanban view: marks the board's new cards seen and returns their ids for the visit's highlight.
-  route("POST", "/api/boards/:board/cards-seen", { body: z.object({ cardIds: cardIds("cardIds must list the loaded card ids").max(5000, rule("cardIds must list the loaded card ids")) }) }, async ({ res, params, body }) => {
+  route("POST", "/api/boards/:board/cards-seen", {}, async ({ res, params, body }) => {
     const repoBoard = boardOf(params.board);
     send(res, 200, { cardIds: board.markCardsSeen(repoBoard.id, (await body()).cardIds) });
   }),
   route("GET", "/api/boards/:board/conflicts", {}, ({ res, params }) => send(res, 200, board.listMergeFailures(boardOf(params.board).repo))),
-  route("POST", "/api/boards/:board/conflict-hotspots/dismiss", { body: z.object({ file: z.string(rule("file must name the conflicting file")).min(1, rule("file must name the conflicting file")).max(4096, rule("file must name the conflicting file")) }) }, async ({ res, params, body }) => {
+  route("POST", "/api/boards/:board/conflict-hotspots/dismiss", {}, async ({ res, params, body }) => {
     const repoBoard = boardOf(params.board);
     board.dismissConflictHotspot(repoBoard.repo, (await body()).file);
     send(res, 200, { ok: true });
   }),
   // A client whose create reply was lost settles that create before it sends an edited draft: { card } is the card the
   // key made, or null once the key is closed, so a late request under it makes no card (409 card_changed).
-  route("POST", "/api/boards/:board/resolve-create", { body: resolveCreate }, async ({ res, params, body }) => {
+  route("POST", "/api/boards/:board/resolve-create", {}, async ({ res, params, body }) => {
     const key = (await body()).idempotencyKey ?? null;
     if (key === null) throw new Error("Send the idempotencyKey of the create to settle");
     // Looked up after the body arrives, so a board renamed meanwhile is settled under its new path. An archived board
@@ -533,15 +531,15 @@ const routes = routeTable([
   }),
   route("DELETE", "/api/boards/:board/cards/:card/comments/:comment", {}, ({ res, params }) => { board.deleteReviewComment(cardOf(params, "Card not found on this board").item.id, params.comment); send(res, 200, { ok: true }); }),
   route("DELETE", "/api/boards/:board/cards/:card/dependencies/:dependency", {}, ({ res, params }) => send(res, 200, board.removeDependency(cardOf(params, "Card not found on this board").item.id, params.dependency))),
-  route("POST", "/api/boards/:board/cards/archive", { body: cardSelection }, async ({ res, params, body }) => send(res, 200, board.setArchived(boardOf(params.board).repo, (await body()).cardIds, true))),
-  route("POST", "/api/boards/:board/cards/unarchive", { body: cardSelection }, async ({ res, params, body }) => send(res, 200, board.setArchived(boardOf(params.board).repo, (await body()).cardIds, false))),
-  route("POST", "/api/boards/:board/cards/purge-attachments", { body: cardSelection }, async ({ res, params, body }) => {
+  route("POST", "/api/boards/:board/cards/archive", {}, async ({ res, params, body }) => send(res, 200, board.setArchived(boardOf(params.board).repo, (await body()).cardIds, true))),
+  route("POST", "/api/boards/:board/cards/unarchive", {}, async ({ res, params, body }) => send(res, 200, board.setArchived(boardOf(params.board).repo, (await body()).cardIds, false))),
+  route("POST", "/api/boards/:board/cards/purge-attachments", {}, async ({ res, params, body }) => {
     const repoBoard = boardOf(params.board);
     const purged = board.purgeAttachments(repoBoard.repo, (await body()).cardIds);
     for (const item of purged) removeCardAttachmentFiles(dataDir, item.cardId);
     send(res, 200, purged);
   }),
-  route("GET", "/api/boards/:board/chats/:chat/images/:hash", { params: { hash: z.string().regex(/^[a-f0-9]{64}$/) } }, ({ res, params }) => {
+  route("GET", "/api/boards/:board/chats/:chat/images/:hash", {}, ({ res, params }) => {
     const chat = board.getChat(params.chat);
     if (!chat || chat.boardId !== params.board || !board.getBoard(params.board)) throw new HttpError(404, "Image not found");
     const file = chatImagePath(join(dataDir, "chat-sessions"), chat.id, params.hash);
@@ -552,7 +550,7 @@ const routes = routeTable([
     res.end(bytes);
   }),
   route("GET", "/api/boards/:board/chats", {}, ({ res, params }) => send(res, 200, board.listChats(boardOf(params.board).id).map(chat => ({ ...chat, pending: chats.live(chat.id) !== null })))),
-  route("POST", "/api/boards/:board/chats", { body: chatModel }, async ({ res, params, body }) => {
+  route("POST", "/api/boards/:board/chats", {}, async ({ res, params, body }) => {
     const repoBoard = boardOf(params.board), { model, thinking } = await body();
     send(res, 201, model === undefined && thinking === undefined ? board.createChat(repoBoard.id) : board.createChat(repoBoard.id, "", { model, thinking }));
   }),
@@ -563,11 +561,11 @@ const routes = routeTable([
     send(res, 200, { chat, messages, live: chats.live(chat.id) });
   }),
   route("DELETE", "/api/boards/:board/chats/:chat", {}, ({ res, params }) => { chats.delete(chatOf(params).chat.id); send(res, 200, { ok: true }); }),
-  route("PATCH", "/api/boards/:board/chats/:chat", { body: chatModel }, async ({ res, params, body }) => {
+  route("PATCH", "/api/boards/:board/chats/:chat", {}, async ({ res, params, body }) => {
     const { chat } = chatOf(params), { model, thinking } = await body();
     send(res, 200, board.setChatModel(chat.id, { model, thinking }));
   }),
-  route("POST", "/api/boards/:board/chats/:chat/messages", { body: z.object({ message: z.string(chatMessageRule).max(16000, chatMessageRule).refine(value => value.trim() !== "", chatMessageRule) }) }, async ({ res, params, body }) => {
+  route("POST", "/api/boards/:board/chats/:chat/messages", {}, async ({ res, params, body }) => {
     const { repoBoard, chat } = chatOf(params), { message } = await body();
     send(res, 202, chats.send(repoBoard, chat.id, message.trim()));
   }),
@@ -575,7 +573,7 @@ const routes = routeTable([
   route("POST", "/api/boards/:board/chats/:chat/discard", {}, ({ res, params }) => send(res, 200, { discarded: chats.discardIfEmpty(chatOf(params).chat.id) })),
   route("POST", "/api/boards/:board/chats/:chat/stop", {}, ({ res, params }) => { chats.stop(chatOf(params).chat.id); send(res, 200, { ok: true }); }),
   // A browser view says whether the operator is looking at this chat; looking marks it read.
-  route("POST", "/api/boards/:board/chats/:chat/view", { body: chatView }, async ({ res, params, body }) => {
+  route("POST", "/api/boards/:board/chats/:chat/view", {}, async ({ res, params, body }) => {
     const { chat } = chatOf(params), { viewer, looking, revision } = await body();
     // Only a view with an open event stream counts; a late update from a closed one is ignored, and `known`
     // tells the browser to reconnect.
@@ -596,7 +594,7 @@ const routes = routeTable([
     if (viewing && !res.destroyed) chats.watch(chatId, viewing, query.get("looking") === "1");
   }),
   route("GET", "/api/boards/:board/cards", {}, ({ res, params }) => { const repoBoard = boardOf(params.board); send(res, 200, worker.withLive(originMain.annotate(repoBoard, board.listCards(repoBoard.repo)))); }),
-  route("POST", "/api/boards/:board/cards", { body: newCard, checks: { created: newCardOnly } }, async ({ res, params, body, check }) => {
+  route("POST", "/api/boards/:board/cards", {}, async ({ res, params, body, check }) => {
     boardOf(params.board);
     const input = await body(), key = input.idempotencyKey ?? null;
     // Looked up again now the body is here: the board may have been renamed or removed while it arrived.
@@ -608,7 +606,7 @@ const routes = routeTable([
     const uploads = staged.take(uploadIds ?? [], target.repo);
     send(res, 201, createWithUploads(board, staged, dataDir, { ...cardInput(input), repo: target.repo, idempotencyKey: key, dependsOn: dependsOn ?? [], origin: input.origin === "ui" ? "ui" : "api", source: input.source, triage }, uploads));
   }),
-  route("PATCH", "/api/boards/:board/cards/:card", { body: cardEdit }, async ({ res, params, body }) => {
+  route("PATCH", "/api/boards/:board/cards/:card", {}, async ({ res, params, body }) => {
     const { repoBoard, item } = cardOf(params), input = await body();
     send(res, 200, board.updateCard(item.id, { ...cardInput(input), repo: repoBoard.repo, from: input.from, checked: input.checked }));
   }),
@@ -619,7 +617,7 @@ const routes = routeTable([
   }),
   route("GET", "/api/boards/:board/cards/:card/runs", {}, ({ res, params }) => send(res, 200, board.listRunsWithKinds(cardOf(params).item.id))),
   route("GET", "/api/boards/:board/cards/:card/auto-review", {}, ({ res, params }) => send(res, 200, board.listAutoReviewJobs(cardOf(params).item.id))),
-  route("POST", "/api/boards/:board/cards/:card/human-checks", { body: humanCheck }, async ({ res, params, body }) => {
+  route("POST", "/api/boards/:board/cards/:card/human-checks", {}, async ({ res, params, body }) => {
     const { item } = cardOf(params), { runId, revision, index, ticked } = await body();
     send(res, 200, board.tickHumanCheck(item.id, runId, revision, index, ticked));
   }),
@@ -637,12 +635,12 @@ const routes = routeTable([
   // What the UI shows before a Triage card moves to Ready, for the CLI to print. Advice only: /status never checks it.
   route("GET", "/api/boards/:board/cards/:card/ready-check", {}, ({ res, params }) => send(res, 200, { flags: readyFlags(cardOf(params).item) })),
   route("GET", "/api/boards/:board/cards/:card/dependencies", {}, ({ res, params }) => send(res, 200, board.listDependencies(cardOf(params).item.id))),
-  route("POST", "/api/boards/:board/cards/:card/dependencies", { body: z.object({ dependsOn: z.string(rule("dependsOn must be a card ID")).regex(/^[\w-]+$/, rule("dependsOn must be a card ID")) }) }, async ({ res, params, body }) => {
+  route("POST", "/api/boards/:board/cards/:card/dependencies", {}, async ({ res, params, body }) => {
     const { item } = cardOf(params);
     send(res, 200, board.addDependency(item.id, (await body()).dependsOn));
   }),
   route("GET", "/api/boards/:board/cards/:card/discussion", {}, ({ res, params }) => { const { item } = cardOf(params); send(res, 200, { messages: board.listDiscussion(item.id), pending: discussing.has(item.id) }); }),
-  route("POST", "/api/boards/:board/cards/:card/discussion", { body: discussionMessage }, async ({ res, params, body }) => {
+  route("POST", "/api/boards/:board/cards/:card/discussion", {}, async ({ res, params, body }) => {
     const { item } = cardOf(params), id = item.id, { message, attachmentIds } = await body();
     if (discussing.has(id)) throw new Error("The agent is still answering the previous message");
     const history = board.listDiscussion(id), run = board.listRuns(id)[0];
@@ -655,7 +653,7 @@ const routes = routeTable([
     send(res, 202, saved);
   }),
   route("GET", "/api/boards/:board/cards/:card/comments", {}, ({ res, params }) => send(res, 200, board.listReviewComments(cardOf(params).item.id))),
-  route("POST", "/api/boards/:board/cards/:card/comments", { body: reviewComment }, async ({ res, params, body }) => {
+  route("POST", "/api/boards/:board/cards/:card/comments", {}, async ({ res, params, body }) => {
     const { item } = cardOf(params), id = item.id, input = await body();
     const diff = integration.review(item);
     if (diff.fingerprint !== input.fingerprint) throw new Error("Work changed since review; refresh the diff before commenting");
@@ -665,7 +663,7 @@ const routes = routeTable([
     const run = board.listRuns(id)[0];
     send(res, 201, board.addReviewComment(id, run.id, diff.fingerprint, input.path, input.line, line.kind, line.code, input.body, line.newLine ?? line.oldLine ?? null));
   }),
-  route("POST", "/api/boards/:board/cards/:card/request-changes", { body: z.object({ fingerprint: fingerprint("Open the review diff before requesting changes") }) }, async ({ res, params, body }) => {
+  route("POST", "/api/boards/:board/cards/:card/request-changes", {}, async ({ res, params, body }) => {
     const { item } = cardOf(params), id = item.id, { fingerprint } = await body();
     if (integration.reviewFingerprint(item) !== fingerprint) throw new Error("Work changed since review; refresh the diff before requesting changes");
     const comments = board.requestChanges(id, board.listRuns(id)[0].id, fingerprint);
@@ -689,7 +687,7 @@ const routes = routeTable([
     send(res, 200, comments);
   }),
   route("DELETE", "/api/boards/:board/cards/:card/conflict", {}, ({ res, params }) => { board.clearMergeFailure(cardOf(params).item.id); send(res, 200, { ok: true }); }),
-  route("POST", "/api/boards/:board/cards/:card/start", { body: destructured({ currentMain: z.boolean(rule("currentMain must be a boolean")).optional() }), bodyWhen: "ifJson" }, async ({ res, params, body }) => {
+  route("POST", "/api/boards/:board/cards/:card/start", {}, async ({ res, params, body }) => {
     const { item } = cardOf(params), id = item.id;
     if (item.reviewWait === "github") throw new Error("Waiting on GitHub CI; run again once the checks finish");
     // During a restart drain, remember the start and replay it once the new server is up.
@@ -702,7 +700,7 @@ const routes = routeTable([
   }),
   route("DELETE", "/api/boards/:board/cards/:card/start", {}, ({ res, params }) => send(res, 200, { cancelled: board.cancelQueuedStart(cardOf(params).item.id) })),
   route("GET", "/api/boards/:board/cards/:card/pr-draft", {}, ({ res, params }) => { const { progress, hooks } = readiness.status(cardOf(params).item.id); send(res, 200, { ...progress, hooks }); }),
-  route("POST", "/api/boards/:board/cards/:card/pr-draft", { body: destructured({}), checks: { github: z.object({ fingerprint: fingerprint("Work changed since review; refresh the diff before approving") }) } }, async ({ res, params, body, check }) => {
+  route("POST", "/api/boards/:board/cards/:card/pr-draft", {}, async ({ res, params, body, check }) => {
     const { repoBoard, item } = cardOf(params), input = await body();
     if (repoBoard.integration !== "github-pr") throw new Error("This board merges locally; it opens no pull request");
     // The body is read before the fingerprint is taken, so work that changes while the request arrives is still caught.
@@ -711,7 +709,7 @@ const routes = routeTable([
     const draft = await readiness.draft(item);
     send(res, 200, { ...draft, hooks: readiness.status(item.id).hooks });
   }),
-  route("POST", "/api/boards/:board/cards/:card/approve", { body: z.object({ fingerprint: z.unknown().optional(), title: z.unknown().optional(), body: z.unknown().optional(), agentApproved: z.unknown().optional() }), checks: { pullRequest: pullRequestDraft, review: z.object({ fingerprint: fingerprint("Open the review diff before approving") }) } }, async ({ res, params, body, check }) => {
+  route("POST", "/api/boards/:board/cards/:card/approve", {}, async ({ res, params, body, check }) => {
     const { repoBoard, item } = cardOf(params), input = await body();
     // Approve all (the UI and `topiary approve-approved`) approves each card on what the agent reviewer saw, not a diff
     // the person opened. The board and card are read again after the body: either can change while it arrives.
@@ -730,7 +728,7 @@ const routes = routeTable([
     send(res, 200, integration.approve(item, fingerprint));
   }),
   route("POST", "/api/boards/:board/cards/:card/create-plan", {}, ({ res, params }) => send(res, 201, board.createPlanCards(cardOf(params).item.id))),
-  route("POST", "/api/boards/:board/cards/:card/accept-findings", { body: z.object({ fingerprint: fingerprint("Open the review before accepting findings") }) }, async ({ res, params, body }) => {
+  route("POST", "/api/boards/:board/cards/:card/accept-findings", {}, async ({ res, params, body }) => {
     const { item } = cardOf(params);
     send(res, 200, integration.acceptFindings(item, (await body()).fingerprint));
   }),
@@ -740,24 +738,24 @@ const routes = routeTable([
     void githubSync.syncBoard(repoBoard.id);
     send(res, 200, result);
   }),
-  route("PUT", "/api/boards/:board/cards/:card/pull-request", { body: z.object({ url: z.string(rule("url must be a pull request link, or empty to use the topiary/<card> branch")) }) }, async ({ res, params, body }) => {
+  route("PUT", "/api/boards/:board/cards/:card/pull-request", {}, async ({ res, params, body }) => {
     const { repoBoard, item } = cardOf(params);
     const card = board.setPullRequestOverride(item.id, (await body()).url);
     if (repoBoard.integration === "github-pr") void githubSync.syncBoard(repoBoard.id);
     send(res, 200, card);
   }),
   route("POST", "/api/boards/:board/cards/:card/withdraw", {}, ({ res, params }) => send(res, 200, integration.withdraw(cardOf(params).item))),
-  route("POST", "/api/boards/:board/cards/:card/resolve", { body: z.object({ acknowledged: z.literal(true, rule("Confirm that you inspected the interrupted worktree")) }) }, async ({ res, params, body }) => {
+  route("POST", "/api/boards/:board/cards/:card/resolve", {}, async ({ res, params, body }) => {
     const { item } = cardOf(params);
     await body();
     send(res, 200, board.resolveInterrupted(item.id));
   }),
   // Both optional: skipping the reason, or sending no body at all, still closes the card.
-  route("POST", "/api/boards/:board/cards/:card/close", { body: closeReview, bodyWhen: "ifPresent" }, async ({ res, params, body }) => {
+  route("POST", "/api/boards/:board/cards/:card/close", {}, async ({ res, params, body }) => {
     const { item } = cardOf(params), { reason, note, from, followUp } = await body();
     send(res, 200, board.closeReview(item.id, { reason: reason ?? undefined, note: note ?? undefined, from, followUp }));
   }),
-  route("POST", "/api/boards/:board/cards/:card/status", { body: statusMove }, async ({ res, params, body }) => {
+  route("POST", "/api/boards/:board/cards/:card/status", {}, async ({ res, params, body }) => {
     const { item } = cardOf(params), { status, withDependencies, from, followUp } = await body();
     // Drag-to-Ready also brings the Triage cards this one waits on; the reply lists every card that moved, this one first.
     if (withDependencies === true && status === "ready" && !from && !followUp) { send(res, 200, board.moveToReadyWithDependencies(item.id)); return; }
@@ -819,9 +817,11 @@ server.on("error", (error) => { board.close(); closeSync(lock); unlinkSync(lockP
 server.listen(port, bindHost, () => { console.log(`Topiary listening on http://${bindHost}:${(server.address() as { port: number }).port}`); process.send?.({ type: "listening" }); autoReview.start(); autoPickup.start(); telemetry.start(); push.start();
   autoPullRequest.start(); githubSync.start(); pullFeed.start();
   if (updates) {
-    void updates.poll();
-    // UI-only updates install on their own; ones that restart the server wait for the button.
-    updateTimer = setInterval(() => void updates.poll(), 30_000);
+    // UI-only updates install on their own. Ones that restart the server do too while no agent, review, draft or
+    // chat turn is running; otherwise they wait for the button. Work started during the install is drained as usual.
+    const idle = () => !draining.on && worker.activeCount + autoReview.activeCount + autoPullRequest.activeCount + readiness.activeWork.length + chats.active === 0;
+    void updates.poll(idle());
+    updateTimer = setInterval(() => void updates.poll(idle()), 30_000);
   }
   // Starts queued while the previous server drained for a restart.
   for (const cardId of board.takeQueuedStarts()) {

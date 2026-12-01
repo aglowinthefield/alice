@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { chromium } from "playwright";
-import { createServer } from "vite";
+import { createServer } from "./vite.js";
 
 test("repository icon and color picker updates navigation and heading after save and reload", async () => {
   const server = await createServer({ server: { host: "127.0.0.1", port: 0, strictPort: false } });

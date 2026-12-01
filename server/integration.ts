@@ -8,7 +8,7 @@ import { Board, RunLimitError, type Card } from "./board.js";
 import { loopGuards } from "./repo-limits.js";
 import { mergesLocally } from "../shared/card-state.js";
 import { boardGithubRepo, fetchOrigin, type GitHub, postPullRequestComment, updatePullRequestStatus } from "./github.js";
-import { cardTitle, pullRequestBody, readPullRequestRules } from "./pr-draft.js";
+import { cardTitle, pullRequestBody, readPullRequestRules, type DraftDiff } from "./pr-draft.js";
 import { semanticTitleProblem } from "../src/pr-title.js";
 import { githubMarkdown } from "./github-markdown.js";
 import { githubRepo } from "./github-url.js";
@@ -16,11 +16,17 @@ import { commitIdentityArgs } from "./git-identity.js";
 import { behindOriginMessage, compareWithOriginMain, fetchOriginBestEffort, hasOrigin, syncMainWithOrigin } from "./origin.js";
 import { redact, redactedTail } from "./secrets.js";
 
+/** Git printed more than the call's buffer holds. Node then reports no stderr, so the output must not become the message. */
+class GitOutputTooLarge extends Error {}
+const overflowed = (error: unknown) => ["ENOBUFS", "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"].includes((error as { code?: string }).code ?? "");
+const tooLarge = (args: string[], maxBuffer: number) => new GitOutputTooLarge(`git ${args[0]} printed more than ${Math.round(maxBuffer / 1024 / 1024)} MB`);
+const reviewTooLarge = "Review diff exceeds 2 MB; inspect the worktree outside Topiary";
 function gitCommand(site: string, repo: string, args: string[], index?: string, raw = false, maxBuffer = 8 * 1024 * 1024): string {
   try {
     const output = execFileSync(site, "git", ["-C", repo, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: index ? { ...process.env, GIT_INDEX_FILE: index } : process.env, maxBuffer });
     return raw ? output : output.trim();
   } catch (error) {
+    if (overflowed(error)) throw tooLarge(args, maxBuffer);
     const result = error as { stderr?: Buffer; stdout?: Buffer };
     const detail = (result.stderr?.toString() || result.stdout?.toString() || "Git command failed").trim();
     const operation = args[0] === "-c" ? args.find(arg => arg === "merge" || arg === "commit") ?? "git" : args[0];
@@ -36,12 +42,29 @@ function gitCommandAsync(repo: string, args: string[], raw = false, index?: stri
   return new Promise((resolve, reject) => {
     execFile("git", ["-C", repo, ...args], { encoding: "utf8", maxBuffer: 8 * 1024 * 1024, env: index ? { ...process.env, GIT_INDEX_FILE: index } : process.env }, (error, stdout, stderr) => {
       if (!error) return resolve(raw ? stdout : stdout.trim());
+      if (overflowed(error)) return reject(tooLarge(args, 8 * 1024 * 1024));
       const detail = (stderr || stdout || "Git command failed").trim();
       reject(Object.assign(new Error(`${args[0]} failed: ${detail.slice(0, 4000)}`), { status: typeof error.code === "number" ? error.code : undefined }));
     });
   });
 }
 const readGit = (repo: string, ...args: string[]) => gitCommandAsync(repo, args);
+/** The first `chars` characters of a Git command's output. Stops Git once it has them, so a huge diff is never held whole. */
+function gitHeadAsync(repo: string, args: string[], chars: number): Promise<{ text: string; truncated: boolean }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn("git", ["-C", repo, ...args], { stdio: ["ignore", "pipe", "pipe"] });
+    let text = "", stderr = "", truncated = false;
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      if (truncated) return;
+      text += chunk;
+      if (text.length > chars) { truncated = true; text = text.slice(0, chars); child.kill(); }
+    });
+    child.stderr.on("data", chunk => { stderr = (stderr + String(chunk)).slice(-4000); });
+    child.once("error", reject);
+    child.once("close", code => truncated || code === 0 ? resolve({ text, truncated }) : reject(new Error(`${args[0]} failed: ${stderr.trim() || "Git command failed"}`)));
+  });
+}
 async function isAncestorAsync(repo: string, ancestor: string, descendant: string): Promise<boolean> {
   try { await readGit(repo, "merge-base", "--is-ancestor", ancestor, descendant); return true; }
   catch (error) { if ((error as { status?: number }).status === 1) return false; throw error; }
@@ -123,7 +146,8 @@ function worktreeProblem(facts: WorktreeFacts, repo: string, worktree: string, c
  * `base` (see `Integration.ownBase`, empty when Git cannot tell) and `tree` are kept with a hand-off for `onlyMainMoved` later.
  */
 export type ReviewSummary = { fingerprint: string; work: string; paths: string[]; patchChars: number | null; unsupported: boolean; base: string; tree: string };
-export type ReviewDiff = { fingerprint: string; files: { path: string; patch: string }[] };
+export type { ReviewDiff } from "../shared/api.js";
+import type { LocalMerge, MainRecovery, PushProgress, ReviewDiff } from "../shared/api.js";
 /** `approve`'s `checkMerge` refused the prepared merge; main did not move. */
 class MergeCheckError extends Error {}
 export class IntegrationConflictError extends Error {
@@ -137,10 +161,6 @@ function hasCommit(site: string, repo: string, rev: string) {
   try { execFileSync(site, "git", ["-C", repo, "rev-parse", "--verify", "--quiet", `${rev}^{commit}`], { stdio: "ignore" }); return true; }
   catch { return false; }
 }
-/** A Done card Topiary merged into local main, offered as "Publish as PR". `blocker` says why it cannot be published. */
-export type LocalMerge = { card: Card; candidate: string; commits: number; blocker: string };
-/** Local main has commits origin/main lacks. `resettable` means they are only published card merges. */
-export type MainRecovery = { tip: string; originMain: string; recoveryBranch: string; localCommits: number; resettable: boolean; reason: string };
 /** Why a locally merged card's candidate cannot become a PR as it is, or "". */
 function publishBlocker(repo: string, card: Card, candidate: string): string {
   if (card.prOverrideUrl) return `Linked to ${card.prOverrideUrl}; Topiary only pushes topiary/${card.id}`;
@@ -221,11 +241,6 @@ function mergeMessage(card: Pick<Card, "id" | "title">, branch = `topiary/${card
   return ["-m", subject, "-m", `Card: ${card.id}\nBranch: ${branch}`];
 }
 
-/**
- * What Topiary is doing while it pushes a card to GitHub: the current step and the output Git and the repository's
- * pre-push hooks printed so far. Kept per card after it finishes, so the board can show how the last push ended.
- */
-export type PushProgress = { step: string; log: string[]; startedAt: string; finishedAt: string | null; error: string | null };
 const progressLogLines = 400;
 
 /**
@@ -417,7 +432,7 @@ export class Integration {
       // The run, the tree and the base the diff is taken from. Main moving on keeps the base; a branch moved onto another
       // base does not, since the same tree on a new base is a different diff (it can delete what the new base added).
       const work = `${run.id}:${tree}:${base}`;
-      if (!includeFiles && !summary) return { fingerprint, work, tree, main, files: [] as ReviewDiff["files"], paths: [] as string[], patchChars: null as number | null, unsupported: false };
+      if (!includeFiles && !summary) return { fingerprint, work, base, tree, main, files: [] as ReviewDiff["files"], paths: [] as string[], patchChars: null as number | null, unsupported: false };
       const paths = gitCommand("integration.snapshot.diff-names", worktree, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", base, tree], undefined, true).split("\0").filter(Boolean);
       if (summary) {
         let patchChars: number | null = null;
@@ -429,16 +444,19 @@ export class Integration {
         // Binary files, symlinks and submodules need a person; modes and numstat show them without reading patches.
         const raw = paths.length ? gitCommand("integration.snapshot.diff-stat", worktree, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--raw", "--numstat", "--no-color", base, tree], undefined, true, 64 * 1024 * 1024) : "";
         const unsupported = /^:(120000|160000) |^:\d+ (120000|160000) |^-\t-\t/m.test(raw);
-        return { fingerprint, work, tree, main, files: [] as ReviewDiff["files"], paths, patchChars, unsupported };
+        return { fingerprint, work, base, tree, main, files: [] as ReviewDiff["files"], paths, patchChars, unsupported };
       }
       if (paths.length > 200) throw new Error("Review has more than 200 changed files; inspect the worktree outside Topiary");
       // One diff for every file, split at each header, instead of one git process per file. Git lists files
       // and emits patches in the same path order; if the counts ever disagree, fall back to per-file diffs.
       const diffArgs = ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color", base, tree];
-      const patches = gitCommand("integration.snapshot.diff-patches", worktree, diffArgs, undefined, true).split(/^(?=diff --git )/m).filter(Boolean);
+      // Past the viewer's 2 MB there is nothing to show, so a 4 MB buffer is enough to tell.
+      let patches: string[];
+      try { patches = gitCommand("integration.snapshot.diff-patches", worktree, diffArgs, undefined, true, 4 * 1024 * 1024).split(/^(?=diff --git )/m).filter(Boolean); }
+      catch (error) { throw error instanceof GitOutputTooLarge ? new Error(reviewTooLarge) : error; }
       const files = paths.map((path, i) => ({ path, patch: patches.length === paths.length ? patches[i].trim() : gitCommand("integration.snapshot.diff-file", worktree, [...diffArgs, "--", path]) }));
-      if (files.reduce((size, file) => size + file.patch.length, 0) > 2_000_000) throw new Error("Review diff exceeds 2 MB; inspect the worktree outside Topiary");
-      return { fingerprint, work, tree, main, files, paths, patchChars: null as number | null, unsupported: false };
+      if (files.reduce((size, file) => size + file.patch.length, 0) > 2_000_000) throw new Error(reviewTooLarge);
+      return { fingerprint, work, base, tree, main, files, paths, patchChars: null as number | null, unsupported: false };
     } finally { rmSync(temp, { recursive: true, force: true }); }
   }
 
@@ -477,6 +495,23 @@ export class Integration {
     if (run !== nextRun || !from || !to) return [];
     try { return gitCommand("integration.workChanges.diff", this.location(card).worktree, ["diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", from, to], undefined, true).split("\0").filter(Boolean); }
     catch { return []; }
+  }
+
+  /**
+   * What the pull request drafter reads: a `path (+added -removed)` line per changed file and the first `chars`
+   * characters of the patch. Unlike `review` it has no file-count or size cap, since the drafter never shows the diff.
+   */
+  async draftDiff(card: Card, chars: number): Promise<DraftDiff> {
+    const { base, tree } = this.snapshot(card, false), { worktree } = this.reviewedRun(card, false);
+    const diffArgs = ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color", base, tree];
+    const numstat = gitCommand("integration.draftDiff.numstat", worktree, [...diffArgs, "--numstat", "-z"], undefined, true, 64 * 1024 * 1024);
+    // With -z and no renames, each file is `added\tremoved\tpath\0`; a binary file counts `-` for both.
+    const files = numstat.split("\0").filter(Boolean).map(record => {
+      const [added, removed, ...path] = record.split("\t");
+      return added === "-" ? `${path.join("\t")} (binary)` : `${path.join("\t")} (+${added} -${removed})`;
+    });
+    const { text, truncated } = await gitHeadAsync(worktree, diffArgs, chars);
+    return { files, patch: text, truncated };
   }
 
   /** Changed paths, and the patch size when `measureChars`, without the diff viewer's 200-file and 2 MB caps. */

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { chromium } from "playwright";
-import { createServer } from "vite";
+import { createServer } from "./vite.js";
 
 test("Close without merging offers one-click reasons, a note for Other, and closing without a reason", async () => {
   const server = await createServer({ server: { host: "127.0.0.1", port: 0, strictPort: false } });

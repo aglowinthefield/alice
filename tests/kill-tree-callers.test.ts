@@ -10,6 +10,8 @@ import { discuss } from "../server/discuss.js";
 import { draftPullRequest } from "../server/pr-draft.js";
 import { Board } from "../server/board.js";
 import { Worker } from "../server/worker.js";
+import { AutoReview } from "../server/auto-review.js";
+import { Integration } from "../server/integration.js";
 
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 const realSetTimeout = setTimeout;
@@ -75,7 +77,7 @@ test("a pull request draft that exceeds its output limit stops Pi and what Pi st
   mkdirSync(join(dir, ".github"), { recursive: true });
   writeFileSync(join(dir, ".github", "pull_request_template.md"), "## Summary\n");
   const pi = hangingPi(dir, 1_100_000);
-  const draft = await draftPullRequest({ card: { id: "c", title: "t", body: "" } as never, run: { output: "" } as never, worktree: dir, patch: "", piBin: pi.path, models: [] });
+  const draft = await draftPullRequest({ card: { id: "c", title: "t", body: "" } as never, run: { output: "" } as never, worktree: dir, diff: async () => ({ files: [], patch: "", truncated: false }), piBin: pi.path, models: [] });
   assert.match(draft.problem, /output limit/);
   await checkDescendant(pi);
 }));
@@ -91,6 +93,26 @@ test("a discussion that runs past ten minutes stops Pi and what Pi started", () 
     mock.timers.tick(10 * 60_000);
     assert.match((await settled)!.message, /timed out or exceeded/);
   } finally { mock.timers.reset(); }
+  await checkDescendant(pi);
+}));
+
+test("an agent review runs for its board's run time limit, then stops Pi and what Pi started", () => withDir(async dir => {
+  const { pi, board, card } = cardRun(dir);
+  board.setRunLimits(board.boardForRepo(card.repo)!.id, { timeoutMinutes: 30 });
+  // review() is private; this calls it directly to time the reviewer process alone.
+  const reviewer = new AutoReview(board, new Integration(board, join(dir, "data")), pi.path) as unknown as { review: (prompt: string, repo: string, cwd: string, runId: string, models: string[]) => Promise<string> };
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    let settled: Error | undefined;
+    const result = reviewer.review("review this", card.repo, dir, "run-1", []).catch(error => { settled = error as Error; });
+    await until(() => descendantRecorded(dir));
+    mock.timers.tick(20 * 60_000);
+    await realSleep(200);
+    assert.equal(settled, undefined, "still reviewing after the old fixed 20 minutes");
+    mock.timers.tick(10 * 60_000);
+    await result;
+    assert.equal((settled as Error | undefined)?.message, "Agent review timed out after 30 min, the board's run time limit");
+  } finally { mock.timers.reset(); board.close(); }
   await checkDescendant(pi);
 }));
 
@@ -214,7 +236,7 @@ setInterval(() => {}, 1000);
   mock.timers.enable({ apis: ["setTimeout"] });
   let settled = false;
   try {
-    const draft = draftPullRequest({ card: { id: "c", title: "t", body: "" } as never, run: { output: "" } as never, worktree: dir, patch: "", piBin: pi, models: [], signal: abort.signal });
+    const draft = draftPullRequest({ card: { id: "c", title: "t", body: "" } as never, run: { output: "" } as never, worktree: dir, diff: async () => ({ files: [], patch: "", truncated: false }), piBin: pi, models: [], signal: abort.signal });
     void draft.finally(() => { settled = true; });
     await until(() => helper() > 0);
     abort.abort();

@@ -255,8 +255,8 @@ export function spawnTree(
   );
 }
 
-/** How long a process group has to exit after SIGTERM before `killTree` sends SIGKILL. */
-const KILL_AFTER_MS = 5_000;
+/** How long a process group has to exit after SIGTERM before `killTree` sends SIGKILL. Tests that hold a stopped Pi open lengthen it. */
+const KILL_AFTER_MS = Number(process.env.TOPIARY_KILL_AFTER_MS) || 5_000;
 
 /** Process groups `killTree` signalled that get SIGKILL when their grace period ends, and when that has happened. */
 const pendingGroups = new Map<number, { timer: NodeJS.Timeout; done: Promise<void> }>();

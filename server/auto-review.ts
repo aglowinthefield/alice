@@ -16,7 +16,7 @@ import type { ActiveWork } from "./metrics.js";
 
 type RequestedChange = { path: string; line?: number; comment: string };
 export type ReviewerVerdict = { verdict: "approve" | "needs_human" | "request_changes"; reason: string; changes?: RequestedChange[]; humanChecks?: string[] };
-/** A hand-off lists at most this many checks only a person can do, each shorter than `maxHumanCheckLength`. */
+/** The prompt asks for at most this many checks only a person can do, each shorter than `maxHumanCheckLength`. A verdict over either still counts: the review is already paid for. */
 const maxHumanChecks = 8;
 const maxHumanCheckLength = 200;
 /** A card goes back to its implementer at most this many times; after that a person decides. */
@@ -126,7 +126,7 @@ Verification is yours to do. When the card or the repository asks for a check yo
 Your final message must be exactly one JSON object, no markdown or other text: {"verdict":"approve"|"needs_human"|"request_changes","reason":"short specific explanation"}. Use request_changes for a concrete problem in the code that the implementing agent can fix without a human decision (a bug, a failing check, a missing test, an unrelated change to drop); then the object must also carry "changes":[{"path":"file path","line":optional line number in the new file,"comment":"the exact change to make"}], at most 10 items, and Topiary sends the card back to the implementer. When several findings share one cause or are one kind of problem (every place a secret is written, every path that ends a run), make them one change: its comment names the kind and the rule every instance must follow, then lists the instances you found. The implementer is asked to fix the whole kind and say how it found every instance, so it needs the rule, not only your examples. Use needs_human for doubts that need a person, such as product direction, risk you cannot judge, or a check only a person can run. With needs_human or approve, add "humanChecks":["one concrete check",…] when a person still has to verify something you could not, such as "Open the card dialog on an iPhone in dark mode and confirm the checklist is readable"; at most ${maxHumanChecks} items, each under ${maxHumanCheckLength} characters, each a single check the person can tick off. Leave it out when there is nothing only a person can check.${noPullRequestYet}
 
 Card title: ${card.title}
-Card body: ${card.body.slice(0, 8000)}${report}${files}${evidence.previous?.changes.length ? previousReviewPrompt(evidence.previous) : ""}
+Card body: ${card.body}${report}${files}${evidence.previous?.changes.length ? previousReviewPrompt(evidence.previous) : ""}
 
 ${diff}`;
 }
@@ -193,22 +193,21 @@ export function reviewerVerdict(stream: string): ReviewerVerdict {
   const keys = Object.keys(fields).filter(key => sendsBack || key !== "humanChecks").sort().join(",");
   if (keys !== (sendsBack ? "changes,reason,verdict" : "reason,verdict") ||
     (fields.verdict !== "approve" && fields.verdict !== "needs_human" && !sendsBack) ||
-    typeof fields.reason !== "string" || !fields.reason.trim() || fields.reason.length > 2000) throw invalid();
+    typeof fields.reason !== "string" || !fields.reason.trim()) throw invalid();
   if (!sendsBack) {
     const checks = fields.humanChecks;
-    if (checks !== undefined && (!Array.isArray(checks) || checks.length > maxHumanChecks ||
-      checks.some(check => typeof check !== "string" || !check.trim() || check.length >= maxHumanCheckLength))) throw invalid();
+    if (checks !== undefined && (!Array.isArray(checks) || checks.some(check => typeof check !== "string" || !check.trim()))) throw invalid();
     const humanChecks = (checks as string[] | undefined)?.map(check => check.trim()) ?? [];
     return { verdict: fields.verdict as "approve" | "needs_human", reason: fields.reason, ...(humanChecks.length ? { humanChecks } : {}) };
   }
   const list = fields.changes;
-  if (!Array.isArray(list) || !list.length || list.length > 10) throw invalid();
+  if (!Array.isArray(list) || !list.length) throw invalid();
   const changes = list.map((item): RequestedChange => {
     if (!item || typeof item !== "object" || Array.isArray(item)) throw invalid();
     const change = item as Record<string, unknown>;
     if (Object.keys(change).some(key => !["path", "line", "comment"].includes(key)) ||
-      typeof change.path !== "string" || !change.path.trim() || change.path.length > 1000 ||
-      typeof change.comment !== "string" || !change.comment.trim() || change.comment.length > 2000 ||
+      typeof change.path !== "string" || !change.path.trim() ||
+      typeof change.comment !== "string" || !change.comment.trim() ||
       (change.line !== undefined && (!Number.isSafeInteger(change.line) || (change.line as number) < 1))) throw invalid();
     return { path: change.path, comment: change.comment, ...(change.line === undefined ? {} : { line: change.line as number }) };
   });
@@ -460,14 +459,17 @@ export class AutoReview {
     child.stdin?.end(prompt);
     this.reviewers.set(runId, child);
     try { return await new Promise<string>((resolve, reject) => {
-      let stdout = "", stderr = "", exceeded = false, pending = "";
+      // `stopped` says which limit ended the review. The time limit is the board's run time limit: the reviewer runs the
+      // same checks a work run does, so it needs about as long.
+      let stdout = "", stderr = "", stopped = "", pending = "";
       const progress = new ReviewProgress(Date.now());
       let reportedAt = 0;
-      const timer = setTimeout(() => { exceeded = true; killTree(child); }, 20 * 60_000);
+      const minutes = this.board.runLimitsFor(repo).timeoutMinutes;
+      const timer = setTimeout(() => { stopped = `Agent review timed out after ${minutes} min, the board's run time limit`; killTree(child); }, minutes * 60_000);
       child.stdout?.on("data", (chunk: Buffer) => {
         const text = chunk.toString();
         stdout += text;
-        if (stdout.length > 20_000_000) { exceeded = true; killTree(child); }
+        if (stdout.length > 20_000_000 && !stopped) { stopped = "Agent review printed more than 20 MB of output"; killTree(child); }
         pending += text;
         const lines = pending.split("\n"); pending = lines.pop() ?? "";
         for (const line of lines) progress.feed(line);
@@ -483,7 +485,7 @@ export class AutoReview {
         // Record which agent reviewed and what it cost, even when its verdict is unusable.
         for (const label of agentsInStream(stdout).split(", ").filter(Boolean)) this.board.recordAutoReviewAgent(runId, label);
         this.board.recordAutoReviewUsage(runId, usageInStream(stdout));
-        if (exceeded) reject(new Error("Agent review timed out or exceeded its output limit"));
+        if (stopped) reject(new Error(stopped));
         else if (code !== 0) reject(new Error(`Agent review failed (${code}): ${stderr.slice(-1000)}`));
         else resolve(stdout);
       });

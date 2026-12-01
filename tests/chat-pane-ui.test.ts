@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { chromium, type Locator, type Page } from "playwright";
-import { createServer } from "vite";
+import { createServer } from "./vite.js";
 import { boards, chat, messages, unreadHarness, fontsLoaded, waitUntil } from "./chat-ui-fixture.js";
 
 // The chat pane: the model picker, timestamps and date grouping, the list's resizable width, the phone layout, and
@@ -210,9 +210,12 @@ test("the chat list resizes by its divider up to its longest label, keeps the wi
       { id: "c2", topic: "Short", unread: 0 },
     ];
     await unreadHarness(page, list);
+    // Open the short chat, so the longest label keeps its badge (see the wide-glyph test below).
+    await page.addInitScript(() => sessionStorage.setItem("topiary-chat-b1", "c2"));
     await page.goto(`${server.resolvedUrls!.local[0]}board/b1/chat`);
     const nav = page.getByRole("navigation", { name: "Chats" });
     await nav.getByRole("button", { name: /^Why is card B/ }).waitFor();
+    await nav.getByLabel("3 unread", { exact: true }).waitFor();
     const divider = page.getByRole("separator", { name: "Resize chat list" });
     const width = async () => Math.round((await nav.boundingBox())!.width);
     const value = async (name: string) => Number(await divider.getAttribute(name));
@@ -364,10 +367,14 @@ test("at the maximum a wide-glyph label with a badge fits with fractional widths
     const page = await (await browser.newContext({ viewport: { width: 1400, height: 800 } })).newPage();
     const list = [{ id: "c1", topic: "WWWWWW multi word title", unread: 2 }, { id: "c2", topic: "Short", unread: 0 }];
     await unreadHarness(page, list);
+    // Open the short chat. Opening c1 would mark it read whenever the page has focus, which drops its badge and bold
+    // weight at a moment that depends on the machine's speed.
+    await page.addInitScript(() => sessionStorage.setItem("topiary-chat-b1", "c2"));
     await page.goto(`${server.resolvedUrls!.local[0]}board/b1/chat`);
     const nav = page.getByRole("navigation", { name: "Chats" });
     const divider = page.getByRole("separator", { name: "Resize chat list" });
     await nav.getByRole("button", { name: /^WWWWWW/ }).waitFor();
+    await nav.getByLabel("2 unread", { exact: true }).waitFor();
     await fontsLoaded(page);
     await waitUntil(async () => Number(await divider.getAttribute("aria-valuemax")) > 180);
     await divider.focus();

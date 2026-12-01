@@ -337,7 +337,7 @@ test("GitHub remote: a main that accepts direct pushes stays local", async () =>
     // Local Approve works as before.
     const card = await reviewedCard(f);
     const integration = new Integration(f.board, f.data);
-    assert.equal(integration.approve(card, integration.review(card).fingerprint).status, "done");
+    assert.equal((await integration.approve(card, integration.review(card).fingerprint)).status, "done");
   } finally { f.cleanup(); }
 });
 
@@ -353,7 +353,7 @@ test("GitHub remote: local Approve on a protected main refuses until the operato
     const card = await reviewedCard(f);
     const integration = new Integration(f.board, f.data);
     const before = git(f.repo, "rev-parse", "main");
-    assert.throws(() => integration.approve(card, integration.review(card).fingerprint), /acme\/widgets only accepts pull requests.*Integration.*board's settings/s);
+    await assert.rejects(integration.approve(card, integration.review(card).fingerprint), /acme\/widgets only accepts pull requests.*Integration.*board's settings/s);
     assert.equal(git(f.repo, "rev-parse", "main"), before, "local main was not touched");
 
     f.board.setIntegration(f.repoBoard.id, "local");
@@ -361,7 +361,7 @@ test("GitHub remote: local Approve on a protected main refuses until the operato
     detected = await detectGithubIntegration(f.board, f.repoBoard.id, f.github, true);
     assert.equal(detected?.integration, "local", "an explicit local choice is never overridden");
     assert.match(detected!.integrationNote, /stays Local merge because you chose it/);
-    assert.equal(integration.approve(card, integration.review(card).fingerprint).status, "done");
+    assert.equal((await integration.approve(card, integration.review(card).fingerprint)).status, "done");
   } finally { f.cleanup(); }
 });
 
@@ -391,7 +391,7 @@ test("GitHub remote: when gh is missing, signed out, or GitHub cannot say, the m
     // Unknown protection does not block local Approve: behavior is as before the check existed.
     const card = await reviewedCard(f);
     const integration = new Integration(f.board, f.data);
-    assert.equal(integration.approve(card, integration.review(card).fingerprint).status, "done");
+    assert.equal((await integration.approve(card, integration.review(card).fingerprint)).status, "done");
   } finally { f.cleanup(); }
 });
 
@@ -418,7 +418,7 @@ test("publish as PR: a card merged into local main goes back to Review, opens a 
     const integration = new Integration(f.board, f.data);
     const delivered: string[] = [];
     integration.onDelivered = kind => { delivered.push(kind); };
-    assert.equal(integration.approve(card, integration.review(card).fingerprint).status, "done");
+    assert.equal((await integration.approve(card, integration.review(card).fingerprint)).status, "done");
     const candidate = git(worktree, "rev-parse", "HEAD");
     const mergedTip = git(f.repo, "rev-parse", "main");
     assert.equal(f.board.getCard(card.id)?.locallyMerged, true);
@@ -482,10 +482,10 @@ test("publish as PR: refused on a local board and for a branch carrying other lo
     f.board.setIntegration(f.repoBoard.id, "local");
     const integration = new Integration(f.board, f.data);
     const first = await reviewedCard(f, "First");
-    integration.approve(first, integration.review(first).fingerprint);
+    await integration.approve(first, integration.review(first).fingerprint);
     // Started from local main after the first merge, so its branch contains that merge.
     const second = await reviewedCard(f, "Second");
-    integration.approve(second, integration.review(second).fingerprint);
+    await integration.approve(second, integration.review(second).fingerprint);
     await assert.rejects(integration.publishLocalMerge(f.board.getCard(first.id)!, f.github), /Switch this board to GitHub pull requests/);
 
     f.board.setIntegration(f.repoBoard.id, "github-pr");
@@ -543,7 +543,7 @@ async function locallyMergedCard(f: Fixture, remoteFile: string, remoteContent: 
   f.board.setIntegration(f.repoBoard.id, "local");
   const card = await reviewedCard(f);
   const integration = new Integration(f.board, f.data);
-  integration.approve(card, integration.review(card).fingerprint);
+  await integration.approve(card, integration.review(card).fingerprint);
   const candidate = git(join(f.data, "worktrees", card.id), "rev-parse", "HEAD");
   f.board.setIntegration(f.repoBoard.id, "github-pr");
   const branch = `topiary/${card.id}`;

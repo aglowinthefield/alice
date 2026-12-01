@@ -22,6 +22,7 @@ What this domain refuses. Each id is written in full as `delivery/I1` elsewhere.
 ## Proposed invariants
 
 - One card has at most one open pull request. A squash merge on GitHub once led to a duplicate (card bf84a44b); promote once sync refuses to open a second.
+- Approves into one repository's local main run one at a time. Approve awaits Git's hooks and the push, so `Integration.inTurn` queues every Approve, Approve all and repaired-conflict merge per repository; two at once would merge onto the same main tip (card 06f222e2).
 
 ## Standing questions
 

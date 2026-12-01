@@ -310,7 +310,7 @@ test("a conflict retry tells Pi to reconcile only the card branch with current m
     git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "main change");
     const main = git("rev-parse", "main");
     const integration = new Integration(board, data);
-    assert.throws(() => integration.approve(board.getCard(card.id)!, integration.review(board.getCard(card.id)!).fingerprint), IntegrationConflictError);
+    await assert.rejects(integration.approve(board.getCard(card.id)!, integration.review(board.getCard(card.id)!).fingerprint), IntegrationConflictError);
     assert.equal(board.listMergeFailures(repo).length, 1);
     renameSync(first.worktree!, `${first.worktree!}-moved`);
     assert.throws(() => worker.start(board.getCard(card.id)!), /worktree is missing/);

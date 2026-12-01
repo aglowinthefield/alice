@@ -405,7 +405,7 @@ export class AutoReview {
       // which merges without a second Approve when it changed only the conflicting files.
       if (!pullRequests || !this.openPullRequest) {
         this.board.finishAutoReview(run.id, "approved", verdict.reason, fingerprint, undefined, "", { ...checks, work });
-        if (!pullRequests && this.integration.mergeRepairedConflict(latest, fingerprint, verdict.humanChecks ?? [], () => settingsChanged().toLowerCase())) this.board.markAutoReviewMerged(run.id);
+        if (!pullRequests && await this.integration.mergeRepairedConflict(latest, fingerprint, verdict.humanChecks ?? [], () => settingsChanged().toLowerCase())) this.board.markAutoReviewMerged(run.id);
         return;
       }
       // A card it depends on merged during this review, so the approved tree is on an old main. The next tick brings

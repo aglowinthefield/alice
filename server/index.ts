@@ -715,7 +715,7 @@ const routes = routeTable([
     // the person opened. The board and card are read again after the body: either can change while it arrives.
     if (input.agentApproved === true) {
       if (!board.getBoard(repoBoard.id) || board.getCard(item.id)?.repo !== repoBoard.repo) { send(res, 404, { error: "Card not found on this board" }); return; }
-      send(res, 200, integration.approveAgentApproved(item.id)); return;
+      send(res, 200, await integration.approveAgentApproved(item.id)); return;
     }
     const { fingerprint } = check("review", input), { title, body: prBody } = input;
     if (repoBoard.integration === "github-pr") {
@@ -725,7 +725,7 @@ const routes = routeTable([
       void githubSync.syncBoard(repoBoard.id);
       send(res, 200, card); return;
     }
-    send(res, 200, integration.approve(item, fingerprint));
+    send(res, 200, await integration.approve(item, fingerprint));
   }),
   route("POST", "/api/boards/:board/cards/:card/create-plan", {}, ({ res, params }) => send(res, 201, board.createPlanCards(cardOf(params).item.id))),
   route("POST", "/api/boards/:board/cards/:card/accept-findings", {}, async ({ res, params, body }) => {
@@ -819,7 +819,7 @@ server.listen(port, bindHost, () => { console.log(`Topiary listening on http://$
   if (updates) {
     // UI-only updates install on their own. Ones that restart the server do too while no agent, review, draft or
     // chat turn is running; otherwise they wait for the button. Work started during the install is drained as usual.
-    const idle = () => !draining.on && worker.activeCount + autoReview.activeCount + autoPullRequest.activeCount + readiness.activeWork.length + chats.active === 0;
+    const idle = () => !draining.on && worker.activeCount + autoReview.activeCount + autoPullRequest.activeCount + readiness.activeWork.length + chats.active + integration.activeApproves === 0;
     void updates.poll(idle());
     updateTimer = setInterval(() => void updates.poll(idle()), 30_000);
   }
@@ -852,16 +852,16 @@ const shutdown = (signal: "SIGINT" | "SIGTERM" | "SIGBREAK" | "SIGHUP") => {
   // Open keep-alive and event-stream connections would keep the process alive, and their requests would hit a closed database.
   server.close(); server.closeAllConnections(); clearInterval(updateTimer); push.stop(); autoPickup.shutdown(); githubSync.shutdown(); pullFeed.shutdown(); chats.shutdown();
   // No new runs from here on: a push refused by a hook would otherwise start a fix run after the workers were stopped. The refusal stays recorded for the next start.
-  worker.stopStarts(); void Promise.all([autoReview.shutdown(), autoPullRequest.drain()]).then(() => worker.shutdown(`server received ${signal}`)).then(finishTreeKills).then(() => telemetry.shutdown()).then(() => { board.close(); closeSync(lock); unlinkSync(lockPath); if (process.connected) process.disconnect(); process.exit(); }); };
+  worker.stopStarts(); void Promise.all([autoReview.shutdown(), autoPullRequest.drain(), integration.drain()]).then(() => worker.shutdown(`server received ${signal}`)).then(finishTreeKills).then(() => telemetry.shutdown()).then(() => { board.close(); closeSync(lock); unlinkSync(lockPath); if (process.connected) process.disconnect(); process.exit(); }); };
 // The dev supervisor (scripts/dev-server.mjs) asks for a drain before reloading code, so
 // integrating one card into this checkout does not kill other cards' Pi runs.
 const startDrain = (onDrained: () => void) => {
   if (draining.on) return;
   draining.on = true;
   autoPickup.shutdown();
-  // Agent reviews count too: a restart would kill the reviewer mid-review.
-  process.send?.({ type: "draining", activeRuns: worker.activeCount + autoReview.activeCount + autoPullRequest.activeCount });
-  void Promise.all([worker.drain(), autoReview.drain(), autoPullRequest.drain()]).then(onDrained);
+  // Agent reviews and approves count too: a restart would kill the reviewer mid-review, or cut a merge or push short.
+  process.send?.({ type: "draining", activeRuns: worker.activeCount + autoReview.activeCount + autoPullRequest.activeCount + integration.activeApproves });
+  void Promise.all([worker.drain(), autoReview.drain(), autoPullRequest.drain(), integration.drain()]).then(onDrained);
 };
 process.on("message", (message: unknown) => {
   const type = (message as { type?: unknown } | null)?.type;

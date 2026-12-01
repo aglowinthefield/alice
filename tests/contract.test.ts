@@ -536,6 +536,8 @@ test("every route answers what the contract says", async () => {
     const F2 = await create(L, "Same file", { source: "contract" });
     await hit("POST /api/boards/:board/cards/:card/start", on(L, F2), 202);
     await reviewed(L, F, 1);
+    // The conflict scan after Feature merges only visits cards in Review, so the second card must be there first.
+    await reviewed(L, F2, 1);
 
     // Review: the diff, comments and a request for changes, which starts a second attempt.
     const { fingerprint } = await hit(

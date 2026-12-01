@@ -20,7 +20,7 @@ import { GitHub, GitHubSync, type PullRequest } from "../server/github.js";
 // asks for more than one PR while query-fail exists, and graphql-body.json replaces any answer with raw output.
 // `gh api` answers main's rulesets from rules.json (none by default) and its branch protection from protection.json
 // (unprotected by default).
-const fakeGh = `#!/usr/bin/env node
+export const fakeGh = `#!/usr/bin/env node
 const fs = require("node:fs"), path = require("node:path");
 const dir = process.env.FAKE_GH_DIR, args = process.argv.slice(2), file = path.join(dir, "prs.json");
 fs.appendFileSync(path.join(dir, "calls.log"), JSON.stringify(args) + "\\n");

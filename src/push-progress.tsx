@@ -1,13 +1,7 @@
 import { useEffect, useRef, useState } from "react";
+import type { PushProgress } from "../shared/api.js";
 
-/** What Topiary is doing while it pushes a card to GitHub. Mirrors `PushProgress` in server/integration.ts. */
-export type PushProgress = {
-  step: string;
-  log: string[];
-  startedAt: string;
-  finishedAt: string | null;
-  error: string | null;
-};
+export type { PushProgress };
 
 /** The `push-progress` response as progress, or null when there is none (or it is not progress at all). */
 export const asPushProgress = (value: unknown): PushProgress | null =>

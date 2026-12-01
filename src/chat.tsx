@@ -19,6 +19,7 @@ import { Select } from "./components/ui/input";
 import { CardLinks, Markdown } from "./markdown-view.js";
 import { formatRoute } from "./route.js";
 import type { Card, Chat, ChatLive, ChatMessage, ChatPart } from "./model.js";
+import type { ChatEvent } from "../shared/api.js";
 import { confirmAction } from "./confirm.js";
 import {
   chatGroupings,
@@ -435,10 +436,7 @@ export function ChatView({
       };
       events.onerror = registration.drop;
       events.onmessage = (event) => {
-        const data = JSON.parse(event.data) as
-          | { type: "live"; live: ChatLive }
-          | { type: "message"; message: ChatMessage }
-          | { type: "chat"; chat: Chat };
+        const data = JSON.parse(event.data) as ChatEvent;
         if (data.type === "chat") {
           // A count that arrives while the operator is looking is already being cleared.
           const named =

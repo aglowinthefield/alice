@@ -60,7 +60,8 @@ function landPullRequestRules(f: Fixture) {
 /** A tool-free Pi stand-in that records its arguments and replies with one JSON draft. */
 function fakeDrafter(f: Fixture, reply: string) {
   const path = join(f.dir, "pi-drafter"), event = (value: unknown) => JSON.stringify(value).replace(/'/g, "'\\''");
-  writeFileSync(path, `#!/bin/sh\nprintf '%s\\n' "$@" > "${join(f.dir, "drafter-args")}"\nprintf '%s\\n' '${event({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: reply }] } })}' '${event({ type: "agent_settled", aborted: false })}'\n`);
+  // It keeps its arguments, then the prompt, which Topiary sends on stdin.
+  writeFileSync(path, `#!/bin/sh\n{ printf '%s\\n' "$@"; cat; } > "${join(f.dir, "drafter-args")}"\nprintf '%s\\n' '${event({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: reply }] } })}' '${event({ type: "agent_settled", aborted: false })}'\n`);
   chmodSync(path, 0o755);
   return { path, args: () => readFileSync(join(f.dir, "drafter-args"), "utf8") };
 }

@@ -1,0 +1,50 @@
+@import "@fontsource-variable/fraunces/soft.css";
+
+/* house-topiary: the house style with Topiary's hedge cast. The neutrals turn from a faint violet to a faint sage,
+   with softer contrast: ink lifted off black in light; dark follows Everforest's hard dark. Every floor still met. No figure and no drawn hand: the pen is a colour, set in the
+   interface face. Pen marks, status tones and everything else stay house, apart from the dark pen.
+   Import after house.css. Prototype for an @house registry item. */
+:root {
+  --font-pen: Inter, ui-sans-serif, system-ui, sans-serif;
+  --color-paper: #F5F9F4;
+  --color-raised: #FEFFFD;
+  --color-ink: #232822;
+  --color-ink-muted: #555F52;
+  --color-ink-faint: #869084;
+  --color-hairline: #BFC5BD;
+  /* The hedge greens, for Topiary's grow mark only. */
+  --grow-dark: #2C5139;
+  --grow-mid: #3F7350;
+  --grow-light: #568C66;
+  --grow-trunk: var(--color-ink-faint);
+}
+
+/* The display title is Fraunces, soft, at a quieter size than house's. */
+[data-slot="display"] {
+  font-family: "Fraunces Variable", Georgia, serif;
+  font-size: 48px;
+  font-weight: 500;
+  font-variation-settings: "SOFT" 100;
+}
+
+/* Cards sit on the paper in hairline, not ink. A status stripe or a pen outline still wins. */
+[data-slot="card"].border-ink { border-top-color: var(--color-hairline); border-right-color: var(--color-hairline); border-bottom-color: var(--color-hairline); }
+[data-slot="card"].border-ink:not([class*="border-l-status"]) { border-left-color: var(--color-hairline); }
+/* No stripe for your review: the lane and the card's badges already say it. Failures keep theirs. */
+[data-slot="card"].border-l-status-success { border-left-width: 1px; border-left-color: var(--color-hairline); }
+
+.dark {
+  /* After Everforest dark hard (github.com/sainnhe/everforest): bg1, bg4, fg, grey2, grey1 and blue; paper sits between bg_dim and bg0. */
+  --color-paper: #22282C;
+  --color-raised: #2E383C;
+  --color-ink: #D3C6AA;
+  --color-ink-muted: #9DA9A0;
+  --color-ink-faint: #859289;
+  --color-hairline: #495156;
+  --color-pen: #7FBBB3;
+  --color-pen-wash: #384B55;
+  --grow-dark: #5A7148;
+  --grow-mid: #7F9B62;
+  --grow-light: #A7C080;
+  --grow-trunk: var(--color-ink-faint);
+}

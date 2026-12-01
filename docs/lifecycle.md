@@ -124,7 +124,7 @@ These stay plain writes outside the owner, as the ownership test's explicit exce
 
 ## Transition table
 
-Every row is one event on one stage. "Guard today" is current behaviour, which c1 to c6 pin. Planned changes are listed separately (P1 to P12), so each characterization assertion stays valid until the subtask named there flips it.
+Every row is one event on one stage. "Guard today" is current behaviour, which c1 to c6 pin. Planned changes are listed separately (P1 to P13), so each characterization assertion stays valid until the subtask named there flips it.
 
 Each transition writes in one `BEGIN IMMEDIATE` transaction (a savepoint inside an outer one), with its `card_events` row and reason when the top-level stage changes (rule N6). "Re-derived" means the next stage is whatever `deriveStage` gives after the write.
 
@@ -410,6 +410,7 @@ m5b:
 | P10 | Queued intents keep their row, intent and `byPerson` until claimed or cancelled. Every intent waits while the card is in `review.github` (G4), with one shared status rule (G5). | m8 |
 | P11 | Retries of stored feedback revalidate the head, clean worktree, run, override and cap | m6 |
 | P12 | Readiness and the dependent update take a `worktree` hold, and claim and close preempt readiness | m9 |
+| P13 | L21 also keeps the earlier handoff when the new attempt is an automatic CI fix or conflict repair and that handoff still waits on a person, so no paid review repeats findings nobody has read | m7 |
 
 ## Guard matrix
 
@@ -482,3 +483,52 @@ The checks:
   - A component is a counterexample unless some fair step is enabled in all its states but taken on none of its internal edges. That component is an unfair loop, for example one that keeps choosing other steps while a release is available.
   - A component whose only exits are person or GitHub actions passes for E3 when the queued intent is marked as waiting on that action. Otherwise it fails.
 - One regression case per bug named above.
+
+## Subtasks, in order
+
+Each subtask is one card and one pull request. The c cards only add tests that pin today's behaviour, so they can run in parallel and change no code. Each m card moves one writer group into `server/lifecycle.ts`, flips the planned changes it names, and updates the c assertions those changes invalidate in the same pull request. The d cards remove what the moves left behind, and run last.
+
+| Order | Id | What | Writer group | Depends on | Flips | Verified by |
+|---|---|---|---|---|---|---|
+| 1 | c1 | Pin creation, person moves, runs and start intents | L0 to L17, "Start intents" | none | none | `tests/lifecycle-c1.test.ts` passes on main unchanged |
+| 1 | c2 | Pin review on any board | L20 to L30 | none | none | `tests/lifecycle-c2.test.ts` passes on main |
+| 1 | c3 | Pin review on a local board | L31 to L43 | none | none | `tests/lifecycle-c3.test.ts` passes on main |
+| 1 | c4 | Pin review on a pull-request board and automatic PR feedback | L50 to L66, "Automatic PR feedback" | none | none | `tests/lifecycle-c4.test.ts` passes on main, plus the existing negative tests listed above |
+| 1 | c5 | Pin the review sub-stage rule | `reviewWait`, `reviewAction` | none | none | a table test over every branch of "Review sub-stages today" |
+| 1 | c6 | Pin queued starts and after-Done moves | "Queued starts", L70 to L74 | none | none | `tests/lifecycle-c6.test.ts`, including a drain start that hits a GitHub wait |
+| 2 | m0 | Add `server/lifecycle.ts` with `readFacts`, `deriveStage`, `apply`, `hold` and an empty table, and `tests/lifecycle.test.ts` with the model check | none moved yet | c5 | none | `deriveStage` reproduces c5 on every case; the model check runs on the empty table, and a mutation that drops a release fails E4 |
+| 3 | m1 | Person moves and card creation | `createCard`, `setStatus`, `moveToReadyWithDependencies`, `closeReview`, `setArchived`, `resolveInterrupted` | m0, c1 | P1 | c1 with the P1 rows updated |
+| 4 | m2 | Claim, finish and restart recovery, with explicit start intents | `claim`, `finish`, `recoverInterruptedRuns` | m1 | none | c1, c6 |
+| 5 | m3 | Comments, request changes, approvals, accept findings | the m3 row of the inputs table | m2, c2, c3 | P2 | c2, c3 |
+| 6 | m4a | Every PR push path behind one `push` hold, with hook refusals handed off through outcome events | the m4a row | m3, c4 | P3, P4, P7, P8 | c4 and the m4a interleaving tests |
+| 7 | m4b | Push intents and `prPushedHead` | the m4b row | m4a | P9 | the m4b restart tests |
+| 8 | m5a | Sync observations carry the link and push generation | the m5a row | m4b | P5 | the m5a regression tests |
+| 9 | m5b | Merge settlement and safe cleanup | the m5b row | m5a | P6 | the m5b regression tests |
+| 10 | m6 | Automatic PR feedback and its cursors | the m6 row | m5b | P11 | c4 and the existing negative tests |
+| 11 | m7 | Agent review jobs | the m7 row | m6, c2 | P13 | c2 and a P13 test |
+| 12 | m8 | Queued starts keep their intent until claimed | the m8 row | m2, m7 | P10 | c6 and the m8 tests |
+| 13 | m9 | Readiness and the dependent update take `worktree` holds | readiness, `updateDependent` | m4a, m8 | P12 | a claim during a readiness check aborts it and waits |
+| 14 | d1 | Remove the guards the moves duplicated in the old writers | every row of the guard matrix | m1 to m9 | none | the full suite, with no lifecycle write left outside `apply` |
+| 15 | d2 | The ownership test: only `server/lifecycle.ts` writes an input in the inputs table | all | d1 | none | a test that fails on a write elsewhere; then promote the proposed `runs` invariant |
+
+After m5b, redo "Push every attempt to its open PR" (card fddf0bdd, PR #168 closed) on top of the owner. Its reviews list the races it must not reintroduce: a squash merge deleting an unpushed attempt (N8), unapproved work reaching a ready PR, an automatic push undoing someone else's force-push, and findings posted after Close.
+
+### Cases seen since the plan was written
+
+- A conflict repair on an open PR merged main into the worktree and pushed nothing. On 1 December, PR #172 then merged on GitHub with that attempt unpushed, and the card went Done. m5b covers it: proved by push, the integrated run is `prPushedRunId`, the note names the attempt the merge left out, and cleanup is skipped.
+- While a reviewer handoff waited on a person, each automatic repair attempt got a fresh paid review that repeated the handoff (card cf67c9dd: three reviews, nobody had read the first). P13 in m7 covers it.
+
+### Open questions from the last review
+
+The agent reviewer's last pass on this plan raised these. Each belongs to the subtask named, which answers it with a test before it changes behaviour.
+
+- m0: the model check should track progress per operation or intent, not per stage, and should report terminal deadlocks as well as unfair cycles. A restart must not count as fair when it could hide a missing release. Specify when recovery parks with a named external blocker instead of retrying lookups forever.
+- m2 and d2: the inputs table misses some writers: the `INSERT INTO runs` in `claim`, the `interruptions` counter in `recoverAutoReviews`, the `repair_merges` writes in `claim`, `cancelQueuedStart` and `completeApproval`, and the hook-feedback clears in `clearCiFeedback` and `restoreCiFeedback`. d2's scan finds any others.
+- c2, c4: rows L24 (the deferred-dependent-update approval), L28 (deleting a draft checks only that it belongs to the card), L29 (changes recorded while GitHub waits) and L62 (exhausting repairs may not end the GitHub wait) need correcting. `done.closed` excludes both merge records. The c tests settle these against the code.
+- m4a: Approve and push wait for readiness to release its `worktree` hold before taking their own, then revalidate. A person may retry Approve at the hook send-back cap, but no automatic source may start another paid hook fix there (`runs/I2`).
+- m4b: persist the authorization before the first remote write, and tell the approved candidate apart from the expected remote tip. Recovery handles a branch already ahead on origin, a publish that pushed a merge of the candidate, and a PR found at a different head. Test a crash after the remote write and before `remoteHead` is saved.
+- m5a: every sync-driven write compares the same repository, link, run and push generation, and settlement waits while a push or publish is in flight. `review.merged_unproven` takes precedence over the GitHub wait and clears on newer work or a new link.
+- m5b: non-forced Git removal still deletes ignored files, so the cleanup tests cover ignored files and a detached `HEAD` as well as dirty files and moved branch tips.
+- m6: P11 retries only the current feedback row for the same source, link, run and head, and consumes that row in the claim. A reserved CI or conflict round is not charged twice.
+- m8: the migration cancels legacy queue rows whose authorization it can't recover rather than giving them an intent that could start paid work, keeps person-origin starts (`runs/I3`), and binds a restart retry to its interrupted attempt (`runs/I4`).
+- N4: a merge record is evidence, not authorization. L40, the repair merge with no human Approve, stays a description of today's behaviour; its planned transition waits on the proposed `delivery/I1` exception.

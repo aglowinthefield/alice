@@ -1,5 +1,5 @@
 import type { Card, MergeConflict } from "./model.js";
-import type { ModelList, ResolvedCreate } from "../shared/api.js";
+import type { ModelList, ResolvedCreate, StagedUpload } from "../shared/api.js";
 
 /**
  * A key for one card the web app creates. Sending it again after a lost reply returns the card the first request made.
@@ -94,7 +94,7 @@ export class CardDraft {
       board: string,
       file: File,
       signal?: AbortSignal,
-    ) => Promise<{ id: string }>,
+    ) => Promise<Pick<StagedUpload, "id">>,
   ) {}
 
   async create(

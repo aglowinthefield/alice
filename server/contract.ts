@@ -133,6 +133,23 @@ const fileName = z
   .max(255)
   .meta({ ...nonBlank, description: `The file's name. ${utf16Limit(255)}` });
 
+// As destructured() reads option bodies: null fails; non-object values and arrays supply no fields.
+const optionsRequest = (object: z.ZodObject) =>
+  z
+    .union([object, z.string(), z.number(), z.boolean(), z.array(z.unknown())])
+    .describe(
+      "A string, number, boolean or array is treated as empty options.",
+    );
+
+const doctorOptions = destructured({
+  checks: z
+    .unknown()
+    .optional()
+    .describe(
+      "Only recognized names among the first 50 array entries are counted. Other entries and non-array values are ignored.",
+    ),
+});
+
 export const api = {
   // Prometheus metrics for the operator's own monitoring; off (404) unless TOPIARY_METRICS=1. See docs/metrics.md.
   "GET /metrics": {
@@ -169,16 +186,8 @@ export const api = {
   "GET /api/settings": { responses: { 200: settings } },
   "PATCH /api/settings": { body: settingsPatch, responses: { 200: settings } },
   "POST /api/telemetry/doctor": {
-    body: destructured({ checks: z.unknown().optional() }),
-    request: z.object({
-      checks: z
-        .array(z.string())
-        .max(50)
-        .optional()
-        .describe(
-          "The names of the doctor checks that failed; unknown names are ignored.",
-        ),
-    }),
+    body: doctorOptions,
+    request: optionsRequest(doctorOptions.out),
     responses: { 202: ok },
   },
   "GET /api/doctor": { responses: { 200: z.array(doctorCheck) } },
@@ -301,7 +310,7 @@ export const api = {
       200: {
         media: [...rasterTypes, "application/octet-stream"],
         description:
-          "The file's bytes. A PNG, JPEG, GIF or WebP image comes inline as its own type; any other file downloads as application/octet-stream.",
+          "The file's bytes. The stored upload Content-Type selects the response, not the bytes: image/png, image/jpeg, image/gif and image/webp are served inline as stored; all other types download as application/octet-stream.",
       },
     },
   },
@@ -348,6 +357,7 @@ export const api = {
   },
   "POST /api/boards/:board/chats": {
     body: chatModel,
+    request: optionsRequest(chatModel.out),
     responses: { 201: chat },
   },
   "GET /api/boards/:board/chats/:chat": {
@@ -356,6 +366,7 @@ export const api = {
   "DELETE /api/boards/:board/chats/:chat": { responses: { 200: ok } },
   "PATCH /api/boards/:board/chats/:chat": {
     body: chatModel,
+    request: optionsRequest(chatModel.out),
     responses: { 200: chat },
   },
   "POST /api/boards/:board/chats/:chat/messages": {
@@ -397,7 +408,9 @@ export const api = {
     checks: { created: newCardOnly },
     request: newCard.extend({
       ...newCardOnly.shape,
-      origin: z.enum(["ui", "api"]).optional(),
+      origin: newCard.shape.origin.describe(
+        'Only "ui" selects UI origin; every other value selects API origin.',
+      ),
     }),
     responses: { 200: card, 201: card },
   },
@@ -589,7 +602,11 @@ export const api = {
   // With `withDependencies` (to Ready), every card that moved, this one first.
   "POST /api/boards/:board/cards/:card/status": {
     body: statusMove,
-    request: statusMove.extend({ withDependencies: z.boolean().optional() }),
+    request: statusMove.extend({
+      withDependencies: statusMove.shape.withDependencies.describe(
+        "Only true requests moving dependencies when moving to Ready without from or followUp. Other values are ignored.",
+      ),
+    }),
     responses: { 200: z.union([card, z.array(card)]) },
   },
   "POST /api/boards/:board/cards/:card/stop": { responses: { 202: ok } },

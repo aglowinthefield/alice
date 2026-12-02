@@ -4,7 +4,9 @@ import { readFileSync } from "node:fs";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { api, type Endpoint } from "../server/contract.js";
 import { checkIdempotencyKey, checkIndex, pullRequestLink, remoteLink, reviewCommentInput, selectedCards } from "../server/board.js";
-import { maxBodyText } from "../server/router.js";
+import { Readable } from "node:stream";
+import { type IncomingMessage, ServerResponse } from "node:http";
+import { route, runRoute, type Route, type Method } from "../server/router.js";
 import { approveRequest, logsAfter, mediaType, rootedPath, statsRange, suggestedPath, uploadName, uploadType } from "../server/schemas.js";
 import { distinctUploads } from "../server/staged-uploads.js";
 import { repoColors, repoIcons } from "../src/repo-appearance.js";
@@ -44,7 +46,6 @@ const bodyPointer = (method: string, path: string) => ["paths", path, method, "r
 const body = (method: string, path: string) => operation(method, path).requestBody!.content["application/json"].schema!;
 /** Whether the documented request body schema accepts `value`. */
 const accepts = (method: string, path: string, value: unknown) => validator(pointer(...bodyPointer(method, path)))(value);
-const verdicts = (method: string, path: string, examples: unknown[]) => examples.map((value) => accepts(method, path, value));
 /** Whether a server check takes `value`: it returns anything but false, and does not throw. */
 const passes = (run: () => unknown) => {
   try {
@@ -105,9 +106,11 @@ const repoPath: Examples = {
   alsoChecks: (parsed) => rootedPath(parsed.repo),
 };
 const longModel = "a".repeat(200);
+const emptyOptions = ["defaults", 1, false, []];
 const chatModel: Examples = {
   valid: [
     {},
+    ...emptyOptions,
     { model: "anthropic/claude-sonnet-4-5", thinking: "high" },
     { model: "" },
     { model: "   " },
@@ -116,7 +119,7 @@ const chatModel: Examples = {
     { model: `${longModel}\t\n` },
     { thinking: "" },
   ],
-  invalid: [{ model: "two words" }, { model: "-leading-dash" }, { model: `${longModel}a` }, { model: `  ${longModel}a ` }, { thinking: "loud" }, { model: 5 }],
+  invalid: [null, { model: "two words" }, { model: "-leading-dash" }, { model: `${longModel}a` }, { model: `  ${longModel}a ` }, { thinking: "loud" }, { model: 5 }],
 };
 const fingerprintOnly: Examples = { valid: [{ fingerprint }], invalid: [{}, { fingerprint: "not a fingerprint" }, { fingerprint: "A".repeat(64) }] };
 const bodyText = /A JSON request body is at most 32,000 UTF-16 code units of text/;
@@ -124,9 +127,7 @@ const utf16 = (units: number) => new RegExp(`At most ${units} UTF-16 code units`
 /**
  * Valid and invalid request bodies for every route that reads one. Each example must get the same verdict from the
  * document and from the server's own checks: the route's body schema, then the checks its handler applies to the
- * parsed body (`checks`), then `alsoChecks`. Examples stay with what the server refuses for itself; where the document asks
- * for more than the server enforces (a boolean `withDependencies`, an array of doctor checks, an object rather than
- * another JSON value for the bodies read as options) it is not a rule of the server's, so there is no example of it.
+ * parsed body (`checks`), then `alsoChecks`.
  */
 const bodies: Partial<Record<Key, Examples>> = {
   "POST /api/push/subscriptions": {
@@ -160,7 +161,7 @@ const bodies: Partial<Record<Key, Examples>> = {
     ],
     described: [{ value: { webhookUrl: "ftp://hooks.example" }, server: false, rule: /an http\(s\) URL without a username or password/ }],
   },
-  "POST /api/telemetry/doctor": { valid: [{}, { checks: ["pi"] }], invalid: [null] },
+  "POST /api/telemetry/doctor": { valid: [{}, ...emptyOptions, { checks: "pi" }, { checks: ["pi", 1, "other"] }, { checks: Array(51).fill("pi") }], invalid: [null] },
   "POST /api/boards": repoPath,
   "PATCH /api/boards/:board": repoPath,
   "PATCH /api/boards/:board/settings": {
@@ -229,10 +230,8 @@ const bodies: Partial<Record<Key, Examples>> = {
   "POST /api/boards/:board/chats": chatModel,
   "PATCH /api/boards/:board/chats/:chat": chatModel,
   "POST /api/boards/:board/chats/:chat/messages": {
-    // {"message":"…"} is 14 code units around the text, and each emoji is 2, so 15,993 is the most one body holds.
-    valid: [{ message: "What is on the board?" }, { message: " x " }, { message: emoji.repeat(15993) }],
+    valid: [{ message: "What is on the board?" }, { message: " x " }],
     invalid: [{}, { message: "" }, { message: " \n\t " }, { message: "x".repeat(16001) }, { message: emoji.repeat(16001) }],
-    described: [{ value: { message: emoji.repeat(15994) }, server: false, rule: bodyText }],
   },
   "POST /api/boards/:board/chats/:chat/view": {
     valid: [{ viewer: "tab-1", looking: true, revision: 1 }],
@@ -245,6 +244,7 @@ const bodies: Partial<Record<Key, Examples>> = {
   "POST /api/boards/:board/cards": {
     valid: [
       { title: "T", body: "" },
+      { title: "T", body: "", origin: ["other"] },
       { title: " Padded ", body: "b", priority: "high", source: "hermes" },
       { title: "T", body: "", priority: -100, idempotencyKey: "k1", dependsOn: ["c1"], triage: true, uploads: ["u1"] },
       { title: emoji.repeat(200), body: "", idempotencyKey: emoji.repeat(100) },
@@ -330,7 +330,6 @@ const bodies: Partial<Record<Key, Examples>> = {
     alsoChecks: (parsed) => reviewCommentInput(parsed.path, parsed.path === "" ? 0 : parsed.line, parsed.body),
   },
   "POST /api/boards/:board/cards/:card/request-changes": fingerprintOnly,
-  "POST /api/boards/:board/cards/:card/start": { valid: [{}, { currentMain: true }], invalid: [{ currentMain: "yes" }] },
   "POST /api/boards/:board/cards/:card/pr-draft": fingerprintOnly,
   "POST /api/boards/:board/cards/:card/accept-findings": fingerprintOnly,
   "PUT /api/boards/:board/cards/:card/pull-request": {
@@ -371,41 +370,50 @@ const bodies: Partial<Record<Key, Examples>> = {
     ],
   },
   "POST /api/boards/:board/cards/:card/status": {
-    valid: [{ status: "ready" }, { status: "ready", withDependencies: true }, { status: "done", from: "triage", followUp: { key: "k", title: "T" } }],
+    valid: [{ status: "ready" }, { status: "ready", withDependencies: true }, { status: "ready", withDependencies: "yes" }, { status: "done", from: "triage", followUp: { key: "k", title: "T" } }],
     invalid: [{}, { status: "running" }, { status: "ready", from: "ready" }],
   },
 };
 /** Routes whose body rules depend on the board, so no one example has a single verdict; their own test follows. */
 const boardDependent: Key[] = ["POST /api/boards/:board/cards/:card/approve"];
 
-/**
- * Whether the server takes `value` as a route's body: the router's limit on its JSON text, the route's schema, its
- * deferred checks, then `alsoChecks`.
- */
-function serverAccepts(key: Key, value: unknown, alsoChecks?: Examples["alsoChecks"]): boolean {
-  if (JSON.stringify(value).length > maxBodyText) return false;
-  const endpoint: Endpoint = api[key];
-  const parsed = endpoint.body!.safeParse(value);
-  if (!parsed.success) return false;
-  if (!Object.values(endpoint.checks ?? {}).every((check) => check.safeParse(parsed.data).success)) return false;
-  return !alsoChecks || passes(() => alsoChecks(parsed.data));
+/** Feed known chunks through the production JSON reader without relying on TCP packet boundaries. */
+async function readRoute(handler: Route, ...chunks: Buffer[]) {
+  const req = Readable.from(chunks) as IncomingMessage;
+  req.headers = { "content-type": "application/json" };
+  return runRoute({ route: handler, params: {} }, req, new ServerResponse(req));
 }
 
-test("every request body the server checks has examples, and the document and the server agree on each", () => {
+/** Use the route's body reader and schema, then its deferred and Board checks. */
+function parityReader(key: Key, alsoChecks?: Examples["alsoChecks"]) {
+  type Path = Key extends `${Method} ${infer P}` ? P : never;
+  const [method, path] = key.split(" ") as [Method, Path];
+  const endpoint: Endpoint = api[key];
+  const handler = route(method, path, {}, async ({ body }) => {
+    const parsed = await body();
+    return Object.values(endpoint.checks ?? {}).every((check) => check.safeParse(parsed).success)
+      && (!alsoChecks || passes(() => alsoChecks(parsed)));
+  });
+  return (value: unknown) => readRoute(handler, Buffer.from(JSON.stringify(value))).catch(() => false);
+}
+
+test("every request body the server checks has examples, and the document and the server agree on each", async () => {
   const withBody = (Object.keys(api) as Key[]).filter((key) => (api[key] as Endpoint).body && !boardDependent.includes(key));
+  assert.equal(operation("post", "/api/boards/{board}/cards/{card}/start").requestBody, undefined, "start ignores the request body");
   assert.deepEqual(withBody.filter((key) => !bodies[key]), [], "Routes with a body but no parity examples");
   for (const [key, { valid, invalid, described = [], alsoChecks }] of Object.entries(bodies) as [Key, Examples][]) {
     const [method, path] = key.split(" "),
       at = docPath(path),
       lower = method.toLowerCase();
+    const serverAccepts = parityReader(key, alsoChecks);
     const example = (value: unknown) => `${key} ${JSON.stringify(value).slice(0, 120)}`;
     for (const [examples, expected] of [[valid, true], [invalid, false]] as const)
       for (const value of examples) {
-        assert.equal(serverAccepts(key, value, alsoChecks), expected, `server: ${example(value)}`);
+        assert.equal(await serverAccepts(value), expected, `server: ${example(value)}`);
         assert.equal(accepts(lower, at, value), expected, `document: ${example(value)}`);
       }
     for (const { value, server, rule } of described) {
-      assert.equal(serverAccepts(key, value, alsoChecks), server, `server: ${example(value)}`);
+      assert.equal(await serverAccepts(value), server, `server: ${example(value)}`);
       assert.equal(accepts(lower, at, value), !server, `document's schema: ${example(value)}`);
       assert.match(`${JSON.stringify(body(lower, at))} ${info}`, rule, `document's description: ${example(value)}`);
     }
@@ -563,15 +571,19 @@ test("Approve is documented per board, and agrees with the server's reading of t
       }
 });
 
-test("bodies a handler checks after its lookups are documented as the call needs them", () => {
-  const cases: [string, string, unknown[], unknown[]][] = [
-    ["post", "/api/boards/{board}/cards/{card}/status", [{ status: "ready", withDependencies: true }], [{ status: "ready", withDependencies: "yes" }]],
-    ["post", "/api/telemetry/doctor", [{ checks: ["pi"] }, {}], [{ checks: "pi" }]],
-  ];
-  for (const [method, path, valid, invalid] of cases) {
-    assert.deepEqual(verdicts(method, path, valid), valid.map(() => true), path);
-    assert.deepEqual(verdicts(method, path, invalid), invalid.map(() => false), path);
-  }
+test("the router counts the JSON body as decoded from its incoming chunks", async () => {
+  const path = "/api/boards/:board/chats/:chat/messages";
+  const handler = route("POST", path, {}, ({ body }) => body());
+  const limit = { message: emoji.repeat(15993) };
+  const over = { message: limit.message + emoji };
+  for (const value of [limit, over]) assert.ok(accepts("post", docPath(path), value));
+  const bytes = Buffer.from(JSON.stringify(limit));
+  assert.deepEqual(await readRoute(handler, bytes), limit);
+  const split = bytes.indexOf(emoji) + 2;
+  await assert.rejects(readRoute(handler, bytes.subarray(0, split), bytes.subarray(split)), /Request too large/);
+  await assert.rejects(readRoute(handler, Buffer.from(JSON.stringify(over))), /Request too large/);
+  assert.match(info, bodyText);
+  assert.match(info, /UTF-8 character split across chunks/);
 });
 
 test("repository paths are documented as a Git repository's top folder", () => {

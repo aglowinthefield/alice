@@ -171,7 +171,7 @@ const document = {
   info: {
     title: "Topiary API",
     version,
-    description: `The HTTP API of a Topiary server. Generated from server/contract.ts by npm run openapi; do not edit. String lengths count Unicode code points, as JSON Schema does, except where a field says it counts UTF-16 code units. A JSON request body is at most ${maxBodyText.toLocaleString("en-US")} UTF-16 code units of text.`,
+    description: `The HTTP API of a Topiary server. Generated from server/contract.ts by npm run openapi; do not edit. String lengths count Unicode code points, as JSON Schema does, except where a field says it counts UTF-16 code units. A JSON request body is at most ${maxBodyText.toLocaleString("en-US")} UTF-16 code units of text. The server decodes each incoming chunk separately: a UTF-8 character split across chunks can become replacement characters and put the body over the limit.`,
   },
   servers: [{ url: "http://127.0.0.1:4317" }],
   paths,

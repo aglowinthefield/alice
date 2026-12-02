@@ -818,46 +818,25 @@ test("every route answers what the contract says", async () => {
       },
       201,
     );
-    const file = await hit(
-      "POST /api/boards/:board/cards/:card/attachments",
-      {
-        ...on(L, D1),
-        query: "?name=shot.png",
-        raw: { body: new Blob([png]), type: "image/png" },
-      },
-      201,
-    );
-    // Any other file comes back as a download, whatever type it was sent with.
-    const notes = await hit(
-      "POST /api/boards/:board/cards/:card/attachments",
-      {
-        ...on(L, D1),
-        query: "?name=page.html",
-        raw: { body: "<p>notes</p>", type: "text/html" },
-      },
-      201,
-    );
-    await hit("GET /api/boards/:board/cards/:card/attachments", on(L, D1), 200);
-    const image = await hit(
-      "GET /api/boards/:board/cards/:card/attachments/:attachment",
-      { params: { board: L, card: D1, attachment: file.id } },
-      200,
-    );
-    assert.equal(image.type, "image/png");
-    assert.ok(image.bytes.equals(png));
-    const download = await hit(
-      "GET /api/boards/:board/cards/:card/attachments/:attachment",
-      { params: { board: L, card: D1, attachment: notes.id } },
-      200,
-    );
-    assert.equal(download.type, "application/octet-stream");
-    assert.equal(download.bytes.toString("utf8"), "<p>notes</p>");
-    for (const attachment of [file.id, notes.id])
-      await hit(
-        "DELETE /api/boards/:board/cards/:card/attachments/:attachment",
-        { params: { board: L, card: D1, attachment } },
-        200,
+    // The same PNG bytes come back with different media types according to the stored upload type.
+    for (const [name, bytes, sent, expected] of [
+      ["shot.png", png, "image/png", "image/png"],
+      ["shot.png", png, "application/octet-stream", "application/octet-stream"],
+      ["notes.txt", Buffer.from("notes"), "text/plain", "application/octet-stream"],
+    ] as const) {
+      const file = await hit(
+        "POST /api/boards/:board/cards/:card/attachments",
+        { ...on(L, D1), query: `?name=${name}`, raw: { body: new Blob([bytes]), type: sent } },
+        201,
       );
+      await hit("GET /api/boards/:board/cards/:card/attachments", on(L, D1), 200);
+      const params = { board: L, card: D1, attachment: file.id };
+      const key = "/api/boards/:board/cards/:card/attachments/:attachment";
+      const download = await hit(`GET ${key}`, { params }, 200);
+      assert.equal(download.type, expected);
+      assert.deepEqual(download.bytes, bytes);
+      await hit(`DELETE ${key}`, { params }, 200);
+    }
 
     // Closing, archiving and purging.
     await hit(

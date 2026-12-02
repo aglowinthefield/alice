@@ -147,13 +147,15 @@ test("c4 L51: an agent approval pushes while its review job is still running, an
     const integration = new Integration(f.board, f.data), summary = integration.reviewSummary.bind(integration);
     let deferDuringReview: string | undefined;
     integration.reviewSummary = (...args) => { if (args[0].id === deferDuringReview) f.board.deferDependentUpdate(args[0].id, card.id); return summary(...args); };
-    const auto = new AutoReview(f.board, integration, reviewer, undefined, async latest => {
+    const auto = new AutoReview(f.board, integration, reviewer, undefined, async (latest, fingerprint) => {
       during.push({ job: f.board.getAutoReviewJob(run.id)?.state, status: f.board.getCard(latest.id)?.status });
-      return integration.openPullRequest(latest, integration.review(latest).fingerprint, f.github);
+      return integration.openPullRequest(latest, fingerprint, f.github, undefined, "agent-review");
     });
     await auto.tick();
     assert.deepEqual(during, [{ job: "running", status: "review" }], "the push happens inside the review, before its verdict is recorded");
-    assert.equal(f.board.getAutoReviewJob(run.id)?.state, "pull_request");
+    const job = f.board.getAutoReviewJob(run.id)!;
+    assert.equal(job.state, "pull_request", job.details);
+    assert.equal(job.approvedTree, git(f.origin, "rev-parse", `refs/heads/topiary/${card.id}^{tree}`));
     assert.equal(f.board.getCard(card.id)!.reviewWait, "github");
     assert.equal(git(f.origin, "rev-parse", `refs/heads/topiary/${card.id}`), git(worktreeOf(f, card.id), "rev-parse", "HEAD"), "the approval pushed the real branch to origin");
     assert.equal(f.prs().length, 1);

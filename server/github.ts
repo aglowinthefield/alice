@@ -16,7 +16,9 @@ import { moveRootMain } from "./root-main.js";
 export type PullRequest = {
   number: number; url: string; state: "OPEN" | "CLOSED" | "MERGED"; mergedAt: string | null;
   mergeCommit: { oid: string } | null; headRefName: string; headRefOid?: string; isDraft?: boolean;
-  statusCheckRollup?: Check[];
+  statusCheckRollup?: Check[]; mergeable?: RepoPullRequest["mergeable"]; comments?: PrComment[];
+  /** Why GitHub could not return the checks or the comments this time, when it could not; the field is then unset. */
+  checksError?: string; commentsError?: string;
 };
 /** One entry of `statusCheckRollup`: a CheckRun (name, workflowName) or a commit StatusContext (context). */
 export type Check = {
@@ -26,9 +28,6 @@ export type Check = {
 import type { RepoPullRequest } from "../shared/api.js";
 export type { RepoPullRequest };
 const prFields = "number,url,state,mergedAt,mergeCommit,headRefName,headRefOid,isDraft,statusCheckRollup";
-// statusCheckRollup is expensive: across 200 PRs on a busy repo GitHub's GraphQL API times out (HTTP 504).
-// The batched list leaves it out; checks are fetched per open PR instead.
-const listFields = "number,url,state,mergedAt,mergeCommit,headRefName,headRefOid,isDraft";
 /** GitHub refuses a comment longer than this. */
 const maxCommentChars = 65_536;
 /** A comment body, redacted, and cut to fit GitHub's limit instead of failing to post. */
@@ -40,20 +39,30 @@ export function commentBody(body: string): string {
 }
 
 type Exec = { stdout: string; stderr: string };
+const maxOutput = 16 * 1024 * 1024;
+/**
+ * Runs `bin`. A failure's message is its stderr, else its stdout (git merge-tree reports conflicts there), else why it
+ * failed. The error also carries `stdout`, `stderr` and `reason`, which is why it failed without quoting any output.
+ */
 function run(bin: string, args: string[], cwd?: string, timeout = 60_000): Promise<Exec> {
   const started = Date.now(), label = redact(`${bin} ${args.filter(arg => !arg.startsWith("body=") && !arg.includes("\n")).slice(0, 6).join(" ").slice(0, 120)}`);
   return new Promise((resolve, reject) => {
-    execFile(...command(bin, args), { cwd, timeout, maxBuffer: 16 * 1024 * 1024, encoding: "utf8", env: { ...process.env, GH_PROMPT_DISABLED: "1", GIT_TERMINAL_PROMPT: "0" } }, (error, stdout, stderr) => {
+    execFile(...command(bin, args), { cwd, timeout, maxBuffer: maxOutput, encoding: "utf8", env: { ...process.env, GH_PROMPT_DISABLED: "1", GIT_TERMINAL_PROMPT: "0" } }, (error, stdout, stderr) => {
       console.debug(`[gh] ${error ? "FAILED" : "ok"} ${Date.now() - started}ms ${label}`);
       if (error) {
         const code = (error as NodeJS.ErrnoException).code;
         const { killed, signal } = error as { killed?: boolean; signal?: string | null };
         // Without output, Node's message is only "Command failed: <the command>", which says nothing about why.
-        // A timeout kills the process with SIGTERM before it prints anything, so name the timeout instead.
-        const detail = code === "ENOENT" ? `${bin} is not installed or not on PATH`
-          : (stderr || stdout).trim() || (killed && signal === "SIGTERM" ? `${bin} ${args[0] === "-C" ? args[2] : args[0]} timed out after ${Math.round(timeout / 1000)}s`
-            : signal ? `${bin} was stopped by ${signal}` : `${bin} exited with code ${typeof code === "number" ? code : "unknown"} and printed nothing`);
-        reject(Object.assign(new Error(detail.slice(0, 4000)), { exitCode: typeof code === "number" ? code : (error as { code?: unknown }).code, stdout }));
+        // A timeout kills the process with SIGTERM before it prints anything, so name the timeout instead. An overflow
+        // also kills it, with whatever it printed so far, which must not become the message: it can quote private text.
+        const what = `${bin} ${args[0] === "-C" ? args[2] : args[0]}`;
+        const overflowed = code === "ENOBUFS" || code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
+        const reason = code === "ENOENT" ? `${bin} is not installed or not on PATH`
+          : overflowed ? `${what} printed more than ${maxOutput / 1024 / 1024} MB`
+          : killed && signal === "SIGTERM" ? `${what} timed out after ${Math.round(timeout / 1000)}s`
+          : signal ? `${bin} was stopped by ${signal}` : `${bin} exited with code ${typeof code === "number" ? code : "unknown"}${stdout.trim() || stderr.trim() ? "" : " and printed nothing"}`;
+        const detail = code === "ENOENT" || overflowed ? reason : (stderr || stdout).trim() || reason;
+        reject(Object.assign(new Error(detail.slice(0, 4000)), { exitCode: typeof code === "number" ? code : (error as { code?: unknown }).code, stdout, stderr, reason }));
       } else resolve({ stdout, stderr });
     });
   });
@@ -163,7 +172,7 @@ export const maxCiReworks = loopGuards.ciFixRuns;
 const ciFixUnchanged = (head: string) => `The CI fix run made no change, so CI still fails at ${head.slice(0, 12)}. Read its report, then rerun the failed checks on GitHub or fix it in the card worktree.`;
 
 /**
- * A comment, review, or inline review comment on a PR, as `GitHub.prComments` reads it. `reviewId` ties an inline
+ * A comment, review, or inline review comment on a PR, as `GitHub.cardPullRequests` reads it. `reviewId` ties an inline
  * comment to its review. `at` is when it was posted; a pending (unsubmitted) review has none and is never read.
  */
 export type PrComment = { id: string; at: string; author: string; association: string; body: string; path?: string; line?: number | null; reviewId?: string };
@@ -189,10 +198,95 @@ export function topiaryRequests(comments: PrComment[], since: string): { request
   };
 }
 
-const prCommentsQuery = `query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+/** One check of a commit's status rollup: a CheckRun or a commit StatusContext. */
+const checkFragment = `fragment CardCheck on StatusCheckRollupContext { __typename
+  ... on CheckRun { name status conclusion startedAt completedAt detailsUrl checkSuite { workflowRun { workflow { name } } } }
+  ... on StatusContext { context state targetUrl createdAt } }`;
+const checkPageFields = "pageInfo { hasNextPage endCursor } nodes { ...CardCheck }";
+/**
+ * Everything a sync needs to settle a card from its PR: state, merge, head, the first 100 checks, mergeability and, unless
+ * left out, comments. Leaving them out is the lighter query a PR falls back to when the full one fails.
+ */
+const cardPrFragment = (comments: boolean) => `fragment CardPr on PullRequest { number url state mergedAt mergeCommit { oid } headRefName headRefOid isDraft mergeable
+  commits(last: 1) { nodes { commit { id statusCheckRollup { contexts(first: 100) { ${checkPageFields} } } } } }${comments ? `
   comments(last: 100) { nodes { id createdAt authorAssociation author { login } body } }
-  reviews(last: 50) { nodes { id submittedAt authorAssociation author { login } body comments(first: 100) { nodes { id createdAt authorAssociation author { login } body path line originalLine } } } }
-} } }`;
+  reviews(last: 50) { nodes { id submittedAt authorAssociation author { login } body comments(first: 100) { nodes { id createdAt authorAssociation author { login } body path line originalLine } } } }` : ""}
+}
+${checkFragment}`;
+/**
+ * Most PRs asked for in one query. Each asks for up to about 5,250 nodes, nearly all of them 50 reviews of 100 inline
+ * comments, and GitHub refuses a query over 500,000 nodes. A board rarely has 40 cards in Review, so a poll is one query.
+ */
+export const prsPerQuery = 40;
+/** Most pages of checks read after a PR's first 100. A PR with more than 1,100 checks shows them as unreadable. */
+export const maxCheckPages = 10;
+type GraphQLError = { message: string; path?: (string | number)[] };
+const messages = (errors: GraphQLError[] | undefined) => (errors ?? []).map(error => error.message).join("; ");
+const reason = (error: unknown) => error instanceof Error ? error.message : String(error);
+type CommentNode = { id: string; createdAt?: string; submittedAt?: string | null; authorAssociation: string; author: { login: string } | null; body: string; path?: string; line?: number | null; originalLine?: number | null };
+type ContextNode = { __typename: string; name?: string; status?: string; conclusion?: string | null; startedAt?: string; completedAt?: string; detailsUrl?: string;
+  checkSuite?: { workflowRun?: { workflow?: { name?: string } | null } | null } | null; context?: string; state?: string; targetUrl?: string; createdAt?: string };
+// GraphQL nulls a field it failed to resolve, so every connection and list item may be missing.
+type List<T> = { nodes?: (T | null)[] | null } | null | undefined;
+type Contexts = { pageInfo?: { hasNextPage: boolean; endCursor: string | null } | null } & List<ContextNode>;
+type PrNode = Omit<PullRequest, "statusCheckRollup" | "comments" | "checksError" | "commentsError"> & {
+  commits?: List<{ commit: { id: string; statusCheckRollup: { contexts: Contexts } | null } }>;
+  comments?: List<CommentNode>; reviews?: List<CommentNode & { comments?: List<CommentNode> }>;
+};
+/** Every item of a connection, or undefined when GitHub left any of it out: a list with gaps is unread, not shorter. */
+const complete = <T,>(list: List<T>): T[] | undefined => list?.nodes && !list.nodes.includes(null) ? list.nodes as T[] : undefined;
+/** A check in the shape `gh pr view --json statusCheckRollup` gives, so checks read the same from either. */
+const toCheck = (item: ContextNode): Check => item.__typename === "StatusContext"
+  ? { context: item.context, state: item.state, targetUrl: item.targetUrl, startedAt: item.createdAt }
+  : { name: item.name, status: item.status, conclusion: item.conclusion, startedAt: item.startedAt, completedAt: item.completedAt, detailsUrl: item.detailsUrl, workflowName: item.checkSuite?.workflowRun?.workflow?.name };
+/** One page of checks and the cursor of the next. Throws when the page has gaps or says more follow without a cursor. */
+function checkPage(contexts: Contexts | undefined): { checks: Check[]; next?: string } {
+  const nodes = complete(contexts);
+  if (!contexts?.pageInfo || !nodes) throw new Error("GitHub returned an incomplete list of checks");
+  if (contexts.pageInfo.hasNextPage && !contexts.pageInfo.endCursor) throw new Error("GitHub said more checks follow but gave no cursor");
+  return { checks: nodes.map(toCheck), next: contexts.pageInfo.hasNextPage ? contexts.pageInfo.endCursor! : undefined };
+}
+/** A PR's comments, reviews and inline review comments, or undefined when any of those lists came back incomplete. */
+function readComments(comments: PrNode["comments"], reviews: PrNode["reviews"]): PrComment[] | undefined {
+  const issue = complete(comments), submitted = complete(reviews), inline = submitted?.map(review => complete(review.comments));
+  if (!issue || !submitted || !inline || inline.some(list => !list)) return undefined;
+  const item = (node: CommentNode, at: string, extra: Partial<PrComment> = {}): PrComment => ({ id: node.id, at, author: node.author?.login ?? "ghost", association: node.authorAssociation, body: node.body ?? "", ...extra });
+  return [
+    ...issue.map(node => item(node, node.createdAt!)),
+    ...submitted.flatMap((review, i) => review.submittedAt ? [
+      item(review, review.submittedAt),
+      ...inline[i]!.map(node => item(node, node.createdAt!, { path: node.path, line: node.line ?? node.originalLine ?? null, reviewId: review.id })),
+    ] : []),
+  ];
+}
+/**
+ * One looked-up PR. `errors` are GitHub's errors inside it, each with the PR field it hit. Checks or comments that
+ * failed or came back incomplete leave `statusCheckRollup` or `comments` unset, with the reason, so the rest of the PR
+ * still settles; an error in any other field fails the PR. `leftOut` says why the query asked for no comments. `more` is
+ * where its checks continue past the first page.
+ */
+function pullRequestFromNode(node: PrNode, errors: { field: unknown; message: string }[], leftOut?: string): { pr: PullRequest; more?: { commit: string; after: string } } | Error {
+  const failed = (...fields: string[]) => errors.filter(error => fields.includes(String(error.field))).map(error => error.message).join("; ");
+  const other = errors.filter(error => !["commits", "comments", "reviews"].includes(String(error.field)));
+  if (other.length) return new Error(messages(other));
+  const { commits, comments, reviews, ...pr } = node;
+  let checksError = failed("commits"), page: { checks: Check[]; next?: string } | undefined, commit: { id: string } | undefined;
+  if (!checksError) {
+    try {
+      const head = complete(commits);
+      if (!head) throw new Error("GitHub returned an incomplete list of commits");
+      const rollup = head[0]?.commit.statusCheckRollup;
+      commit = head[0]?.commit;
+      page = rollup ? checkPage(rollup.contexts) : { checks: [] };
+    } catch (error) { checksError = reason(error); }
+  }
+  const read = leftOut || failed("comments", "reviews") ? undefined : readComments(comments, reviews);
+  const commentsError = leftOut || failed("comments", "reviews") || (read ? "" : "GitHub returned an incomplete list of comments or reviews");
+  return {
+    pr: { ...pr, ...page ? { statusCheckRollup: page.checks } : { checksError }, ...read ? { comments: read } : { commentsError } },
+    more: page?.next && commit ? { commit: commit.id, after: page.next } : undefined,
+  };
+}
 
 const mainChecksQuery = `query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { ref(qualifiedName: "refs/heads/main") { target { oid ... on Commit { statusCheckRollup { state } } } } } }`;
 const mergeStateQuery = `query($owner: String!, $name: String!, $number: Int!) { viewer { login } repository(owner: $owner, name: $name) { pullRequest(number: $number) {
@@ -239,9 +333,96 @@ export class GitHub {
       .finally(() => { this.checking = undefined; });
     return this.checking;
   }
-  /** Recent PRs in the repository, newest first. One call per board per tick. */
-  async listPullRequests(repo: string): Promise<PullRequest[]> {
-    return JSON.parse(await this.gh(["pr", "list", "--repo", repo, "--state", "all", "--limit", "200", "--json", listFields])) as PullRequest[];
+  /**
+   * `gh api graphql`. When GitHub answers with errors beside data (a PR number that doesn't exist, say), gh fails but
+   * still prints the response, so the data is kept; a call that returns no data throws. The response body can quote
+   * private text (a pending review, say), so an error never quotes it: it gives gh's stderr, or why gh failed, or the
+   * body's size.
+   */
+  private async graphql<T>(args: string[]): Promise<{ data: T; errors?: GraphQLError[] }> {
+    let stdout: string, failure: { stderr?: string; reason?: string } | undefined;
+    try { stdout = await this.gh(["api", "graphql", ...args]); }
+    catch (error) {
+      if (error instanceof GhSignedOutError) throw error;
+      failure = error as { stderr?: string; reason?: string };
+      stdout = (error as { stdout?: string }).stdout ?? "";
+    }
+    let out: { data?: T | null; errors?: GraphQLError[] } | undefined;
+    try { out = JSON.parse(stdout); } catch { out = undefined; }
+    if (out?.data) return out as { data: T; errors?: GraphQLError[] };
+    if (failure) throw new Error(`gh api graphql failed: ${failure.stderr?.trim().slice(0, 1000) || failure.reason || "no reason given"}`);
+    throw new Error(out ? `GitHub returned no data: ${messages(out.errors) || "it gave no errors either"}` : `GitHub's response could not be read as JSON (${stdout.length} bytes)`);
+  }
+  /**
+   * Several PRs in one GraphQL call, each by number or by head branch (the newest PR from it), with everything a sync
+   * needs. Each result is the PR, undefined when no PR has that branch, or the error GitHub gave for that lookup alone:
+   * one lookup's errors never cost the others their data. With `leftOut`, the query asks for no comments and the PRs
+   * carry that reason instead. Throws when the call as a whole fails (an HTTP 504, say).
+   */
+  async cardPullRequests(repo: string, lookups: (number | string)[], leftOut?: string): Promise<(PullRequest | undefined | Error)[]> {
+    const [owner, name] = repo.split("/");
+    const query = `query($owner: String!, $name: String!${lookups.map((lookup, i) => `, $p${i}: ${typeof lookup === "number" ? "Int" : "String"}!`).join("")}) {
+  repository(owner: $owner, name: $name) {
+${lookups.map((lookup, i) => typeof lookup === "number" ? `  p${i}: pullRequest(number: $p${i}) { ...CardPr }`
+    : `  p${i}: pullRequests(headRefName: $p${i}, first: 1, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { ...CardPr } }`).join("\n")}
+  }
+}
+${cardPrFragment(!leftOut)}`;
+    type Found = Record<string, PrNode | { nodes?: (PrNode | null)[] | null } | null>;
+    const out = await this.graphql<{ repository: Found | null }>(["-f", `query=${query}`, "-f", `owner=${owner}`, "-f", `name=${name}`,
+      ...lookups.flatMap((lookup, i) => [typeof lookup === "number" ? "-F" : "-f", `p${i}=${lookup}`])]);
+    const found = out.data.repository;
+    if (!found) throw new Error(`GitHub could not read ${repo}: ${messages(out.errors) || "no repository in the response"}`);
+    const results = lookups.map((lookup, i) => {
+      const byNumber = typeof lookup === "number", errors = (out.errors ?? []).filter(error => error.path?.[1] === `p${i}`);
+      try {
+        const value = found[`p${i}`], branch = byNumber ? undefined : value as { nodes?: (PrNode | null)[] | null } | null;
+        const node = byNumber ? value as PrNode | null : branch?.nodes?.[0];
+        if (node) return pullRequestFromNode(node, errors.map(error => ({ field: error.path?.[byNumber ? 2 : 4], message: error.message })), leftOut);
+        // An empty branch is only "no PR" when GitHub reported nothing wrong with it.
+        if (!errors.length && branch?.nodes?.length === 0) return undefined;
+        return new Error(messages(errors) || `GitHub returned nothing for ${byNumber ? `pull request #${lookup}` : `branch ${lookup}`}`);
+      } catch (error) { return new Error(`GitHub's answer for ${byNumber ? `pull request #${lookup}` : `branch ${lookup}`} could not be read: ${reason(error)}`); }
+    });
+    await this.moreChecks(results.filter((result): result is { pr: PullRequest; more: { commit: string; after: string } } =>
+      !!result && !(result instanceof Error) && !!result.more && result.pr.state === "OPEN"));
+    return results.map(result => result instanceof Error || !result ? result : result.pr);
+  }
+  /**
+   * Reads open PRs' checks past their first 100: each round is one query holding the next page of every PR still paging,
+   * for at most `maxCheckPages` rounds. A PR whose page fails, has gaps, repeats a cursor, or runs past the bound has its
+   * checks marked unreadable, so a partial list is never judged as the whole.
+   */
+  private async moreChecks(paging: { pr: PullRequest; more: { commit: string; after: string } }[]): Promise<void> {
+    const unreadable = (pr: PullRequest, why: string) => { delete pr.statusCheckRollup; pr.checksError = `GitHub could not list the checks past the first 100: ${why}`; };
+    const seen = new Map(paging.map(item => [item.pr, new Set([item.more.after])]));
+    for (let round = 0; paging.length; round++) {
+      if (round === maxCheckPages) { for (const item of paging) unreadable(item.pr, `the pull request has more than ${(maxCheckPages + 1) * 100}`); return; }
+      const query = `query(${paging.map((_, i) => `$c${i}: ID!, $a${i}: String!`).join(", ")}) {
+${paging.map((_, i) => `  c${i}: node(id: $c${i}) { ... on Commit { statusCheckRollup { contexts(first: 100, after: $a${i}) { ${checkPageFields} } } } }`).join("\n")}
+}
+${checkFragment}`;
+      let out: { data: Record<string, { statusCheckRollup?: { contexts: Contexts } | null } | null>; errors?: GraphQLError[] };
+      try { out = await this.graphql(["-f", `query=${query}`, ...paging.flatMap((item, i) => ["-f", `c${i}=${item.more.commit}`, "-f", `a${i}=${item.more.after}`])]); }
+      catch (error) {
+        if (error instanceof GhSignedOutError) throw error;
+        for (const item of paging) unreadable(item.pr, reason(error));
+        return;
+      }
+      paging = paging.filter((item, i) => {
+        try {
+          const errors = (out.errors ?? []).filter(error => error.path?.[0] === `c${i}`);
+          if (errors.length) throw new Error(messages(errors));
+          const page = checkPage(out.data[`c${i}`]?.statusCheckRollup?.contexts);
+          item.pr.statusCheckRollup!.push(...page.checks);
+          if (!page.next) return false;
+          if (seen.get(item.pr)!.has(page.next)) throw new Error("GitHub repeated a page");
+          seen.get(item.pr)!.add(page.next);
+          item.more.after = page.next;
+          return true;
+        } catch (error) { unreadable(item.pr, reason(error)); return false; }
+      });
+    }
   }
   /** Open PRs for the Pull requests page: the cheap fields, about a second even on a busy repo. */
   async listOpenPullRequests(repo: string, author?: string): Promise<RepoPullRequest[]> {
@@ -251,14 +432,6 @@ export class GitHub {
   async listOpenPullRequestExtras(repo: string): Promise<(Pick<RepoPullRequest, "number" | "additions" | "deletions" | "reviewDecision"> & { mergeable?: string; statusCheckRollup?: Check[] })[]> {
     return JSON.parse(await this.gh(["pr", "list", "--repo", repo, "--state", "open", "--limit", "1000", "--json", "number,reviewDecision,additions,deletions,mergeable,statusCheckRollup"]));
   }
-  /** CI checks of one PR. */
-  async checks(repo: string, number: number): Promise<PullRequest["statusCheckRollup"]> {
-    return (JSON.parse(await this.gh(["pr", "view", String(number), "--repo", repo, "--json", "statusCheckRollup"])) as PullRequest).statusCheckRollup ?? [];
-  }
-  /** Whether GitHub can merge one PR into its base. `UNKNOWN` while GitHub is still working it out. */
-  async mergeable(repo: string, number: number): Promise<NonNullable<RepoPullRequest["mergeable"]>> {
-    return (JSON.parse(await this.gh(["pr", "view", String(number), "--repo", repo, "--json", "mergeable"])) as RepoPullRequest).mergeable ?? "UNKNOWN";
-  }
   /** The failed steps' log of one GitHub Actions job. */
   async failedLog(repo: string, jobId: string): Promise<string> {
     return this.gh(["run", "view", "--job", jobId, "--repo", repo, "--log-failed"]);
@@ -267,9 +440,6 @@ export class GitHub {
   async findByBranch(repo: string, branch: string): Promise<PullRequest | undefined> {
     const found = JSON.parse(await this.gh(["pr", "list", "--repo", repo, "--head", branch, "--state", "all", "--json", prFields])) as PullRequest[];
     return found[0];
-  }
-  async view(repo: string, number: number): Promise<PullRequest> {
-    return JSON.parse(await this.gh(["pr", "view", String(number), "--repo", repo, "--json", prFields])) as PullRequest;
   }
   /**
    * Why `main` on GitHub accepts changes only through pull requests, or null when direct pushes are allowed.
@@ -324,22 +494,7 @@ export class GitHub {
   async comment(repo: string, number: number, body: string): Promise<void> {
     await this.gh(["pr", "comment", String(number), "--repo", repo, "--body", commentBody(body)]);
   }
-  /** A PR's recent comments, reviews and inline review comments, in one GraphQL call. */
-  async prComments(repo: string, number: number): Promise<PrComment[]> {
-    const [owner, name] = repo.split("/");
-    type Node = { id: string; createdAt?: string; submittedAt?: string | null; authorAssociation: string; author: { login: string } | null; body: string; path?: string; line?: number | null; originalLine?: number | null };
-    const out = JSON.parse(await this.gh(["api", "graphql", "-f", `query=${prCommentsQuery}`, "-f", `owner=${owner}`, "-f", `name=${name}`, "-F", `number=${number}`]));
-    const pr = out.data.repository.pullRequest as { comments: { nodes: Node[] }; reviews: { nodes: (Node & { comments: { nodes: Node[] } })[] } };
-    const item = (node: Node, at: string, extra: Partial<PrComment> = {}): PrComment => ({ id: node.id, at, author: node.author?.login ?? "ghost", association: node.authorAssociation, body: node.body ?? "", ...extra });
-    return [
-      ...pr.comments.nodes.map(node => item(node, node.createdAt!)),
-      ...pr.reviews.nodes.filter(review => review.submittedAt).flatMap(review => [
-        item(review, review.submittedAt!),
-        ...review.comments.nodes.map(node => item(node, node.createdAt!, { path: node.path, line: node.line ?? node.originalLine ?? null, reviewId: review.id })),
-      ]),
-    ];
-  }
-  /** Reacts to a comment or review found by `prComments`, by its GraphQL node id. */
+  /** Reacts to a comment or review found by `cardPullRequests`, by its GraphQL node id. */
   async reactToNode(nodeId: string): Promise<void> {
     await this.gh(["api", "graphql", "-f", "query=mutation($id: ID!, $content: ReactionContent!) { addReaction(input: {subjectId: $id, content: $content}) { reaction { content } } }", "-f", `id=${nodeId}`, "-f", `content=${acknowledgedReaction.toUpperCase()}`]);
   }
@@ -485,19 +640,54 @@ function prRepo(card: Card, repo: string): string {
   return (card.prOverrideUrl && parsePullRequestUrl(card.prOverrideUrl)?.repo) || repo;
 }
 
-/** The PR linked to a card: its override URL if set, else the newest PR from its branch. */
-export async function linkedPullRequest(github: GitHub, repo: string, card: Card, recent?: PullRequest[]): Promise<PullRequest | undefined> {
-  // A confirmed merge is settled by number, even if someone opens another PR for the branch.
-  if (card.prState === "MERGED" && card.prNumber) return recent?.find(pr => pr.number === card.prNumber && pr.state === "MERGED") ?? github.view(prRepo(card, repo), card.prNumber);
-  if (card.prOverrideUrl) {
-    const link = parsePullRequestUrl(card.prOverrideUrl);
-    if (!link) throw new Error(`Invalid pull request link ${card.prOverrideUrl}`);
-    return recent?.find(pr => pr.number === link.number) ?? github.view(link.repo, link.number);
+/**
+ * Each card's PR: its override link's PR if set, else the PR recorded on it (from Approve or an earlier sync) when that
+ * is in the board's repository, else the newest PR from its `topiary/<id>` branch, however old. A number recorded in
+ * another repository (the board's remote changed since) is that repository's PR, not this one's, so the branch decides.
+ * One GraphQL call per repository and `prsPerQuery` cards, so in practice one per board. When GitHub fails a call as a
+ * whole (an HTTP 504 on a busy repo), each of its cards is looked up on its own, and a card whose own query fails too is
+ * read once more without its comments, so its state, CI and conflicts still settle. A card whose lookup failed maps to
+ * the error; a card with no PR maps to undefined.
+ */
+export async function findCardPullRequests(github: GitHub, repo: string, cards: Card[]): Promise<Map<string, PullRequest | undefined | Error>> {
+  type Lookup = { id: string; lookup: number | string };
+  const found = new Map<string, PullRequest | undefined | Error>(), groups = new Map<string, { repo: string; items: Lookup[] }>();
+  const sameRepo = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+  const add = (prRepo: string, id: string, lookup: number | string) => {
+    // GitHub names are case-insensitive, and a link may spell the board's repository another way: still one query.
+    const key = prRepo.toLowerCase(), group = groups.get(key) ?? { repo: sameRepo(prRepo, repo) ? repo : prRepo, items: [] };
+    group.items.push({ id, lookup });
+    groups.set(key, group);
+  };
+  for (const card of cards) {
+    const link = card.prOverrideUrl ? parsePullRequestUrl(card.prOverrideUrl) : undefined, recorded = card.prUrl ? parsePullRequestUrl(card.prUrl) : undefined;
+    if (card.prOverrideUrl && !link) found.set(card.id, new Error(`Invalid pull request link ${card.prOverrideUrl}`));
+    else if (link) add(link.repo, card.id, link.number);
+    else add(repo, card.id, recorded && recorded.number === card.prNumber && sameRepo(recorded.repo, repo) ? recorded.number : `topiary/${card.id}`);
   }
-  const branch = `topiary/${card.id}`;
-  const known = recent?.find(pr => pr.headRefName === branch);
-  if (known || (recent && !card.prNumber)) return known;
-  return github.findByBranch(repo, branch);
+  const ask = async (prRepo: string, batch: Lookup[], leftOut?: string) =>
+    (await github.cardPullRequests(prRepo, batch.map(item => item.lookup), leftOut)).forEach((pr, i) => found.set(batch[i].id, pr));
+  const alone = async (prRepo: string, item: Lookup, failure?: unknown) => {
+    if (!failure) {
+      try { return await ask(prRepo, [item]); }
+      catch (error) { if (error instanceof GhSignedOutError) throw error; failure = error; }
+    }
+    try { await ask(prRepo, [item], `the query with comments failed (${reason(failure)})`); }
+    catch (error) { if (error instanceof GhSignedOutError) throw error; found.set(item.id, error as Error); }
+  };
+  for (const { repo: prRepo, items } of groups.values()) {
+    for (let start = 0; start < items.length; start += prsPerQuery) {
+      const batch = items.slice(start, start + prsPerQuery);
+      try { await ask(prRepo, batch); }
+      catch (error) {
+        if (error instanceof GhSignedOutError) throw error;
+        if (batch.length === 1) { await alone(prRepo, batch[0], error); continue; }
+        console.error(`GitHub sync for ${prRepo}: the pull request query failed, checking each card on its own: ${reason(error)}`);
+        for (const item of batch) await alone(prRepo, item);
+      }
+    }
+  }
+  return found;
 }
 
 /**
@@ -587,17 +777,11 @@ export class GitHubSync {
   private async settleCards(repoBoard: RepoBoard, repo: string): Promise<void> {
     const cards = this.board.listPullRequestCards(repoBoard.repo);
     if (!cards.length) return;
-    // The batched list is only a shortcut. When GitHub fails it (an HTTP 504 on a busy repo), each card is
-    // looked up on its own, so one slow query does not stop every card from linking or settling.
-    let recent: PullRequest[] | undefined;
-    try { recent = await this.github.listPullRequests(repo); }
-    catch (error) {
-      if (error instanceof GhSignedOutError) throw error;
-      console.error(`GitHub sync for ${repoBoard.repo}: gh pr list failed, checking each card on its own: ${error instanceof Error ? error.message : String(error)}`); }
+    const found = await findCardPullRequests(this.github, repo, cards);
     for (const card of cards) {
       try {
-        let pr = await linkedPullRequest(this.github, repo, card, recent);
-        if (pr?.state === "OPEN" && !pr.statusCheckRollup) pr = { ...pr, statusCheckRollup: await this.github.checks(prRepo(card, repo), pr.number) };
+        const pr = found.get(card.id);
+        if (pr instanceof Error) throw pr;
         if (pr && this.board.getCard(card.id)?.attempts === card.attempts) await this.settle(repoBoard, card, pr, prRepo(card, repo));
       } catch (error) {
         if (error instanceof GhSignedOutError) throw error;
@@ -608,7 +792,8 @@ export class GitHubSync {
   private async settle(repoBoard: RepoBoard, card: Card, pr: PullRequest, repo: string): Promise<void> {
     // A local Approve holds the card (its board was switched from pull requests): the next sync settles it.
     if (this.board.held(card.id)) return;
-    const checks = checksState(pr);
+    // Checks GitHub could not return this time keep the card's last known state, and send nothing back or drop nothing.
+    const checks = pr.checksError ? card.prChecks : checksState(pr);
     if (pr.state !== "MERGED" && card.prState === "MERGED" && card.prNumber === pr.number) return;
     if (pr.state === "OPEN") {
       const refusal = this.refusal(card, pr.headRefOid);
@@ -619,7 +804,7 @@ export class GitHubSync {
       const fresh = this.board.getCard(card.id) ?? card;
       const comments = await this.sendBackComments(fresh, pr, repo);
       const sentBack = comments && !comments.blockMerge ? comments : this.board.hasReviewHandoff(card.id) ? {} :
-        await this.sendBackConflict(fresh, pr, repo) ?? await this.sendBackFailingCi(fresh, pr, repo);
+        await this.sendBackConflict(fresh, pr, repo) ?? (pr.checksError ? { error: `GitHub could not return the pull request's checks, so Topiary checks them again on the next sync: ${pr.checksError}` } : await this.sendBackFailingCi(fresh, pr, repo));
       const ci: { rework?: () => unknown; error?: string; pending?: boolean } = sentBack.rework || sentBack.error || sentBack.pending || comments?.blockMerge || this.board.hasReviewHandoff(card.id)
         ? sentBack : await this.autoMerge(repoBoard, fresh, pr, repo, checks);
       if (this.board.getCard(card.id)?.prState === "MERGED") return;
@@ -827,10 +1012,10 @@ export class GitHubSync {
     // Sent back, but the run could not start (the board was at its run limit, say): try again.
     if (waiting?.source === "comment") return this.rework ? this.startRework(card) : { blockMerge: true };
     if (waiting) return { blockMerge: true };
-    // Reading comments is a courtesy on top of CI and conflict handling: when it fails those still run.
-    let comments: PrComment[];
-    try { comments = await this.github.prComments(repo, pr.number); }
-    catch (error) { console.error(`[sync ${repo}] could not read comments on PR #${pr.number}: ${error instanceof Error ? error.message : String(error)}`); return { blockMerge: true }; }
+    // Reading comments is a courtesy on top of CI and conflict handling (delivery/I4): when GitHub could not return them,
+    // the cursor stays put so nothing is skipped, and those still run.
+    const comments = pr.comments;
+    if (!comments) { console.error(`[sync ${repo}] could not read comments on PR #${pr.number}: ${pr.commentsError ?? "GitHub returned none"}`); return { blockMerge: true }; }
     if (!card.prCommentsSeen) { this.board.markCommentsSeen(card.id, comments.reduce((max, item) => item.at > max ? item.at : max, new Date().toISOString())); return undefined; }
     const { requests, latest, asked } = topiaryRequests(comments, card.prCommentsSeen);
     if (!latest) return undefined;
@@ -876,7 +1061,7 @@ export class GitHubSync {
       mainTip = await git(worktree, "rev-parse", "origin/main");
       if (await isAncestor(worktree, mainTip, head)) return undefined;
     } catch { return undefined; }
-    if (await this.github.mergeable(repo, pr.number) !== "CONFLICTING") return undefined;
+    if (pr.mergeable !== "CONFLICTING") return undefined;
     const key = head, short = head.slice(0, 12);
     const said = (error: string) => ({ error });
     // Keys stored before keying on the head alone were `head:mainTip`.

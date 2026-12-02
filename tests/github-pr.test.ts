@@ -8,7 +8,7 @@ import { Board } from "../server/board.js";
 import { Worker } from "../server/worker.js";
 import { Integration } from "../server/integration.js";
 import { AutoReview } from "../server/auto-review.js";
-import { checksState, fastForwardMain, GitHubSync, linkedPullRequest, type PullRequest } from "../server/github.js";
+import { checksState, fastForwardMain, findCardPullRequests, GitHubSync, type PullRequest } from "../server/github.js";
 import { githubRepo, parsePullRequestUrl } from "../server/github-url.js";
 import { worktrunkVersion } from "../server/platform.js";
 import { fixture, type Fixture, git, commitArgs, waitFor, reviewedCard, approve, externalRow } from "./github-pr-fixture.js";
@@ -54,18 +54,19 @@ test("a card's PR is found by its topiary/<id> branch, and an attached PR link o
       { number: 8, url: "https://github.com/acme/widgets/pull/8", state: "OPEN", mergedAt: null, mergeCommit: null, headRefName: `topiary/${card.id}` },
       { number: 9, url: "https://github.com/acme/widgets/pull/9", state: "OPEN", mergedAt: null, mergeCommit: null, headRefName: "feature/custom-name" },
     ]);
-    assert.equal((await linkedPullRequest(f.github, "acme/widgets", card))?.number, 8, "the newest PR from the branch");
-    assert.deepEqual(f.calls().at(-1)?.slice(0, 6), ["pr", "list", "--repo", "acme/widgets", "--head", `topiary/${card.id}`]);
+    const linked = async (current: typeof card) => (await findCardPullRequests(f.github, "acme/widgets", [current])).get(current.id) as PullRequest | undefined;
+    assert.equal((await linked(card))?.number, 8, "the newest PR from the branch");
+    assert.ok(f.calls().at(-1)?.includes(`p0=topiary/${card.id}`), "looked up by branch");
     assert.throws(() => f.board.setPullRequestOverride(card.id, "https://example.com/pull/9"), /must look like/);
     assert.throws(() => f.board.setPullRequestOverride(card.id, "https://github.com/other/repo/pull/9"), /this board's remote is acme\/widgets/);
-    const linked = f.board.setPullRequestOverride(card.id, "https://github.com/acme/widgets/pull/9");
-    assert.equal(linked.prNumber, 9);
-    assert.equal(linked.prUrl, "https://github.com/acme/widgets/pull/9");
-    assert.equal((await linkedPullRequest(f.github, "acme/widgets", linked))?.headRefName, "feature/custom-name");
-    assert.deepEqual(f.calls().at(-1)?.slice(0, 3), ["pr", "view", "9"]);
+    const overridden = f.board.setPullRequestOverride(card.id, "https://github.com/acme/widgets/pull/9");
+    assert.equal(overridden.prNumber, 9);
+    assert.equal(overridden.prUrl, "https://github.com/acme/widgets/pull/9");
+    assert.equal((await linked(overridden))?.headRefName, "feature/custom-name");
+    assert.ok(f.calls().at(-1)?.includes("p0=9"), "looked up by number");
     const cleared = f.board.setPullRequestOverride(card.id, "");
     assert.equal(cleared.prOverrideUrl, null);
-    assert.equal((await linkedPullRequest(f.github, "acme/widgets", cleared))?.number, 8);
+    assert.equal((await linked(cleared))?.number, 8);
   } finally { f.cleanup(); }
 });
 
@@ -204,8 +205,10 @@ test("github-pr: a card starts from origin/main, Approve pushes and opens a PR, 
     assert.equal(git(f.repo, "rev-parse", "main"), staleMain, "nothing merged into local main");
     assert.equal(git(f.repo, "rev-list", "--count", `origin/main..${pushed}`), "1", "one card commit on top of the fetched origin/main");
 
+    f.board.setAutoMerge(f.repoBoard.id, false); // Count PR lookups without the live check on main.
     // Open: stays in Review with the PR number and checks state; local main catches up with origin.
     f.setPrs([{ ...pr, headRefOid: pushed, statusCheckRollup: [{ status: "IN_PROGRESS", conclusion: "" }] }]);
+    const before = f.calls().length;
     await f.sync.syncBoard(f.repoBoard.id);
     assert.equal(f.board.getBoard(f.repoBoard.id)?.integrationError, "");
     let current = f.board.getCard(card.id)!;
@@ -215,8 +218,7 @@ test("github-pr: a card starts from origin/main, Approve pushes and opens a PR, 
     assert.equal(current.reviewWait, "github", "a pushed PR waiting on CI is not your turn");
     assert.deepEqual(f.board.cardCounts()[f.repo], { reviewWaiting: 1 });
     assert.equal(git(f.repo, "rev-parse", "main"), upstreamTip, "local main fast-forwarded to origin/main");
-    const listCalls = f.calls().filter(call => call[0] === "pr" && call[1] === "list" && !call.includes("--head"));
-    assert.equal(listCalls.length, 1, "one batched gh pr list per board per tick");
+    assert.equal(f.calls().slice(before).filter(call => call[0] === "pr" || call[1] === "graphql").length, 1, "one pull request query per board per tick");
 
     // Merged on GitHub, but the merge commit is not on origin/main yet: stay in Review.
     const elsewhere = join(f.dir, "elsewhere");
@@ -410,7 +412,7 @@ test("main fast-forward: clean main fast-forwards; dirty, diverged, or not-check
   } finally { f.cleanup(); }
 });
 
-test("github-pr: a retry of an unpushed card whose base is behind is rebased onto origin/main before Pi starts", async () => {
+test("github-pr: a retry of an unpushed card whose base is behind is rebased onto origin/main before Pi starts, or told to do it when the rebase conflicts", async () => {
   const f = fixture();
   try {
     const card = await reviewedCard(f);
@@ -425,23 +427,27 @@ test("github-pr: a retry of an unpushed card whose base is behind is rebased ont
     assert.match(f.board.getRun(run.id)!.output, /Rebasing the card branch onto origin\/main/);
     assert.equal(git(worktree, "rev-parse", "HEAD~1"), tip);
 
-    // A conflicting origin/main fails the retry for the operator and leaves the branch unchanged.
+    // A conflicting origin/main leaves the branch unchanged, and the attempt starts by bringing the work onto it.
     // The fake Pi rewrote the same feature.txt, so the worktree is clean again.
     const before = git(worktree, "rev-parse", "HEAD");
     git(f.upstream, "pull", "-q", "--ff-only", "origin", "main");
     writeFileSync(join(f.upstream, "feature.txt"), "conflicting\n"); git(f.upstream, "add", "feature.txt"); git(f.upstream, ...commitArgs, "conflict"); git(f.upstream, "push", "-q", "origin", "main");
-    f.board.setStatus(card.id, "ready");
-    const conflicted = new Worker(f.board, f.data, f.fakePi).start(f.board.getCard(card.id)!);
-    assert.equal(conflicted.status, "failed");
-    assert.match(conflicted.error ?? "", /Rebase onto origin\/main conflicted in feature\.txt; the card branch is unchanged/);
-    assert.equal(git(worktree, "rev-parse", "HEAD"), before);
-    assert.equal(f.board.getCard(card.id)?.status, "failed");
-
-    // The conflict is recorded, so the next start is a repair run against origin/main and does not rebase again.
-    assert.deepEqual(f.board.getMergeFailure(card.id)?.files, ["feature.txt"]);
+    const conflictTip = git(f.upstream, "rev-parse", "HEAD");
     const argsFile = join(f.dir, "args"), argsPi = join(f.dir, "pi-args");
     writeFileSync(argsPi, `#!/bin/sh\nprintf '%s\\n' "$@" > '${argsFile}'\nprintf '%s\\n' '{"type":"agent_settled","aborted":false}'\n`);
     chmodSync(argsPi, 0o755);
+    f.board.setStatus(card.id, "ready");
+    const conflicted = new Worker(f.board, f.data, argsPi).start(f.board.getCard(card.id)!);
+    await waitFor(() => f.board.getRun(conflicted.id)?.status !== "running");
+    assert.equal(f.board.getRun(conflicted.id)?.status, "review", f.board.getRun(conflicted.id)?.error ?? "");
+    assert.equal(git(worktree, "rev-parse", "HEAD"), before, "the branch is unchanged");
+    const behind = readFileSync(argsFile, "utf8");
+    assert.match(behind, new RegExp(`origin/main \\(${conflictTip}\\) has moved past this card's branch, and Topiary could not bring the branch up to date itself: merging it conflicts in feature\\.txt`));
+    assert.match(behind, /authorized to merge origin\/main into the card branch/);
+    assert.equal(f.board.getMergeFailure(card.id), undefined, "the attempt resolves it, so no repair is queued");
+
+    // A conflict recorded elsewhere (Approve, or the pull request) still starts a repair run against origin/main.
+    f.board.recordMergeFailure(card.id, ["feature.txt"], "conflicts with origin/main");
     // A refused push is still waiting: the hook-fix run failed on the conflict before Pi saw it, so the repair gets it.
     f.board.recordPushFailure(card.id, before, "Unused files (1)\nscripts/unused.ts");
     const repair = new Worker(f.board, f.data, argsPi).start(f.board.getCard(card.id)!);
@@ -470,7 +476,8 @@ test("github-pr: a retry after a merge-based conflict repair merges the newer or
     writeFileSync(join(f.upstream, "feature.txt"), "conflicting\n"); git(f.upstream, "add", "feature.txt"); git(f.upstream, ...commitArgs, "conflict"); git(f.upstream, "push", "-q", "origin", "main");
     f.board.setStatus(card.id, "ready");
     const conflicted = new Worker(f.board, f.data, f.fakePi).start(f.board.getCard(card.id)!);
-    assert.equal(conflicted.status, "failed");
+    await waitFor(() => f.board.getRun(conflicted.id)?.status !== "running");
+    assert.equal(f.board.getRun(conflicted.id)?.status, "review", "the attempt starts and is told to merge origin/main");
 
     // The repair resolves it the way the repair prompt allows: merge origin/main into the card branch and commit.
     assert.throws(() => git(worktree, "merge", "--no-edit", "origin/main"));
@@ -485,7 +492,7 @@ test("github-pr: a retry after a merge-based conflict repair merges the newer or
     const retry = new Worker(f.board, f.data, f.fakePi).start(f.board.getCard(card.id)!);
     await waitFor(() => f.board.getRun(retry.id)?.status !== "running");
     assert.equal(f.board.getRun(retry.id)?.status, "review", f.board.getRun(retry.id)?.error ?? "");
-    assert.match(f.board.getRun(retry.id)!.output, /Merging origin\/main into the card branch/);
+    assert.match(f.board.getRun(retry.id)!.output, /Merged origin\/main into the card branch/);
     assert.equal(git(worktree, "rev-parse", "HEAD^1"), repaired, "the repair merge is kept");
     assert.equal(git(worktree, "rev-parse", "HEAD^2"), tip, "the new origin/main tip is merged");
     assert.equal(f.board.getMergeFailure(card.id), undefined);

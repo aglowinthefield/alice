@@ -8126,6 +8126,21 @@
           "conflictRepairs": {
             "type": "number"
           },
+          "conflictRepairFailures": {
+            "type": "number"
+          },
+          "conflictRepairRunId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "conflictRepairMain": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "conflictRepairKey": {
             "type": [
               "string",
@@ -8205,6 +8220,9 @@
           "prPushedRunId",
           "prCiPending",
           "conflictRepairs",
+          "conflictRepairFailures",
+          "conflictRepairRunId",
+          "conflictRepairMain",
           "conflictRepairKey",
           "prCommentsSeen",
           "prClosedNumber",

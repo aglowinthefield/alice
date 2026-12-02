@@ -705,7 +705,7 @@ test("a local-mode card worktree starts from local main, whatever the checkout h
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("starts queued during a drain persist and are taken once, oldest first", () => {
+test("starts queued during a drain persist in order until claimed or cancelled", () => {
   const dir = mkdtempSync(join(tmpdir(), "topiary-queue-"));
   try {
     const path = join(dir, "board.sqlite");
@@ -721,10 +721,13 @@ test("starts queued during a drain persist and are taken once, oldest first", ()
     assert.equal(reopened.cancelQueuedStart(a.id), true);
     assert.equal(reopened.cancelQueuedStart(a.id), false);
     assert.equal(reopened.getCard(a.id)?.startQueued, false);
-    assert.deepEqual(reopened.takeQueuedStarts(), [b.id]);
+    assert.deepEqual(reopened.listDrainQueuedStarts(), [b.id]);
     reopened.queueStart(a.id);
-    assert.deepEqual(reopened.takeQueuedStarts(), [a.id]);
-    assert.deepEqual(reopened.takeQueuedStarts(), []);
+    assert.deepEqual(reopened.listDrainQueuedStarts(), [b.id, a.id]);
+    reopened.claim(b.id);
+    assert.deepEqual(reopened.listDrainQueuedStarts(), [a.id]);
+    reopened.claim(a.id);
+    assert.deepEqual(reopened.listDrainQueuedStarts(), []);
     reopened.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

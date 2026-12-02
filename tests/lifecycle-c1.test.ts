@@ -220,7 +220,7 @@ test("L6, L17: a run whose Pi may still be alive is Interrupted at restart, and 
   assert.throws(() => board.resolveInterrupted(card.id), /Card is not interrupted/);
 }));
 
-test("L7, L8: a start is queued for any card but Triage, once, and cancelling drops only an unbound repair merge", withFixture(f => {
+test("L7, L8: an unblocked non-Triage card can queue a start, once, and cancelling drops only an unbound repair merge", withFixture(f => {
   const { board, repo } = f;
   assert.throws(() => board.queueStart(board.createCard({ title: "Triage", body: "", repo }).id), /Move this card to Ready/);
   const card = f.ready();
@@ -229,7 +229,7 @@ test("L7, L8: a start is queued for any card but Triage, once, and cancelling dr
   assert.deepEqual({ ...f.queued(card.id) }, { untilSlot: 0, why: "" }, "a second request is ignored, so the first row's kind stays");
   assert.equal(f.statusOf(card.id), "ready", "queueing changes no status");
   assert.equal(board.getCard(card.id)!.startQueued, true);
-  // The plan's From column lists Ready, Failed and Review, but queueStart refuses only Triage.
+  // Done and Running cards without blockers can still queue.
   const done = board.setStatus(f.ready("Done").id, "done");
   board.queueStart(done.id);
   const running = f.ready("Running");
@@ -278,7 +278,7 @@ test("L10: claim refuses a card that is running, interrupted, Done, archived, in
   assert.equal(f.lastEvent(failed.id).reason, "Attempt 2 started");
 }));
 
-test("L10: the dependency gate holds back only an unstarted card, and an archived dependency counts as finished (runs/I1)", withFixture(f => {
+test("L10: the dependency gate holds back retries too, and an archived dependency counts as finished (runs/I1)", withFixture(f => {
   const { board, repo } = f;
   const archivedParent = f.ready("Archived parent"), unstarted = f.ready("Unstarted", [archivedParent.id]);
   board.setStatus(archivedParent.id, "done");
@@ -290,7 +290,8 @@ test("L10: the dependency gate holds back only an unstarted card, and an archive
   board.finish(board.claim(started.id).id, "failed", "boom");
   assert.equal(board.setStatus(reopened.id, "ready").status, "ready", "the dependency is unfinished again");
   assert.equal(board.getCard(started.id)!.blocked, true);
-  assert.equal(board.claim(started.id).attempt, 2, "a card with an attempt retries beside an unfinished dependency");
+  assert.throws(() => board.claim(started.id), /Waiting on 1 unfinished card: Reopened parent/);
+  assert.equal(board.listRuns(started.id).length, 1);
 }));
 
 test("L10: the board's run limit holds when pickup is on, and the machine limit holds unless a person asked", withFixture(f => {
@@ -347,7 +348,7 @@ test("L10 person start: a manual claim during ready.backoff uses up the waiting 
   assert.deepEqual([after.status, after.autoRetryAt, after.autoRetries], ["running", null, 1]);
 }));
 
-test("L10: a claim consumes a slot-queued start but not a drain-queued one, binds a waiting repair merge unless a person started it, and sets a closed PR aside", withFixture(f => {
+test("L10: a claim consumes either kind of queued start, binds a waiting repair merge unless a person started it, and sets a closed PR aside", withFixture(f => {
   const { board } = f;
   const slot = f.ran("review", "Slot").card;
   board.queueStart(slot.id, { why: "with your requested changes" });
@@ -356,7 +357,7 @@ test("L10: a claim consumes a slot-queued start but not a drain-queued one, bind
   const drain = f.ran("review", "Drain").card;
   board.queueStart(drain.id);
   board.claim(drain.id);
-  assert.deepEqual({ ...f.queued(drain.id) }, { untilSlot: 0, why: "" }, "a drain row outlives a claim; the replay at listen finds the card running");
+  assert.equal(f.queued(drain.id), undefined);
 
   const automatic = f.ran("review", "Automatic repair").card;
   board.recordRepairMerge(automatic.id, "candidate", ["a.txt"]);
@@ -502,7 +503,7 @@ test("Start intents: a person's recovery needs the card Failed with its latest r
   } finally { await worker.shutdown(); f.close(); }
 });
 
-test("Start intents: AutoPickup's hook fixes are Review cards with push or commit feedback; startHookFix itself starts any card Worker.start accepts, keeps the feedback at a run limit or drain, and drops it on any other refusal", async () => {
+test("Start intents: AutoPickup's hook fixes are Review cards with push or commit feedback; startHookFix itself starts any card Worker.start accepts, keeps the feedback at a dependency hold, run limit or drain, and drops it on any other refusal", async () => {
   const f = fixture();
   gitRepo(f);
   const worker = new Worker(f.board, join(f.dir, "data"), lingeringPi(f));

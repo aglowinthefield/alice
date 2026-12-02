@@ -21,7 +21,6 @@ import { repoColors, repoIcons, type RepoColor, type RepoIcon } from "../src/rep
 import { parseTime, type StatsInput } from "./stats.js";
 import type { ActiveWork } from "./metrics.js";
 import { migrate } from "./migrate.js";
-import { waitsOnDependencies } from "../shared/card-state.js";
 import type { Card, CardPriority, CardSource, CardStatus, ReviewAction, ReviewWait, Run } from "../shared/wire.js";
 export type { Card, CardPriority, CardSource, CardStatus, ReviewAction, ReviewWait, Run };
 import type { Attachment, AutoReviewJob, CardRef, Chat, ChatMessage, ChatPart, DiscussionMessage, MergeFailure, RepoBoard, ReviewComment, TopiarySettings } from "../shared/api.js";
@@ -273,6 +272,7 @@ export class Board {
     const card = this.getCard(cardId);
     if (!card) throw new Error("Card not found");
     if (card.status === "triage") throw new Error("Move this card to Ready before starting a run");
+    if (!untilSlot && card.blocked) throw this.blockedError(cardId);
     this.db.prepare("INSERT OR IGNORE INTO queued_starts(cardId, queuedAt, untilSlot, why) VALUES (?, ?, ?, ?)").run(cardId, now(), untilSlot ? 1 : 0, untilSlot?.why ?? "");
   }
   /** Starts waiting for a free run slot, oldest first, with the reason each was queued for. */
@@ -292,11 +292,12 @@ export class Board {
     return removed;
   }
   isStartQueued(cardId: string): boolean { return !!this.db.prepare("SELECT 1 FROM queued_starts WHERE cardId=?").get(cardId); }
-  /** Returns the card ids queued during a restart drain, oldest first, and empties that queue. Starts waiting for a run slot stay. */
-  takeQueuedStarts(): string[] {
-    const ids = (this.db.prepare("SELECT cardId FROM queued_starts WHERE untilSlot=0 ORDER BY queuedAt, rowid").all() as { cardId: string }[]).map(row => row.cardId);
-    this.db.exec("DELETE FROM queued_starts WHERE untilSlot=0");
-    return ids;
+  /** Listing does not consume a start: another boot can replay any entries this process did not reach. */
+  listDrainQueuedStarts(): string[] {
+    return (this.db.prepare("SELECT cardId FROM queued_starts WHERE untilSlot=0 ORDER BY queuedAt, rowid").all() as { cardId: string }[]).map(row => row.cardId);
+  }
+  deferDrainStart(cardId: string, why: string): void {
+    this.db.prepare("UPDATE queued_starts SET untilSlot=1, why=? WHERE cardId=? AND untilSlot=0").run(why, cardId);
   }
   close() { if (this.db.isOpen) this.db.close(); }
   getSettings(): TopiarySettings {
@@ -889,7 +890,7 @@ export class Board {
       const rows = this.db.prepare(`${cardQuery} WHERE cards.repo=? AND cards.status='ready' AND (cards.autoRetryAt IS NULL OR cards.autoRetryAt<=?)
         GROUP BY cards.id ORDER BY cards.priority DESC, cards.createdAt, cards.rowid`).all(repoBoard.repo, now()) as CardRow[];
       // A card waiting on dependencies is skipped, so it takes no concurrency slot or daily start.
-      result.push(...this.toCards(rows).filter(card => !waitsOnDependencies(card)).map(card => ({ card, board: repoBoard })));
+      result.push(...this.toCards(rows).filter(card => !card.blocked).map(card => ({ card, board: repoBoard })));
     }
     return result;
   }
@@ -1823,8 +1824,9 @@ export class Board {
       if (card.status === "done") throw new Error("Reopen this card before starting a run");
       if (card.status === "archived") throw new Error("Restore this archived card before starting a run");
       if (card.status === "triage") throw new Error("Move this card to Ready before starting a run");
-      // Manual and automatic starts both claim here, so neither can skip the dependency gate.
-      if (waitsOnDependencies(card)) throw this.blockedError(cardId);
+      // Every start claims here, so no run (pickup, Start, a retry, a send-back, a CI fix or a repair) skips the
+      // dependency gate (runs/I1), whatever the card's lane or earlier attempts.
+      if (card.blocked) throw this.blockedError(cardId);
       if (this.getApproval(cardId)) throw new Error("Approval is in progress; retry Approve and merge into local main");
       if (card.prState === "MERGED" && !this.wasIntegrated(cardId)) throw new Error("This pull request has merged; wait for GitHub sync to finish");
       if (this.merging.has(cardId)) throw new Error("Topiary is merging this card's pull request; wait for the merge to finish");
@@ -1855,8 +1857,8 @@ export class Board {
       // Running again after the branch's PR closed unmerged makes work for a new PR, which Approve opens, so the card sets the closed one aside.
       if (card.prState === "CLOSED" && !card.prOverrideUrl)
         this.db.prepare("UPDATE cards SET prClosedNumber=prNumber, prNumber=NULL, prUrl=NULL, prState=NULL, prChecks=NULL, prError=NULL, prCiPending=0 WHERE id=?").run(cardId);
-      // Any run, however started, is the attempt a start waiting for a slot asked for; it must not start another later.
-      this.db.prepare("DELETE FROM queued_starts WHERE cardId=? AND untilSlot=1").run(cardId);
+      // Any run, however started, is the attempt a queued start asked for; it must not start another later.
+      this.db.prepare("DELETE FROM queued_starts WHERE cardId=?").run(cardId);
       // A waiting automatic conflict repair is this run when Topiary started it, and void when a person did.
       if (byPerson) this.db.prepare("DELETE FROM repair_merges WHERE cardId=? AND runId IS NULL").run(cardId);
       else this.db.prepare("UPDATE repair_merges SET runId=? WHERE cardId=? AND runId IS NULL").run(id, cardId);

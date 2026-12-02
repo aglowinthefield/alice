@@ -386,7 +386,7 @@ async function main() {
     if (command === "ready" && board.autoPickupEnabled && !opts.yes) throw new Error("Auto pickup is enabled: Ready may start paid Pi immediately. Repeat with --yes to confirm.");
     if (command === "ready") await readyCheck(origin, path, cardId(args[0]), opts.yes);
     const card = await request(origin, `${path}/cards/${cardId(args[0])}/status`, "POST", { status: command });
-    print(card, opts.json, [`${card.id}\t${card.status}\t${card.title ?? ""}`]);
+    print(card, opts.json, [`${card.id}\t${card.status}\t${card.title ?? ""}${card.blocked ? "\tblocked" : ""}`]);
   } else if (command === "recover") {
     const run = await request(origin, `${path}/cards/${cardId(args[0])}/recover`, "POST");
     print({ cardId: args[0], run }, opts.json, [`${args[0]}\trecovery attempt #${run.attempt}\t${run.status}\tsession ${run.sessionId}`]);

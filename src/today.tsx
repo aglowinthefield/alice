@@ -337,10 +337,12 @@ function StaleRow({
         </Button>
         <Button
           size="sm"
-          disabled={!!waiting}
+          disabled={!!waiting || card.blocked}
           title={
             waiting ||
-            "Start a run; Topiary brings the work up to date with main first"
+            (card.blocked
+              ? "Waiting on unfinished cards. Run it again after they are Done."
+              : "Start a run; Topiary brings the work up to date with main first")
           }
           onClick={() => onRunAgain(card)}
         >

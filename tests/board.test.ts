@@ -618,7 +618,7 @@ test("restart releases a run whose Pi process is gone and starts it again once",
       assert.match(second.listCardEvents(card.id).at(-1)?.reason ?? "", /process is gone, so the card was released/);
     }
     // The retry waits for a run slot rather than replaying straight away like a start queued during a drain.
-    assert.deepEqual(second.takeQueuedStarts(), []);
+    assert.deepEqual(second.listDrainQueuedStarts(), []);
     assert.deepEqual(second.listSlotQueuedStarts().map(item => [item.card.id, item.why]), cards.map(card => [card.id, "after a server restart cut off attempt 1"]));
     second.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }

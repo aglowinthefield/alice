@@ -17,7 +17,7 @@ async function freePort(): Promise<number> {
   return address.port;
 }
 
-test("POST /start during a drain queues any card but Triage, refuses a run on current main and a start beside a PR waiting on GitHub, and persists the queue", async () => {
+test("POST /start during a drain persists unblocked starts (including legacy currentMain), but refuses Triage, unfinished dependencies and GitHub waits", async () => {
   const home = mkdtempSync(join(tmpdir(), "topiary-drain-"));
   const repo = join(home, "code", "alpha"), dataDir = join(home, "data");
   mkdirSync(repo, { recursive: true });
@@ -61,6 +61,15 @@ test("POST /start during a drain queues any card but Triage, refuses a run on cu
     assert.deepEqual((await request(`/boards/${boardId}/cards/${ready.id}/runs`)).data, [], "no run starts while draining");
     assert.equal((await request(`/boards/${boardId}/cards/${triage.id}/start`, "POST")).status, 400, "a Triage card cannot be queued");
 
+    const blocked = (await request(`/boards/${boardId}/cards`, "POST", { title: "Blocked", body: "" })).data;
+    const base = `/boards/${boardId}/cards/${blocked.id}`;
+    assert.equal((await request(`${base}/status`, "POST", { status: "ready" })).status, 200);
+    assert.equal((await request(`${base}/dependencies`, "POST", { dependsOn: triage.id })).status, 200);
+    const blockedReply = await request(`${base}/start`, "POST");
+    assert.equal(blockedReply.status, 400);
+    assert.match(blockedReply.data.error, /Waiting on 1 unfinished card: Triage/);
+    assert.deepEqual((await request(`${base}/runs`)).data, []);
+
     // The route queues any other card, Done and Running included; the replay at the next listen skips those.
     const card = async (title: string) => (await request(`/boards/${boardId}/cards`, "POST", { title, body: "" })).data as { id: string };
     const done = await card("Done"), running = await card("Running"), review = await card("Review"), waiting = await card("Waiting on GitHub");
@@ -92,7 +101,7 @@ test("POST /start during a drain queues any card but Triage, refuses a run on cu
     child.kill("SIGTERM");
     await exited;
     const board = new Board(join(dataDir, "topiary.sqlite"));
-    try { assert.deepEqual(board.takeQueuedStarts(), [ready.id, done.id, running.id, review.id]); } finally { board.close(); }
+    try { assert.deepEqual(board.listDrainQueuedStarts(), [ready.id, done.id, running.id, review.id]); } finally { board.close(); }
   } finally {
     child.kill("SIGKILL");
     rmSync(home, { recursive: true, force: true });

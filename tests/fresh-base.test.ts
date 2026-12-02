@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { watch } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { Worker, currentMainInstructions } from "../server/worker.js";
 import { Integration } from "../server/integration.js";
@@ -340,18 +341,21 @@ test("bringing a card up to date runs Git off the event loop: a slow merge drive
     const tip = git(f.repo, "rev-parse", "main");
     // A merge driver that waits (at most ten seconds) for the test to let it go, then merges as Git would.
     const started = join(f.dir, "driver-started"), gate = join(f.dir, "driver-gate"), done = join(f.dir, "driver-done"), driver = join(f.dir, "driver.sh");
-    writeFileSync(driver, `#!/bin/sh\ntouch '${started}'\ni=0\nwhile [ ! -f '${gate}' ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done\ntouch '${done}'\nexec git merge-file "$2" "$1" "$3"\n`);
-    chmodSync(driver, 0o755);
-    git(f.repo, "config", "merge.gate.driver", `${shellPath(driver)} %O %A %B`);
+    writeFileSync(driver, `#!/bin/sh\ntouch '${shellPath(started)}'\ni=0\nwhile [ ! -f '${shellPath(gate)}' ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done\ntouch '${shellPath(done)}'\nexec git merge-file "$2" "$1" "$3"\n`);
+    git(f.repo, "config", "merge.gate.driver", `sh '${shellPath(driver)}' %O %A %B`);
     writeFileSync(join(git(f.repo, "rev-parse", "--git-common-dir").replace(/^(?!\/)/, `${f.repo}/`), "info", "attributes"), "merge.txt merge=gate\n");
     const pi = recordingPi(f), worker = new Worker(f.board, f.data, pi.bin);
+    const markers = watch(f.dir, { signal: AbortSignal.timeout(30_000) });
     const run = worker.start(f.board.getCard(card.id)!, "manual", "", undefined, true);
-    assert.equal(run.status, "running", "start returned while Git works");
-    await waitFor(() => existsSync(started));
-    assert.equal(existsSync(done), false, "the server's timers ran while the merge driver waited");
-    assert.equal(existsSync(join(f.dir, "head")), false, "Pi waits for the update");
-    writeFileSync(gate, "");
-    await waitForRun(f.board, run.id);
+    try {
+      assert.equal(run.status, "running", "start returned while Git works");
+      for await (const { filename } of markers) if (filename === "driver-started") break;
+      assert.equal(existsSync(done), false, "the server's timers ran while the merge driver waited");
+      assert.equal(existsSync(join(f.dir, "head")), false, "Pi waits for the update");
+    } finally {
+      writeFileSync(gate, "");
+      await waitForRun(f.board, run.id);
+    }
     assert.equal(pi.head(), tip);
     assert.match(readFileSync(join(worktree, "merge.txt"), "utf8"), /line 1 from main[\s\S]*line 9 from the card/);
   } finally { f.cleanup(); }

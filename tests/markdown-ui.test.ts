@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { chromium, type Browser } from "playwright";
-import { createServer, type ViteDevServer } from "vite";
+import { createServer, type ViteDevServer } from "./vite.js";
 
 let server: ViteDevServer;
 let browser: Browser;

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { chromium } from "playwright";
-import { createServer } from "vite";
+import { createServer } from "./vite.js";
 
 test("a follow-up added from a run report is created with source follow-up, and Details shows a card's source", async () => {
   const server = await createServer({ server: { host: "127.0.0.1", port: 0, strictPort: false } });

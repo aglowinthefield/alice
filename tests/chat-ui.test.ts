@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { chromium, type Locator, type Page, type Route } from "playwright";
-import { createServer } from "vite";
+import { createServer } from "./vite.js";
 import { boards, chat, messages, unreadHarness, waitUntil, fresh, expectEventually } from "./chat-ui-fixture.js";
 
 // The Chat tab's list of chats: listing and topics, unread counts as focus and streams come and go, and discarding

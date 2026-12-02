@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { after, before, test } from "node:test";
 import { chromium, type Browser, type Page } from "playwright";
-import { createServer, type ViteDevServer } from "vite";
+import { createServer, type ViteDevServer } from "./vite.js";
 
 let server: ViteDevServer;
 let browser: Browser;

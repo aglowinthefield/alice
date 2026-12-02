@@ -5,15 +5,14 @@ import { readlinkSync, realpathSync } from "node:fs";
 import { addAgent, type Usage } from "./agent.js";
 import type { CacheUsage } from "./turbo-summary.js";
 import { sharedCacheEnv } from "./shared-cache-env.js";
-import { validateSharedCaches, type SharedCache } from "../shared/shared-caches.js";
-import { defaultChatModel, parseAgentModels, parseBoardAgentModels, resolveAgentModel, validateAgentModel, validateAgentModels, validateBoardAgentModels, type AgentModel, type AgentModels, type AgentPhase, type BoardAgentModels } from "../shared/agent-models.js";
+import { validateSharedCaches } from "../shared/shared-caches.js";
+import { defaultChatModel, parseAgentModels, parseBoardAgentModels, resolveAgentModel, validateAgentModel, validateAgentModels, validateBoardAgentModels, type AgentModel, type AgentPhase } from "../shared/agent-models.js";
 import { githubRepo, parsePullRequestUrl } from "./github-url.js";
 import { atMachineCapacity, atRunCapacity, autoStartRefusal, freeAgentSlots, freeReviewSlots, machineAgentLimit, maxMachineAgents, budgetReached, dailyStartsReached, loopGuards, nextStartAt, runLimits } from "./repo-limits.js";
 import { validateRunCostLimit, validateRunTimeoutMinutes } from "../shared/run-limits.js";
 import { isProviderFailureKind, type ProviderFailureKind } from "./provider-failure.js";
 import { isManualStop, isRunTimeout, summarizeFailure } from "./failure-summary.js";
 import { addWebhookSecret, redact, redactValue, settlePending, splitPending } from "./secrets.js";
-import type { ThemeName } from "../src/themes.js";
 import { parsePlan } from "../src/plan.js";
 import { validateStaleReviewDays } from "../src/stale-review.js";
 import { conflictHotspotCards, conflictHotspotDays, type ConflictHotspot } from "../src/model.js";
@@ -23,17 +22,13 @@ import { parseTime, type StatsInput } from "./stats.js";
 import type { ActiveWork } from "./metrics.js";
 import { migrate } from "./migrate.js";
 import { waitsOnDependencies } from "../shared/card-state.js";
-import type { Card, CardPriority, CardSource, CardStatus, ReviewAction, ReviewWait, Run, UsageFields } from "../shared/wire.js";
+import type { Card, CardPriority, CardSource, CardStatus, ReviewAction, ReviewWait, Run } from "../shared/wire.js";
 export type { Card, CardPriority, CardSource, CardStatus, ReviewAction, ReviewWait, Run };
+import type { Attachment, AutoReviewJob, CardRef, Chat, ChatMessage, ChatPart, DiscussionMessage, MergeFailure, RepoBoard, ReviewComment, TopiarySettings } from "../shared/api.js";
+export type { Attachment, AutoReviewJob, Chat, ChatMessage, ChatPart, DiscussionMessage, MergeFailure, RepoBoard, ReviewComment, TopiarySettings } from "../shared/api.js";
 export { reviewActionLabels } from "../shared/card-state.js";
-export type RepoBoard = { id: string; repo: string; icon: RepoIcon; color: RepoColor; remoteUrl: string; autoReviewEnabled: boolean; autoReviewEnabledAt: string | null; limitsEnabled: boolean; autoReviewConcurrency: number; autoReviewMaxFiles: number; autoReviewMaxPatchChars: number; autoPickupEnabled: boolean; pickupConcurrency: number; pickupDailyLimit: number; autoPickupStarts: number; autoPickupNextAt: string | null; autoPickupEnabledAt: string | null; autoPickupError: string; agentModels: BoardAgentModels; pickupCostBudget: number | null; runCostLimit: number | null; runTimeoutMinutes: number; cost24h: number; autoPickupBudgetReached: boolean; integration: IntegrationMode; integrationError: string; integrationWarning: string; integrationSyncedAt: string | null; integrationChosen: boolean; githubMainProtected: boolean | null; integrationNote: string; pushMainAfterMerge: boolean; autoPullRequestEnabled: boolean; autoPullRequestEnabledAt: string | null; sharedCaches: SharedCache[];
-  /** Days a card may sit in Review before the board marks it stale and the push digest lists it; 0 is off. */
-  staleReviewDays: number };
 /** `local` merges into local main on Approve; `github-pr` opens a PR and waits for it to merge on GitHub. */
 export type IntegrationMode = "local" | "github-pr";
-export type TopiarySettings = { confirmRunStart: boolean; notifyOnReview: boolean; cardDetailsLayout: "dialog" | "side"; theme: ThemeName; density: "compact" | "default" | "cozy"; showCardModels: boolean; agentModels: AgentModels;
-  /** Where run-finished and run-failed messages go, and whether they are plain JSON or Discord embeds; empty is off. */
-  webhookUrl: string; webhookFormat: "json" | "discord"; telemetryEnabled: boolean; maxActiveAgents: number };
 type BoardRow = { id: string; repo: string; icon: RepoIcon; color: RepoColor; remoteUrl: string; autoReviewEnabled: number; autoReviewEnabledAt: string | null; limitsEnabled: number; autoReviewConcurrency: number; autoReviewMaxFiles: number; autoReviewMaxPatchChars: number; autoPickupEnabled: number; pickupConcurrency: number; pickupDailyLimit: number; autoPickupResetRunRowid: number; autoPickupEnabledAt: string | null; autoPickupError: string; agentModels: string; pickupCostBudget: number | null; runCostLimit: number | null; runTimeoutMinutes: number; integration: IntegrationMode; integrationError: string; integrationWarning: string; integrationSyncedAt: string | null; integrationChosen: number; githubMainProtected: number | null; integrationNote: string; pushMainAfterMerge: number; autoPullRequestEnabled: number; autoPullRequestEnabledAt: string | null; sharedCaches: string; staleReviewDays: number };
 const toRepoBoard = (row: BoardRow, starts: string[], cost24h: number): RepoBoard => ({
   id: row.id, repo: row.repo, icon: row.icon, color: row.color, remoteUrl: row.remoteUrl,
@@ -95,54 +90,13 @@ function sourceFromKey(key: string | null): CardSource | null {
   const prefix = key?.match(/^(hermes|plan|follow-up|sentinel|request):/)?.[1];
   return prefix === "request" ? "pr-comment" : prefix ?? null;
 }
-/** A card on the other end of a dependency edge, with enough to show and link it. */
-export type CardRef = { id: string; title: string; status: CardStatus };
 // A dependency is finished once it is Done or archived. Until then the dependent card is blocked.
 const finishedStatuses = "('done', 'archived')";
 type CardRow = Omit<Card, "dependsOn" | "blocked" | "reviewWait" | "reviewQueue" | "reviewAction" | "startQueued" | "startQueuedForSlot" | "locallyMerged" | "planOnly" | "createdCardIds" | "failureSummary"> & { createdCardIds: string | null; dependsOn: string; blocked: number; locallyMerged: number; planOnly: number; failedError: string | null; failedKind: string | null };
-/** A file on a card. `messageId` is set when it was sent with a discussion message. */
-export type Attachment = { id: string; cardId: string; messageId: string | null; name: string; type: string; size: number; createdAt: string;
-  /** The card's run whose agent saved this file with `topiary attach`; null for files a person uploaded. */
-  runId: string | null };
-export type DiscussionMessage = { id: string; cardId: string; role: "user" | "agent" | "error"; body: string; createdAt: string; attachments: Attachment[] };
-/** A board chat: a general agent session about one repo and its board. Pi keeps the conversation; Topiary keeps what to show. */
-/**
- * `title` is the first line of the first message; `topic` is a few-word summary of it, empty until one is written.
- * `model` and `thinking` are this chat's Pi choice; "" leaves that flag to Pi's own default.
- * `unread` counts agent turns that finished while nobody was looking at the chat.
- */
-export type Chat = { id: string; boardId: string; title: string; topic: string; model: string; thinking: AgentModel["thinking"]; unread: number; createdAt: string; updatedAt: string };
-/** What an agent turn did, in order: reply text and the tools it ran. */
-export type ChatPart = { type: "text"; text: string } | { type: "tool"; id: string; name: string; input: string; output: string; status: "running" | "done" | "error" };
-export type ChatMessage = { id: string; chatId: string; role: "user" | "agent" | "error"; body: string; parts: ChatPart[]; createdAt: string };
 export type Approval = { cardId: string; runId: string; candidate: string; preparedHead: string | null; merged: number };
-/**
- * `handoff` is what Topiary posts on the draft pull request it opens when the review leaves the card for a person on a
- * board with automatic pull requests; empty for jobs from before it was kept.
- */
-export type AutoReviewJob = { cardId: string; runId: string; state: "running" | "needs_human" | "approved" | "merged" | "pull_request"; details: string; fingerprint: string;
-  /** The run, tree and diff base the reviewer saw (`run:tree:base`); see the column comment. Empty for older reviews. */
-  work: string; startedAt: string; finishedAt: string | null; agent: string; interruptions: number; requeued: number; changes: string; handoff: string; handoffPending: number;
-  /** JSON list of checks only a person can do, from an approve or needs_human verdict; empty when none. */
-  humanChecks: string;
-  /** JSON list of the indexes into `humanChecks` a person has ticked for this run. */
-  humanChecksTicked: string;
-  /** Goes up on every saved tick and whenever a review replaces the list, so a save sent for an older one is refused. */
-  humanChecksRevision: number;
-  /** Goes up only when a re-review is queued, starts or finishes, so a client knows a list was replaced even when its checks read the same. */
-  humanChecksGeneration: number;
-  /** JSON `{ base, tree, text }`: the merge base, tree and card text a reviewer hand-off judged (see `AutoReview`); empty for every other outcome. */
-  reviewedWork: string;
-  /** The run whose hand-off this row repeats for a later attempt, without an agent review; empty for a real review. */
-  reusedFrom: string;
-  /** The merge base with main and the Git tree a send-back reviewed, so the next review can diff what changed since; empty otherwise. */
-  reviewedBase: string;
-  reviewedTree: string } & UsageFields;
-export type MergeFailure = { cardId: string; files: string[]; details: string };
 export { conflictHotspotDays, type ConflictHotspot };
 // Conflict events older than this are pruned; only the hotspot window reads them.
 const conflictEventRetentionDays = 30;
-export type ReviewComment = { id: string; cardId: string; runId: string; fingerprint: string; path: string; line: number; fileLine: number | null; kind: "add" | "remove" | "context"; code: string; body: string; state: "draft" | "requested"; createdAt: string };
 const boardFields = "id, repo, icon, color, remoteUrl, autoReviewEnabled, autoReviewEnabledAt, limitsEnabled, autoReviewConcurrency, autoReviewMaxFiles, autoReviewMaxPatchChars, autoPickupEnabled, pickupConcurrency, pickupDailyLimit, autoPickupResetRunRowid, autoPickupEnabledAt, autoPickupError, agentModels, pickupCostBudget, runCostLimit, runTimeoutMinutes, integration, integrationError, integrationWarning, integrationSyncedAt, integrationChosen, githubMainProtected, integrationNote, pushMainAfterMerge, autoPullRequestEnabled, autoPullRequestEnabledAt, sharedCaches, staleReviewDays";
 /** Where a card was created: the board's own UI, or anywhere else (CLI, chat, agents, GitHub, plans). */
 export type CardOrigin = "ui" | "api";
@@ -261,14 +215,20 @@ export class Board {
     // for a free run slot like a refused send-back, so a restart never starts more runs than the board and machine allow.
     this.db.exec("BEGIN IMMEDIATE");
     try {
+      // A crash between a provider rejection and its immediate retry leaves the failed run holding the repair.
+      // No retry was retained. Do not let a later start claim that same repair for free.
+      const stranded = this.db.prepare(`SELECT cards.id, conflictRepairRunId FROM cards JOIN runs ON runs.id=conflictRepairRunId
+        WHERE cards.status='failed' AND runs.status='failed'`).all() as { id: string; conflictRepairRunId: string }[];
+      for (const card of stranded) this.settleConflictRepair(card.id, card.conflictRepairRunId, true);
       const runs = this.db.prepare("SELECT id, cardId, attempt, pid, worktree FROM runs WHERE status='running'").all() as Pick<Run, "id" | "cardId" | "attempt" | "pid" | "worktree">[];
       for (const run of runs) {
         this.db.prepare("UPDATE runs SET status='interrupted', error='Server restarted while this run was active', finishedAt=datetime('now') WHERE id=?").run(run.id);
         if (this.getCard(run.cardId)?.status !== "running") continue;
-        if (runProcessAlive(run.pid, run.worktree)) continue; // the bulk update below interrupts the card
+        if (runProcessAlive(run.pid, run.worktree)) { this.settleConflictRepair(run.cardId, run.id, true); continue; } // the bulk update below interrupts the card
         this.db.prepare("UPDATE cards SET status='failed', updatedAt=? WHERE id=?").run(now(), run.cardId);
         const previous = this.db.prepare("SELECT status FROM runs WHERE cardId=? AND attempt<? ORDER BY attempt DESC LIMIT 1").get(run.cardId, run.attempt) as { status: string } | undefined;
         if (previous?.status === "interrupted") {
+          this.settleConflictRepair(run.cardId, run.id, true);
           this.explain(run.cardId, "The server restarted while Pi was running, for the second attempt in a row; its process is gone, so the card waits in Failed");
         } else {
           this.explain(run.cardId, "The server restarted while Pi was running; its process is gone, so the card was released and will start again");
@@ -309,7 +269,12 @@ export class Board {
   cancelQueuedStart(cardId: string): boolean {
     // A cancelled automatic conflict repair loses its merge without Approve; a later start is someone else's run.
     this.db.prepare("DELETE FROM repair_merges WHERE cardId=? AND runId IS NULL").run(cardId);
-    return this.db.prepare("DELETE FROM queued_starts WHERE cardId=?").run(cardId).changes > 0;
+    const removed = this.db.prepare("DELETE FROM queued_starts WHERE cardId=?").run(cardId).changes > 0;
+    if (removed && this.getCiFeedback(cardId)?.source === "conflict") {
+      const holder = this.getCard(cardId)?.conflictRepairRunId;
+      if (holder) this.settleConflictRepair(cardId, holder, true);
+    }
+    return removed;
   }
   isStartQueued(cardId: string): boolean { return !!this.db.prepare("SELECT 1 FROM queued_starts WHERE cardId=?").get(cardId); }
   /** Returns the card ids queued during a restart drain, oldest first, and empties that queue. Starts waiting for a run slot stay. */
@@ -442,8 +407,13 @@ export class Board {
       .run(pr.number, pr.url, pr.state, pr.checks ?? null, pr.error ? redact(pr.error) : null, pr.ciPending ? 1 : 0, cardId);
   }
   /** Approve pushed `runId`'s work to the card's PR. */
-  recordPullRequestPush(cardId: string, runId: string): void {
-    this.db.prepare("UPDATE cards SET prPushedRunId=? WHERE id=?").run(runId, cardId);
+  recordPullRequestPush(cardId: string, runId: string, failed: boolean | null = null): void {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db.prepare("UPDATE cards SET prPushedRunId=? WHERE id=?").run(runId, cardId);
+      if (failed !== null) this.settleConflictRepair(cardId, runId, failed);
+      this.db.exec("COMMIT");
+    } catch (error) { this.db.exec("ROLLBACK"); throw error; }
   }
   /** Remembers Topiary's status comment on the card's PR (`owner/repo#number:commentId`). */
   setPrStatusComment(cardId: string, value: string): void {
@@ -477,7 +447,7 @@ export class Board {
   /**
    * The PR conflicts with main and the conflict is small enough to repair unattended: count a repair round, keep the
    * conflict for the next run, and remember `key` (the PR head) so the same conflict is sent back once. The repair
-   * waits for a run to claim it (`startCiFix`); an earlier repair still unjudged is dropped.
+   * waits for a run to claim it; an earlier repair still unjudged is dropped.
    */
   recordConflictRepair(cardId: string, key: string, headSha: string, files: string[], details: string): void {
     this.db.exec("BEGIN IMMEDIATE");
@@ -517,20 +487,15 @@ export class Board {
     this.db.prepare("UPDATE cards SET conflictRepairMain=? WHERE id=? AND conflictRepairRunId=?").run(mainTip, cardId, runId);
   }
   /**
-   * `runId` hands its conflict repair on without an outcome: the provider kept it from acting, and its feedback goes
-   * to the next run, which claims the repair. The pinned main tip stays for a retry that reuses the same prompt.
-   */
-  releaseConflictRepair(cardId: string, runId: string): void {
-    this.db.prepare("UPDATE cards SET conflictRepairRunId=NULL WHERE id=? AND conflictRepairRunId=?").run(cardId, runId);
-  }
-  /**
    * Records the outcome of the conflict repair `runId` holds, once: `failed` counts it toward
    * `loopGuards.failedConflictRepairs`. Does nothing when `runId` holds no repair, so a run never settles a repair
    * queued after it, and a second call changes nothing.
    */
   settleConflictRepair(cardId: string, runId: string, failed: boolean): void {
-    this.db.prepare("UPDATE cards SET conflictRepairFailures=conflictRepairFailures+?, conflictRepairRunId=NULL, conflictRepairMain=NULL WHERE id=? AND conflictRepairRunId=?")
-      .run(failed ? 1 : 0, cardId, runId);
+    const settled = this.db.prepare(`UPDATE cards SET conflictRepairFailures=conflictRepairFailures+?, conflictRepairRunId=NULL,
+      conflictRepairMain=NULL, conflictRepairKey=CASE WHEN ? THEN conflictRepairKey ELSE NULL END WHERE id=? AND conflictRepairRunId=?`)
+      .run(failed ? 1 : 0, failed ? 1 : 0, cardId, runId);
+    if (settled.changes) this.db.prepare("DELETE FROM ci_feedback WHERE cardId=? AND source='conflict'").run(cardId);
   }
   /**
    * People asked Topiary for changes on the PR (`requests`, as JSON). Keeps them for the card's next run and moves the
@@ -578,19 +543,11 @@ export class Board {
       this.db.exec("COMMIT");
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
   }
-  /**
-   * Hands a run the waiting failures. A CI fix run is also marked, so its result is pushed without Approve; a hook fix
-   * waits for Approve. A conflict repair belongs to the run from here: its outcome is that run's (`settleConflictRepair`).
-   */
+  /** Hands a run the waiting feedback. CI fixes and conflict repairs are pushed without another Approve. */
   startCiFix(cardId: string, runId: string, source: CiFeedbackSource = "ci"): void {
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      // ciFix is 1 for a CI fix and 2 for a conflict repair; both are pushed without Approve.
-      if (source === "ci" || source === "conflict") this.db.prepare("UPDATE runs SET ciFix=? WHERE id=?").run(source === "conflict" ? 2 : 1, runId);
-      if (source === "conflict") this.db.prepare("UPDATE cards SET conflictRepairRunId=? WHERE id=?").run(runId, cardId);
-      this.clearCiFeedback(cardId);
-      this.db.exec("COMMIT");
-    } catch (error) { this.db.exec("ROLLBACK"); throw error; }
+    if (source === "ci" || source === "conflict") this.db.prepare("UPDATE runs SET ciFix=? WHERE id=?").run(source === "conflict" ? 2 : 1, runId);
+    // A conflict is bound in claim's transaction. Keep its feedback durable until its outcome or dismissal.
+    if (source !== "conflict") this.clearCiFeedback(cardId);
   }
   /** Review cards whose refused push or commit is waiting for a run slot to go back to the agent (see `Worker.startHookFix`). */
   listWaitingHookFixes(): Card[] {
@@ -912,7 +869,7 @@ export class Board {
    * Review cards whose pull request Topiary should open without Approve, oldest finished run first. See
    * `setAutoPullRequest`. With auto-review on, the agent reviewer goes first: its approval opens the PR itself, and a
    * card it sends back reruns, so only a run whose review ended in a hand-off to a person (or that no review covers,
-   * because it finished before auto-review was turned on) is a candidate here, and its PR opens as a draft.
+   * because it finished before auto-review was turned on) is a candidate here.
    * Only a card's first PR is opened this way: updating a pushed PR still takes Approve (CI fixes excepted, which
    * GitHub sync pushes), and so does replacing a PR that closed unmerged. Each run is tried once, and a card at most `loopGuards.autoPullRequestPushes` times, so a pre-push
    * hook that keeps refusing the agent's fixes cannot loop forever.
@@ -947,7 +904,12 @@ export class Board {
     const job = this.getAutoReviewJob(run.id);
     return !!job && (job.state !== "needs_human" || (job.changes !== "" && job.handoff === ""));
   }
-  /** What the agent reviewer left for a person on this run, for the draft pull request; null when it never reviewed it. */
+  /** A ready pull request can still be waiting on a person, even when its checks fail. */
+  hasReviewHandoff(cardId: string): boolean {
+    const run = this.db.prepare("SELECT id FROM runs WHERE cardId=? ORDER BY attempt DESC LIMIT 1").get(cardId) as { id: string } | undefined;
+    return !!run && this.autoReviewHandoff(run.id) !== null;
+  }
+  /** What the agent reviewer left for a person on this run, for the pull request; null when it never reviewed it. */
   autoReviewHandoff(runId: string): string | null {
     const job = this.getAutoReviewJob(runId);
     // Requested changes stay on the job for a manual retry; a handoff marks them as findings for a person instead of a rerun.
@@ -1017,7 +979,7 @@ export class Board {
       // Before a pull request exists, an agent review in progress or queued is the agent's turn.
       if (!card.prState && (this.getAutoReviewJob(run.id)?.state === "running" || this.awaitsAutoReview(repoBoard, card.id, run))) return "agent_review";
       if (card.prState === "MERGED") return "github";
-      // A draft opened for a reviewer handoff stays the person's turn until they act on it (a newer run replaces it).
+      // A PR opened for a reviewer handoff stays the person's turn until they act on it (a newer run replaces it).
       if (card.prState === "OPEN" && card.prPushedRunId === run.id && this.autoReviewHandoff(run.id) !== null) return null;
       // A run newer than the pushed one (a CI fix, a rerun) waits for Approve to push it.
       if (card.prState !== "OPEN" || (!card.prOverrideUrl && card.prPushedRunId !== run.id)) return null;
@@ -1033,6 +995,7 @@ export class Board {
     if (card.status !== "review" || wait || run?.status !== "review" || run.changedFiles === null) return null;
     if (this.getApproval(card.id) || this.getMergeFailure(card.id)) return null;
     if (run.changedFiles === 0) return "accept_findings";
+    if (card.prState === "OPEN" && card.prPushedRunId === run.id && this.autoReviewHandoff(run.id) !== null) return "needs_you";
     if (card.prState === "CLOSED" || card.prChecks === "failing") return null;
     const job = this.getAutoReviewJob(run.id);
     if (job?.state === "approved") return "agent_approved";
@@ -1176,7 +1139,7 @@ export class Board {
   }
   /**
    * The reviewer's requested rerun cannot start (not a capacity wait): the completed review becomes a human handoff, so
-   * its requested changes go to the draft pull request as findings and the card no longer waits on a rerun.
+   * its requested changes go to the pull request as findings and the card no longer waits on a rerun.
    */
   handOffSendBack(runId: string, why: string): void {
     const job = this.getAutoReviewJob(runId);
@@ -1186,7 +1149,7 @@ export class Board {
     this.db.prepare("UPDATE auto_review_jobs SET handoff=?, details=? WHERE runId=?")
       .run(`The agent reviewer asked for changes, but Topiary could not start the rerun (${why}):\n\n${reason}${findings ? `\n\n${findings}` : ""}`, `Agent requested changes, but the rerun could not start: ${reason}`.slice(0, 4000), runId);
   }
-  /** The operator approved the draft opened for a handoff: the person has decided, so the handoff no longer waits. */
+  /** The operator approved the PR opened for a handoff: the person has decided, so the handoff no longer waits. */
   resolveHandoff(runId: string): void {
     this.db.prepare("UPDATE auto_review_jobs SET state='pull_request', handoffPending=0 WHERE runId=? AND state='needs_human'").run(runId);
   }
@@ -1616,8 +1579,6 @@ export class Board {
       const card = this.getCard(cardId), run = this.listRuns(cardId)[0];
       if (card?.status !== "review" || run?.id !== runId || run.status !== "review" || this.getApproval(cardId)) throw new Error("Only the latest unapproved review accepts comments");
       if (this.hasRequestedChanges(cardId, runId)) throw new Error("Changes already requested for this review; run Pi again to revise it");
-      const count = this.db.prepare("SELECT COUNT(*) AS n FROM review_comments WHERE cardId=? AND runId=? AND state='draft'").get(cardId, runId) as { n: number };
-      if (count.n >= 25) throw new Error("Limit of 25 draft comments per review");
       const id = randomUUID();
       this.db.prepare("INSERT INTO review_comments(id,cardId,runId,fingerprint,path,line,fileLine,kind,code,body,createdAt) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
         .run(id, cardId, runId, fingerprint, path, line, fileLine, kind, code, redact(body.trim()), now());
@@ -1697,7 +1658,13 @@ export class Board {
     if (last.id === null) throw new Error("No conflicts recorded for that file on this board");
     this.db.prepare("INSERT INTO conflict_hotspot_dismissals(repo, file, lastEventId) VALUES (?, ?, ?) ON CONFLICT(repo, file) DO UPDATE SET lastEventId=excluded.lastEventId").run(repo, file, last.id);
   }
-  clearMergeFailure(cardId: string): void { this.db.prepare("DELETE FROM merge_failures WHERE cardId=?").run(cardId); }
+  clearMergeFailure(cardId: string): void {
+    if (this.getCiFeedback(cardId)?.source === "conflict") {
+      if (this.isStartQueued(cardId)) this.cancelQueuedStart(cardId);
+      this.clearCiFeedback(cardId);
+    }
+    this.db.prepare("DELETE FROM merge_failures WHERE cardId=?").run(cardId);
+  }
   /**
    * A card whose parent merged while Topiary could not touch its worktree (an agent review or approval in progress)
    * waits here to be brought up to date with main later. Returns whether the card was not already waiting.
@@ -1824,6 +1791,12 @@ export class Board {
       const latest = this.db.prepare("SELECT sessionId FROM runs WHERE cardId=? ORDER BY attempt DESC LIMIT 1").get(cardId) as { sessionId: string } | undefined;
       const id = randomUUID(), sessionId = freshSession || recoveryOf ? `topiary-${cardId}-${attempt}` : latest?.sessionId ?? `topiary-${cardId}`;
       this.db.prepare("INSERT INTO runs(id, cardId, attempt, status, sessionId, startedAt, startedBy, recoveryOf, turnsIncomplete, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, cost) VALUES (?, ?, ?, 'running', ?, ?, ?, ?, 0, 0, 0, 0, 0, 0)").run(id, cardId, attempt, sessionId, now(), startedBy, recoveryOf);
+      if (this.getCiFeedback(cardId)?.source === "conflict") {
+        if (this.getMergeFailure(cardId)) {
+          this.startCiFix(cardId, id, "conflict");
+          this.db.prepare("UPDATE cards SET conflictRepairRunId=? WHERE id=?").run(id, cardId);
+        } else this.clearCiFeedback(cardId); // Old dismissal left feedback without diagnostics.
+      }
       // Any start, manual or automatic, uses up a waiting retry; the retry count stays until a run succeeds.
       this.db.prepare("UPDATE cards SET status='running', autoRetryAt=NULL, updatedAt=? WHERE id=?").run(now(), cardId);
       // Running again after the branch's PR closed unmerged makes work for a new PR, which Approve opens, so the card sets the closed one aside.
@@ -1907,7 +1880,7 @@ export class Board {
     if (safe) this.db.prepare("UPDATE runs SET output=? WHERE id=?").run((run.output + safe).slice(-60000), id);
   }
   /** `retryable` is false for a run Topiary or the operator ended (stop, timeout, protocol failure), whatever provider error came before. */
-  finish(id: string, status: "review" | "failed", error: string | null = null, failureKind: ProviderFailureKind | null = null, retryable = true) {
+  finish(id: string, status: "review" | "failed", error: string | null = null, failureKind: ProviderFailureKind | null = null, retryable = true, transferRepair = false) {
     const run = this.getRun(id);
     if (!run || run.status !== "running") return;
     const pending = this.pendingOutput.get(id);
@@ -1934,8 +1907,8 @@ export class Board {
       }
       if (status === "review") this.clearMergeFailure(run.cardId);
       // A conflict repair whose run failed (a fetch error, a stop, the time or cost limit) did not resolve its conflict.
-      // One that reached Review is judged once its result is on the pull request (`GitHubSync.judgeConflictRepair`).
-      if (status === "failed") this.settleConflictRepair(run.cardId, id, true);
+      // One that reached Review is judged once its result is on the pull request (`recordPullRequestPush`).
+      if (status === "failed" && !transferRepair && !retry) this.settleConflictRepair(run.cardId, id, true);
       this.db.exec("COMMIT");
     } catch (err) { this.db.exec("ROLLBACK"); throw err; }
     this.notifyRun("finished", this.getRun(id)!);

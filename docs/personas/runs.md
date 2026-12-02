@@ -22,6 +22,7 @@ What this domain refuses. Each id is written in full as `runs/I1` elsewhere. Ids
 ## Proposed invariants
 
 - Stop and the run timeout end the whole process tree, so no tool keeps running or spending after its run ends. Card 84da10ba is building it; promote once a test enforces it on each platform.
+- Only `server/lifecycle.ts` changes a card's stage (card and run status, approvals, agent review state, queued starts, CI feedback, pull request status), so every start path shares one guard set. Promote once a test refuses those writes elsewhere; see [the lifecycle plan](../lifecycle.md).
 
 ## Standing questions
 

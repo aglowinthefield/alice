@@ -728,6 +728,9 @@ echo '${JSON.stringify({ type: "agent_settled", aborted: false })}'
     }
     await serverStarted(url, child, () => output);
     const boardId = (await request("/boards", "POST", { repo })).data.id as string;
+    // These tests are about the run limit. Auto-review checks every 5 seconds, and on a slow machine a check lands while
+    // the cards wait in Review and hands each one to a person, which hides "waiting on GitHub".
+    assert.equal((await request(`/boards/${boardId}/settings`, "PATCH", { autoReviewEnabled: false })).status, 200);
     const until = async (what: string, check: () => Promise<boolean>) => {
       const deadline = Date.now() + 15_000;
       while (!(await check())) {

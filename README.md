@@ -23,18 +23,7 @@ You write down tasks. Agents work on them in the background, each in its own che
 - **Local.** One server on `127.0.0.1`, one SQLite file, no account.
 - **Parallel.** Several cards can run at once, and cards can wait on other cards.
 
-```mermaid
-flowchart LR
-  you([You]) -->|browser| ui[Board UI]
-  you -->|terminal| cli[topiary]
-  ui --> server
-  cli --> server
-  server[Topiary server<br/>127.0.0.1:4317] --> db[(SQLite)]
-  server -->|one per card| wt[Git worktree<br/>branch topiary/CARD_ID]
-  server -->|spawns| pi[pi agent]
-  pi -->|edits| wt
-  wt -->|Approve and merge into local main| main[local main]
-```
+![You reach the Topiary server from the board or the topiary CLI. The server keeps cards in SQLite, gives each card its own Git worktree, and spawns a pi agent that edits it. Only your approval merges a worktree into local main.](docs/images/architecture.svg)
 
 ## Problems it solves
 
@@ -97,7 +86,7 @@ npm run format         # fixes formatting in the covered frontend files
 
 - Found a bug? Open an issue with the [bug report form](.github/ISSUE_TEMPLATE/bug.yml); it asks for your version, OS, `topiary doctor` output and logs.
 - Keep a change focused on one thing, and add or update a test for behavior you change.
-- A schema change is a new file in `server/migrations`, named by the current UTC time (`20261128T1530-add-priority.ts`), whose default export is a plain synchronous function that changes the database. It imports only `node:` modules and copies any app value it needs, such as a default, so a later app change can't change what it writes. Each runs once, in its own transaction, in filename order, after `00000000T0000-baseline.ts`. Never edit one that has shipped.
+- A schema change is a new file in `server/migrations`, named by the current UTC time (`20261128T1530-add-priority.ts`), whose default export is a plain synchronous function that changes the database. It imports only `node:` modules and copies any app value it needs, such as a default, so a later app change can't change what it writes. Each runs once, in filename order, after `00000000T0000-baseline.ts`. A start runs every pending one in a single transaction, after copying the database to `<data dir>/backups/`, so a failure leaves the database as it was and the server refuses to start, naming the copy. Never edit one that has shipped.
 - The formatter check covers the board, card details, review, attempts, usage, API, and model modules. It doesn't cover server or test files yet.
 - Tests never touch repositories you've added to Topiary.
 - By contributing, you agree that your work is licensed under the [Functional Source License, Version 1.1, ALv2 Future License](LICENSE) (FSL-1.1-ALv2).

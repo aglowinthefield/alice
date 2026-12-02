@@ -8,7 +8,7 @@ import { Integration, PushHookError, type CommitHookError } from "../server/inte
 import { Readiness } from "../server/readiness.js";
 import { AutoReview } from "../server/auto-review.js";
 import { GitHub, GitHubSync, detectGithubIntegration } from "../server/github.js";
-import { diffSummary, draftPrompt, draftPullRequest, maxDraftPatchChars, readPullRequestRules, type PullRequestRules } from "../server/pr-draft.js";
+import { draftPrompt, draftPullRequest, maxDraftSummaryChars, readPullRequestRules, type PullRequestRules } from "../server/pr-draft.js";
 import type { Card, Run } from "../server/board.js";
 import { semanticTitleProblem } from "../src/pr-title.js";
 import { addWebhookSecret } from "../server/secrets.js";
@@ -60,15 +60,15 @@ function landPullRequestRules(f: Fixture) {
 /** A tool-free Pi stand-in that records its arguments and replies with one JSON draft. */
 function fakeDrafter(f: Fixture, reply: string) {
   const path = join(f.dir, "pi-drafter"), event = (value: unknown) => JSON.stringify(value).replace(/'/g, "'\\''");
-  writeFileSync(path, `#!/bin/sh\nprintf '%s\\n' "$@" > "${join(f.dir, "drafter-args")}"\nprintf '%s\\n' '${event({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: reply }] } })}' '${event({ type: "agent_settled", aborted: false })}'\n`);
+  // It keeps its arguments, then the prompt, which Topiary sends on stdin.
+  writeFileSync(path, `#!/bin/sh\n{ printf '%s\\n' "$@"; cat; } > "${join(f.dir, "drafter-args")}"\nprintf '%s\\n' '${event({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: reply }] } })}' '${event({ type: "agent_settled", aborted: false })}'\n`);
   chmodSync(path, 0o755);
   return { path, args: () => readFileSync(join(f.dir, "drafter-args"), "utf8") };
 }
 
 async function draftFor(f: Fixture, cardId: string, piBin: string) {
   const card = f.board.getCard(cardId)!, run = f.board.listRuns(cardId)[0];
-  const patch = new Integration(f.board, f.data).review(card).files.map(file => file.patch).join("\n");
-  return draftPullRequest({ card, run, worktree: run.worktree!, patch, piBin, models: [] });
+  return draftPullRequest({ card, run, worktree: run.worktree!, diff: chars => new Integration(f.board, f.data).draftDiff(card, chars), piBin, models: [] });
 }
 
 test("semantic PR rules: read from the workflow step's own types and scopes, and titles are checked against them", () => {
@@ -146,6 +146,24 @@ test("github-pr: with a PR template and a semantic-PR check, Approve drafts from
     const afterRead = await draftFor(f, card.id, reading);
     assert.doesNotMatch(afterRead.problem, /did not finish/);
     assert.equal(afterRead.title, "feat(web): add feature file");
+  } finally { f.cleanup(); }
+});
+
+test("github-pr: a diff past the diff viewer's 200-file cap still gets a drafted pull request", async () => {
+  const f = fixture();
+  try {
+    landPullRequestRules(f);
+    const card = await reviewedCard(f, "Add many files");
+    const worktree = join(f.data, "worktrees", card.id);
+    for (let i = 0; i < 250; i++) writeFileSync(join(worktree, `generated-${i}.txt`), `line ${i}\n`);
+    assert.throws(() => new Integration(f.board, f.data).review(card), /more than 200 changed files/, "the viewer keeps its cap");
+    const drafter = fakeDrafter(f, JSON.stringify({ title: "feat(web): add many files", body: "Summary\n\n- Adds files." }));
+    const draft = await draftFor(f, card.id, drafter.path);
+    assert.equal(draft.problem, "");
+    assert.equal(draft.source, "agent");
+    const args = drafter.args();
+    assert.equal(args.match(/^(feature|generated-\d+)\.txt \(\+1 -0\)$/gm)?.length, 251, "every file is listed");
+    assert.match(args, /rest of the patch is not shown/);
   } finally { f.cleanup(); }
 });
 
@@ -492,13 +510,14 @@ test("publish as PR: refused on a local board and for a branch carrying other lo
   } finally { f.cleanup(); }
 });
 
-test("the PR drafter gets a summary of every file and only the start of a large patch", () => {
-  const patch = `File: a.ts\ndiff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1,2 @@\n-old\n+new\n+more\nFile: b.ts\n${"+x\n".repeat(maxDraftPatchChars)}`;
-  assert.equal(diffSummary(patch), `a.ts (+2 -1)\nb.ts (+${maxDraftPatchChars} -0)`);
-  const prompt = draftPrompt({ title: "t", body: "b" } as Card, { output: "" } as Run, { template: null, semantic: null } as PullRequestRules, patch);
-  assert.match(prompt, /<diff-summary>\na\.ts \(\+2 -1\)\nb\.ts/);
-  assert.match(prompt, /more characters not shown/);
-  assert.ok(prompt.length < maxDraftPatchChars + 4000);
+test("the PR drafter lists the files that fit and counts the rest, and marks a cut patch", () => {
+  const files = Array.from({ length: 2000 }, (_, i) => `src/file-${i}.ts (+1 -0)`);
+  const prompt = draftPrompt({ title: "t", body: "b" } as Card, { output: "" } as Run, { template: null, semantic: null } as PullRequestRules, { files, patch: "diff --git a/x b/x", truncated: true });
+  assert.match(prompt, /<diff-summary>\nsrc\/file-0\.ts \(\+1 -0\)\n/);
+  const shown = prompt.match(/src\/file-\d+\.ts/g)!.length;
+  assert.match(prompt, new RegExp(`… and ${2000 - shown} more files\n</diff-summary>`));
+  assert.match(prompt, /rest of the patch is not shown/);
+  assert.ok(prompt.length < maxDraftSummaryChars + 4000);
 });
 
 test("github-pr: Git refusing a push because origin moved during it overwrites nothing and is not retried", async () => {

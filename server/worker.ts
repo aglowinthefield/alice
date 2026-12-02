@@ -95,6 +95,11 @@ function revParseOrEmpty(cwd: string, ref: string): string {
 }
 const RECOVERY = "The earlier Pi session for this card was rejected by the model provider (invalid message history), so this is a fresh session that has none of its conversation. The card's worktree, branch and uncommitted edits are untouched and may hold that session's partial work: check `git status` and `git diff` first and build on them rather than starting over. Do not discard or reset existing changes. ";
 
+/**
+ * A longer work prompt goes to Pi in a file. Windows caps a whole command line at 32,767 characters and its quoting can
+ * double a prompt's length, so this leaves about 2,000 for the other arguments; Linux allows 128 KiB per argument.
+ */
+const maxInlinePromptChars = 15_000;
 /** Sent instead of the task prompt to the attempt that continues a timed-out run's session, which already holds the task. */
 export function continuationMessage(timedOut: Run): string {
   return `You ran out of time on the previous attempt: Topiary stopped attempt ${timedOut.attempt} at its run time limit. This attempt continues the same session with a fresh time limit, so the earlier instruction to stop starting new work no longer applies. Check \`git status\` and \`git diff\` to see where the work stands, then finish the remaining work and write your report as the first message of this session describes: what changed, what you verified, what remains, and any Follow-ups.`;
@@ -219,11 +224,12 @@ export class Worker {
       : `Attempt ${timedOut.attempt} timed out, but its Pi session ${timedOut.sessionFile ? `file ${timedOut.sessionFile} is missing or unreadable` : "was never recorded"}, so this attempt starts a fresh session with the whole task.\n`);
     // A pull request's conflict repair belongs to this run from its claim, so a failure on any path below (a fetch error,
     // say) is the repair's outcome.
-    const repair = !!conflict && ciFeedback?.source === "conflict";
-    if (repair) this.board.startCiFix(card.id, run.id, "conflict");
+    const repair = run.ciFix === 2;
     const prMode = this.board.integrationFor(card.repo) === "github-pr";
     let created = false;
     let mainMerged = "";
+    const mainRef = prMode ? "origin/main" : "main";
+    let mainTip: string | null = null;
     try {
       if (existsSync(worktree) && realpathSync.native(git("worker.start.worktree-top", worktree, "rev-parse", "--show-toplevel")) !== realpathSync.native(worktree)) throw new Error("Existing path is not the card worktree");
       mkdirSync(join(this.dataDir, "worktrees"), { recursive: true });
@@ -232,15 +238,12 @@ export class Worker {
       if (!existsSync(worktree)) { git("worker.start.worktree", root, "worktree", "add", "-b", branch, worktree, prMode ? "origin/main" : this.localBase(run, root)); created = true; }
       else if (prMode && !conflict && ciFeedback?.source === "ci") mainMerged = this.mergeMainForCiFix(run, worktree);
       else if (prMode && !conflict) this.rebaseRetry(card, run, worktree, branch);
+      if (conflict) mainTip = git("worker.start.main", root, "rev-parse", mainRef);
+      if (repair) this.board.pinConflictRepair(card.id, run.id, mainTip!);
     } catch (error) {
       this.board.finish(run.id, "failed", error instanceof Error ? error.message : String(error));
       return this.board.getRun(run.id)!;
     }
-    // A github-pr card conflicts with origin/main (fetched above), not with the local checkout's main.
-    const mainRef = prMode ? "origin/main" : "main";
-    const mainTip = conflict ? git("worker.start.main", root, "rev-parse", mainRef) : null;
-    // The repair is judged against the tip it is told to merge, not the tip main had when it was queued.
-    if (repair) this.board.pinConflictRepair(card.id, run.id, mainTip!);
     // Topiary pushes this work through the repository's pre-push hook after Approve. A check the agent could have run
     // here otherwise surfaces only then, as another full round.
     const hookCheck = prMode || this.board.boardForRepo(card.repo)?.pushMainAfterMerge
@@ -421,12 +424,15 @@ export class Worker {
     // The wrap-up extension watches this file; Topiary writes it once, shortly before the run timeout.
     const wrapUpFile = join(this.dataDir, "wrap-up", run.id);
     // The extension writes Pi's session file path here at startup.
-    const sessionRecord = `${wrapUpFile}.session`;
+    const sessionRecord = `${wrapUpFile}.session`, promptFile = `${wrapUpFile}.prompt.md`;
     try {
       mkdirSync(join(this.dataDir, "wrap-up"), { recursive: true });
       const models = piModelArgs(this.board.agentModelFor(card.repo, phase, run.attempt));
+      // Pi reads an `@file` argument into the first message, inside a <file> tag; see maxInlinePromptChars.
+      if (prompt.length > maxInlinePromptChars) writeFileSync(promptFile, prompt);
+      const promptArg = prompt.length > maxInlinePromptChars ? `@${promptFile}` : prompt;
       // IMPRESSION_SESSION=read: the agent gets Impression's memories, but its transcript is never uploaded or extracted.
-      child = spawnTree(this.piBin, ["--mode", "json", "--session-id", run.sessionId, ...models, "-e", wrapUpExtension, "--", prompt], { cwd: worktree, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...this.board.sharedCacheEnvFor(card.repo), ...(this.attach && { ...this.attach.env, TOPIARY_RUN_ID: run.id }), IMPRESSION_SESSION: "read", TOPIARY_WRAP_UP_FILE: wrapUpFile, TOPIARY_SESSION_RECORD: sessionRecord } });
+      child = spawnTree(this.piBin, ["--mode", "json", "--session-id", run.sessionId, ...models, "-e", wrapUpExtension, "--", promptArg], { cwd: worktree, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...this.board.sharedCacheEnvFor(card.repo), ...(this.attach && { ...this.attach.env, TOPIARY_RUN_ID: run.id }), IMPRESSION_SESSION: "read", TOPIARY_WRAP_UP_FILE: wrapUpFile, TOPIARY_SESSION_RECORD: sessionRecord } });
     } catch (error) { this.board.finish(run.id, "failed", String(error)); return this.board.getRun(run.id)!; }
     this.active.set(run.id, child);
     if (child.pid) this.board.attach(run.id, child.pid, worktree);
@@ -541,7 +547,7 @@ export class Worker {
     const cleanUpWrapUp = () => {
       try { const file = readFileSync(sessionRecord, "utf8").trim(); if (file) this.board.recordSessionFile(run.id, file); }
       catch { /* Pi never started its session, or an older extension ran; the next attempt after a timeout starts fresh. */ }
-      for (const path of [wrapUpFile, `${wrapUpFile}.tmp`, `${wrapUpFile}.delivered`, sessionRecord]) rmSync(path, { force: true });
+      for (const path of [wrapUpFile, `${wrapUpFile}.tmp`, `${wrapUpFile}.delivered`, sessionRecord, promptFile]) rmSync(path, { force: true });
     };
     child.on("error", (error) => { clearTimeout(wrapUpTimer); cleanUpWrapUp(); this.live.delete(run.id); this.board.finish(run.id, "failed", `Pi could not start: ${error.message}`); });
     child.on("close", (code, signal) => {
@@ -567,23 +573,24 @@ export class Worker {
       const blocked = !ok && isOutputDuplicationBlock(terminalModelError) && taskPrompt.includes(NARRATION);
       const rejected = !ok && failureKind === "invalid-history";
       if (blocked && !reason) this.board.append(run.id, "\nAnthropic blocked this request as reverse engineering. Topiary will retry once in a fresh session without the narration instruction.\n");
-      // The provider kept this run from acting on its conflict repair, which goes on with the feedback below (to the
-      // retry, or the next run), so the run's failure is not the repair's outcome.
-      if ((blocked || rejected) && handedOff?.source === "conflict") this.board.releaseConflictRepair(card.id, run.id);
+      const transferRepair = handedOff?.source === "conflict" && !reason && !this.draining && (blocked || (rejected && !run.recoveryOf));
       // Pi exits 0 and settles even when the provider rejected its last request, so a provider failure leads the text
       // and the exit status only follows as detail; it must never read as a clean exit.
       const exit = `Pi exited (${signal ?? code ?? "unknown"})${termination}; ${settled ? "settled" : "no settlement event"}`;
       const failure = overLimit ? `${overLimit}; ${exit}` : terminalModelError ? `${terminalModelError} [${failureKind}: ${describeProviderFailure(failureKind!)}]; ${exit}` : exit;
-      this.board.finish(run.id, ok ? "review" : "failed", ok ? null : `${failure}${protocolError ? `; ${protocolError}` : ""}${stderr.trim() ? `; stderr: ${stderr.trim().slice(-1500)}` : ""}`, ok ? null : failureKind, !overLimit && !reason && !signal && !protocolError && code === 0);
+      this.board.finish(run.id, ok ? "review" : "failed", ok ? null : `${failure}${protocolError ? `; ${protocolError}` : ""}${stderr.trim() ? `; stderr: ${stderr.trim().slice(-1500)}` : ""}`, ok ? null : failureKind, !overLimit && !reason && !signal && !protocolError && code === 0, transferRepair);
       if (!ok) console.error(`Pi exit for run ${run.id}: pid=${child.pid ?? "unknown"} code=${code ?? "null"} signal=${signal ?? "null"} source=${reason ?? "unknown"} elapsedMs=${Date.now() - startedAt}`);
       if (stderr) console.error(`Pi diagnostics for run ${run.id}:`, stderr);
       // A run Topiary terminated (the operator's Stop, a timeout) is never followed by an automatic attempt, whatever the
       // stream reported before it ended; the board's backoff retry gets the same rule through finish's `retryable`. The
       // feedback the run took goes back to the card when the provider kept the session from acting on it, so the run a
       // person starts next gets it, as the automatic attempt would have.
-      if (reason) { if (handedOff && (blocked || rejected)) this.board.restoreCiFeedback(card.id, handedOff); }
-      else if (blocked) this.retryWithoutNarration(card, run, worktree, taskPrompt.replace(NARRATION, PLAIN_RETRY), phase, handedOff);
-      else if (rejected) this.recoverAfterRejection(card, run, handedOff);
+      const retryFeedback = handedOff?.source === "conflict" && !transferRepair ? undefined : handedOff;
+      if (reason) { if (retryFeedback && (blocked || rejected)) this.board.restoreCiFeedback(card.id, retryFeedback); }
+      else if (blocked) this.retryWithoutNarration(card, run, worktree, taskPrompt.replace(NARRATION, PLAIN_RETRY), phase, retryFeedback);
+      else if (rejected) this.recoverAfterRejection(card, run, retryFeedback);
+      // If the retry claimed this repair its id changed; otherwise this was its terminal failure.
+      if (transferRepair) this.board.settleConflictRepair(card.id, run.id, true);
     });
     return this.board.getRun(run.id)!;
   }
@@ -630,9 +637,8 @@ export class Worker {
       this.board.noteCard(card.id, `Anthropic blocked attempt ${blocked.attempt} as reverse engineering; Topiary could not retry without narration: ${error instanceof Error ? error.message : String(error)}`);
       return;
     }
-    // Read afresh: `blocked` is the run as claimed, before `startCiFix` marked it a CI fix or conflict repair.
-    const ciFix = this.board.getRun(blocked.id)?.ciFix;
-    if (ciFix) this.board.startCiFix(card.id, run.id, ciFix === 2 ? "conflict" : "ci");
+    // claim already transferred a conflict repair. CI feedback was consumed before the blocked run launched.
+    if (this.board.getRun(blocked.id)?.ciFix === 1) this.board.startCiFix(card.id, run.id, "ci");
     this.board.append(run.id, `Retry of attempt ${blocked.attempt}, which Anthropic blocked as reverse engineering. This attempt runs in a fresh session without the narration instruction, so the live status line shows only tool activity.\n`);
     this.launchPi(card, run, worktree, prompt, phase, handedOff);
   }

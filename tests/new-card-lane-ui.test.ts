@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { chromium, type Browser, type Page, type Route } from "playwright";
-import { createServer } from "vite";
+import { createServer } from "./vite.js";
 
 const card = (id: string, status: string, title: string) => ({
   id,

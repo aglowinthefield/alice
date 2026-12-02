@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { chromium } from "playwright";
-import { createServer } from "vite";
+import { createServer } from "./vite.js";
 
 // The browser half of Web Push. The push service itself is out of reach in a test, so the service worker container
 // and push manager are stand-ins; the subscription Topiary saves and the card a clicked notification opens are real.

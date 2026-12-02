@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { chromium } from "playwright";
-import { createServer } from "vite";
+import { createServer } from "./vite.js";
 
 test("new cards from elsewhere badge the sidebar, then highlight on the board and clear once opened", async () => {
   const server = await createServer({

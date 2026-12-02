@@ -1,9 +1,9 @@
-import type { AutoReviewJob, Card, CardEvent, CardStatus, CloseReason, Run } from "./board.js";
+import type { AutoReviewJob, Card, CardEvent, CloseReason, Run } from "./board.js";
 
 const closeReasonLabels: Record<CloseReason, string> = { duplicate: "Duplicate", "wrong-approach": "Wrong approach", "not-needed": "Not needed", superseded: "Superseded", other: "Other" };
 
-/** One line in a card's history, oldest first. `from`/`to` are set when the line is a status change. */
-export type CardHistoryEntry = { at: string; from: CardStatus | null; to: CardStatus | null; text: string; detail?: string };
+export type { CardHistoryEntry } from "../shared/api.js";
+import type { CardHistoryEntry } from "../shared/api.js";
 
 /**
  * A card's history: when it was created, every status change with its reason, notes such as a failed restart, and the

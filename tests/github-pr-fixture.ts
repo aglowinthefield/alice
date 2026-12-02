@@ -15,7 +15,7 @@ import { GitHub, GitHubSync, type PullRequest } from "../server/github.js";
 // in prs.json, logs each call to calls.log, fails every call but --version while auth-fail exists, and fails the batched
 // `pr list` (no --head) with GitHub's 504 while list-fail exists. `gh api` answers main's rulesets from rules.json
 // (none by default) and its branch protection from protection.json (unprotected by default).
-const fakeGh = `#!/usr/bin/env node
+export const fakeGh = `#!/usr/bin/env node
 const fs = require("node:fs"), path = require("node:path");
 const dir = process.env.FAKE_GH_DIR, args = process.argv.slice(2), file = path.join(dir, "prs.json");
 fs.appendFileSync(path.join(dir, "calls.log"), JSON.stringify(args) + "\\n");

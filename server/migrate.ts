@@ -2,6 +2,7 @@ import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { constants, DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
+import { backupDatabase } from "./backup.js";
 import { nodeTooOld } from "./platform.js";
 
 /**
@@ -36,7 +37,11 @@ const dir = join(import.meta.dirname, "migrations");
 export const migrations: Migration[] = await Promise.all(migrationOrder(readdirSync(dir)).map(async file =>
   ({ name: file.slice(0, -3), up: (await import(pathToFileURL(join(dir, file)).href)).default })));
 
-/** Runs each migration the database hasn't recorded, each in its own transaction. A failure rolls that one back and stops. */
+/**
+ * Runs every migration the database hasn't recorded, together in one transaction, after copying the database to
+ * `backups/` beside it. A failure rolls them all back, so the database is left as it was, and the error names the copy.
+ * Refuses a database whose user_version is above what this code knows, since a newer release changed its schema.
+ */
 export function migrate(db: DatabaseSync, list: Migration[] = migrations): void {
   // The runner's transaction guard is setAuthorizer, so on older Node every start would fail inside the first migration.
   const tooOld = nodeTooOld(process.versions.node);
@@ -46,29 +51,41 @@ export function migrate(db: DatabaseSync, list: Migration[] = migrations): void 
     throw new Error(`Migration ${name} must export a plain synchronous function, not an async function or a generator`);
   const path = db.location();
   if (!path) throw new Error("Migrations need a database file");
+  // Running on a schema this code has never seen could misread or overwrite what a newer release wrote.
+  const found = (db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version, known = legacyVersions + list.length;
+  if (found > known) throw new Error(`The database at ${path} is at schema version ${found}, but this Topiary only knows up to version ${known}. A newer Topiary has upgraded it, so update Topiary rather than run this older release against it.`);
   const applied = (conn: DatabaseSync) => new Set(conn.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='migrations'").get()
     ? (conn.prepare("SELECT name FROM migrations").all() as { name: string }[]).map(row => row.name) : []);
-  for (const { name, up } of list.filter(migration => !applied(db).has(migration.name))) {
-    // Each migration gets its own connection, closed when it returns, so a connection, statement or promise it kept
-    // can't write afterwards. While it runs, only the runner may end the transaction.
-    const conn = new DatabaseSync(path);
-    try {
-      conn.exec("BEGIN IMMEDIATE");
-      // Another process may have run it while this one waited for the write lock.
-      if (!applied(conn).has(name)) {
-        conn.setAuthorizer(action => action === constants.SQLITE_TRANSACTION ? constants.SQLITE_DENY : constants.SQLITE_OK);
-        const result: unknown = up(conn);
-        if (typeof (result as PromiseLike<unknown> | undefined)?.then === "function") throw new Error("it returned a promise; migrations must be synchronous");
-        conn.setAuthorizer(null);
-        if (!conn.isTransaction) throw new Error("it ended the transaction itself");
-        conn.prepare("INSERT INTO migrations (name, appliedAt) VALUES (?, ?)").run(name, new Date().toISOString());
-        conn.exec(`PRAGMA user_version = ${legacyVersions + applied(conn).size}`);
-      }
-      conn.exec("COMMIT");
-    } catch (error) {
-      // A statement such as INSERT OR ROLLBACK may already have ended the transaction, and the migration may have closed the connection.
-      if (conn.isOpen) { conn.setAuthorizer(null); if (conn.isTransaction) conn.exec("ROLLBACK"); }
-      throw new Error(`Migration ${name} failed: ${(error as Error).message}`, { cause: error });
-    } finally { if (conn.isOpen) conn.close(); }
-  }
+  const pending = list.filter(migration => !applied(db).has(migration.name));
+  if (!pending.length) return;
+  // A new database has nothing worth copying.
+  const backup = db.prepare("SELECT 1 FROM sqlite_master LIMIT 1").get() ? backupDatabase(path) : null;
+  // The migrations get their own connection, closed when they finish, so a connection, statement or promise one kept
+  // can't write afterwards. While one runs, only the runner may end the transaction.
+  const conn = new DatabaseSync(path);
+  let running = pending[0].name;
+  try {
+    conn.exec("BEGIN IMMEDIATE");
+    // Another process may have run some while this one waited for the write lock.
+    const done = applied(conn);
+    for (const { name, up } of pending.filter(migration => !done.has(migration.name))) {
+      running = name;
+      conn.setAuthorizer(action => action === constants.SQLITE_TRANSACTION ? constants.SQLITE_DENY : constants.SQLITE_OK);
+      const result: unknown = up(conn);
+      if (typeof (result as PromiseLike<unknown> | undefined)?.then === "function") throw new Error("it returned a promise; migrations must be synchronous");
+      conn.setAuthorizer(null);
+      if (!conn.isTransaction) throw new Error("it ended the transaction itself");
+      conn.prepare("INSERT INTO migrations (name, appliedAt) VALUES (?, ?)").run(name, new Date().toISOString());
+      conn.exec(`PRAGMA user_version = ${legacyVersions + applied(conn).size}`);
+    }
+    conn.exec("COMMIT");
+  } catch (error) {
+    // A statement such as INSERT OR ROLLBACK may already have ended the transaction, and writes after it committed on
+    // their own. The migration may also have closed the connection, which rolls the transaction back.
+    const ended = conn.isOpen && !conn.isTransaction;
+    if (conn.isOpen) { conn.setAuthorizer(null); if (conn.isTransaction) conn.exec("ROLLBACK"); }
+    const outcome = ended ? "It ended the transaction itself, so writes after that may have been kept" : "No migration was applied";
+    const kept = backup ? `. ${outcome}; the copy taken before migrating is ${backup}` : "";
+    throw new Error(`Migration ${running} failed: ${(error as Error).message}${kept}`, { cause: error });
+  } finally { if (conn.isOpen) conn.close(); }
 }

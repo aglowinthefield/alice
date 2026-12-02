@@ -10,12 +10,8 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 // own files, the src modules it imports, dependencies, scripts) needs a restart, which the caller does after
 // draining active runs; the timer installs those only while nothing is running.
 
-export type UpdateCommit = { sha: string; subject: string };
-/**
- * `restart`: whether installing the pending commits restarts the server (and so waits for active runs).
- * `ui`: the commit the served UI was built from; it changes when a UI-only update is swapped in, so open pages reload.
- */
-export type UpdateState = { commits: UpdateCommit[]; installing: boolean; error: string | null; restart: boolean; ui: string | null };
+export type { UpdateCommit, UpdateState } from "../shared/api.js";
+import type { UpdateCommit, UpdateState } from "../shared/api.js";
 type Install = () => Promise<void>;
 
 /** Runs `scripts/update.sh install` (fast-forward, npm install, UI build into dist-next) in `root`. */

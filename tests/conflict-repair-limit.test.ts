@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { chmodSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { AutoPickup } from "../server/auto-pickup.js";
 import { Worker } from "../server/worker.js";
 import { Integration } from "../server/integration.js";
 import { GitHubSync } from "../server/github.js";
@@ -23,6 +24,8 @@ function repairingSync(f: Fixture, script: string, beforeStart: () => void = () 
   return new GitHubSync(f.board, f.data, f.github, undefined, 60_000, card => { beforeStart(); return worker.start(card); },
     card => integration.openPullRequest(card, integration.review(card).fingerprint, f.github, undefined, "ci-fix"));
 }
+const providerBlock = JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage: "This request was blocked as it seems to violate Anthropic's Terms of Service restrictions on reverse engineering or duplicating model outputs." } });
+
 /** A repair that merges main and keeps both sides of feature.txt, as one that resolves its conflict does. */
 const mergeRepair = `git merge origin/main >/dev/null 2>&1\n{ git show origin/main:feature.txt; echo card; } > feature.txt\ngit add feature.txt\ngit -c user.name=t -c user.email=t@t commit -qm resolve`;
 /** A repair that takes main's side of feature.txt in a plain commit, without merging main. */
@@ -97,7 +100,7 @@ test("github-pr: a conflict repair waiting for a run slot is not charged with th
     full = false;
     await repairRound(f, sync, card.id, 3);
     after = f.board.getCard(card.id)!;
-    assert.equal(after.conflictRepairRunId, f.board.listRuns(card.id)[0].id, "the run that took the queued repair holds it");
+    assert.equal(after.conflictRepairRunId, null, "publishing settled the queued repair");
     assert.equal(after.conflictRepairFailures, 0);
   } finally { f.cleanup(); }
 });
@@ -130,7 +133,6 @@ test("github-pr: a conflict repair is judged against the main tip its run repair
   try {
     const { card, pr } = await conflictingPr(f, "feature.txt", "main 1\n");
     const fixed = await repairRound(f, sync, card.id, 2);
-    assert.equal(f.board.getCard(card.id)!.conflictRepairMain, git(f.origin, "rev-parse", "main"), "pinned to the tip the run fetched");
     assert.equal(git(f.origin, "show", `${fixed}:feature.txt`), "main 2");
     f.setPrs([{ ...pr, headRefOid: fixed, mergeable: "MERGEABLE", statusCheckRollup: [] }]);
     await sync.syncBoard(f.repoBoard.id);
@@ -143,9 +145,8 @@ test("github-pr: a conflict repair is judged against the main tip its run repair
 test("github-pr: a conflict repair the provider blocks goes to its retry without counting as failed", async () => {
   const f = fixture();
   const once = join(f.dir, "once");
-  const blocked = JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage: "This request was blocked as it seems to violate Anthropic's Terms of Service restrictions on reverse engineering or duplicating model outputs." } });
   // The first repair call is blocked; the retry without narration merges main.
-  const sync = repairingSync(f, `if [ ! -f '${once}' ]; then touch '${once}'; printf '%s\\n' '${blocked.replace(/'/g, "'\\''")}'; exit 0; fi\n${mergeRepair}`);
+  const sync = repairingSync(f, `if [ ! -f '${once}' ]; then touch '${once}'; printf '%s\\n' '${providerBlock.replace(/'/g, "'\\''")}'; exit 0; fi\n${mergeRepair}`);
   try {
     const { card, pr } = await conflictingPr(f, "feature.txt", "main 1\n");
     await sync.syncBoard(f.repoBoard.id);
@@ -214,5 +215,105 @@ test("github-pr: a pull request whose conflict repairs stopped at three under th
     const after = f.board.getCard(card.id)!;
     assert.equal(after.conflictRepairs, 4);
     assert.equal(after.prError, null);
+  } finally { f.cleanup(); }
+});
+
+test("dismissing the tenth queued repair starts no run, even when another conflict follows", async () => {
+  const f = fixture();
+  let starts = 0;
+  const sync = new GitHubSync(f.board, f.data, f.github, undefined, 60_000, () => { starts++; throw new Error("board full"); });
+  try {
+    const { card, pr } = await conflictingPr(f, "feature.txt", "main\n");
+    setCardColumns(f, card.id, { conflictRepairs: 9 });
+    await sync.syncBoard(f.repoBoard.id);
+    assert.equal(starts, 1);
+    f.board.clearMergeFailure(card.id);
+    for (let i = 0; i < 2; i++) await sync.syncBoard(f.repoBoard.id);
+    const tree = join(f.data, "worktrees", card.id);
+    git(tree, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-qm", "follow-up");
+    git(tree, "push", "origin", "HEAD");
+    f.setPrs([{ ...pr, headRefOid: git(tree, "rev-parse", "HEAD"), mergeable: "CONFLICTING" }]);
+    await sync.syncBoard(f.repoBoard.id);
+    assert.equal(starts, 1, "neither the dismissed conflict nor the new one started work");
+    assert.equal(f.board.getCard(card.id)!.conflictRepairs, 10);
+    assert.match(f.board.getCard(card.id)!.prError ?? "", /10 times/);
+  } finally { f.cleanup(); }
+});
+
+test("a later conflicting push cannot change the published repair's outcome", async () => {
+  const f = fixture();
+  const sync = repairingSync(f, fitMainRepair);
+  try {
+    const { card, pr } = await conflictingPr(f, "feature.txt", "main\n");
+    await repairRound(f, sync, card.id, 2);
+    const tree = join(f.data, "worktrees", card.id);
+    writeFileSync(join(tree, "feature.txt"), "human follow-up\n");
+    git(tree, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "follow-up");
+    git(tree, "push", "origin", "HEAD");
+    f.setPrs([{ ...pr, headRefOid: git(tree, "rev-parse", "HEAD"), mergeable: "CONFLICTING" }]);
+    await sync.syncBoard(f.repoBoard.id);
+    await waitFor(() => f.board.listRuns(card.id)[0].status === "review");
+    assert.equal(f.board.getCard(card.id)!.conflictRepairs, 2);
+    assert.equal(f.board.getCard(card.id)!.conflictRepairFailures, 0);
+  } finally { f.cleanup(); }
+});
+
+test("a clean no-edit repair can repair a later conflict on the same head", async () => {
+  const f = fixture();
+  try {
+    const { card, pushed } = await conflictingPr(f, "feature.txt", "main 1\n");
+    let starts = 0;
+    const sync = repairingSync(f, ":", () => {
+      if (++starts === 1) mainEdits(f, "feature.txt", git(f.origin, "show", `${pushed}:feature.txt`) + "\n");
+    });
+    assert.equal(await repairRound(f, sync, card.id, 2), pushed);
+    assert.equal(f.comments().some(c => /person needs to resolve/.test(c.body)), false);
+    mainEdits(f, "feature.txt", "main conflicts again\n");
+    assert.equal(await repairRound(f, sync, card.id, 3), pushed);
+    await sync.syncBoard(f.repoBoard.id);
+    assert.equal(starts, 2, "an unresolved no-edit repair isn't repeated");
+    assert.equal(f.board.getCard(card.id)!.conflictRepairFailures, 1);
+  } finally { f.cleanup(); }
+});
+
+test("a restart retry keeps the repair and charges only its terminal outcome", async () => {
+  const f = fixture();
+  try {
+    const { card } = await conflictingPr(f, "feature.txt", "main\n");
+    setCardColumns(f, card.id, { conflictRepairFailures: 2 });
+    // Persist the state a server left after claiming a repair, before its Pi process started.
+    const sync = new GitHubSync(f.board, f.data, f.github, undefined, 60_000, c => {
+      f.board.claim(c.id);
+    });
+    await sync.syncBoard(f.repoBoard.id);
+    f.board.recoverInterruptedRuns();
+    writeFileSync(f.fakePi, "#!/bin/sh\nexit 1\n");
+    new AutoPickup(f.board, new Worker(f.board, f.data, f.fakePi)).tick();
+    await waitFor(() => f.board.listRuns(card.id)[0].attempt === 3 && f.board.listRuns(card.id)[0].status === "failed");
+    await sync.syncBoard(f.repoBoard.id);
+    assert.equal(f.board.listRuns(card.id)[0].ciFix, 2);
+    const after = f.board.getCard(card.id)!;
+    assert.equal(after.conflictRepairs, 1);
+    assert.equal(after.conflictRepairFailures, 3);
+    assert.equal(after.conflictRepairRunId, null);
+  } finally { f.cleanup(); }
+});
+
+test("a provider-blocked repair that cannot retry during drain counts once", async () => {
+  const f = fixture();
+  try {
+    const { card } = await conflictingPr(f, "feature.txt", "main\n");
+    writeFileSync(f.fakePi, `#!/bin/sh\nprintf '%s\\n' '${providerBlock.replace(/'/g, "'\\''")}'\n`);
+    const worker = new Worker(f.board, f.data, f.fakePi);
+    const sync = new GitHubSync(f.board, f.data, f.github, undefined, 60_000, c => { worker.start(c); worker.stopStarts(); });
+    await sync.syncBoard(f.repoBoard.id);
+    await waitFor(() => f.board.listRuns(card.id)[0].status === "failed");
+    await sync.syncBoard(f.repoBoard.id);
+    const after = f.board.getCard(card.id)!;
+    assert.equal(f.board.listRuns(card.id).length, 2);
+    assert.equal(after.conflictRepairs, 1);
+    assert.equal(after.conflictRepairFailures, 1);
+    assert.equal(after.conflictRepairRunId, null);
+    assert.equal(f.board.getCiFeedback(card.id), undefined);
   } finally { f.cleanup(); }
 });

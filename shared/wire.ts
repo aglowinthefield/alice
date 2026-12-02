@@ -1,39 +1,53 @@
 // What the server sends over its HTTP API. The server, the UI (src/) and the CLI (scripts/) all read these, so each
-// type is declared once here. Code in shared/ runs in the browser too: lint refuses node:* imports here.
+// shape is declared once here, as a Zod schema with its type inferred from it. shared/api.ts builds each
+// route's response from them, and docs/openapi.json is generated from those (npm run openapi).
+// Code in shared/ runs in the browser too: lint refuses node:* imports here. The UI and the CLI import only the types,
+// which the bundler drops, so Zod stays out of the browser bundle unless something there imports a schema.
+import { z } from "zod";
 
-export type CardStatus =
-  | "triage"
-  | "ready"
-  | "running"
-  | "review"
-  | "failed"
-  | "interrupted"
-  | "done"
-  | "archived";
+export const cardStatus = z.enum([
+  "triage",
+  "ready",
+  "running",
+  "review",
+  "failed",
+  "interrupted",
+  "done",
+  "archived",
+]);
+export type CardStatus = z.infer<typeof cardStatus>;
 /** A whole number from -100 to 100 (default 0); higher is picked up first. */
 export type CardPriority = number;
 /** Token and cost columns are null for attempts recorded before Topiary tracked usage; new attempts start at 0. */
-export type UsageFields = {
-  inputTokens: number | null;
-  outputTokens: number | null;
-  cacheReadTokens: number | null;
-  cacheWriteTokens: number | null;
-  cost: number | null;
+export const usageFields = {
+  inputTokens: z.number().nullable(),
+  outputTokens: z.number().nullable(),
+  cacheReadTokens: z.number().nullable(),
+  cacheWriteTokens: z.number().nullable(),
+  cost: z.number().nullable(),
 };
 /** See server/provider-failure.ts for what each kind means. */
-export type ProviderFailureKind =
-  | "invalid-history"
-  | "output-blocked"
-  | "billing"
-  | "auth"
-  | "invalid-request"
-  | "rate-limit"
-  | "transient"
-  | "unknown";
+const providerFailureKind = z.enum([
+  "invalid-history",
+  "output-blocked",
+  "billing",
+  "auth",
+  "invalid-request",
+  "rate-limit",
+  "transient",
+  "unknown",
+]);
+export type ProviderFailureKind = z.infer<typeof providerFailureKind>;
 /** Why a run happened, so a card's cost can be split into its first attempt and the rework after it. */
-export type RunKind = "first" | "send_back" | "ci_fix" | "retry" | "rerun";
+const runKind = z.enum(["first", "send_back", "ci_fix", "retry", "rerun"]);
+export type RunKind = z.infer<typeof runKind>;
 /** What a running Pi is doing now: its latest tool, that tool's turn, and when the tool started (ISO time). */
-export type LiveActivity = { tool: string; turn: number; since: string };
+const liveActivity = z.strictObject({
+  tool: z.string(),
+  turn: z.number(),
+  since: z.string(),
+});
+export type LiveActivity = z.infer<typeof liveActivity>;
 
 /**
  * Why a Review card is not waiting for a person: an agent is reviewing it (or is about to), Topiary is about to send
@@ -41,7 +55,8 @@ export type LiveActivity = { tool: string; turn: number; since: string };
  * agent reviewer or a person asked for, or an automatic conflict repair on a local board, waiting for a free run slot
  * (`rerun_queued`) is the agent's turn too.
  */
-export type ReviewWait = "agent_review" | "ci_fix" | "github" | "rerun_queued";
+const reviewWait = z.enum(["agent_review", "ci_fix", "github", "rerun_queued"]);
+export type ReviewWait = z.infer<typeof reviewWait>;
 /**
  * What a person does next with a Review card that is their turn: approve changed files (`pr_ready`) or close a run
  * that changed none (`accept_findings`). Null while it is not their turn, while the change count is unknown, or while
@@ -49,40 +64,39 @@ export type ReviewWait = "agent_review" | "ci_fix" | "github" | "rerun_queued";
  * `agent_approved`: the agent reviewer approved the latest attempt and only your Approve is left. `needs_you`: the
  * agent reviewer handed the attempt to you (a finding, a failed check).
  */
-export type ReviewAction =
-  | "pr_ready"
-  | "accept_findings"
-  | "agent_approved"
-  | "needs_you";
+const reviewAction = z.enum([
+  "pr_ready",
+  "accept_findings",
+  "agent_approved",
+  "needs_you",
+]);
+export type ReviewAction = z.infer<typeof reviewAction>;
 /**
  * The pull request linked to a card on a github-pr board. `prOverrideUrl` replaces the branch lookup.
  * `prPushedRunId` is the run whose work Approve last pushed to the PR; a newer run needs Approve again.
  * `prCiPending` is set while Topiary holds a CI failure to send back to Pi (waiting for the other checks to settle).
  * `prClosedNumber` is the closed PR the card ran again past; sync ignores it, so Approve opens a new one.
  */
-type CardPullRequest = {
-  prOverrideUrl: string | null;
-  prNumber: number | null;
-  prUrl: string | null;
-  prState: "OPEN" | "CLOSED" | "MERGED" | null;
-  prChecks: string | null;
-  prError: string | null;
-  ciReworks: number;
-  ciReworkSha: string | null;
-  prPushedRunId: string | null;
-  prCiPending: number;
-  conflictRepairs: number;
-  /** Conflict repairs that did not resolve their conflict; see `loopGuards.failedConflictRepairs`. */
-  conflictRepairFailures: number;
-  conflictRepairKey: string | null;
-  /** The run holding the card's conflict repair until its outcome is recorded; null while one waits for a run. */
-  conflictRepairRunId: string | null;
-  /** The main tip that run repairs against. */
-  conflictRepairMain: string | null;
-  prCommentsSeen: string | null;
-  prClosedNumber: number | null;
+const cardPullRequest = {
+  prOverrideUrl: z.string().nullable(),
+  prNumber: z.number().nullable(),
+  prUrl: z.string().nullable(),
+  prState: z.enum(["OPEN", "CLOSED", "MERGED"]).nullable(),
+  prChecks: z.string().nullable(),
+  prError: z.string().nullable(),
+  ciReworks: z.number(),
+  ciReworkSha: z.string().nullable(),
+  prPushedRunId: z.string().nullable(),
+  prCiPending: z.number(),
+  conflictRepairs: z.number(),
+  conflictRepairFailures: z.number(),
+  conflictRepairRunId: z.string().nullable(),
+  conflictRepairMain: z.string().nullable(),
+  conflictRepairKey: z.string().nullable(),
+  prCommentsSeen: z.string().nullable(),
+  prClosedNumber: z.number().nullable(),
   /** Topiary's status comment on the card's PR, as `owner/repo#number:commentId`; see `updatePullRequestStatus`. */
-  prStatusComment: string | null;
+  prStatusComment: z.string().nullable(),
 };
 
 /**
@@ -91,202 +105,239 @@ type CardPullRequest = {
  */
 export type CardSource = string;
 
-export type Card = {
-  id: string;
-  title: string;
-  body: string;
-  repo: string;
-  status: CardStatus;
-  source: CardSource;
-  priority: CardPriority;
-  idempotencyKey: string | null;
-  /** Cards made from this card's plan report; null until the plan is used. Stays set if those cards are deleted. */
-  createdCardIds: string[] | null;
-  createdAt: string;
-  updatedAt: string;
-  turns: number;
-  turnsIncomplete: number;
-  attempts: number;
-  reviewRounds: number;
-  runAgent: string;
-  reviewAgent: string;
-  /** 1 when an older attempt or review of this card has no usage record, so its totals are a lower bound. */
-  usageIncomplete: number;
-  /** Spend on every run after the first attempt; null when there were none or none recorded usage. */
-  reworkCost: number | null;
-  /** Cards on the same board that must be Done or archived before this one starts. */
-  dependsOn: string[];
-  /** True while any card in dependsOn is not Done or archived. */
-  blocked: boolean;
-  /** Topiary merged this card into local main (local integration), not through a PR. */
-  locallyMerged: boolean;
-  /** The latest run ended with a `topiary-plan` block: this card produced a plan, not code. */
-  planOnly: boolean;
-  /** Last time the latest run's agent reported anything; null before the first run. */
-  lastActivityAt: string | null;
-  /** When a Review card last entered Review (see `isStaleReview`); null on cards in other lanes. */
-  reviewSince: string | null;
-  /** Times the agent reviewer sent this card back to its implementer; null when its board has auto-review off. */
-  reviewerSendBacks: number | null;
-  /** Automatic retries spent after temporary provider failures since the card's last successful run. */
-  autoRetries: number;
-  /** When auto-pickup may retry this Ready card after a temporary provider failure; null when no retry is waiting. */
-  autoRetryAt: string | null;
-  /** Set only for Review cards that are not your turn; null means a person is needed (or the card is not in Review). */
-  reviewWait: ReviewWait | null;
-  /** Where the card waits for an agent review to start on its board (1 is next); null when it is not queued. */
-  reviewQueue: { position: number; of: number } | null;
-  /** See `ReviewAction`. */
-  reviewAction: ReviewAction | null;
-  /** A start is queued: asked for during a restart drain, or refused by the run limit (see `startQueuedForSlot`). */
-  startQueued: boolean;
-  /** The queued start waits for a free run slot on the card's board, not for a restart. */
-  startQueuedForSlot: boolean;
-  /** Files attached to the card, including those sent with discussion messages. */
-  attachmentCount: number;
-  /** A Failed card's reason in a few words (see `summarizeFailure`); null on other cards. */
-  failureSummary: string | null;
-  /** On a Running card: why its run may be going in circles, such as repeating one tool call (see server/stuck.ts); null while it looks fine. */
-  stuck: string | null;
-  /** Done cards on a local board with a GitHub remote: is the merge on origin/main (last fetch)? */
-  originMain?: "pushed" | "local";
-  /** Only the card lists carry it; null when no run is in progress or it has not used a tool yet. */
-  live?: LiveActivity | null;
-} & UsageFields &
-  CardPullRequest;
+export const card = z
+  .strictObject({
+    id: z.string(),
+    title: z.string(),
+    body: z.string(),
+    repo: z.string(),
+    status: cardStatus,
+    source: z.string(),
+    /** A whole number from -100 to 100 (default 0); higher is picked up first. */
+    priority: z.number(),
+    idempotencyKey: z.string().nullable(),
+    /** Cards made from this card's plan report; null until the plan is used. Stays set if those cards are deleted. */
+    createdCardIds: z.array(z.string()).nullable(),
+    createdAt: z.string(),
+    updatedAt: z.string(),
+    turns: z.number(),
+    turnsIncomplete: z.number(),
+    attempts: z.number(),
+    reviewRounds: z.number(),
+    runAgent: z.string(),
+    reviewAgent: z.string(),
+    /** 1 when an older attempt or review of this card has no usage record, so its totals are a lower bound. */
+    usageIncomplete: z.number(),
+    /** Spend on every run after the first attempt; null when there were none or none recorded usage. */
+    reworkCost: z.number().nullable(),
+    /** Cards on the same board that must be Done or archived before this one starts. */
+    dependsOn: z.array(z.string()),
+    /** True while any card in dependsOn is not Done or archived. */
+    blocked: z.boolean(),
+    /** Topiary merged this card into local main (local integration), not through a PR. */
+    locallyMerged: z.boolean(),
+    /** The latest run ended with a `topiary-plan` block: this card produced a plan, not code. */
+    planOnly: z.boolean(),
+    /** Last time the latest run's agent reported anything; null before the first run. */
+    lastActivityAt: z.string().nullable(),
+    /** When a Review card last entered Review (see `isStaleReview`); null on cards in other lanes. */
+    reviewSince: z.string().nullable(),
+    /** Times the agent reviewer sent this card back to its implementer; null when its board has auto-review off. */
+    reviewerSendBacks: z.number().nullable(),
+    /** Automatic retries spent after temporary provider failures since the card's last successful run. */
+    autoRetries: z.number(),
+    /** When auto-pickup may retry this Ready card after a temporary provider failure; null when no retry is waiting. */
+    autoRetryAt: z.string().nullable(),
+    /** Set only for Review cards that are not your turn; null means a person is needed (or the card is not in Review). */
+    reviewWait: reviewWait.nullable(),
+    /** Where the card waits for an agent review to start on its board (1 is next); null when it is not queued. */
+    reviewQueue: z
+      .strictObject({ position: z.number(), of: z.number() })
+      .nullable(),
+    /** See `ReviewAction`. */
+    reviewAction: reviewAction.nullable(),
+    /** A start is queued: asked for during a restart drain, or refused by the run limit (see `startQueuedForSlot`). */
+    startQueued: z.boolean(),
+    /** The queued start waits for a free run slot on the card's board, not for a restart. */
+    startQueuedForSlot: z.boolean(),
+    /** Files attached to the card, including those sent with discussion messages. */
+    attachmentCount: z.number(),
+    /** 1 when the card was created outside the board's UI and the operator has not opened the board since. */
+    unseen: z.number(),
+    /** A Failed card's reason in a few words (see `summarizeFailure`); null on other cards. */
+    failureSummary: z.string().nullable(),
+    /** On a Running card: why its run may be going in circles, such as repeating one tool call (see server/stuck.ts); null while it looks fine. */
+    stuck: z.string().nullable(),
+    /** Done cards on a local board with a GitHub remote: is the merge on origin/main (last fetch)? */
+    originMain: z.enum(["pushed", "local"]).optional(),
+    /** Only the card lists carry it; null when no run is in progress or it has not used a tool yet. */
+    live: liveActivity.nullable().optional(),
+    ...usageFields,
+    ...cardPullRequest,
+  })
+  .meta({ id: "Card" });
+export type Card = z.infer<typeof card>;
 
-export type Run = {
-  id: string;
-  cardId: string;
-  attempt: number;
-  status: "running" | "review" | "failed" | "interrupted";
-  pid: number | null;
-  worktree: string | null;
-  sessionId: string;
-  output: string;
-  error: string | null;
-  startedAt: string;
-  finishedAt: string | null;
-  turns: number;
-  turnsIncomplete: number;
-  startedBy: "manual" | "auto";
-  agent: string;
-  lastActivityAt: string | null;
-  ciFix: number;
-  /** The agent's final message, in markdown. Null for runs that never replied. */
-  report: string | null;
-  /** Why a failed run's provider call failed, when the error text names one; null for other failures and successes. */
-  failureKind: ProviderFailureKind | null;
-  /** Id of the failed run whose rejected session this run replaced with a fresh one; null for ordinary runs. */
-  recoveryOf: string | null;
-  /** Pi's session file for this run, as Pi itself reported it at startup; null when unknown (older runs, or Pi never got that far). */
-  sessionFile: string | null;
-  /** 1 when this failed automatic run put its card back in Ready for an automatic retry, so it does not pause pickup. */
-  retryScheduled: number;
-  /** Why Topiary thinks this run may be going in circles (see server/stuck.ts); null while it looks fine. */
-  stuck: string | null;
-  /** Files the run's work changes against main, as of the last time Topiary looked; null until it has. */
-  changedFiles: number | null;
-  /** Why the run happened; only a card's run list carries it (see src/run-kinds.ts). */
-  kind?: RunKind;
-} & UsageFields;
+export const run = z
+  .strictObject({
+    id: z.string(),
+    cardId: z.string(),
+    attempt: z.number(),
+    status: z.enum(["running", "review", "failed", "interrupted"]),
+    pid: z.number().nullable(),
+    worktree: z.string().nullable(),
+    sessionId: z.string(),
+    output: z.string(),
+    error: z.string().nullable(),
+    startedAt: z.string(),
+    finishedAt: z.string().nullable(),
+    turns: z.number(),
+    turnsIncomplete: z.number(),
+    startedBy: z.enum(["manual", "auto"]),
+    agent: z.string(),
+    lastActivityAt: z.string().nullable(),
+    ciFix: z.number(),
+    /** The agent's final message, in markdown. Null for runs that never replied. */
+    report: z.string().nullable(),
+    /** Why a failed run's provider call failed, when the error text names one; null for other failures and successes. */
+    failureKind: providerFailureKind.nullable(),
+    /** Id of the failed run whose rejected session this run replaced with a fresh one; null for ordinary runs. */
+    recoveryOf: z.string().nullable(),
+    /** Pi's session file for this run, as Pi itself reported it at startup; null when unknown (older runs, or Pi never got that far). */
+    sessionFile: z.string().nullable(),
+    /** 1 when this failed automatic run put its card back in Ready for an automatic retry, so it does not pause pickup. */
+    retryScheduled: z.number(),
+    /** Why Topiary thinks this run may be going in circles (see server/stuck.ts); null while it looks fine. */
+    stuck: z.string().nullable(),
+    /** Files the run's work changes against main, as of the last time Topiary looked; null until it has. */
+    changedFiles: z.number().nullable(),
+    /** Turbo cache use by the run's tasks: tasks run, cache hits, and the time the hits saved, in ms; 0 without turbo. */
+    cacheTasks: z.number(),
+    cacheHits: z.number(),
+    cacheSavedMs: z.number(),
+    /** Why the run happened; only a card's run list carries it (see src/run-kinds.ts). */
+    kind: runKind.optional(),
+    ...usageFields,
+  })
+  .meta({ id: "Run" });
+export type Run = z.infer<typeof run>;
 
-export type DayPoint = {
-  date: string;
-  succeeded: number;
-  failed: number;
-  interrupted: number;
-  cost: number;
-  created: number;
-  done: number;
-  reviewCost: number;
-};
-export type GroupRow = {
-  name: string;
-  runs: number;
-  failed: number;
-  cost: number;
-  tokens: number;
-  avgMinutes: number | null;
-};
-export type Stats = {
-  days: number | null;
-  summary: {
-    cardsCreated: number;
-    cardsDone: number;
-    runs: number;
-    successRate: number | null;
-    cost: number;
-    tokens: number;
-    avgRunMinutes: number | null;
-    avgLeadHours: number | null;
-    autoShare: number | null;
-    reviewRounds: number;
-    ciReworks: number;
-    agentReviews: number;
-    agentReviewsMerged: number;
-  };
-  /** Turbo cache across runs in range; hitRate is null when no run used turbo. */
-  buildCache: {
-    tasks: number;
-    hits: number;
-    hitRate: number | null;
-    savedMinutes: number;
-  };
-  daily: DayPoint[];
-  tokens: {
-    input: number;
-    output: number;
-    cacheRead: number;
-    cacheWrite: number;
-  };
-  byAgent: GroupRow[];
-  byRepo: GroupRow[];
-  cardStatus: { status: string; count: number }[];
-  /** Closes without merging in range, by reason ('' = not given), most common first, a skipped reason last among ties. A card closed twice counts twice. */
-  closeReasons: { reason: string; count: number }[];
-  /** Newest week first; within a week, the busiest board first. */
-  churn: ChurnRow[];
-};
-export type SendBackReason = "verification" | "visual" | "writeup" | "code";
-type ChurnCard = {
-  id: string;
-  title: string;
-  runs: number;
-  attempts: number;
-  cost: number;
-};
+const dayPoint = z.strictObject({
+  date: z.string(),
+  succeeded: z.number(),
+  failed: z.number(),
+  interrupted: z.number(),
+  cost: z.number(),
+  created: z.number(),
+  done: z.number(),
+  reviewCost: z.number(),
+});
+export type DayPoint = z.infer<typeof dayPoint>;
+const groupRow = z.strictObject({
+  name: z.string(),
+  runs: z.number(),
+  failed: z.number(),
+  cost: z.number(),
+  tokens: z.number(),
+  avgMinutes: z.number().nullable(),
+});
+export type GroupRow = z.infer<typeof groupRow>;
+const sendBackReason = z.enum(["verification", "visual", "writeup", "code"]);
+export type SendBackReason = z.infer<typeof sendBackReason>;
+const churnCard = z.strictObject({
+  id: z.string(),
+  title: z.string(),
+  runs: z.number(),
+  attempts: z.number(),
+  cost: z.number(),
+});
 /** One board's week (Monday, UTC). `cost` is run plus agent review spend; `reworkCost` is runs after the first attempt. */
-export type ChurnRow = {
-  repo: string;
-  week: string;
-  runs: number;
-  cards: number;
-  runsPerCard: number | null;
-  cost: number;
-  reworkCost: number;
-  reworkShare: number | null;
-  reworkByKind: Partial<Record<RunKind, number>>;
-  sendBacks: number;
-  sendBackReasons: Record<SendBackReason, number>;
+const churnRow = z.strictObject({
+  repo: z.string(),
+  week: z.string(),
+  runs: z.number(),
+  cards: z.number(),
+  runsPerCard: z.number().nullable(),
+  cost: z.number(),
+  reworkCost: z.number(),
+  reworkShare: z.number().nullable(),
+  reworkByKind: z.partialRecord(runKind, z.number()),
+  sendBacks: z.number(),
+  // Each reason by name, rather than a record, so the contract lists them as properties.
+  sendBackReasons: z.strictObject({
+    verification: z.number(),
+    visual: z.number(),
+    writeup: z.number(),
+    code: z.number(),
+  }) satisfies z.ZodType<Record<SendBackReason, number>>,
   /** Runs Topiary killed at the run timeout, and runs a person stopped, read from the line Topiary wrote when it stopped them. */
-  timeouts: number;
-  stops: number;
-  topCards: ChurnCard[];
-};
+  timeouts: z.number(),
+  stops: z.number(),
+  topCards: z.array(churnCard),
+});
+export type ChurnRow = z.infer<typeof churnRow>;
+export const stats = z
+  .strictObject({
+    days: z.number().nullable(),
+    summary: z.strictObject({
+      cardsCreated: z.number(),
+      cardsDone: z.number(),
+      runs: z.number(),
+      successRate: z.number().nullable(),
+      cost: z.number(),
+      tokens: z.number(),
+      avgRunMinutes: z.number().nullable(),
+      avgLeadHours: z.number().nullable(),
+      autoShare: z.number().nullable(),
+      reviewRounds: z.number(),
+      ciReworks: z.number(),
+      agentReviews: z.number(),
+      agentReviewsMerged: z.number(),
+    }),
+    /** Turbo cache across runs in range; hitRate is null when no run used turbo. */
+    buildCache: z.strictObject({
+      tasks: z.number(),
+      hits: z.number(),
+      hitRate: z.number().nullable(),
+      savedMinutes: z.number(),
+    }),
+    daily: z.array(dayPoint),
+    tokens: z.strictObject({
+      input: z.number(),
+      output: z.number(),
+      cacheRead: z.number(),
+      cacheWrite: z.number(),
+    }),
+    byAgent: z.array(groupRow),
+    byRepo: z.array(groupRow),
+    cardStatus: z.array(
+      z.strictObject({ status: z.string(), count: z.number() }),
+    ),
+    /** Closes without merging in range, by reason ('' = not given), most common first, a skipped reason last among ties. A card closed twice counts twice. */
+    closeReasons: z.array(
+      z.strictObject({ reason: z.string(), count: z.number() }),
+    ),
+    /** Newest week first; within a week, the busiest board first. */
+    churn: z.array(churnRow),
+  })
+  .meta({ id: "Stats" });
+export type Stats = z.infer<typeof stats>;
 
-export type LogLevel = "debug" | "info" | "warn" | "error";
-export type LogEntry = {
-  seq: number;
-  at: string;
-  level: LogLevel;
-  message: string;
-};
+const logLevel = z.enum(["debug", "info", "warn", "error"]);
+export type LogLevel = z.infer<typeof logLevel>;
+export const logEntry = z.strictObject({
+  seq: z.number(),
+  at: z.string(),
+  level: logLevel,
+  message: z.string(),
+});
+export type LogEntry = z.infer<typeof logEntry>;
 
 /** One `topiary doctor` check. `fix` says what to run or do when it does not pass; backticks mark commands. INFO rows never pass or fail. */
-export type DoctorCheck = {
-  status: "pass" | "warn" | "fail" | "info";
-  name: string;
-  detail: string;
-  fix?: string;
-};
+export const doctorCheck = z.strictObject({
+  status: z.enum(["pass", "warn", "fail", "info"]),
+  name: z.string(),
+  detail: z.string(),
+  fix: z.string().optional(),
+});
+export type DoctorCheck = z.infer<typeof doctorCheck>;

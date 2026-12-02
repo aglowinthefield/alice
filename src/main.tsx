@@ -1,6 +1,6 @@
 import { BrandIcon } from "./brand-icon";
 import { WindowControls } from "./window-controls";
-import { sharedCaches } from "../shared/shared-caches.js";
+import { sharedCaches, type SharedCache } from "../shared/shared-caches.js";
 import { Fragment, useEffect, useRef, useState, type FormEvent } from "react";
 import {
   Archive,
@@ -12,7 +12,6 @@ import {
   LoaderCircle,
   ChevronDown,
   ChevronRight,
-  CircleHelp,
   Clock3,
   GitBranch,
   Bot,
@@ -1643,7 +1642,6 @@ export function App() {
       setRepoPath("");
     });
   };
-  const active = cards.filter((item) => item.status === "running").length;
   // The Add repository dialog and the setup screen share this form; `saved` says where the new board opens.
   const repositoryForm = (label: string, saved: (item: Board) => void) => (
     <>
@@ -2643,6 +2641,24 @@ export function App() {
                 {currentBoard.remoteUrl && (
                   <RemoteLink url={currentBoard.remoteUrl} />
                 )}
+                {currentBoard.autoPickupEnabled && (
+                  <span className="text-pen">
+                    Auto pickup · {currentBoard.pickupConcurrency} at a time
+                  </span>
+                )}
+                <span
+                  title="Model cost of attempts and agent reviews running or finished in the last 24 hours"
+                  className={
+                    currentBoard.autoPickupBudgetReached
+                      ? "text-status-warning"
+                      : ""
+                  }
+                >
+                  Last 24 hours: {formatCost(currentBoard.cost24h ?? 0)}
+                  {currentBoard.limitsEnabled &&
+                    typeof currentBoard.pickupCostBudget === "number" &&
+                    ` of ${formatCost(currentBoard.pickupCostBudget)} budget`}
+                </span>
               </>
             ) : undefined
           }
@@ -2666,62 +2682,8 @@ export function App() {
             </>
           }
           below={
-            !currentBoard ? (
+            !currentBoard && (
               <span>Add a Git repository to create its board.</span>
-            ) : (
-              <>
-                <span>
-                  <strong className="text-ink">
-                    {loadedBoard === boardId
-                      ? cards.filter((c) => c.status !== "archived").length
-                      : "…"}
-                  </strong>{" "}
-                  cards
-                </span>
-                <span>
-                  <strong className="text-ink">
-                    {cards.filter((c) => c.status === "triage").length}
-                  </strong>{" "}
-                  in triage
-                </span>
-                <span>
-                  <strong className="text-ink">
-                    {cards.filter((c) => c.status === "ready").length}
-                  </strong>{" "}
-                  ready
-                </span>
-                <span>
-                  <strong className="text-ink">{active}</strong> running
-                </span>
-                <span>
-                  <strong className="text-ink">
-                    {cards.filter(needsYourReview).length}
-                  </strong>{" "}
-                  awaiting review
-                </span>
-                {currentBoard.autoPickupEnabled && (
-                  <span className="text-pen">
-                    Auto pickup · {currentBoard.pickupConcurrency} at a time
-                  </span>
-                )}
-                <span
-                  title="Model cost of attempts and agent reviews running or finished in the last 24 hours"
-                  className={
-                    currentBoard.autoPickupBudgetReached
-                      ? "text-status-warning"
-                      : ""
-                  }
-                >
-                  Last 24 hours: {formatCost(currentBoard.cost24h ?? 0)}
-                  {currentBoard.limitsEnabled &&
-                    typeof currentBoard.pickupCostBudget === "number" &&
-                    ` of ${formatCost(currentBoard.pickupCostBudget)} budget`}
-                </span>
-                <span className="hidden items-center gap-1.5 lg:flex">
-                  <CircleHelp size={12} aria-hidden="true" /> Runs may use paid
-                  model tokens
-                </span>
-              </>
             )
           }
           actions={
@@ -3933,7 +3895,12 @@ export function App() {
                   </span>
                 </span>
               </label>
-              {Object.entries(sharedCaches).map(([name, cache]) => (
+              {(
+                Object.entries(sharedCaches) as [
+                  SharedCache,
+                  (typeof sharedCaches)[SharedCache],
+                ][]
+              ).map(([name, cache]) => (
                 <label
                   key={name}
                   className="mt-4 flex items-start gap-2 text-xs"
@@ -4012,8 +3979,8 @@ export function App() {
                       on. If unattended review is on, the agent reviewer goes
                       first. Its approval opens the pull request, and a card it
                       sends back runs again. A card it hands to a person, or a
-                      card with no reruns left, gets a draft pull request with
-                      its findings.
+                      card with no reruns left, gets a pull request with its
+                      findings.
                     </span>
                   </span>
                 </label>
@@ -4440,9 +4407,8 @@ export function App() {
                 opens the pull request, and a local board waits for your
                 Approve. Nothing merges into main without you. With automatic
                 pull requests on, a card the reviewer hands to a person still
-                gets a draft pull request with its findings. Unattended review
-                does not start Ready cards. To start them, turn on Auto pickup
-                above.
+                gets a pull request with its findings. Unattended review does
+                not start Ready cards. To start them, turn on Auto pickup above.
               </p>
               <label className="mt-3 flex items-center gap-2 text-xs">
                 Agent reviews at the same time

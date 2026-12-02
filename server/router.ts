@@ -123,12 +123,14 @@ export function runRoute(matched: { route: Route; params: Record<string, unknown
   return item.handle({ req, res, params, query: new URL(req.url ?? "/", "http://localhost").searchParams, body, check });
 }
 
+/** The most UTF-16 code units of text a JSON request body may hold. */
+export const maxBodyText = 32_000;
 async function readBody(req: IncomingMessage, when: BodyWhen): Promise<unknown> {
   const isJson = !!req.headers["content-type"]?.startsWith("application/json");
   if (when === "ifJson" && !isJson) return {};
   if (when === "always" && !isJson) throw new Error("Expected JSON");
   let text = "";
-  for await (const chunk of req) { text += chunk; if (text.length > 32_000) throw new Error("Request too large"); }
+  for await (const chunk of req) { text += chunk; if (text.length > maxBodyText) throw new Error("Request too large"); }
   if (when === "ifPresent") {
     if (!text.trim()) return {};
     if (!isJson) throw new Error("Expected JSON");

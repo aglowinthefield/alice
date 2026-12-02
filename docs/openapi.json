@@ -3,7 +3,7 @@
   "info": {
     "title": "Topiary API",
     "version": "0.2.0",
-    "description": "The HTTP API of a Topiary server. Generated from server/contract.ts by npm run openapi; do not edit."
+    "description": "The HTTP API of a Topiary server. Generated from server/contract.ts by npm run openapi; do not edit. String lengths count Unicode code points, as JSON Schema does, except where a field says it counts UTF-16 code units. A JSON request body is at most 32,000 UTF-16 code units of text. The server decodes each incoming chunk separately: a UTF-8 character split across chunks can become replacement characters and put the body over the limit."
   },
   "servers": [
     {
@@ -15,9 +15,13 @@
       "get": {
         "responses": {
           "200": {
-            "description": "OK",
+            "description": "Prometheus text exposition format 0.0.4, in UTF-8.",
             "content": {
-              "text/plain": {}
+              "text/plain; version=0.0.4": {
+                "schema": {
+                  "type": "string"
+                }
+              }
             }
           },
           "default": {
@@ -231,7 +235,6 @@
                   "endpoint": {
                     "type": "string",
                     "maxLength": 2000,
-                    "format": "starts_with",
                     "pattern": "^https:\\/\\/.*"
                   },
                   "keys": {
@@ -426,10 +429,10 @@
             "name": "after",
             "in": "query",
             "required": false,
-            "description": "Only entries after this sequence number.",
+            "description": "Only entries after this sequence number; empty or absent for every entry. The server reads it with JavaScript's Number(), so it also takes exponent (3e1), hexadecimal (0x1e), binary and octal forms of the same whole numbers, and a decimal Number() rounds to one, such as 30.0000000000000001. A whole number of 309 or more digits works while Number() reads it as a finite number, up to and including Number.MAX_VALUE (about 1.8e308).",
             "schema": {
-              "type": "string",
-              "pattern": "^\\d+$"
+              "pattern": "^\\s*(?:(?:\\+?(?:0+(?:[1-9]\\d{0,307})?|[1-9]\\d{0,307})(?:\\.0*)?|[+-]?\\.0+|-0+(?:\\.0*)?)\\s*)?$",
+              "type": "string"
             }
           }
         ],
@@ -571,6 +574,7 @@
                     ]
                   },
                   "webhookUrl": {
+                    "description": "Empty, or an http(s) URL without a username or password.",
                     "type": "string"
                   },
                   "webhookFormat": {
@@ -584,6 +588,7 @@
                     "type": "boolean"
                   },
                   "telemetryEnabled": {
+                    "description": "true needs TOPIARY_TELEMETRY_ENDPOINT set on the server.",
                     "type": "boolean"
                   },
                   "maxActiveAgents": {
@@ -599,7 +604,7 @@
                         "properties": {
                           "model": {
                             "type": "string",
-                            "maxLength": 200
+                            "pattern": "^\\s*(?:[A-Za-z0-9._:/][A-Za-z0-9._:/-]{0,199}\\s*)?$"
                           },
                           "thinking": {
                             "type": "string",
@@ -622,7 +627,7 @@
                         "properties": {
                           "model": {
                             "type": "string",
-                            "maxLength": 200
+                            "pattern": "^\\s*(?:[A-Za-z0-9._:/][A-Za-z0-9._:/-]{0,199}\\s*)?$"
                           },
                           "thinking": {
                             "type": "string",
@@ -645,7 +650,7 @@
                         "properties": {
                           "model": {
                             "type": "string",
-                            "maxLength": 200
+                            "pattern": "^\\s*(?:[A-Za-z0-9._:/][A-Za-z0-9._:/-]{0,199}\\s*)?$"
                           },
                           "thinking": {
                             "type": "string",
@@ -668,7 +673,7 @@
                         "properties": {
                           "model": {
                             "type": "string",
-                            "maxLength": 200
+                            "pattern": "^\\s*(?:[A-Za-z0-9._:/][A-Za-z0-9._:/-]{0,199}\\s*)?$"
                           },
                           "thinking": {
                             "type": "string",
@@ -689,7 +694,64 @@
                     },
                     "additionalProperties": false
                   }
-                }
+                },
+                "anyOf": [
+                  {
+                    "required": [
+                      "confirmRunStart"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "notifyOnReview"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "cardDetailsLayout"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "theme"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "density"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "webhookUrl"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "webhookFormat"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "showCardModels"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "telemetryEnabled"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "maxActiveAgents"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "agentModels"
+                    ]
+                  }
+                ]
               }
             }
           }
@@ -725,17 +787,31 @@
           "content": {
             "application/json": {
               "schema": {
-                "type": "object",
-                "properties": {
-                  "checks": {
-                    "description": "The names of the doctor checks that failed; unknown names are ignored.",
-                    "maxItems": 50,
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "checks": {
+                        "description": "Only recognized names among the first 50 array entries are counted. Other entries and non-array values are ignored."
+                      }
+                    },
+                    "additionalProperties": {}
+                  },
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "boolean"
+                  },
+                  {
                     "type": "array",
-                    "items": {
-                      "type": "string"
-                    }
+                    "items": {}
                   }
-                }
+                ],
+                "description": "A string, number, boolean or array is treated as empty options."
               }
             }
           }
@@ -877,7 +953,7 @@
             "name": "path",
             "in": "query",
             "required": false,
-            "description": "An absolute path or one starting with ~/; empty or relative suggests nothing.",
+            "description": "An absolute path or one starting with ~/; empty or relative suggests nothing. At most 1024 UTF-16 code units: a character outside the Basic Multilingual Plane, such as most emoji, counts as 2.",
             "schema": {
               "type": "string",
               "maxLength": 1024
@@ -918,10 +994,10 @@
             "name": "path",
             "in": "query",
             "required": true,
-            "description": "An absolute path or one starting with ~/.",
+            "description": "~ for the home folder, a path starting with ~/, or an absolute path; a drive path such as C:\\code or one starting with \\ only on a Windows server. Once trimmed and resolved, it must be the top folder of a Git repository, not a folder inside one.",
             "schema": {
               "type": "string",
-              "minLength": 1
+              "pattern": "^\\s*(?:~\\s*|~[\\\\/][\\s\\S]*|[\\\\/][\\s\\S]*|[A-Za-z]:[\\\\/][\\s\\S]*)$"
             }
           }
         ],
@@ -1419,7 +1495,9 @@
                 "type": "object",
                 "properties": {
                   "repo": {
-                    "type": "string"
+                    "type": "string",
+                    "pattern": "^\\s*(?:~\\s*|~[\\\\/][\\s\\S]*|[\\\\/][\\s\\S]*|[A-Za-z]:[\\\\/][\\s\\S]*)$",
+                    "description": "~ for the home folder, a path starting with ~/, or an absolute path; a drive path such as C:\\code or one starting with \\ only on a Windows server. Once trimmed and resolved, it must be the top folder of a Git repository, not a folder inside one."
                   }
                 },
                 "required": [
@@ -1568,10 +1646,10 @@
             "name": "days",
             "in": "query",
             "required": false,
-            "description": "Whole days from 1 to 3650, or all; 30 when absent.",
+            "description": "Whole days from 1 to 3650, or all; 30 when absent. The server reads it with JavaScript's Number(), so it also takes exponent (3e1), hexadecimal (0x1e), binary and octal forms of the same whole numbers, and a decimal Number() rounds to one, such as 30.0000000000000001.",
             "schema": {
-              "type": "string",
-              "pattern": "^(all|\\d{1,4})$"
+              "pattern": "^(?:all|\\s*\\+?0*(?:[1-9]\\d{0,2}|[12]\\d{3}|3[0-5]\\d{2}|36[0-4]\\d|3650)(?:\\.0*)?\\s*)$",
+              "type": "string"
             }
           },
           {
@@ -1629,7 +1707,9 @@
                 "type": "object",
                 "properties": {
                   "repo": {
-                    "type": "string"
+                    "type": "string",
+                    "pattern": "^\\s*(?:~\\s*|~[\\\\/][\\s\\S]*|[\\\\/][\\s\\S]*|[A-Za-z]:[\\\\/][\\s\\S]*)$",
+                    "description": "~ for the home folder, a path starting with ~/, or an absolute path; a drive path such as C:\\code or one starting with \\ only on a Windows server. Once trimmed and resolved, it must be the top folder of a Git repository, not a folder inside one."
                   }
                 },
                 "required": [
@@ -2139,7 +2219,7 @@
                             "properties": {
                               "model": {
                                 "type": "string",
-                                "maxLength": 200
+                                "pattern": "^\\s*(?:[A-Za-z0-9._:/][A-Za-z0-9._:/-]{0,199}\\s*)?$"
                               },
                               "thinking": {
                                 "type": "string",
@@ -2162,7 +2242,7 @@
                             "properties": {
                               "model": {
                                 "type": "string",
-                                "maxLength": 200
+                                "pattern": "^\\s*(?:[A-Za-z0-9._:/][A-Za-z0-9._:/-]{0,199}\\s*)?$"
                               },
                               "thinking": {
                                 "type": "string",
@@ -2185,7 +2265,7 @@
                             "properties": {
                               "model": {
                                 "type": "string",
-                                "maxLength": 200
+                                "pattern": "^\\s*(?:[A-Za-z0-9._:/][A-Za-z0-9._:/-]{0,199}\\s*)?$"
                               },
                               "thinking": {
                                 "type": "string",
@@ -2208,7 +2288,7 @@
                             "properties": {
                               "model": {
                                 "type": "string",
-                                "maxLength": 200
+                                "pattern": "^\\s*(?:[A-Za-z0-9._:/][A-Za-z0-9._:/-]{0,199}\\s*)?$"
                               },
                               "thinking": {
                                 "type": "string",
@@ -2231,7 +2311,7 @@
                             "properties": {
                               "model": {
                                 "type": "string",
-                                "maxLength": 200
+                                "pattern": "^\\s*(?:[A-Za-z0-9._:/][A-Za-z0-9._:/-]{0,199}\\s*)?$"
                               },
                               "thinking": {
                                 "type": "string",
@@ -2280,7 +2360,9 @@
                     "type": "object",
                     "properties": {
                       "remoteUrl": {
-                        "type": "string"
+                        "type": "string",
+                        "pattern": "^\\s*(?:(?:[Hh][Tt][Tt][Pp]:[\\s\\S]{0,494}|[Hh][Tt][Tt][Pp][Ss]:[\\s\\S]{0,493})\\S\\s*)?$",
+                        "description": "Empty, or an http:// or https:// URL of at most 500 UTF-16 code units once trimmed, as the WHATWG URL parser reads it. The pattern gives the usual spelling; the server also takes what that parser reads as http: or https:, such as a tab or newline inside the scheme or a control character before it. On a board that integrates through GitHub pull requests it must stay a https://github.com/OWNER/REPO link."
                       }
                     },
                     "required": [
@@ -2968,8 +3050,8 @@
                 "properties": {
                   "idempotencyKey": {
                     "type": "string",
-                    "minLength": 1,
-                    "maxLength": 200
+                    "maxLength": 200,
+                    "pattern": "\\S"
                   }
                 },
                 "required": [
@@ -3035,17 +3117,17 @@
             "name": "name",
             "in": "query",
             "required": true,
-            "description": "The file's name.",
+            "description": "The file's name. At most 255 UTF-16 code units: a character outside the Basic Multilingual Plane, such as most emoji, counts as 2.",
             "schema": {
               "type": "string",
-              "minLength": 1,
-              "maxLength": 255
+              "maxLength": 255,
+              "pattern": "\\S"
             }
           }
         ],
         "requestBody": {
           "required": true,
-          "description": "The file's bytes, sent with the file's own media type as Content-Type (image/png, application/pdf and so on). Without one the file is stored as application/octet-stream.",
+          "description": "The file's bytes, at most 1 GiB, sent with the file's own media type as Content-Type (image/png, application/pdf and so on). The server drops any parameters after a semicolon, lower-cases the rest and needs it to match ^[\\w.+-]+\\/[\\w.+-]+$. Without one the file is stored as application/octet-stream.",
           "content": {
             "*/*": {}
           }
@@ -3167,11 +3249,11 @@
             "name": "name",
             "in": "query",
             "required": true,
-            "description": "The file's name.",
+            "description": "The file's name. At most 255 UTF-16 code units: a character outside the Basic Multilingual Plane, such as most emoji, counts as 2.",
             "schema": {
               "type": "string",
-              "minLength": 1,
-              "maxLength": 255
+              "maxLength": 255,
+              "pattern": "\\S"
             }
           },
           {
@@ -3186,7 +3268,7 @@
         ],
         "requestBody": {
           "required": true,
-          "description": "The file's bytes, sent with the file's own media type as Content-Type (image/png, application/pdf and so on). Without one the file is stored as application/octet-stream.",
+          "description": "The file's bytes, at most 1 GiB, sent with the file's own media type as Content-Type (image/png, application/pdf and so on). The server drops any parameters after a semicolon, lower-cases the rest and needs it to match ^[\\w.+-]+\\/[\\w.+-]+$. Without one the file is stored as application/octet-stream.",
           "content": {
             "*/*": {}
           }
@@ -3248,9 +3330,13 @@
         ],
         "responses": {
           "200": {
-            "description": "OK",
+            "description": "The file's bytes. The stored upload Content-Type selects the response, not the bytes: image/png, image/jpeg, image/gif and image/webp are served inline as stored; all other types download as application/octet-stream.",
             "content": {
-              "*/*": {}
+              "image/png": {},
+              "image/jpeg": {},
+              "image/gif": {},
+              "image/webp": {},
+              "application/octet-stream": {}
             }
           },
           "default": {
@@ -3473,7 +3559,9 @@
                     "type": "array",
                     "items": {
                       "type": "string"
-                    }
+                    },
+                    "minItems": 1,
+                    "description": "1 to 500 card IDs; an ID listed twice counts once."
                   }
                 },
                 "required": [
@@ -3534,7 +3622,9 @@
                     "type": "array",
                     "items": {
                       "type": "string"
-                    }
+                    },
+                    "minItems": 1,
+                    "description": "1 to 500 card IDs; an ID listed twice counts once."
                   }
                 },
                 "required": [
@@ -3595,7 +3685,9 @@
                     "type": "array",
                     "items": {
                       "type": "string"
-                    }
+                    },
+                    "minItems": 1,
+                    "description": "1 to 500 card IDs; an ID listed twice counts once."
                   }
                 },
                 "required": [
@@ -3682,9 +3774,12 @@
         ],
         "responses": {
           "200": {
-            "description": "OK",
+            "description": "The image's bytes, as the type its contents show.",
             "content": {
-              "image/*": {}
+              "image/png": {},
+              "image/jpeg": {},
+              "image/gif": {},
+              "image/webp": {}
             }
           },
           "default": {
@@ -3811,27 +3906,45 @@
           "content": {
             "application/json": {
               "schema": {
-                "type": "object",
-                "properties": {
-                  "model": {
-                    "type": "string",
-                    "maxLength": 200
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "model": {
+                        "type": "string",
+                        "pattern": "^\\s*(?:[A-Za-z0-9._:/][A-Za-z0-9._:/-]{0,199}\\s*)?$"
+                      },
+                      "thinking": {
+                        "type": "string",
+                        "enum": [
+                          "",
+                          "off",
+                          "minimal",
+                          "low",
+                          "medium",
+                          "high",
+                          "xhigh",
+                          "max"
+                        ]
+                      }
+                    },
+                    "additionalProperties": {}
                   },
-                  "thinking": {
-                    "type": "string",
-                    "enum": [
-                      "",
-                      "off",
-                      "minimal",
-                      "low",
-                      "medium",
-                      "high",
-                      "xhigh",
-                      "max"
-                    ]
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "array",
+                    "items": {}
                   }
-                },
-                "additionalProperties": {}
+                ],
+                "description": "A string, number, boolean or array is treated as empty options."
               }
             }
           }
@@ -4084,27 +4197,45 @@
           "content": {
             "application/json": {
               "schema": {
-                "type": "object",
-                "properties": {
-                  "model": {
-                    "type": "string",
-                    "maxLength": 200
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "model": {
+                        "type": "string",
+                        "pattern": "^\\s*(?:[A-Za-z0-9._:/][A-Za-z0-9._:/-]{0,199}\\s*)?$"
+                      },
+                      "thinking": {
+                        "type": "string",
+                        "enum": [
+                          "",
+                          "off",
+                          "minimal",
+                          "low",
+                          "medium",
+                          "high",
+                          "xhigh",
+                          "max"
+                        ]
+                      }
+                    },
+                    "additionalProperties": {}
                   },
-                  "thinking": {
-                    "type": "string",
-                    "enum": [
-                      "",
-                      "off",
-                      "minimal",
-                      "low",
-                      "medium",
-                      "high",
-                      "xhigh",
-                      "max"
-                    ]
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "array",
+                    "items": {}
                   }
-                },
-                "additionalProperties": {}
+                ],
+                "description": "A string, number, boolean or array is treated as empty options."
               }
             }
           }
@@ -4164,7 +4295,8 @@
                 "properties": {
                   "message": {
                     "type": "string",
-                    "maxLength": 16000
+                    "maxLength": 16000,
+                    "pattern": "\\S"
                   }
                 },
                 "required": [
@@ -4529,7 +4661,8 @@
                   "title": {
                     "type": "string",
                     "minLength": 1,
-                    "maxLength": 200
+                    "maxLength": 200,
+                    "pattern": "\\S"
                   },
                   "body": {
                     "type": "string",
@@ -4554,10 +4687,12 @@
                     ]
                   },
                   "idempotencyKey": {
+                    "description": "At most 200 UTF-16 code units: a character outside the Basic Multilingual Plane, such as most emoji, counts as 2.",
                     "anyOf": [
                       {
                         "type": "string",
-                        "maxLength": 200
+                        "maxLength": 200,
+                        "pattern": "\\S"
                       },
                       {
                         "type": "null"
@@ -4589,7 +4724,9 @@
                         "type": "array",
                         "items": {
                           "type": "string"
-                        }
+                        },
+                        "uniqueItems": true,
+                        "description": "Upload IDs from POST /api/boards/{board}/uploads, each once. A create whose idempotency key already made a card returns that card without reading them."
                       },
                       {
                         "type": "null"
@@ -4600,7 +4737,7 @@
                     "anyOf": [
                       {
                         "type": "string",
-                        "pattern": "^[a-z0-9][a-z0-9._-]{0,39}$"
+                        "pattern": "^(?!(?:manual|plan|sentinel|pr-comment)$)[a-z0-9][a-z0-9._-]{0,39}$"
                       },
                       {
                         "type": "null"
@@ -4608,11 +4745,7 @@
                     ]
                   },
                   "origin": {
-                    "type": "string",
-                    "enum": [
-                      "ui",
-                      "api"
-                    ]
+                    "description": "Only \"ui\" selects UI origin; every other value selects API origin."
                   }
                 },
                 "required": [
@@ -4689,7 +4822,8 @@
                   "title": {
                     "type": "string",
                     "minLength": 1,
-                    "maxLength": 200
+                    "maxLength": 200,
+                    "pattern": "\\S"
                   },
                   "body": {
                     "type": "string",
@@ -5011,7 +5145,10 @@
                     "maximum": 9007199254740991
                   },
                   "index": {
-                    "type": "number"
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991,
+                    "description": "The check's position in the review's list, from 0."
                   },
                   "ticked": {
                     "type": "boolean"
@@ -5627,7 +5764,8 @@
                 "properties": {
                   "dependsOn": {
                     "type": "string",
-                    "pattern": "^[\\w-]+$"
+                    "pattern": "^[\\w-]+$",
+                    "description": "Another card on this board, not this card itself and not one that already depends on it."
                   }
                 },
                 "required": [
@@ -5803,6 +5941,25 @@
                 },
                 "required": [
                   "message"
+                ],
+                "anyOf": [
+                  {
+                    "properties": {
+                      "message": {
+                        "pattern": "\\S"
+                      }
+                    }
+                  },
+                  {
+                    "required": [
+                      "attachmentIds"
+                    ],
+                    "properties": {
+                      "attachmentIds": {
+                        "minItems": 1
+                      }
+                    }
+                  }
                 ]
               }
             }
@@ -5950,16 +6107,21 @@
                     "pattern": "^[a-f0-9]{64}$"
                   },
                   "path": {
-                    "type": "string"
+                    "type": "string",
+                    "maxLength": 1000,
+                    "description": "The file's path in the diff, or empty for a comment on the whole card. At most 1000 UTF-16 code units: a character outside the Basic Multilingual Plane, such as most emoji, counts as 2."
                   },
                   "line": {
                     "type": "integer",
                     "minimum": -9007199254740991,
-                    "maximum": 9007199254740991
+                    "maximum": 9007199254740991,
+                    "description": "The line's position in the file's diff, from 1. Ignored for a comment on the whole card."
                   },
                   "body": {
                     "type": "string",
-                    "maxLength": 1000
+                    "maxLength": 1000,
+                    "pattern": "\\S",
+                    "description": "At most 1000 UTF-16 code units: a character outside the Basic Multilingual Plane, such as most emoji, counts as 2."
                   }
                 },
                 "required": [
@@ -5967,6 +6129,22 @@
                   "path",
                   "line",
                   "body"
+                ],
+                "anyOf": [
+                  {
+                    "properties": {
+                      "path": {
+                        "const": ""
+                      }
+                    }
+                  },
+                  {
+                    "properties": {
+                      "line": {
+                        "minimum": 1
+                      }
+                    }
+                  }
                 ]
               }
             }
@@ -6589,9 +6767,9 @@
                     "required": [
                       "agentApproved"
                     ],
-                    "additionalProperties": false,
+                    "additionalProperties": {},
                     "title": "agent-approved",
-                    "description": "Local boards only: approves the work the agent reviewer approved, without a diff the person opened."
+                    "description": "Local boards only: approves the work the agent reviewer approved, without a diff the person opened. Other fields are ignored."
                   },
                   {
                     "type": "object",
@@ -6599,14 +6777,45 @@
                       "fingerprint": {
                         "type": "string",
                         "pattern": "^[a-f0-9]{64}$"
+                      },
+                      "agentApproved": {
+                        "not": {
+                          "const": true
+                        }
                       }
                     },
                     "required": [
                       "fingerprint"
                     ],
-                    "additionalProperties": false,
-                    "title": "reviewed diff",
-                    "description": "Either board: approves the diff the person opened, named by its fingerprint. On a GitHub board the pull request uses the draft Topiary prepared."
+                    "additionalProperties": {},
+                    "title": "reviewed diff on a local board",
+                    "description": "Local boards only: approves the diff the person opened, named by its fingerprint. A title or body is ignored."
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "fingerprint": {
+                        "type": "string",
+                        "pattern": "^[a-f0-9]{64}$"
+                      },
+                      "agentApproved": {
+                        "not": {
+                          "const": true
+                        }
+                      },
+                      "title": {
+                        "not": {}
+                      },
+                      "body": {
+                        "not": {}
+                      }
+                    },
+                    "required": [
+                      "fingerprint"
+                    ],
+                    "additionalProperties": {},
+                    "title": "reviewed diff on a GitHub board",
+                    "description": "GitHub boards only: approves the diff the person opened, named by its fingerprint. The pull request uses the draft Topiary prepared."
                   },
                   {
                     "type": "object",
@@ -6617,11 +6826,17 @@
                       },
                       "title": {
                         "type": "string",
-                        "maxLength": 250
+                        "maxLength": 250,
+                        "pattern": "\\S"
                       },
                       "body": {
                         "type": "string",
                         "maxLength": 20000
+                      },
+                      "agentApproved": {
+                        "not": {
+                          "const": true
+                        }
                       }
                     },
                     "required": [
@@ -6629,7 +6844,7 @@
                       "title",
                       "body"
                     ],
-                    "additionalProperties": false,
+                    "additionalProperties": {},
                     "title": "reviewed diff with pull request text",
                     "description": "GitHub boards only: the pull request's own title and body, sent together."
                   }
@@ -6803,9 +7018,6 @@
                 "schema": {
                   "type": "object",
                   "properties": {
-                    "card": {
-                      "$ref": "#/components/schemas/Card"
-                    },
                     "main": {
                       "anyOf": [
                         {
@@ -6844,11 +7056,14 @@
                           "type": "null"
                         }
                       ]
+                    },
+                    "card": {
+                      "$ref": "#/components/schemas/Card"
                     }
                   },
                   "required": [
-                    "card",
-                    "main"
+                    "main",
+                    "card"
                   ],
                   "additionalProperties": false
                 }
@@ -6898,7 +7113,9 @@
                 "type": "object",
                 "properties": {
                   "url": {
-                    "type": "string"
+                    "type": "string",
+                    "pattern": "^\\s*(?:https:\\/\\/github\\.com\\/([A-Za-z0-9_.-]+)\\/([A-Za-z0-9_.-]+)\\/pull\\/(\\d{1,9})\\/?\\s*)?$",
+                    "description": "Empty to use the topiary/<card> branch, or a link like https://github.com/OWNER/REPO/pull/NUMBER to a pull request in this board's GitHub repository. Not for a Done card."
                   }
                 },
                 "required": [
@@ -7119,7 +7336,34 @@
                       "title"
                     ]
                   }
-                }
+                },
+                "anyOf": [
+                  {
+                    "properties": {
+                      "note": {
+                        "anyOf": [
+                          {
+                            "type": "null"
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "^\\s*$"
+                          }
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "required": [
+                      "reason"
+                    ],
+                    "properties": {
+                      "reason": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                ]
               }
             }
           }
@@ -7205,7 +7449,7 @@
                     ]
                   },
                   "withDependencies": {
-                    "type": "boolean"
+                    "description": "Only true requests moving dependencies when moving to Ready without from or followUp. Other values are ignored."
                   }
                 },
                 "required": [

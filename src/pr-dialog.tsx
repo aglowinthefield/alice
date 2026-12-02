@@ -1,3 +1,4 @@
+import type { DraftProgress } from "../shared/api.js";
 import { useEffect, useState } from "react";
 import { api } from "./api.js";
 import { Button } from "./components/ui/button";
@@ -45,10 +46,9 @@ export function PullRequestDialog({
   const [error, setError] = useState("");
   const [title, setTitle] = useState("");
   const [body, setBody] = useState("");
-  const [progress, setProgress] = useState<{
-    startedAt: number;
-    steps: { at: number; text: string }[];
-  }>({ startedAt: 0, steps: [] });
+  const [progress, setProgress] = useState<
+    Pick<DraftProgress, "startedAt" | "steps">
+  >({ startedAt: 0, steps: [] });
   const [now, setNow] = useState(Date.now());
   useEffect(() => {
     if (!open || draft || error) return;

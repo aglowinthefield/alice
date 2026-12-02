@@ -48,6 +48,13 @@ function gitRepo(path: string) {
   git(path, ...commit, "init");
 }
 const isMedia = (value: z.ZodType | Media): value is Media => "media" in value;
+/** A response's Content-Type as the contract declares media types: without its charset, which is UTF-8 throughout. */
+const mediaType = (response: Response) =>
+  (response.headers.get("content-type") ?? "")
+    .split(";")
+    .map((part) => part.trim())
+    .filter((part) => part && !/^charset=/i.test(part))
+    .join("; ");
 // A 1x1 PNG, for attachments and chat images.
 const png = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
@@ -381,13 +388,12 @@ test("every route answers what the contract says", async () => {
       assert.ok(declared, `${where}, a status the contract does not declare`);
       if (!isMedia(declared))
         return check(declared, await response.json(), where);
-      const type = response.headers.get("content-type") ?? "";
+      const type = mediaType(response);
       assert.ok(
-        declared.media === "*/*" ||
-          type.startsWith(declared.media.replace(/\*$/, "")),
-        `${where} with ${type}, not ${declared.media}`,
+        declared.media.includes(type),
+        `${where} with ${type}, not one of ${declared.media.join(", ")}`,
       );
-      return Buffer.from(await response.arrayBuffer());
+      return { type, bytes: Buffer.from(await response.arrayBuffer()) };
     }
     function check(schema: z.ZodType, value: unknown, where: string) {
       const parsed = schema.safeParse(value);
@@ -423,8 +429,13 @@ test("every route answers what the contract says", async () => {
       }
     }
 
-    // Server-wide routes.
-    await hit("GET /metrics", {}, 200);
+    // Server-wide routes. Metrics come as Prometheus text.
+    const metrics = await hit("GET /metrics", {}, 200);
+    assert.equal(metrics.type, "text/plain; version=0.0.4");
+    assert.match(
+      metrics.bytes.toString("utf8"),
+      /^# TYPE topiary_info gauge$/m,
+    );
     await hit("GET /api/status", {}, 200);
     await hit("GET /api/push/key", {}, 200);
     const subscription = {
@@ -803,6 +814,20 @@ test("every route answers what the contract says", async () => {
       { ...on(G, GC), json: { fingerprint: githubReview.fingerprint } },
       200,
     );
+    // A GitHub board reads agentApproved: true as Approve all does, and refuses it: the card isn't agent-approved, and
+    // an approved one would still not merge locally. tests/openapi.test.ts relies on this.
+    const notApproved = await hit(
+      "POST /api/boards/:board/cards/:card/approve",
+      { ...on(G, GC), json: { agentApproved: true } },
+      400,
+    );
+    assert.match(notApproved.error, /not agent-approved/);
+    assert.equal(
+      (await peek(`/api/boards/${G}/cards`)).find(
+        (card: { id: string }) => card.id === GC,
+      )?.status,
+      "review",
+    );
 
     // Dependencies, and a move to Ready that brings the card's dependency along.
     const D1 = await create(L, "Dependency"),
@@ -845,26 +870,25 @@ test("every route answers what the contract says", async () => {
       },
       201,
     );
-    const file = await hit(
-      "POST /api/boards/:board/cards/:card/attachments",
-      {
-        ...on(L, D1),
-        query: "?name=shot.png",
-        raw: { body: new Blob([png]), type: "image/png" },
-      },
-      201,
-    );
-    await hit("GET /api/boards/:board/cards/:card/attachments", on(L, D1), 200);
-    await hit(
-      "GET /api/boards/:board/cards/:card/attachments/:attachment",
-      { params: { board: L, card: D1, attachment: file.id } },
-      200,
-    );
-    await hit(
-      "DELETE /api/boards/:board/cards/:card/attachments/:attachment",
-      { params: { board: L, card: D1, attachment: file.id } },
-      200,
-    );
+    // The same PNG bytes come back with different media types according to the stored upload type.
+    for (const [name, bytes, sent, expected] of [
+      ["shot.png", png, "image/png", "image/png"],
+      ["shot.png", png, "application/octet-stream", "application/octet-stream"],
+      ["notes.txt", Buffer.from("notes"), "text/plain", "application/octet-stream"],
+    ] as const) {
+      const file = await hit(
+        "POST /api/boards/:board/cards/:card/attachments",
+        { ...on(L, D1), query: `?name=${name}`, raw: { body: new Blob([bytes]), type: sent } },
+        201,
+      );
+      await hit("GET /api/boards/:board/cards/:card/attachments", on(L, D1), 200);
+      const params = { board: L, card: D1, attachment: file.id };
+      const key = "/api/boards/:board/cards/:card/attachments/:attachment";
+      const download = await hit(`GET ${key}`, { params }, 200);
+      assert.equal(download.type, expected);
+      assert.deepEqual(download.bytes, bytes);
+      await hit(`DELETE ${key}`, { params }, 200);
+    }
 
     // Closing, archiving and purging.
     await hit(
@@ -914,13 +938,10 @@ test("every route answers what the contract says", async () => {
     );
     answered.set("GET /api/boards/:board/chats/:chat/events", [events.status]);
     assert.equal(events.status, 200);
-    assert.match(
-      events.headers.get("content-type") ?? "",
-      /^text\/event-stream/,
-    );
-    const declared = (
-      api["GET /api/boards/:board/chats/:chat/events"].responses[200] as Media
-    ).events!;
+    const stream200 = api["GET /api/boards/:board/chats/:chat/events"]
+      .responses[200] as Media;
+    assert.deepEqual([mediaType(events)], stream200.media);
+    const declared = stream200.events!;
     const reader = events.body!.getReader(),
       seen: string[] = [];
     let buffered = "";
@@ -973,11 +994,13 @@ test("every route answers what the contract says", async () => {
     const hash = "b".repeat(64);
     mkdirSync(join(data, "chat-sessions", "images", chat), { recursive: true });
     writeFileSync(join(data, "chat-sessions", "images", chat, hash), png);
-    await hit(
+    const chatImage = await hit(
       "GET /api/boards/:board/chats/:chat/images/:hash",
       { params: { board: L, chat, hash } },
       200,
     );
+    assert.equal(chatImage.type, "image/png");
+    assert.ok(chatImage.bytes.equals(png));
     const empty = (
       await hit(
         "POST /api/boards/:board/chats",

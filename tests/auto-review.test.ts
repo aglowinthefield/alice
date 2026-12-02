@@ -884,6 +884,18 @@ async function approvedQueue() {
 }
 const names = (list: { title: string }[]) => list.map(card => card.title);
 
+test("an agent-approved card on a pull-request board is not merged locally by Approve all", async () => {
+  const item = await approvedQueue();
+  try {
+    const before = git(item.repo, "rev-parse", "main");
+    // The board switched to GitHub pull requests after the agent approved its cards.
+    item.board.sqlite.prepare("UPDATE boards SET integration='github-pr' WHERE id=?").run(item.repoBoard.id);
+    assert.throws(() => item.integration.approveAgentApproved(item.ids[0]), /integrates through GitHub pull requests; Approve opens a pull request instead of merging locally/);
+    assert.equal(item.status(item.ids[0]), "review");
+    assert.equal(git(item.repo, "rev-parse", "main"), before, "main did not move");
+  } finally { item.close(); }
+});
+
 test("Approve all merges the agent-approved cards oldest first and never touches the others", async () => {
   const item = await approvedQueue();
   try {

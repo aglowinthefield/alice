@@ -56,7 +56,7 @@ export const COMMANDS = [
   {
     name: "depend", group: "Cards", args: "CARD_ID --on CARD_ID...", summary: "make a card wait for others",
     full: "CARD_ID --on CARD_ID... [--board ID|PATH] [--json]",
-    details: "A card waiting on an unfinished dependency is not picked up, and start refuses it until its dependencies are Done.",
+    details: "A card waiting on an unfinished dependency is not picked up, and start, recover and every automatic rerun refuse it until its dependencies are Done, whatever its lane or earlier attempts.",
     options: [["--on CARD_ID", "the card to wait for (repeatable)"], BOARD, JSON_OUT],
   },
   {
@@ -74,7 +74,7 @@ export const COMMANDS = [
   {
     name: "ready", group: "Runs", args: "CARD_ID", summary: "move a card to Ready",
     full: "CARD_ID [--board ID|PATH] [--yes]",
-    details: "On a board with pickup on, Ready can start a paid Pi run at once, so it needs --yes there. A Triage card whose text asks for something only a person can do (a physical device, screenshots by hand, staging) or never says what done looks like is listed with its flags and needs --yes too.",
+    details: "On a board with pickup on, Ready can start a paid Pi run at once, so it needs --yes there. With pickup off, or while the card waits on an unfinished dependency, Ready starts nothing. A Triage card whose text asks for something only a person can do (a physical device, screenshots by hand, staging) or never says what done looks like is listed with its flags and needs --yes too.",
     options: [BOARD, ["--yes", "confirm on a pickup-enabled board, or move a flagged card anyway"]],
   },
   {
@@ -84,7 +84,7 @@ export const COMMANDS = [
   {
     name: "start", group: "Runs", args: "CARD_ID... --yes", summary: "run Pi on cards now",
     full: "CARD_ID... [--board ID|PATH] --yes",
-    details: "Runs Pi on Ready, Review or Failed cards. A retry reuses the card's worktree and Pi session. Each card starts on its own, so one refusal does not stop the others.",
+    details: "Runs Pi on Ready, Review or Failed cards, but not on one waiting on an unfinished dependency. A retry reuses the card's worktree and Pi session. Each card starts on its own, so one refusal does not stop the others.",
     options: [BOARD, ["--yes", "confirm the paid run"]],
   },
   {

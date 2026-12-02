@@ -1051,10 +1051,24 @@ export function CardDetails({
                           value={reply}
                           onChange={(event) => setReply(event.target.value)}
                           rows={3}
-                          placeholder="Answer its question or say what to change. Pi runs again with your reply."
+                          placeholder={
+                            card.blocked
+                              ? "Answer its question or say what to change. Pi gets your reply on its next run."
+                              : "Answer its question or say what to change. Pi runs again with your reply."
+                          }
                           className="mt-2 resize-y"
                         />
                       </label>
+                      {card.blocked && (
+                        <p
+                          className="text-xs text-muted-foreground"
+                          data-testid="blocked-reply-note"
+                        >
+                          This card waits on unfinished cards, so Topiary saves
+                          your reply without starting a run. Run again once they
+                          are Done to send it to Pi.
+                        </p>
+                      )}
                       <Button
                         variant="main"
                         size="sm"
@@ -1071,7 +1085,9 @@ export function CardDetails({
                           autoJobs.some((item) => item.state === "running")
                         }
                       >
-                        Send reply and run again
+                        {card.blocked
+                          ? "Save reply"
+                          : "Send reply and run again"}
                       </Button>
                     </form>
                   )}
@@ -1102,7 +1118,12 @@ export function CardDetails({
                         </p>
                         <Button
                           variant="secondary"
-                          disabled={busy}
+                          disabled={busy || card.blocked}
+                          title={
+                            card.blocked
+                              ? "Waiting on unfinished cards. Recover this card after they are Done."
+                              : undefined
+                          }
                           onClick={() =>
                             action(() =>
                               api(
@@ -1320,9 +1341,11 @@ export function CardDetails({
                   className="rounded border border-status-interrupted/50 px-2 py-1 text-xs text-status-interrupted"
                   data-testid="start-queued-badge"
                 >
-                  {card.startQueuedForSlot
-                    ? "Queued, starts when a run finishes"
-                    : "Queued, starts after restart"}
+                  {card.blocked
+                    ? "Queued, starts once the cards it waits on are Done"
+                    : card.startQueuedForSlot
+                      ? "Queued, starts when a run finishes"
+                      : "Queued, starts after restart"}
                 </span>
                 <Button
                   variant="secondary"
@@ -1350,7 +1373,7 @@ export function CardDetails({
                   disabled={
                     busy ||
                     !settings ||
-                    (card.blocked && !card.attempts) ||
+                    card.blocked ||
                     (card.status === "review" &&
                       (approvalPending ||
                         card.reviewWait === "github" ||
@@ -1365,7 +1388,7 @@ export function CardDetails({
                         )))
                   }
                   title={
-                    card.blocked && !card.attempts
+                    card.blocked
                       ? "Waiting on unfinished cards. Start this card after they are Done."
                       : undefined
                   }
@@ -1532,6 +1555,11 @@ export function CardDetails({
             {card?.status === "review" && !changesRequested && (
               <Button
                 variant="secondary"
+                title={
+                  card.blocked
+                    ? "Saves your requested changes without starting a run: this card waits on unfinished cards."
+                    : undefined
+                }
                 disabled={
                   busy ||
                   !currentReview ||
@@ -1574,13 +1602,17 @@ export function CardDetails({
                 className="self-center text-xs text-muted-foreground"
                 data-testid="changes-requested-note"
               >
-                {!card.startQueued
-                  ? "Topiary saved your requested changes, but the new attempt did not start. Run again to send Pi your feedback."
-                  : !card.startQueuedForSlot
-                    ? "Changes requested; the next attempt starts after Topiary restarts."
-                    : card.reviewWait === "github"
-                      ? "Changes requested; the next attempt starts once the pull request stops waiting on GitHub and a run slot frees."
-                      : "Changes requested; the next attempt starts when a run slot frees."}
+                {card.blocked
+                  ? card.startQueued
+                    ? "Changes requested; the next attempt starts once the cards this one waits on are Done."
+                    : "Topiary saved your requested changes without starting a run, because this card waits on unfinished cards. Run again once they are Done to send Pi your feedback."
+                  : !card.startQueued
+                    ? "Topiary saved your requested changes, but the new attempt did not start. Run again to send Pi your feedback."
+                    : !card.startQueuedForSlot
+                      ? "Changes requested; the next attempt starts after Topiary restarts."
+                      : card.reviewWait === "github"
+                        ? "Changes requested; the next attempt starts once the pull request stops waiting on GitHub and a run slot frees."
+                        : "Changes requested; the next attempt starts when a run slot frees."}
               </span>
             )}
             {card?.status === "review" &&

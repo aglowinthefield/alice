@@ -205,16 +205,15 @@ export const countKey = (card: Card): CountKey =>
  */
 export function dropTargets(card: Card): Status[] {
   const unrun = !card.attempts;
-  // The server refuses to start a never-run card whose dependencies are unfinished.
-  if (card.status === "ready" && unrun && card.blocked)
-    return ["triage", "done"];
+  // The server refuses any run while a dependency is unfinished (runs/I1).
+  const start: Status[] = card.blocked ? [] : ["running"];
   switch (card.status) {
     case "triage":
       return unrun ? ["ready", "done"] : ["ready"];
     case "ready":
-      return unrun ? ["triage", "running", "done"] : ["running"];
+      return unrun ? ["triage", ...start, "done"] : start;
     case "failed":
-      return ["ready", "running"];
+      return ["ready", ...start];
     case "done":
       return ["archived"];
     case "archived":

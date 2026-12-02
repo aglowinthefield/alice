@@ -71,7 +71,7 @@ On a local board, step 1 without the `prState` condition, otherwise no wait.
 
 The two helpers these steps name:
 
-- `awaitsAutoReview`: agent review is on, the latest run finished after it was turned on, its job is missing or `requeued=1`, and the card has no pending approval, no person's PR Approve in progress (`Board.withPullRequestApproval`, kept in memory until m4a makes it the `push` hold), no `merge_failures` row, and no draft or requested comments on that run. Without the job condition it is `reviewable`, which also gates a person's Review again.
+- `awaitsAutoReview`: agent review is on, the latest run finished after it was turned on, its job is missing or `requeued=1`, and the card has no approval in progress (a pending `approvals` row, or the `approve` hold, which `Board.hold` keeps in memory until m3), no person's PR Approve in progress (`Board.withPullRequestApproval`, kept in memory until m4a makes it the `push` hold), no `merge_failures` row, and no draft or requested comments on that run. Without the job condition it is `reviewable`, which also gates a person's Review again.
 - `autoReviewHandoff` is not null when the job is `needs_human` with no reviewer changes or with handoff text. A send-back whose rerun could not start keeps its changes and gains handoff text (`handOffSendBack`), so it is a handoff and not a send-back.
 
 Then the rerun override: if the base wait is not `github`, a `queued_starts` row with `untilSlot=1` turns it into `rerun_queued` when any of these holds:
@@ -82,13 +82,13 @@ Then the rerun override: if the base wait is not `github`, a `queued_starts` row
 
 The override beats `agent_review`, `ci_fix` and the reviewer handoff.
 
-`reviewAction` is set only with no wait. It is null when `changedFiles` is null, an approval is pending, or a `merge_failures` row exists. It is `accept_findings` for zero changed files, even with a closed PR or failing checks. For an open, pushed reviewer handoff it is `needs_you` even with failing checks. Otherwise it is null for `prState='CLOSED'` or failing checks. Otherwise it is `agent_approved` (job `approved`), `needs_you` (job `needs_human`), or `pr_ready`.
+`reviewAction` is set only with no wait. It is null when `changedFiles` is null, an approval is in progress (as in `awaitsAutoReview`), or a `merge_failures` row exists. It is `accept_findings` for zero changed files, even with a closed PR or failing checks. For an open, pushed reviewer handoff it is `needs_you` even with failing checks. Otherwise it is null for `prState='CLOSED'` or failing checks. Otherwise it is `agent_approved` (job `approved`), `needs_you` (job `needs_human`), or `pr_ready`.
 
 ### Refinements
 
 These names refine "no wait" without changing today's wire values until a planned change says so. The first that applies wins, in this order:
 
-- `review.approving`: an `approvals` row with `merged=0`.
+- `review.approving`: an `approvals` row with `merged=0`, or the `approve` hold.
 - `review.pushing`: a `push` hold (see Holds).
 - `review.hook_fix_queued`: `push` or `commit` feedback.
 - `review.merge_conflict`: a `merge_failures` row.
@@ -176,7 +176,7 @@ L20 to L26 describe eligibility and the stored review job, not an assumed visibl
 | L25 | stored review job `running` | restart | first interruption | stored job `needs_human` with `requeued=1`; visible stage re-derived (`runs/I4`) | `recoverAutoReviews` |
 | L26 | stored review job `running` | restart | second interruption | stored job `needs_human` without a requeue; visible stage re-derived | `recoverAutoReviews` |
 | L27 | `review.*` without an open PR or override | parent merged, work updated from main | latest run in Review; no approval and no agent review running, otherwise deferred; skipped while the worktree is mid-merge or mid-rebase. Conflict reporting can happen before the final check. The clean Git write section does not await and rechecks the card, run and busy state, so a late approval or review still defers the write | re-derived; a conflict records `merge_failures` (`review.merge_conflict`) | `Integration.updateDependent`, `requeueAutoReview` |
-| L28 | adding: any `review.*` that meets the guards; deleting: any stage | add or delete a draft comment | adding: card in Review on its latest run, no approval, no requested changes, the route's fingerprint matches; no cap on drafts. Deleting: only that it is a draft of this card, on any run, in any card status, even during an approval | re-derived (see Overlaps) | `addReviewComment`, `deleteReviewComment` |
+| L28 | adding: any `review.*` that meets the guards; deleting: any stage | add or delete a draft comment | adding: card in Review on its latest run, no approval, no requested changes, the route's fingerprint matches; no cap on drafts. Deleting: only that it is a draft of this card, on any run, in any card status, with no approval in progress | re-derived (see Overlaps) | `addReviewComment`, `deleteReviewComment` |
 | L29 | any `review.*` that meets the guards | request changes | the route's fingerprint matches; card in Review on its latest run, no approval, not already requested, at least one draft and only on the current fingerprint | The drafts become requested. Then the route starts L10 (person) or L7, or notes why the start was refused; an unfinished dependency leaves the changes saved without a start. While `reviewWait='github'` it starts and queues nothing, notes that, and the card stays `review.github` | `requestChanges`, route `request-changes` |
 | L30 | any `review.*` that meets the guards (offered as `accept_findings`) | accept findings | Integration: no agent review running, fingerprint matches, no changed files. Board: card in Review on its latest run, no approval | `done.closed` | `Integration.acceptFindings`, `Board.acceptFindings` |
 

@@ -46,7 +46,10 @@ export type Facts = {
   approvingPullRequest: boolean;
 };
 /** What the agent review queue reads about a card's latest run. */
-export type ReviewFacts = Pick<Facts, "board" | "run" | "job" | "approval" | "mergeFailure" | "requestedChanges" | "draftComments" | "approvingPullRequest">;
+export type ReviewFacts = Pick<Facts, "board" | "run" | "job" | "approval" | "mergeFailure" | "requestedChanges" | "draftComments" | "approvingPullRequest" | "hold">;
+
+/** Approve holds the card or has recorded its approval (`Board.approvalPending`). Board fills the hold from `Board.hold` until m3 moves Approve here. */
+const approvalPending = (facts: Pick<Facts, "approval" | "hold">) => facts.approval === "pending" || facts.hold === "approve";
 
 type FactsRow = {
   status: CardStatus; autoRetryAt: string | null; prState: Facts["pr"]["state"]; prChecks: string | null; prCiPending: number; prPushedRunId: string | null; prOverrideUrl: string | null;
@@ -93,7 +96,7 @@ export function readFacts(db: DatabaseSync, cardId: string, now = new Date().toI
 export function reviewable(facts: ReviewFacts): boolean {
   const { board, run } = facts;
   return !!board?.autoReviewEnabled && run?.status === "review" && !!run.finishedAt && !!board.autoReviewEnabledAt && run.finishedAt > board.autoReviewEnabledAt &&
-    !facts.approvingPullRequest && facts.approval !== "pending" && !facts.mergeFailure && !facts.requestedChanges && !facts.draftComments;
+    !facts.approvingPullRequest && !approvalPending(facts) && !facts.mergeFailure && !facts.requestedChanges && !facts.draftComments;
 }
 
 /** The latest run finished after agent review was turned on, and nothing (a person, an earlier job) has handled it yet. */
@@ -124,7 +127,7 @@ function topStage(facts: Facts, wait: ReviewWait | null): Stage {
   }
   if (wait === "agent_review") return facts.job?.state === "running" ? "review.agent_reviewing" : "review.agent_review_queued";
   if (wait) return `review.${wait}`;
-  if (facts.approval === "pending") return "review.approving";
+  if (approvalPending(facts)) return "review.approving";
   if (facts.hold === "push") return "review.pushing";
   if (facts.feedback === "push" || facts.feedback === "commit") return "review.hook_fix_queued";
   if (facts.mergeFailure) return "review.merge_conflict";
@@ -165,7 +168,7 @@ function baseWait(facts: Facts, board: NonNullable<Facts["board"]>, run: NonNull
 function reviewAction(facts: Facts, wait: ReviewWait | null): ReviewAction | null {
   const { run, pr, job } = facts;
   if (facts.status !== "review" || wait || run?.status !== "review" || run.changedFiles === null) return null;
-  if (facts.approval === "pending" || facts.mergeFailure) return null;
+  if (approvalPending(facts) || facts.mergeFailure) return null;
   if (run.changedFiles === 0) return "accept_findings";
   if (pr.state === "OPEN" && pr.pushedRunId === run.id && handoffText(job) !== null) return "needs_you";
   if (pr.state === "CLOSED" || pr.checks === "failing") return null;

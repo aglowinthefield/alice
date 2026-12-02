@@ -23,6 +23,8 @@ type Facts = {
   job?: { state: "running" | "needs_human" | "approved"; changes?: string; handoff?: string; requeued?: boolean; retry?: boolean };
   /** A person's PR Approve is between its checks and its push. */
   approvingPullRequest?: boolean;
+  /** Approve holds the card in memory before it writes its approval (`Board.hold`). */
+  held?: boolean;
   pr?: { state: "OPEN" | "CLOSED" | "MERGED"; checks?: "passing" | "pending" | "failing" | null; ciPending?: boolean };
   /** Which run `prPushedRunId` names. */
   pushed?: "latest" | "older";
@@ -102,7 +104,9 @@ async function derive(board: Board, index: number, facts: Facts): Promise<{ wait
   // The approval holds the card from its first synchronous step until `approve` settles, so it is held for the read below.
   let approved = () => {};
   const approving = facts.approvingPullRequest && board.withPullRequestApproval(card.id, () => new Promise<void>(resolve => { approved = resolve; }));
+  if (facts.held) board.hold(card.id);
   const current = board.getCard(card.id)!;
+  if (facts.held) board.release(card.id);
   approved();
   if (approving) await approving;
   // Every card read lists the live boards, so retire this row's board to keep later rows from slowing down.
@@ -139,6 +143,7 @@ const rows: Row[] = [
   { name: "pr step 1: requested changes take the card out of the review queue", facts: { autoReview: "before", comments: "requested" }, wait: null, action: "pr_ready" },
   { name: "pr step 1: an approval takes the card out of the review queue", facts: { autoReview: "before", approval: true }, wait: null, action: null },
   { name: "pr step 1: a merge failure takes the card out of the review queue", facts: { autoReview: "before", mergeFailure: true }, wait: null, action: null },
+  { name: "pr step 1: Approve holding the card takes it out of the review queue", facts: { autoReview: "before", held: true }, wait: null, action: null },
   { name: "pr step 1: a PR approval in progress takes the card out of the review queue", facts: { autoReview: "before", approvingPullRequest: true }, wait: null, action: "pr_ready" },
   { name: "pr step 1: a Review again on the pushed hand-off PR is queued", facts: { autoReview: "before", ...pushedOpen, job: { ...handoff, requeued: true, retry: true } }, wait: "agent_review", action: null },
   { name: "pr step 1: a requeued hand-off without Review again stays the person's", facts: { autoReview: "before", ...pushedOpen, job: { ...handoff, requeued: true } }, wait: null, action: "needs_you" },
@@ -214,6 +219,7 @@ const rows: Row[] = [
   // reviewAction, with no wait.
   { name: "action: changed files not counted yet", facts: { changedFiles: null }, wait: null, action: null },
   { name: "action: approval pending", facts: { approval: true }, wait: null, action: null },
+  { name: "action: Approve holding the card before it records an approval", facts: { held: true }, wait: null, action: null },
   { name: "action: merge failure", facts: { mergeFailure: true }, wait: null, action: null },
   { name: "action: zero changed files", facts: { changedFiles: 0 }, wait: null, action: "accept_findings" },
   { name: "action: zero changed files beats a closed PR", facts: { changedFiles: 0, pr: { state: "CLOSED" } }, wait: null, action: "accept_findings" },

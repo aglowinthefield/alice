@@ -339,7 +339,7 @@ test("L28: a draft comment hands a queued review to the person and deleting it g
   } finally { f.close(); }
 });
 
-test("L28: adding a comment needs the latest run, no approval and no requested changes; deleting checks only the card and that it is a draft", () => {
+test("L28: adding a comment needs the latest run, no approval and no requested changes; an approval also prevents deleting drafts", () => {
   const f = fixture({ autoReview: false });
   try {
     const { card, run, worktree } = f.reviewedCard();
@@ -354,8 +354,8 @@ test("L28: adding a comment needs the latest run, no approval and no requested c
     assert.throws(() => f.board.deleteReviewComment(other.card.id, kept.id), /Only draft comments can be removed/, "another card's comment");
     f.board.recordApproval(card.id, latest.id, "candidate");
     assert.throws(() => f.board.addReviewComment(card.id, latest.id, "fp", "", 0, "context", "", "late"), /Only the latest unapproved review accepts comments/);
-    f.board.deleteReviewComment(card.id, kept.id);
-    assert.deepEqual(f.board.listReviewComments(card.id), [], "a draft is deleted during an approval");
+    assert.throws(() => f.board.deleteReviewComment(card.id, kept.id), /Approval is in progress/);
+    assert.deepEqual(f.board.listReviewComments(card.id), [kept], "the approval keeps the review unchanged");
 
     const requested = f.board.addReviewComment(other.card.id, other.run.id, "fp", "", 0, "context", "", "fix it");
     f.board.requestChanges(other.card.id, other.run.id, "fp");

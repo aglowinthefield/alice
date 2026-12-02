@@ -170,10 +170,12 @@ async function withServer(check: (f: {
       const boardId = (await request("/boards", "POST", { repo })).data.id;
       const cardId = (await request(`/boards/${boardId}/cards`, "POST", { title: "Long run", body: "" })).data.id;
       assert.equal((await request(`/boards/${boardId}/cards/${cardId}/status`, "POST", { status: "ready" })).status, 200);
-      assert.equal((await request(`/boards/${boardId}/cards/${cardId}/start`, "POST")).status, 202);
-      const run = async () => (await request(`/boards/${boardId}/cards/${cardId}/runs`)).data[0];
+      const started = await request(`/boards/${boardId}/cards/${cardId}/start`, "POST");
+      assert.equal(started.status, 202);
+      const runId: string = started.data.id;
+      const run = async () => (await request(`/boards/${boardId}/cards/${cardId}/runs`)).data.find((item: { id: string }) => item.id === runId);
       const card = async () => (await request(`/boards/${boardId}/cards`)).data.find((item: { id: string }) => item.id === cardId);
-      return { cardId, runId: (await run()).id, run, card };
+      return { cardId, runId, run, card };
     };
     await check({ launch, savedWebhook: async () => (await request("/settings")).data.webhookUrl, settings: async url => (await request("/settings", "PATCH", { webhookUrl: url })).status, stopServer, startRun, gate, runDir: runId => join(dataDir, "runs", runId), dataDir });
   } finally {
@@ -246,7 +248,9 @@ test("a run whose shim died while the server was down ends only once its Pi is e
     await until(() => !alive(shimPid), "the shim to die");
     assert.ok(alive(piPid), "Pi outlives its shim");
     await launch();
-    const interrupted = await until(async () => { const item = await run(); return item.status !== "running" && item; }, "the run to end");
+    await until(async () => (await card()).attempts === 2, "the interrupted attempt's retry to start");
+    const interrupted = await run();
+    assert.equal(interrupted.id, runId, "check the interrupted run, not its running retry");
     assert.equal(processStartTime(piPid), null, "Pi was ended before the run counted as over");
     assert.equal(interrupted.status, "interrupted");
     assert.equal(interrupted.error, "Server restarted while this run was active");

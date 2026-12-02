@@ -110,7 +110,7 @@ test("on a local board an agent approval is advice: the card waits in Review for
     assert.equal(item.board.listAutoReviewJobs(current.card.id).length, 1, "the same run is not reviewed twice");
     // Your Approve merges the agent-approved card.
     const integration = new Integration(item.board, item.data);
-    assert.equal(integration.approve(item.board.getCard(current.card.id)!, integration.review(item.board.getCard(current.card.id)!).fingerprint).status, "done");
+    assert.equal((await integration.approve(item.board.getCard(current.card.id)!, integration.review(item.board.getCard(current.card.id)!).fingerprint)).status, "done");
     assert.match(readFileSync(join(item.repo, "README.md"), "utf8"), new RegExp(current.card.id));
   } finally { item.close(); }
 });
@@ -890,7 +890,7 @@ test("an agent-approved card on a pull-request board is not merged locally by Ap
     const before = git(item.repo, "rev-parse", "main");
     // The board switched to GitHub pull requests after the agent approved its cards.
     item.board.sqlite.prepare("UPDATE boards SET integration='github-pr' WHERE id=?").run(item.repoBoard.id);
-    assert.throws(() => item.integration.approveAgentApproved(item.ids[0]), /integrates through GitHub pull requests; Approve opens a pull request instead of merging locally/);
+    await assert.rejects(item.integration.approveAgentApproved(item.ids[0]), /integrates through GitHub pull requests; Approve opens a pull request instead of merging locally/);
     assert.equal(item.status(item.ids[0]), "review");
     assert.equal(git(item.repo, "rev-parse", "main"), before, "main did not move");
   } finally { item.close(); }
@@ -912,7 +912,7 @@ test("Approve all merges the agent-approved cards oldest first and never touches
     assert.deepEqual(git(item.repo, "log", "--first-parent", "--format=%s", "-3", "main").split("\n"), ["Merge card: Third", "Merge card: First", "Merge card: Second"]);
     for (const id of item.ids) assert.equal(item.status(id), "done");
     assert.equal(item.status(handedOff.card.id), "review", "a card the agent handed to a person is left alone");
-    assert.throws(() => item.integration.approveAgentApproved(handedOff.card.id), /not agent-approved/);
+    await assert.rejects(item.integration.approveAgentApproved(handedOff.card.id), /not agent-approved/);
     assert.equal(item.status(handedOff.card.id), "review");
   } finally { item.close(); }
 });

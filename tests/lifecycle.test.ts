@@ -53,6 +53,9 @@ test("deriveStage: review sub-stages and the refinements of no wait", () => {
     [{ board: { ...enabled, integration: "github-pr", autoReviewEnabled: false }, pr: { ...review.pr, state: "OPEN", pushedRunId: "run-1" }, feedback: "conflict" }, "review.ci_fix"],
     [{ requestedChanges: true, queued: { untilSlot: true } }, "review.rerun_queued"],
     [{ approval: "pending", mergeFailure: true }, "review.approving"],
+    // Approve holds the card before it records its approval.
+    [{ hold: "approve", mergeFailure: true }, "review.approving"],
+    [{ board: enabled, hold: "approve" }, "review.approving"],
     [{ hold: "push", feedback: "push" }, "review.pushing"],
     [{ feedback: "commit", mergeFailure: true }, "review.hook_fix_queued"],
     [{ mergeFailure: true }, "review.merge_conflict"],

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createServer, type AddressInfo, type Socket } from "node:net";
 import { join } from "node:path";
 import { Worker } from "../server/worker.js";
@@ -193,7 +193,7 @@ test("an attempt started and committed while GitHub is queried is not deleted by
     const [pr] = f.prs();
     f.setPrs([{ ...pr, headRefOid: git(f.origin, "rev-parse", `topiary/${card.id}`), ...merged(f.squashMerge(`topiary/${card.id}`)) }]);
     let tip = "";
-    await whileHeld(f, "gh", "pr list", () => f.sync.syncBoard(f.repoBoard.id), async () => { tip = await unpushedAttempt(f, card.id); });
+    await whileHeld(f, "gh", "p0=100", () => f.sync.syncBoard(f.repoBoard.id), async () => { tip = await unpushedAttempt(f, card.id); });
     assert.notEqual(f.board.getCard(card.id)?.status, "done", "the stale check settles nothing");
     assert.equal(branchTip(f, card.id), tip, "the new commit is still on the branch");
     await f.sync.syncBoard(f.repoBoard.id);
@@ -204,13 +204,30 @@ test("an attempt started and committed while GitHub is queried is not deleted by
   } finally { f.cleanup(); }
 });
 
+test("approval linking a new PR for the same attempt during the batch read wins over the old merge", { skip: posix }, async () => {
+  const f = fixture();
+  try {
+    const card = await reviewedCard(f);
+    await approve(f, card.id);
+    const [old] = f.prs(), tip = branchTip(f, card.id)!;
+    f.setPrs([{ ...old, headRefOid: tip, ...merged(f.squashMerge(`topiary/${card.id}`)) }]);
+    await whileHeld(f, "gh", "p0=100", () => f.sync.syncBoard(f.repoBoard.id), () => approve(f, card.id));
+    const fresh = f.board.getCard(card.id)!;
+    assert.equal(fresh.prNumber, 101);
+    assert.equal(fresh.prState, "OPEN");
+    assert.equal(fresh.status, "review");
+    assert.equal(branchTip(f, card.id), tip);
+    assert.ok(existsSync(join(f.data, "worktrees", card.id)));
+  } finally { f.cleanup(); }
+});
+
 test("an override set before GitHub reports the merge stops an old branch-linked PR from settling the card", { skip: posix }, async () => {
   const f = fixture();
   try {
     const card = await reviewedCard(f);
     const tip = pushByHand(f, card.id);
     f.setPrs([{ ...branchPr(card.id, tip), ...merged(f.squashMerge(`topiary/${card.id}`)) }, pr9]);
-    await whileHeld(f, "gh", "pr list", () => f.sync.syncBoard(f.repoBoard.id), () => f.board.setPullRequestOverride(card.id, pr9.url));
+    await whileHeld(f, "gh", `p0=topiary/${card.id}`, () => f.sync.syncBoard(f.repoBoard.id), () => f.board.setPullRequestOverride(card.id, pr9.url));
     assert.equal(f.board.getCard(card.id)?.status, "review", "PR #200 no longer speaks for the card");
     assert.equal(branchTip(f, card.id), tip, "the branch is kept");
     await f.sync.syncBoard(f.repoBoard.id);
@@ -244,7 +261,7 @@ test("an override set while GitHub is asked about a merge with no merge commit k
     const card = await reviewedCard(f);
     const tip = pushByHand(f, card.id);
     f.setPrs([{ ...branchPr(card.id, tip), state: "MERGED", mergedAt: new Date().toISOString(), statusCheckRollup: [] }, pr9]);
-    await whileHeld(f, "gh", "pr list", () => f.sync.syncBoard(f.repoBoard.id), () => f.board.setPullRequestOverride(card.id, pr9.url));
+    await whileHeld(f, "gh", `p0=topiary/${card.id}`, () => f.sync.syncBoard(f.repoBoard.id), () => f.board.setPullRequestOverride(card.id, pr9.url));
     const current = f.board.getCard(card.id)!;
     assert.equal(current.prNumber, 9, "PR #200 did not overwrite the override's link");
     assert.equal(current.prError, null);
@@ -277,4 +294,57 @@ test("a merged card cannot be reopened while Worktrunk removes its worktree and 
   const f = fixture("wt");
   try { await reopenDuringRemoval(f, "wt", "remove"); }
   finally { f.cleanup(); }
+});
+
+/** A real server on a private port, with only the fixture's GitHub, agent and data directory. */
+function fixtureServer(f: Fixture, wt: string) {
+  const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
+    env: { ...process.env, HOME: f.dir, TOPIARY_HOST: "127.0.0.1", TOPIARY_DATA_DIR: f.data, TOPIARY_PORT: "0", TOPIARY_GH_BIN: "gh", TOPIARY_PI_BIN: f.fakePi, TOPIARY_WT_BIN: wt },
+    stdio: ["ignore", "pipe", "pipe", "ipc"], timeout: 30_000, killSignal: "SIGKILL",
+  });
+  let output = "";
+  const exited = new Promise<number | null>(resolve => child.once("exit", resolve));
+  child.stderr!.on("data", chunk => { output += chunk; });
+  const listening = new Promise<string | undefined>(resolve => {
+    child.stdout!.on("data", chunk => {
+      output += chunk;
+      const url = /Topiary listening on (http:\/\/127\.0\.0\.1:\d+)/.exec(output)?.[1];
+      if (url) resolve(url);
+    });
+    void exited.then(() => resolve(undefined));
+  });
+  return { child, exited, listening, output: () => output };
+}
+
+test("graceful restart keeps the data directory locked until removal finishes, then allows reopen", { skip: posix }, async () => {
+  const f = fixture(), wt = worktrunkVersion("wt") ? "wt" : "";
+  const servers: ReturnType<typeof fixtureServer>[] = [];
+  const launch = () => { const server = fixtureServer(f, wt); servers.push(server); return server; };
+  try {
+    const card = await reviewedCard(f);
+    await approve(f, card.id);
+    const [pr] = f.prs();
+    f.setPrs([{ ...pr, headRefOid: branchTip(f, card.id), ...merged(f.squashMerge(`topiary/${card.id}`)) }]);
+    f.board.setAutoPickup(f.repoBoard.id, false);
+    f.board.sqlite.prepare("VACUUM INTO ?").run(join(f.data, "topiary.sqlite"));
+    await whileHeld(f, wt || "git", wt ? "remove" : "worktree remove", async () => {
+      const owner = launch();
+      assert.equal(await owner.exited, 0, owner.output());
+    }, async () => {
+      servers[0].child.kill("SIGTERM");
+      const early = launch();
+      assert.equal(await early.listening, undefined, "replacement must not accept writes during old removal");
+      assert.match(early.output(), /already owns this data directory/);
+    });
+    assert.equal(branchTip(f, card.id), undefined);
+    const replacement = launch(), url = await replacement.listening;
+    assert.ok(url, replacement.output());
+    const response = await fetch(`${url}/api/boards/${f.repoBoard.id}/cards/${card.id}/status`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ status: "ready" }),
+    });
+    assert.equal((await response.json()).status, "ready");
+  } finally {
+    for (const server of servers) { server.child.kill("SIGTERM"); await server.exited; }
+    f.cleanup();
+  }
 });

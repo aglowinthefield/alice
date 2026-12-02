@@ -13,9 +13,10 @@ import { fixture, git, commitArgs, waitFor, reviewedCard, approve, externalRow, 
 // After the PR is open: syncing its state back to the card, sending CI failures and conflicts to the agent, and
 // /topiary comments on the PR.
 
-test("github-pr: when the batched PR list times out, each Review card is still linked and settled on its own", async () => {
+test("github-pr: when the board's pull request query times out, each Review card is still linked and settled on its own", async () => {
   const f = fixture();
   try {
+    f.board.setAutoMerge(f.repoBoard.id, false); // Count PR lookups without the live check on main.
     // One card opened its PR through Approve; the other's PR was opened outside Topiary, so the card has no PR number yet.
     const open = await reviewedCard(f, "Open one");
     await approve(f, open.id);
@@ -27,14 +28,15 @@ test("github-pr: when the batched PR list times out, each Review card is still l
       { ...pr, statusCheckRollup: [{ conclusion: "FAILURE" }] },
       { number: 200, url: "https://github.com/acme/widgets/pull/200", state: "MERGED", mergedAt: new Date().toISOString(), mergeCommit: { oid: merge }, headRefName: `topiary/${merged.id}`, headRefOid: merge, statusCheckRollup: [] },
     ]);
-    writeFileSync(join(f.ghDir, "list-fail"), "");
+    writeFileSync(join(f.ghDir, "query-fail"), "");
     const before = f.calls().length;
     await f.sync.syncBoard(f.repoBoard.id);
 
-    assert.equal(f.board.getBoard(f.repoBoard.id)?.integrationError, "", "a failed batched list is not a board error");
-    const calls = f.calls().slice(before);
-    assert.ok(calls.some(call => call[1] === "list" && !call.includes("--head")), "the batched list was tried");
-    assert.ok(calls.some(call => call.includes(`topiary/${merged.id}`)), "the card was looked up by its branch");
+    assert.equal(f.board.getBoard(f.repoBoard.id)?.integrationError, "", "a failed board query is not a board error");
+    const queries = f.calls().slice(before).filter(call => call[1] === "graphql");
+    const asked = (call: string[] | undefined) => (call ?? []).filter(arg => /^p\d+=/.test(arg)).map(arg => arg.replace(/^p\d+=/, "")).sort();
+    assert.deepEqual(asked(queries[0]), ["100", `topiary/${merged.id}`].sort(), "the board query asked for both cards: the recorded PR by number, the other by branch");
+    assert.deepEqual(queries.slice(1).map(asked).sort(), [["100"], [`topiary/${merged.id}`]].sort(), "then each card on its own");
     const current = f.board.getCard(open.id)!;
     assert.equal(current.status, "review");
     assert.equal(current.prNumber, 100);
@@ -126,17 +128,17 @@ test("github-pr: a sync that read the Failed card before it ran again does not l
     await f.sync.syncBoard(f.repoBoard.id);
     assert.equal(f.board.getCard(card.id)?.status, "failed");
 
-    // Hold the next sync at its PR list, by which point it has read the Failed card still linked to #100.
-    const list = f.github.listPullRequests.bind(f.github);
+    // Hold the next sync at its PR query, by which point it has read the Failed card still linked to #100.
+    const list = f.github.cardPullRequests.bind(f.github);
     let listed!: () => void, release!: () => void;
     const reached = new Promise<void>(resolve => { listed = resolve; }), held = new Promise<void>(resolve => { release = resolve; });
-    f.github.listPullRequests = async repo => { listed(); await held; return list(repo); };
+    f.github.cardPullRequests = async (repo, lookups) => { listed(); await held; return list(repo, lookups); };
     const stale = f.sync.syncBoard(f.repoBoard.id);
     await reached;
     const run = new Worker(f.board, f.data, f.fakePi).start(f.board.getCard(card.id)!);
     release();
     await stale;
-    f.github.listPullRequests = list;
+    f.github.cardPullRequests = list;
     assert.equal(f.board.getCard(card.id)?.prNumber, null, "the held sync left #100 unlinked");
 
     await waitFor(() => f.board.getRun(run.id)?.status !== "running");
@@ -466,7 +468,7 @@ test("github-pr: a CI fix the operator stops after an output block during a sync
   const started: string[] = [];
   let midSync = async () => {};
   // The sync lists its Review cards first, then asks GitHub for their PRs; the Stop lands in between.
-  const github = Object.assign(Object.create(f.github) as GitHub, { listPullRequests: async (repo: string) => { await midSync(); return f.github.listPullRequests(repo); } });
+  const github = Object.assign(Object.create(f.github) as GitHub, { cardPullRequests: async (repo: string, lookups: (number | string)[]) => { await midSync(); return f.github.cardPullRequests(repo, lookups); } });
   const sync = new GitHubSync(f.board, f.data, github, undefined, 60_000, card => { started.push(card.id); return worker.start(card, "manual", "to fix failing CI on the pull request"); });
   try {
     const card = await reviewedCard(f);

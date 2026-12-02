@@ -1965,7 +1965,7 @@ export class Board {
   private runListeners: ((event: "started" | "finished", run: Run) => void | Promise<void>)[] = [];
   /**
    * Done cards whose merged worktree and branch GitHub sync is removing (delivery/I3). A Done card runs again only
-   * after a reopen, and `setStatus` refuses that while the card is here. In memory: a restart ends the removal too.
+   * after a reopen, and `setStatus` refuses that while the card is here. Graceful shutdown drains removal before unlocking the data directory.
    */
   private readonly cleaningUp = new Set<string>();
   onRun(listener: (event: "started" | "finished", run: Run) => void | Promise<void>): void { this.runListeners.push(listener); }

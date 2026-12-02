@@ -100,25 +100,25 @@ test("with acceptance criteria the prompt carries them and sets the bar for requ
   assert.match(reviewerPrompt({ title: "t", body: "- [ ] The count updates" }, "DIFF"), /Acceptance criteria, from the card body:\n- \[ \] The count updates/);
 });
 
-test("a re-review against criteria states one rule: unresolved valid requests, regressions since, and follow-ups for the rest", () => {
+test("a re-review against criteria sends back only unresolved bugs, unmet requirements or broken invariants", () => {
   const previous = { changes: [{ path: "a.ts", comment: "Add the contract test AC2 requires" }], since: "run `git diff aaa bbb`", followUps: [{ title: "Audit enums", body: "Check every enum", key: "follow-up:r1:2" }] };
   const prompt = reviewerPrompt(criteriaCard, "DIFF", { previous });
   // AC4.
   assert.match(prompt, /This is a re-review: the agent reviewer already reviewed an earlier version of this card's work\. It requested these changes\./);
   assert.match(prompt, /\[\{"path":"a\.ts","comment":"Add the contract test AC2 requires"\}\]/);
   assert.match(prompt, /what changed since that review: run `git diff aaa bbb`\./);
-  assert.match(prompt, /"changes" may hold only an earlier requested change that was valid and is still not done, whether or not it is a runtime bug \(a test a criterion requires counts\), and a regression, broken persona invariant, failing check or bug introduced by what changed since that review/);
-  assert.match(prompt, /A new finding about work that did not change since that review goes in "followUps", never in "changes"/);
-  assert.match(prompt, /If an acceptance criterion is not met and the rule allows no change for it, say so in your reason and answer needs_human, not approve/);
+  const blockers = /Use request_changes only for an unresolved earlier finding that still describes a bug, an unmet card requirement, or a violation of a repository invariant or core safety guarantee/;
+  assert.match(prompt, blockers);
+  assert.match(prompt, /If none of these blocks the work and no human judgment or verification is needed, approve/);
+  assert.match(prompt, /Put other findings in "followUps", even a bug the latest fix introduced/);
+  assert.match(prompt, /including unchanged code/);
   assert.match(prompt, /repeat in "followUps" each that still applies, with its "key" unchanged: \[\{"title":"Audit enums","body":"Check every enum","key":"follow-up:r1:2"\}\]/, "earlier follow-ups are not lost");
-  assert.equal(prompt.match(/The re-review rule/g)?.length, 1, "the rule is stated once");
-  assert.doesNotMatch(prompt, /concrete problem in the code|unresolved earlier finding that still describes a bug|Record other findings as follow-ups in "reason"/,
-    "the send-back rules for cards without criteria are not part of it");
+  assert.doesNotMatch(prompt, /a failing check, or a bug the diff introduces|Record other findings as follow-ups in "reason"/, "neither the first-review bar nor the free-text outlet overrides this rule");
 
   const afterApproval = reviewerPrompt(criteriaCard, "DIFF", { previous: { changes: [], since: "run `git diff aaa bbb`" } });
   assert.match(afterApproval, /This is a re-review: the agent reviewer already reviewed an earlier version of this card's work\. It requested no changes\. Review what changed since that review: run `git diff aaa bbb`\./,
     "an earlier approval or hand-off still makes it a re-review");
-  assert.match(afterApproval, /The re-review rule/);
+  assert.match(afterApproval, blockers);
 });
 
 test("without acceptance criteria the reviewer keeps main's bar", () => {
@@ -212,6 +212,7 @@ test("requeueing an approved attempt of a card with criteria re-reviews it again
   assert.deepEqual(item.keys(), [`follow-up:${item.run.id}:1 Audit enums`], "slot 0 is the report's follow-up");
   const job = item.board.getAutoReviewJob(item.run.id)!;
   assert.ok(job.reviewedBase && job.reviewedTree, "an approval records the work it saw");
+  assert.equal(job.approvedTree, job.reviewedTree, "follow-ups leave the approved tree intact");
 
   // A person adds the suggestion to Triage, then main moves and the approval no longer counts.
   item.board.createCard({ repo: item.card.repo, title: "Audit enums", body: "Check every enum", idempotencyKey: `follow-up:${item.run.id}:1`, source: "follow-up" });
@@ -259,6 +260,7 @@ test("a request_changes hand-off is re-reviewed against its requests and snapsho
   const job = item.board.getAutoReviewJob(item.run.id)!;
   assert.equal(job.state, "needs_human");
   assert.equal(job.changes, "", "a hand-off is not a send-back");
+  assert.equal(job.approvedTree, "", "saving the reviewed tree for follow-ups does not authorize a merge");
   assert.equal(item.board.reviewerSendBacks(item.card.id), 0, "runs/I2: only send-backs count toward the limit");
   assert.deepEqual(JSON.parse(job.requests), asked);
   item.requeue();

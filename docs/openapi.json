@@ -1264,6 +1264,12 @@
                       "pushMainAfterMerge": {
                         "type": "boolean"
                       },
+                      "autoMergeEnabled": {
+                        "type": "boolean"
+                      },
+                      "autoMergePausedSha": {
+                        "type": "string"
+                      },
                       "autoPullRequestEnabled": {
                         "type": "boolean"
                       },
@@ -1375,6 +1381,8 @@
                       "githubMainProtected",
                       "integrationNote",
                       "pushMainAfterMerge",
+                      "autoMergeEnabled",
+                      "autoMergePausedSha",
                       "autoPullRequestEnabled",
                       "autoPullRequestEnabledAt",
                       "sharedCaches",
@@ -2408,6 +2416,19 @@
                     ],
                     "additionalProperties": false,
                     "title": "autoPullRequest"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "autoMergeEnabled": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "autoMergeEnabled"
+                    ],
+                    "additionalProperties": false,
+                    "title": "autoMerge"
                   },
                   {
                     "type": "object",
@@ -7378,6 +7399,9 @@
           "reviewedBase": {
             "type": "string"
           },
+          "approvedTree": {
+            "type": "string"
+          },
           "reviewedTree": {
             "type": "string"
           },
@@ -7437,6 +7461,7 @@
           "reviewedWork",
           "reusedFrom",
           "reviewedBase",
+          "approvedTree",
           "reviewedTree",
           "inputTokens",
           "outputTokens",
@@ -7739,6 +7764,12 @@
           "pushMainAfterMerge": {
             "type": "boolean"
           },
+          "autoMergeEnabled": {
+            "type": "boolean"
+          },
+          "autoMergePausedSha": {
+            "type": "string"
+          },
           "autoPullRequestEnabled": {
             "type": "boolean"
           },
@@ -7794,6 +7825,8 @@
           "githubMainProtected",
           "integrationNote",
           "pushMainAfterMerge",
+          "autoMergeEnabled",
+          "autoMergePausedSha",
           "autoPullRequestEnabled",
           "autoPullRequestEnabledAt",
           "sharedCaches",
@@ -8126,6 +8159,18 @@
               "null"
             ]
           },
+          "prPushedSha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "autoMergeRefusal": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "prPushedRunId": {
             "type": [
               "string",
@@ -8137,6 +8182,21 @@
           },
           "conflictRepairs": {
             "type": "number"
+          },
+          "conflictRepairFailures": {
+            "type": "number"
+          },
+          "conflictRepairRunId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "conflictRepairMain": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "conflictRepairKey": {
             "type": [
@@ -8214,9 +8274,14 @@
           "prError",
           "ciReworks",
           "ciReworkSha",
+          "prPushedSha",
+          "autoMergeRefusal",
           "prPushedRunId",
           "prCiPending",
           "conflictRepairs",
+          "conflictRepairFailures",
+          "conflictRepairRunId",
+          "conflictRepairMain",
           "conflictRepairKey",
           "prCommentsSeen",
           "prClosedNumber",

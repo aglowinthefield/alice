@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { Board } from "../server/board.js";
@@ -174,3 +174,28 @@ export const externalRow = (f: Fixture, cardId: string) => {
   try { return db.prepare("SELECT runId, candidate, mergeCommit, integratedAt FROM external_integrations WHERE cardId=?").get(cardId) as { mergeCommit: string; candidate: string } | undefined; }
   finally { db.close(); }
 };
+
+/** Sets card columns the board has no method for, as an older Topiary would have left them. */
+export function setCardColumns(f: Fixture, cardId: string, values: Record<string, string | number>) {
+  const db = new DatabaseSync(join(f.dir, "board.sqlite"));
+  try { db.prepare(`UPDATE cards SET ${Object.keys(values).map(name => `${name}=?`).join(", ")} WHERE id=?`).run(...Object.values(values), cardId); }
+  finally { db.close(); }
+}
+
+/** Lands a commit on origin/main that rewrites `file`, as another merged pull request would. */
+export function mainEdits(f: Fixture, file: string, text: string) {
+  git(f.upstream, "pull", "-q", "--ff-only", "origin", "main");
+  mkdirSync(dirname(join(f.upstream, file)), { recursive: true });
+  writeFileSync(join(f.upstream, file), text); git(f.upstream, "add", file); git(f.upstream, ...commitArgs, "main edits it"); git(f.upstream, "push", "-q", "origin", "main");
+}
+
+/** A card whose PR is open and pushed, with main then changing `file` so the PR conflicts. */
+export async function conflictingPr(f: Fixture, file: string, mainText: string) {
+  const card = await reviewedCard(f);
+  await approve(f, card.id);
+  const [pr] = f.prs();
+  const pushed = git(f.origin, "rev-parse", `refs/heads/topiary/${card.id}`);
+  mainEdits(f, file, mainText);
+  f.setPrs([{ ...pr, headRefOid: pushed, mergeable: "CONFLICTING", statusCheckRollup: [] }]);
+  return { card, pr, pushed };
+}

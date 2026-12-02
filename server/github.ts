@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type { Board, Card, RepoBoard } from "./board.js";
 import { githubRepo, parsePullRequestUrl } from "./github-url.js";
 import { githubMarkdown } from "./github-markdown.js";
-import { loopGuards } from "./repo-limits.js";
+import { conflictRepairRefusal, loopGuards } from "./repo-limits.js";
 import { redact } from "./secrets.js";
 
 // GitHub pull request integration. On a `github-pr` board a card is Done once its PR has merged on GitHub
@@ -69,6 +69,13 @@ async function checkGh(ghBin: string): Promise<void> {
   catch (error) { throw new Error(`GitHub CLI unavailable: ${(error as Error).message}`); }
   try { await run(ghBin, ["auth", "status", "--hostname", "github.com"], undefined, 15_000); }
   catch (error) { throw new Error(`GitHub CLI is not signed in (gh auth status failed): ${(error as Error).message}`); }
+}
+
+/** Judge the exact commit being published, not either branch tip at a later poll. A Git error is not a verdict. */
+export async function repairStillConflicts(card: Card, runId: string, worktree: string, head: string): Promise<boolean | null> {
+  if (card.conflictRepairRunId !== runId || !card.conflictRepairMain) return null;
+  try { await git(worktree, "merge-tree", "--write-tree", "--no-messages", head, card.conflictRepairMain); return false; }
+  catch (error) { if ((error as { exitCode?: unknown }).exitCode === 1) return true; throw error; }
 }
 
 /** `git fetch origin --prune`. A fetch failure is a board error. */
@@ -151,8 +158,6 @@ const draftCi = "CI is failing on a draft PR. Topiary doesn't send drafts back f
 
 /** Most automatic CI fix runs per card. After that a failing PR waits for the operator. */
 export const maxCiReworks = loopGuards.ciFixRuns;
-/** Every conflict is attempted; the agent leaves one alone only when it takes a human decision. */
-const maxConflictRepairs = loopGuards.conflictRepairs;
 const ciFixUnchanged = (head: string) => `The CI fix run made no change, so CI still fails at ${head.slice(0, 12)}. Read its report, then rerun the failed checks on GitHub or fix it in the card worktree.`;
 
 /**
@@ -313,9 +318,9 @@ export class GitHub {
   async editComment(repo: string, commentId: string, body: string): Promise<void> {
     await this.gh(["api", "-X", "PATCH", `repos/${repo}/issues/comments/${commentId}`, "-f", `body=${commentBody(body)}`]);
   }
-  /** Opens a PR (a draft one when asked) and returns its URL. The title and body are redacted. `gh` errors (title rules, permissions) are thrown verbatim. */
-  async create(repo: string, branch: string, title: string, body: string, draft = false): Promise<string> {
-    const output = await this.gh(["pr", "create", "--repo", repo, "--head", branch, "--base", "main", "--title", redact(title), "--body", redact(body), ...(draft ? ["--draft"] : [])]);
+  /** Opens a PR ready for review and returns its URL. The title and body are redacted. `gh` errors (title rules, permissions) are thrown verbatim. */
+  async create(repo: string, branch: string, title: string, body: string): Promise<string> {
+    const output = await this.gh(["pr", "create", "--repo", repo, "--head", branch, "--base", "main", "--title", redact(title), "--body", redact(body)]);
     const url = output.trim().split("\n").reverse().find(line => parsePullRequestUrl(line.trim()));
     if (!url) throw new Error(`gh pr create did not print a pull request URL: ${output.trim().slice(0, 500)}`);
     return url.trim();
@@ -558,7 +563,8 @@ export class GitHubSync {
       if (card.status === "failed") { this.board.recordPullRequest(card.id, { ...pr, checks }); return; }
       if (await this.pushCiFix(card, pr, repo)) return;
       const fresh = this.board.getCard(card.id) ?? card;
-      const ci = await this.sendBackComments(fresh, pr, repo) ?? await this.sendBackConflict(fresh, pr, repo) ?? await this.sendBackFailingCi(fresh, pr, repo);
+      const ci = await this.sendBackComments(fresh, pr, repo) ?? (this.board.hasReviewHandoff(card.id) ? {} :
+        await this.sendBackConflict(fresh, pr, repo) ?? await this.sendBackFailingCi(fresh, pr, repo));
       console.debug(`[sync ${repo}] card ${card.id.slice(0, 8)} PR #${pr.number} open checks=${checks}${ci.pending ? " ci-pending" : ""}${ci.rework ? " sending-back" : ""}${ci.error ? ` note=${ci.error.slice(0, 160)}` : ""}`);
       this.board.recordPullRequest(card.id, { ...pr, checks, error: ci.error, ciPending: ci.pending || !!ci.rework });
       if (ci.rework) {
@@ -637,9 +643,12 @@ export class GitHubSync {
   /**
    * An open PR that GitHub says conflicts with main always goes back to the agent as a conflict-repair run,
    * whatever the files: the agent resolves what is mechanical and changes nothing when a human has to decide, which
-   * `pushCiFix` then reports. Its resolution is pushed by `pushCiFix`. Each PR head is tried once, and at most
-   * `maxConflictRepairs` times per card. A new main tip alone does not retry it: on a busy main that re-ran the
-   * agent on a conflict it had already left for a person, and re-posted the out-of-rounds notice on every main push. Returns undefined when there is no conflict to deal with, so CI handling carries on.
+   * `pushCiFix` then reports. Its resolution is pushed by `pushCiFix`. An unresolved head is tried once. A new main tip alone
+   * does not retry it: on a busy main that re-ran the agent on a conflict it had already left for a person, and re-posted
+   * the out-of-rounds notice on every main push. Repairs stop at the loop guards in `conflictRepairRefusal`: only
+   * failed repairs count toward the first (see `repairStillConflicts`), so one that resolved its conflict and conflicts
+   * again because main moved is repaired again. Returns undefined when there is no conflict to deal with, so CI
+   * handling carries on.
    */
   private async sendBackConflict(card: Card, pr: PullRequest, repo: string): Promise<{ error?: string; rework?: () => unknown; pending?: boolean } | undefined> {
     const head = pr.headRefOid;
@@ -657,16 +666,19 @@ export class GitHubSync {
     const said = (error: string) => ({ error });
     // Keys stored before keying on the head alone were `head:mainTip`.
     const handled = card.conflictRepairKey?.replace(/:[0-9a-f]+(?=!?$)/, "");
-    // Declined earlier (out of rounds): the reason is already on the card and the PR.
-    if (handled === `${key}!`) return said(card.prError ?? `The pull request conflicts with main at ${short}; a person needs to resolve it.`);
     if (handled === key) {
       // Sent back, but the run could not start (the board was at its run limit, say): try again.
-      if (this.board.getCiFeedback(card.id)?.source === "conflict") return this.startRework(card);
+      if (this.board.getCiFeedback(card.id)?.source === "conflict" && this.board.getMergeFailure(card.id)) return this.startRework(card, true);
       return said(`The pull request still conflicts with main at ${short} and Topiary's automatic repair did not resolve it. Resolve it in the card worktree, or run the card again.`);
     }
-    // Which files conflict, without touching the worktree. Only used to brief the agent and the PR.
-    let files: string[] = [], details = "";
-    try { await git(worktree, "merge-tree", "--write-tree", "-z", "--name-only", "--no-messages", head, mainTip); }
+    const refusal = conflictRepairRefusal({ failed: card.conflictRepairFailures, total: card.conflictRepairs });
+    // Declined earlier (out of rounds): the reason is already on the card and the PR. A decline from before failed
+    // repairs were counted apart lifts here, since its card may now have rounds left.
+    if (handled === `${key}!` && refusal) return said(card.prError ?? `The pull request conflicts with main at ${short}; a person needs to resolve it.`);
+    // GitHub can still report the previous conflict after main moves. Only queue work if these tips conflict.
+    const files: string[] = [];
+    let details = "";
+    try { await git(worktree, "merge-tree", "--write-tree", "-z", "--name-only", "--no-messages", head, mainTip); return undefined; }
     catch (error) {
       if ((error as { exitCode?: unknown }).exitCode !== 1) return undefined;
       // Raw stdout, NUL-delimited: the merged tree's id, then each conflicted path with its real spelling.
@@ -674,16 +686,17 @@ export class GitHubSync {
       for (const path of paths) { if (!path) break; files.push(path); }
       details = files.length ? `Conflicting files:\n${files.join("\n")}` : (error as Error).message.replaceAll("\0", "\n");
     }
-    if (card.conflictRepairs >= maxConflictRepairs) {
+    if (refusal) {
       this.board.markConflictHandled(card.id, `${key}!`);
       this.board.recordConflictEvents(card.id, files);
-      const reason = `${maxConflictRepairs} automatic repairs have already been tried`;
-      await commentOnPullRequest(this.github, repo, pr.number, `This pull request conflicts with main at ${short}${files.length ? ` in ${files.map(file => `\`${file}\``).join(", ")}` : ""}. Topiary stopped repairing it automatically because ${reason}. A person needs to resolve it.`);
-      return said(`The pull request conflicts with main${files.length ? ` in ${files.join(", ")}` : ""}; ${reason}, so a person needs to resolve it.`);
+      await commentOnPullRequest(this.github, repo, pr.number, `This pull request conflicts with main at ${short}${files.length ? ` in ${files.map(file => `\`${file}\``).join(", ")}` : ""}. Topiary stopped repairing it automatically because ${refusal}. A person needs to resolve it.`);
+      return said(`The pull request conflicts with main${files.length ? ` in ${files.join(", ")}` : ""}; ${refusal}, so a person needs to resolve it.`);
     }
+    if (this.board.hasReviewHandoff(card.id)) return {};
     this.board.recordConflictRepair(card.id, key, head, files, details || "GitHub reports a conflict with main");
-    await updatePullRequestStatus(this.github, this.board, card.id, repo, pr.number, `This pull request conflicts with main at ${short}${files.length ? ` in ${files.map(file => `\`${file}\``).join(", ")}` : ""}. Topiary sent it back to its coding agent to merge main in (automatic conflict repair ${card.conflictRepairs + 1} of ${maxConflictRepairs}). The resolution will be pushed here when it's ready.`);
-    return this.startRework(card);
+    const { failedConflictRepairs, conflictRepairs } = loopGuards;
+    await updatePullRequestStatus(this.github, this.board, card.id, repo, pr.number, `This pull request conflicts with main at ${short}${files.length ? ` in ${files.map(file => `\`${file}\``).join(", ")}` : ""}. Topiary sent it back to its coding agent to merge main in (automatic conflict repair ${card.conflictRepairs + 1}; it hands the pull request to a person after ${failedConflictRepairs} repairs that don't resolve the conflict, or ${conflictRepairs} in all). The resolution will be pushed here when it's ready.`);
+    return this.startRework(card, true);
   }
   /**
    * A PR whose checks failed goes back to the agent with the failures, so it returns to Review only once it has a
@@ -703,7 +716,7 @@ export class GitHubSync {
     const limit = `CI is failing after ${maxCiReworks} automatic fix runs. Fix it in the card worktree and run again, or push to the PR yourself.`;
     if (card.ciReworkSha === head) {
       // Sent back, but the fix run could not start (the board was at its run limit, say): try again.
-      if (this.board.getCiFeedback(card.id)) return this.startRework(card);
+      if (this.board.getCiFeedback(card.id)?.source === "ci") return this.startRework(card);
       if (card.ciReworks >= maxCiReworks) return { error: limit };
       const run = this.board.listRuns(card.id)[0];
       return run?.ciFix && run.status === "review" && card.prPushedRunId === run.id ? { error: ciFixUnchanged(head) } : {};
@@ -737,6 +750,7 @@ export class GitHubSync {
     // A cancelled check (fail-fast stopping the other legs, say) never ran, so it may hide more failures behind these.
     const cancelled = latestChecks(pr).filter(check => outcome(check) === "CANCELLED").map(checkName).filter(Boolean);
     if (cancelled.length) sections.push(`### Not run\nThese checks were cancelled before they finished, so they may hide further failures: ${cancelled.slice(0, 12).join(", ")}. Run the repository's full local verification, not only the checks that failed above, so this round fixes everything.`);
+    if (this.board.hasReviewHandoff(card.id)) return {};
     this.board.recordCiFailure(card.id, head, sections.join("\n\n"));
     await updatePullRequestStatus(this.github, this.board, card.id, repo, pr.number, `CI failed at ${head.slice(0, 12)}: ${failures.map(check => `\`${checkName(check) || "check"}\``).join(", ")}. Topiary sent this back to its coding agent with the failure logs (automatic fix run ${card.ciReworks + 1} of ${maxCiReworks}). The fix will be pushed here when it's ready.`);
     return this.startRework(card);
@@ -751,12 +765,19 @@ export class GitHubSync {
     const run = this.board.listRuns(card.id)[0];
     if (card.prOverrideUrl || card.status !== "review" || run?.status !== "review" || !run.ciFix || card.prPushedRunId === run.id) return false;
     const worktree = join(this.dataDir, "worktrees", card.id);
+    if (this.board.autoReviewHandoff(run.id) !== null) return false;
     let unchanged: boolean;
     try { unchanged = await git(worktree, "rev-parse", "HEAD") === pr.headRefOid && !(await git(worktree, "status", "--porcelain")); }
     catch { return false; }
+    if (this.board.hasReviewHandoff(card.id)) return false;
     if (unchanged) {
       // The PR already holds everything this run has, so the run counts as pushed and the card is the operator's turn.
-      this.board.recordPullRequestPush(card.id, run.id);
+      // No repair commit was published here. Judge the PR head that was handed to the run,
+      // not a follow-up someone else may already have pushed and checked out.
+      const unchangedHead = card.conflictRepairRunId === run.id ? card.conflictRepairKey : null;
+      const failed = await repairStillConflicts(card, run.id, worktree, unchangedHead ?? pr.headRefOid!);
+      this.board.recordPullRequestPush(card.id, run.id, failed);
+      if (failed === false) return false; // Clean against the pinned tip; no human resolution needed.
       const report = (run.report ?? "").trim();
       const what = run.ciFix === 2 ? "conflict with main" : "CI failure";
       await commentOnPullRequest(this.github, repo, pr.number, `The automatic fix run for the ${what} at ${(pr.headRefOid ?? "").slice(0, 12)} made no change, so nothing was pushed. A person needs to ${run.ciFix === 2 ? "resolve the conflict" : "decide whether to rerun the failed checks or fix it by hand"}.${report ? `\n\nThe agent's report:\n\n${report.slice(0, 3000).split("\n").map(line => `> ${line}`).join("\n")}` : ""}`);
@@ -776,9 +797,14 @@ export class GitHubSync {
    * The fix run starts once the sync gets to it, and only if the card is still in Review: a card that left Review
    * meanwhile (the operator stopped a fix run, say) is a person's, and any failures it kept wait for the run they start.
    */
-  private startRework(card: Card): { rework: () => unknown } {
+  private startRework(card: Card, conflict = false): { rework: () => unknown } {
     const rework = this.rework!;
-    return { rework: () => { const fresh = this.board.getCard(card.id); return fresh?.status === "review" ? rework(fresh) : undefined; } };
+    return { rework: () => {
+      const fresh = this.board.getCard(card.id);
+      if (fresh?.status !== "review") return;
+      if (this.board.hasReviewHandoff(card.id) && this.board.getCiFeedback(card.id)?.source !== "comment") return;
+      if (conflict && (this.board.getCiFeedback(card.id)?.source !== "conflict" || !this.board.getMergeFailure(card.id))) return;
+      return rework(fresh); } };
   }
   /**
    * Removes a Done card's worktree and branch. A squash merge leaves the branch unmerged by Git ancestry, so

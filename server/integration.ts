@@ -7,7 +7,7 @@ import { join, resolve } from "node:path";
 import { Board, RunLimitError, type Card } from "./board.js";
 import { loopGuards } from "./repo-limits.js";
 import { mergesLocally } from "../shared/card-state.js";
-import { boardGithubRepo, fetchOrigin, type GitHub, postPullRequestComment, updatePullRequestStatus } from "./github.js";
+import { boardGithubRepo, fetchOrigin, repairStillConflicts, type GitHub, postPullRequestComment, updatePullRequestStatus } from "./github.js";
 import { cardTitle, pullRequestBody, readPullRequestRules, type DraftDiff } from "./pr-draft.js";
 import { semanticTitleProblem } from "../src/pr-title.js";
 import { githubMarkdown } from "./github-markdown.js";
@@ -796,8 +796,8 @@ export class Integration {
 
   /**
    * A local card's work conflicts with main, found at Approve or by `checkReviewConflicts`. Like a pull request's
-   * conflict (`GitHubSync.sendBackConflict`), it goes to an automatic repair run: the same `conflictRepairs` count and
-   * limit, a ciFix=2 run, and a wait for a free agent slot. `key` (the work's tree) is sent once, so a repair that left
+   * conflict (`GitHubSync.sendBackConflict`), it goes to an automatic repair run: the same `conflictRepairs` count, its own
+   * limit (`loopGuards.localConflictRepairs`), a ciFix=2 run, and a wait for a free agent slot. `key` (the work's tree) is sent once, so a repair that left
    * the work as it was is not tried again. Out of rounds, already tried, or with no way to start runs, the conflict
    * stays on the card for a person. `candidate` is the work as a commit, for `mergeRepairedConflict`.
    */
@@ -806,15 +806,15 @@ export class Integration {
     // Recorded once: logging a conflict the card already shows again would bring back a dismissed hotspot.
     const keep = () => { if (this.board.getMergeFailure(card.id)?.files.join("\0") !== files.join("\0")) this.board.recordMergeFailure(card.id, files, details); };
     if (!this.startConflictRepair || fresh.conflictRepairKey === key || fresh.conflictRepairKey === `${key}!`) return keep();
-    if (fresh.conflictRepairs >= loopGuards.conflictRepairs) {
+    if (fresh.conflictRepairs >= loopGuards.localConflictRepairs) {
       this.board.markConflictHandled(card.id, `${key}!`);
       this.board.recordMergeFailure(card.id, files, details);
-      this.board.noteCard(card.id, `The card conflicts with main in ${files.join(", ")}. Topiary stopped repairing it automatically after ${loopGuards.conflictRepairs} repairs; choose Fix conflict with Pi, or resolve it yourself.`);
+      this.board.noteCard(card.id, `The card conflicts with main in ${files.join(", ")}. Topiary stopped repairing it automatically after ${loopGuards.localConflictRepairs} repairs; choose Fix conflict with Pi, or resolve it yourself.`);
       return;
     }
     this.board.recordConflictRepair(card.id, key, candidate, files, details);
     this.board.recordRepairMerge(card.id, candidate, files);
-    const why = `to repair its conflict with main automatically (repair ${fresh.conflictRepairs + 1} of ${loopGuards.conflictRepairs})`;
+    const why = `to repair its conflict with main automatically (repair ${fresh.conflictRepairs + 1} of ${loopGuards.localConflictRepairs})`;
     try { this.startConflictRepair(this.board.getCard(card.id)!, why); }
     catch (error) {
       if (error instanceof RunLimitError) {
@@ -878,8 +878,7 @@ export class Integration {
    * the agent reviewer's approval on a board with auto-review on. Only "operator" means a person reviewed it.
    * `prechecked` waits for the hook check that started when the run reached Review (see `checkHooks`) and returns
    * the commit whose pre-push hook passed, or null; pushing exactly that commit skips the hook.
-   * `handoff` is the agent reviewer's findings when it left the card for a person: a new PR then opens as a draft and
-   * the findings are posted on it.
+   * `handoff` puts the agent reviewer's findings first in a new PR or in a comment on an existing one.
    */
   async openPullRequest(card: Card, reviewedFingerprint: string, github: GitHub, draft?: { title: string; body: string }, pushedBy: "operator" | "ci-fix" | "agent-review" | "auto-pull-request" = "operator", prechecked?: () => Promise<string | null>, handoff?: string): Promise<Card> {
     const repoBoard = this.board.boardForRepo(card.repo);
@@ -919,6 +918,7 @@ export class Integration {
         const { merged, head } = mergeRemoteBranch(worktree, branch);
         throw new Error(`Merged ${merged} commit${merged === 1 ? "" : "s"} from origin/${branch} into the card worktree (now ${head.slice(0, 12)}), keeping the card's own commits. Nothing was pushed. The merged result is new work, so refresh the diff: verification and review run on it again before it is pushed`);
       }
+      const failedRepair = await repairStillConflicts(card, run.id, worktree, candidate);
       if (state === "on-origin") {
         // Origin is ahead with nothing of ours missing: catch the worktree up so the next attempt builds on it.
         step(`Fast-forwarding the card worktree to origin/${branch}`);
@@ -942,13 +942,13 @@ export class Integration {
       const pr = await this.ensurePullRequest(card, run.output, slug, github, pushed, { title, body: draft ? draft.body : card.body }, handoff);
       // A failed findings comment is kept and retried by the GitHub sync rather than lost.
       if (handoff && !pr.handoffPosted) this.board.setHandoffPending(run.id, true);
-      // Explicit approval is the person's decision on a handoff draft: it becomes ready for review.
+      // Earlier versions opened handoffs as drafts. Approve still releases those.
       if (pushedBy === "operator" && this.board.autoReviewHandoff(run.id) !== null) {
-        await github.ready(slug, pr.number);
+        if (pr.isDraft) await github.ready(slug, pr.number);
         this.board.resolveHandoff(run.id);
       }
       this.board.recordPullRequest(card.id, { number: pr.number, url: pr.url, state: "OPEN" });
-      this.board.recordPullRequestPush(card.id, run.id);
+      this.board.recordPullRequestPush(card.id, run.id, failedRepair);
       return this.board.getCard(card.id)!;
     });
   }
@@ -991,7 +991,7 @@ export class Integration {
    * The open PR from `topiary/<id>`, or a new one with `content` (default: the card title and body) plus the footer and
    * run summary. `pushed` is what Topiary just pushed, added to an open PR's status comment; null when nothing was pushed.
    */
-  private async ensurePullRequest(card: Card, output: string, slug: string, github: GitHub, pushed: { sha: string; why: string } | null, content?: { title: string; body: string }, handoff?: string): Promise<{ number: number; url: string; handoffPosted: boolean }> {
+  private async ensurePullRequest(card: Card, output: string, slug: string, github: GitHub, pushed: { sha: string; why: string } | null, content?: { title: string; body: string }, handoff?: string): Promise<{ number: number; url: string; isDraft: boolean; handoffPosted: boolean }> {
     const branch = `topiary/${card.id}`;
     const existing = await github.findByBranch(slug, branch);
     let url = existing?.state === "OPEN" ? existing.url : "";
@@ -999,16 +999,16 @@ export class Integration {
     if (existing && url && pushed) await updatePullRequestStatus(github, this.board, card.id, slug, existing.number, `Topiary pushed ${pushed.sha.slice(0, 12)}: ${pushed.why}.`, summary || undefined);
     let handoffPosted = true;
     if (!url) {
-      // The findings go in the body so they exist the moment the draft does; a separate comment could fail and never be retried.
+      // Put the findings in the body so the first reviewer sees them even if comments fail.
       const body = pullRequestBody(content?.body ?? card.body, card, { output });
-      url = await github.create(slug, branch, content?.title ?? cardTitle(card), handoff ? `${body}\n\n---\n\n${githubMarkdown(handoff)}` : body, !!handoff);
+      url = await github.create(slug, branch, content?.title ?? cardTitle(card), handoff ? `${githubMarkdown(handoff)}\n\n---\n\n${body}` : body);
       this.delivered("pr", undefined);
     } else if (handoff && existing?.state === "OPEN") {
       // An existing pull request gets the findings as a comment; if it fails, the caller records it as pending.
       try { await postPullRequestComment(github, slug, existing.number, handoff); }
       catch (error) { console.error(`Could not post the reviewer's findings on ${slug}#${existing.number}: ${error instanceof Error ? error.message : String(error)}`); handoffPosted = false; }
     }
-    return { number: Number(url.match(/\/pull\/(\d+)/)?.[1]), url, handoffPosted };
+    return { number: Number(url.match(/\/pull\/(\d+)/)?.[1]), url, isDraft: existing?.state === "OPEN" && !!existing.isDraft, handoffPosted };
   }
 
   /**

@@ -181,7 +181,7 @@ test("a card that keeps coming back from a refused push is only tried a few time
   } finally { item.close(); }
 });
 
-test("with auto-review on, a pull request opens as a draft only after the agent reviewer hands the card to a person", async () => {
+test("with auto-review on, automatic opening waits until the agent reviewer hands the card to a person", async () => {
   const item = fixture();
   try {
     item.board.setAutoPullRequest(item.repoBoard.id, true);

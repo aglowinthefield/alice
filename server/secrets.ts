@@ -1,5 +1,5 @@
 /**
- * Secrets Topiary holds, the Discord webhook and tokens in its environment, must never reach a log line, a stored
+ * Secrets Topiary holds, the webhook URL and tokens in its environment, must never reach a log line, a stored
  * transcript, a chat shown in the UI or a pull request. Each of those writes passes its text through `redact`, or
  * structured data through `redactValue`. Streamed text also holds back a tail that could be a secret's first half.
  */

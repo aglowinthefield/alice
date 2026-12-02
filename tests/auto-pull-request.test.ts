@@ -8,6 +8,7 @@ import { Board, type Card } from "../server/board.js";
 import { loopGuards } from "../server/repo-limits.js";
 import { Worker } from "../server/worker.js";
 import { AutoPullRequest } from "../server/auto-pull-request.js";
+import { runningWork } from "../server/running.js";
 
 function git(repo: string, ...args: string[]) { return execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" }).trim(); }
 function fixture(mode: "github-pr" | "local" = "github-pr") {
@@ -61,6 +62,36 @@ test("automatic pull requests are off by default and open only runs that finish 
   } finally { item.close(); }
 });
 
+test("running a card again after its pull request closed waits for Approve, whoever opened the closed one", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-01-01T00:00:00Z") });
+  const item = fixture();
+  try {
+    // The external card's run finished before the opt-in, so only its rerun could be opened automatically.
+    const external = item.reviewedCard();
+    item.board.setAutoPullRequest(item.repoBoard.id, true);
+    item.board.recordPullRequest(external.id, { number: 9, url: "https://github.com/example/repo/pull/9", state: "OPEN" });
+    t.mock.timers.tick(1000);
+    const card = item.reviewedCard();
+    await item.auto.tick();
+    assert.deepEqual(item.opened, [card.id], "the first PR opens automatically");
+    for (const [id, number] of [[card.id, 7], [external.id, 9]] as const) {
+      item.board.recordPullRequest(id, { number, url: `https://github.com/example/repo/pull/${number}`, state: "CLOSED" });
+      item.board.closePullRequestUnmerged(id, `Pull request #${number} was closed without merging.`);
+    }
+    t.mock.timers.tick(1000);
+    for (const id of [card.id, external.id]) {
+      const run = item.board.claim(id);
+      item.board.attach(run.id, process.pid, "/tmp/none");
+      item.board.finish(run.id, "review");
+    }
+    assert.equal(item.board.getCard(card.id)!.prClosedNumber, 7);
+    assert.equal(item.board.getCard(external.id)!.prPushedRunId, null, "Topiary never pushed the external PR");
+    await item.auto.tick();
+    assert.deepEqual(item.opened, [card.id], "neither replacement opens before Approve");
+    for (const id of [card.id, external.id]) assert.equal(item.board.getCard(id)!.status, "review");
+  } finally { item.close(); }
+});
+
 test("a failed automatic push is recorded for a person and not retried for the same run", async () => {
   const item = fixture();
   try {
@@ -73,6 +104,58 @@ test("a failed automatic push is recorded for a person and not retried for the s
     assert.ok(item.board.listCardEvents(card.id).some(event => /GitHub CLI unavailable/.test(event.reason)));
     await item.auto.tick();
     assert.deepEqual(item.opened, []);
+  } finally { item.close(); }
+});
+
+test("an automatic pull request shows once in its phase: queued for a draft slot, drafting, then opening; a failed open asks for you", async () => {
+  const { runningView } = await import(new URL("../scripts/cli-board.mjs", import.meta.url).href);
+  const item = fixture();
+  try {
+    item.board.setAutoPullRequest(item.repoBoard.id, true);
+    await later();
+    const card = item.reviewedCard();
+    // Stand-ins for the server's drafter and push, keeping `drafts` and `pushing` as Readiness and pushDrafted do.
+    const drafts: { cardId: string; since: number | null; step: string }[] = [], pushing = new Map<string, number>();
+    const gate = () => { let open!: () => void; const shut = new Promise<void>(resolve => { open = resolve; }); return { open: () => open(), shut }; };
+    const slot = gate(), drafted = gate(), pushed = gate();
+    const step = { waiting: gate(), drafting: gate(), pushing: gate() };
+    const auto = new AutoPullRequest(item.board, () => "f".repeat(64), async current => {
+      const state = { cardId: current.id, since: null as number | null, step: "" };
+      drafts.push(state);
+      step.waiting.open();
+      await slot.shut;
+      Object.assign(state, { since: Date.parse("2026-01-01T10:00:00Z"), step: "Model is thinking" });
+      step.drafting.open();
+      await drafted.shut;
+      drafts.splice(drafts.indexOf(state), 1);
+      return { title: "t", body: "b" };
+    }, async current => {
+      pushing.set(current.id, Date.parse("2026-01-01T10:05:00Z"));
+      try { step.pushing.open(); await pushed.shut; throw new Error("GitHub CLI unavailable"); } finally { pushing.delete(current.id); }
+    });
+    const work = () => runningWork(item.board, { runs: [], reviews: [], drafts, opening: auto.inProgress, pushing });
+    const rows = () => work().map(entry => [entry.kind, entry.queued, entry.startedAt, entry.tool]);
+    const view = () => runningView(work(), item.board.listCards(), item.board.listBoards());
+    const counts = () => { const { waiting, active, queued } = view(); return { waiting: waiting.length, active: active.length, drafts: queued.drafts, prs: queued.prs }; };
+
+    assert.deepEqual(rows(), [["pr", true, null, ""]], "waiting for the scheduler");
+    assert.deepEqual(counts(), { waiting: 0, active: 0, drafts: 0, prs: 1 });
+    const ticking = auto.tick();
+    await step.waiting.shut;
+    assert.deepEqual(rows(), [["pr", true, null, ""]], "claimed but waiting for a draft slot: still one queued row");
+    assert.deepEqual(counts(), { waiting: 0, active: 0, drafts: 0, prs: 1 });
+    slot.open();
+    await step.drafting.shut;
+    assert.deepEqual(rows(), [["draft", false, "2026-01-01T10:00:00.000Z", "Model is thinking"]], "a PR draft, timed from its slot");
+    assert.deepEqual(counts(), { waiting: 0, active: 1, drafts: 0, prs: 0 }, "and still not waiting for you");
+    drafted.open();
+    await step.pushing.shut;
+    assert.deepEqual(rows(), [["pr", false, "2026-01-01T10:05:00.000Z", "pushing"]], "opening the PR once the push starts");
+    assert.deepEqual(counts(), { waiting: 0, active: 1, drafts: 0, prs: 0 });
+    pushed.open();
+    await ticking;
+    assert.deepEqual(work(), [], "a failed open is not retried for this run");
+    assert.deepEqual(view().waiting.map((entry: { id: string }) => entry.id), [card.id], "so the card asks for you again");
   } finally { item.close(); }
 });
 

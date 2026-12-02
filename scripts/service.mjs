@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync
 import { homedir, userInfo } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { dataDir } from "../server/data-dir.ts";
 
 export const ACTIONS = ["install", "uninstall", "start", "stop", "restart", "status", "logs"];
 const LABEL = "dev.topiary.server", UPDATE_LABEL = "dev.topiary.update";
@@ -184,27 +185,6 @@ function processEnv(pid) {
 }
 
 /**
- * The running server's pid, from its data directory's lock, if that process is still a Topiary server. A restart
- * signals it alone: sent to the whole service, SIGUSR2 also reaches npm, whose exit stops the service at once, and
- * every chat's Pi, which it kills.
- */
-function serverPid(paths, mainPid) {
-  let pid;
-  try { pid = Number(/^\s*(\d+)\s*$/.exec(readFileSync(join(serviceDataDir(paths, mainPid), "server.lock"), "utf8"))?.[1]); } catch { return null; }
-  if (!pid) return null;
-  const args = exec("ps", ["-o", "args=", "-p", String(pid)], { allowFail: true });
-  return args.status === 0 && args.stdout.includes("server/index.ts") ? pid : null;
-}
-
-/** Drains and restarts the server through SIGUSR2; `fallback` restarts it at once when its process can't be found. */
-function restartServer(paths, mainPid, log, fallback) {
-  const pid = serverPid(paths, mainPid);
-  if (pid) { process.kill(pid, "SIGUSR2"); log(RESTARTING); return; }
-  fallback();
-  log("Topiary's server process was not found, so it restarted at once: card runs keep going, and reviews, chats and pushes in progress ended.");
-}
-
-/**
  * Ends the card runs a stopped server leaves running in their shims. Called once the server is down, so no run can
  * start meanwhile. A `stop-reason` file in a run's directory makes its shim stop Pi; this then waits up to `waitMs` for
  * each shim to record Pi's exit. The next server to start records those runs as stopped.
@@ -221,6 +201,29 @@ function endCardRuns(dataDir, log, waitMs = 30_000) {
   while (pending(ids).length && Date.now() < end) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
   const left = pending(ids).length;
   if (left) log(`${left} card run${left === 1 ? "" : "s"} had not ended after ${waitMs / 1000} seconds; ${left === 1 ? "it ends" : "they end"} on ${left === 1 ? "its" : "their"} own shortly.`);
+}
+
+function alive(pid) {
+  try { process.kill(pid, 0); return true; } catch (error) { return error.code === "EPERM"; }
+}
+
+/** The PID in the data directory's `server.lock`, and whether that process is running. Null when there is no lock. */
+export function serverLock(env = process.env) {
+  const path = join(dataDir(env), "server.lock");
+  if (!existsSync(path)) return null;
+  const pid = Number(/^\s*(\d+)\s*$/.exec(readFileSync(path, "utf8"))?.[1]) || 0;
+  return { path, pid, alive: pid > 0 && alive(pid) };
+}
+
+/**
+ * Sends SIGUSR2 to the server process alone: it stops picking up cards, waits for the work a restart would end, then
+ * exits. Not `systemctl kill`: that signals the whole control group, npm and every chat's Pi included.
+ */
+function drain(env, log) {
+  const lock = serverLock(env);
+  if (!lock?.alive) throw new Error(`No running Topiary server holds ${lock?.path ?? join(dataDir(env), "server.lock")}, so there is nothing to drain. Set TOPIARY_DATA_DIR if the service uses another data directory.`);
+  process.kill(lock.pid, "SIGUSR2");
+  log(RESTARTING);
 }
 
 /** Runs one `topiary service` action. `log` prints one line. */
@@ -261,10 +264,10 @@ function systemd(action, paths, { host, env, log }) {
     endCardRuns(dataDir, log);
     log("Stopped Topiary. It starts again at your next login unless you uninstall it.");
   }
-  // SIGUSR2 drains: no new runs, wait for reviews, chats and pushes (card runs carry on), then exit, and Restart=always brings it back.
+  // Restart=always brings the server back after the drain ends.
   else if (action === "restart") {
     if (!active()) { ctl("start", service); log("Topiary was not running; started it."); }
-    else restartServer(paths, mainPid(), log, () => ctl("restart", service));
+    else drain(env, log);
   } else if (action === "status") exec("systemctl", ["--user", "status", "--no-pager", service, timer], { inherit: true, allowFail: true });
   else if (action === "logs") exec("journalctl", ["--user", "-u", service, "-n", "200", "--no-pager"], { inherit: true });
 }
@@ -301,7 +304,7 @@ function launchd(action, paths, { host, env, log }) {
     log("Stopped Topiary. It starts again at your next login unless you uninstall it.");
   }
   // KeepAlive brings the server back after the drain ends.
-  else if (action === "restart") restartServer(paths, mainPid(), log, () => exec("launchctl", ["kickstart", "-k", `${domain}/${serverLabel}`]));
+  else if (action === "restart") drain(env, log);
   else if (action === "status") {
     for (const label of [serverLabel, updateLabel]) log(`${label}\t${loaded(label) ? "loaded" : "not loaded"}`);
   } else if (action === "logs") {

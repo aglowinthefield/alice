@@ -1,38 +1,65 @@
 import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { mock } from "node:test";
 import { writeTopic } from "../server/chat.js";
 import { discuss } from "../server/discuss.js";
 import { draftPullRequest } from "../server/pr-draft.js";
+import { Board } from "../server/board.js";
+import { Worker } from "../server/worker.js";
+import { AutoReview } from "../server/auto-review.js";
+import { Integration } from "../server/integration.js";
 
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 const realSetTimeout = setTimeout;
-const until = async (done: () => boolean) => { for (let i = 0; i < 100 && !done(); i++) await new Promise(resolve => realSetTimeout(resolve, 100)); };
+const realSleep = (ms: number) => new Promise(resolve => realSetTimeout(resolve, ms));
+const until = async (done: () => boolean) => { for (let i = 0; i < 150 && !done(); i++) await realSleep(100); };
 
-/** A Pi stand-in that starts a long-lived descendant, records its pid, prints `flood` characters, then hangs. */
-function hangingPi(dir: string, flood: number) {
+/**
+ * A Pi stand-in that starts a long-lived descendant, prints `flood` characters, then hangs. The descendant records its
+ * own pid once running. On Windows it is detached, which takes it out of the job libuv gives each child, as a tool
+ * started through a shell would be; only Topiary's own job still holds it. A `stubborn` descendant ignores SIGTERM and
+ * holds Pi's stdout, so the run cannot finish until Topiary force-kills it.
+ */
+function hangingPi(dir: string, flood: number, stubborn = false) {
   const path = join(dir, "pi-hang");
+  const descendant = `${stubborn ? 'process.on("SIGTERM",()=>{});' : ""}require("fs").writeFileSync(${JSON.stringify(join(dir, "descendant.pid"))},String(process.pid));setInterval(()=>{},1000)`;
   writeFileSync(path, `#!/usr/bin/env node
-const c = require("child_process").spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { stdio: "ignore" });
-require("fs").writeFileSync(${JSON.stringify(join(dir, "descendant.pid"))}, String(c.pid));
-process.stdout.write("x".repeat(${flood}) + "\\n");
+require("child_process").spawn(process.execPath, ["-e", ${JSON.stringify(descendant)}], { stdio: ["ignore", ${stubborn ? '"inherit"' : '"ignore"'}, "ignore"], detached: process.platform === "win32" });
+// Output comes only once the descendant runs, so a caller that stops Pi on it never races the pid file.
+const ready = () => require("fs").existsSync(${JSON.stringify(join(dir, "descendant.pid"))}) ? process.stdout.write("x".repeat(${flood}) + "\\n") : setTimeout(ready, 20);
+ready();
 setInterval(() => {}, 1000);
 `);
   chmodSync(path, 0o755);
   return { path, descendant: () => Number(readFileSync(join(dir, "descendant.pid"), "utf8")) };
 }
 
-/** On Windows `child.kill()` leaves the descendant running, so it must be gone; elsewhere it is left to the caller to clean up. */
+/** Stopping Pi must end the descendant too: `child.kill()` alone would leave it running. */
 async function checkDescendant(pi: ReturnType<typeof hangingPi>) {
   const pid = pi.descendant();
   try {
-    if (process.platform === "win32") {
-      await until(() => !alive(pid));
-      assert.equal(alive(pid), false, "descendant is gone");
-    }
+    await until(() => !alive(pid));
+    assert.equal(alive(pid), false, "descendant is gone");
   } finally { try { process.kill(pid, "SIGKILL"); } catch { /* Already gone. */ } }
+}
+const descendantRecorded = (dir: string) => existsSync(join(dir, "descendant.pid")) && readFileSync(join(dir, "descendant.pid"), "utf8") !== "";
+
+/** A committed repository, a board with one Ready card in it, and a worker whose Pi is `hangingPi`. */
+function cardRun(dir: string, stubborn = false) {
+  const repo = join(dir, "repo");
+  execFileSync("git", ["init", "-q", repo]);
+  writeFileSync(join(repo, "README.md"), "fixture\n");
+  execFileSync("git", ["-C", repo, "add", "README.md"]);
+  execFileSync("git", ["-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "initial"]);
+  const pi = hangingPi(dir, 0, stubborn);
+  const board = new Board(join(dir, "board.sqlite")), worker = new Worker(board, join(dir, "data"), pi.path);
+  const card = board.createCard({ title: "Hang", body: "", repo });
+  board.setStatus(card.id, "ready");
+  return { pi, board, worker, card: board.getCard(card.id)! };
 }
 
 const withDir = async (fn: (dir: string) => Promise<void>) => {
@@ -50,7 +77,7 @@ test("a pull request draft that exceeds its output limit stops Pi and what Pi st
   mkdirSync(join(dir, ".github"), { recursive: true });
   writeFileSync(join(dir, ".github", "pull_request_template.md"), "## Summary\n");
   const pi = hangingPi(dir, 1_100_000);
-  const draft = await draftPullRequest({ card: { id: "c", title: "t", body: "" } as never, run: { output: "" } as never, worktree: dir, patch: "", piBin: pi.path, models: [] });
+  const draft = await draftPullRequest({ card: { id: "c", title: "t", body: "" } as never, run: { output: "" } as never, worktree: dir, diff: async () => ({ files: [], patch: "", truncated: false }), piBin: pi.path, models: [] });
   assert.match(draft.problem, /output limit/);
   await checkDescendant(pi);
 }));
@@ -67,4 +94,169 @@ test("a discussion that runs past ten minutes stops Pi and what Pi started", () 
     assert.match((await settled)!.message, /timed out or exceeded/);
   } finally { mock.timers.reset(); }
   await checkDescendant(pi);
+}));
+
+test("an agent review runs for its board's run time limit, then stops Pi and what Pi started", () => withDir(async dir => {
+  const { pi, board, card } = cardRun(dir);
+  board.setRunLimits(board.boardForRepo(card.repo)!.id, { timeoutMinutes: 30 });
+  // review() is private; this calls it directly to time the reviewer process alone.
+  const reviewer = new AutoReview(board, new Integration(board, join(dir, "data")), pi.path) as unknown as { review: (prompt: string, repo: string, cwd: string, runId: string, models: string[]) => Promise<string> };
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    let settled: Error | undefined;
+    const result = reviewer.review("review this", card.repo, dir, "run-1", []).catch(error => { settled = error as Error; });
+    await until(() => descendantRecorded(dir));
+    mock.timers.tick(20 * 60_000);
+    await realSleep(200);
+    assert.equal(settled, undefined, "still reviewing after the old fixed 20 minutes");
+    mock.timers.tick(10 * 60_000);
+    await result;
+    assert.equal((settled as Error | undefined)?.message, "Agent review timed out after 30 min, the board's run time limit");
+  } finally { mock.timers.reset(); board.close(); }
+  await checkDescendant(pi);
+}));
+
+test("Stop ends a card run's whole process tree, force-killing what ignores SIGTERM", () => withDir(async dir => {
+  const { pi, board, worker, card } = cardRun(dir, true);
+  try {
+    const run = worker.start(card);
+    await until(() => descendantRecorded(dir));
+    worker.stop(run.id);
+    await until(() => board.getRun(run.id)?.status === "failed");
+    assert.match(board.getRun(run.id)?.error ?? "", /Topiary sent SIGTERM: manual stop/);
+    await checkDescendant(pi);
+  } finally { board.close(); }
+}));
+
+test("the run timeout ends a card run's whole process tree, force-killing what ignores SIGTERM", () => withDir(async dir => {
+  const { pi, board, worker, card } = cardRun(dir, true);
+  // Runs take their board's time limit unless a test sets one.
+  const runTimeoutMs = 60_000;
+  worker.timing = { ...worker.timing, runTimeoutMs };
+  // The run's shim sends the SIGKILL in its own process once this grace has passed, so it is real time, kept short.
+  worker.killGraceMs = 2_000;
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const run = worker.start(card);
+    const shimJson = join(dir, "data", "runs", run.id, "shim.json");
+    await until(() => descendantRecorded(dir) && existsSync(shimJson));
+    // The run row records the shim; Pi is the process the shim started.
+    const piPid = (JSON.parse(readFileSync(shimJson, "utf8")) as { piPid: number }).piPid;
+    mock.timers.tick(runTimeoutMs);
+    if (process.platform === "win32") {
+      // Ending the launcher closes the job, which ends every process in it at once, with no grace period.
+      await until(() => board.getRun(run.id)?.status === "failed");
+      assert.equal(alive(pi.descendant()), false, "the descendant ended with the job");
+    } else {
+      // Pi ends on SIGTERM; its descendant ignores it and holds the pipe until the SIGKILL that follows.
+      await until(() => !alive(piPid));
+      assert.equal(alive(piPid), false, "Pi exited on SIGTERM");
+      assert.equal(board.getRun(run.id)?.status, "running", "the run waits for its stubborn descendant");
+      await until(() => board.getRun(run.id)?.status === "failed");
+    }
+    assert.equal(board.getRun(run.id)?.status, "failed");
+    assert.match(board.getRun(run.id)?.error ?? "", /Topiary sent SIGTERM: \d+-minute run timeout/);
+  } finally { mock.timers.reset(); board.close(); }
+  await checkDescendant(pi);
+}));
+
+async function freePort(): Promise<number> {
+  const listener = createServer();
+  await new Promise<void>(resolve => listener.listen(0, "127.0.0.1", resolve));
+  const address = listener.address();
+  if (!address || typeof address === "string") throw new Error("No test port");
+  await new Promise<void>(resolve => listener.close(() => resolve()));
+  return address.port;
+}
+
+// The run's Pi ends on SIGTERM, but a descendant ignores it and holds no pipe the server waits on, so the run closes at
+// once. Without waiting for the pending SIGKILL the server would exit inside the grace period and leave it running.
+// Only on Windows does a shutdown end card runs; elsewhere they outlive it (tests/run-reattach.test.ts).
+test("a shutdown during a run's grace period still force-kills a descendant that ignores SIGTERM", { skip: process.platform !== "win32" && "card runs outlive a shutdown here" }, async () => {
+  const home = mkdtempSync(join(tmpdir(), "topiary-shutdown-"));
+  const repo = join(home, "code", "alpha"), dataDir = join(home, "data"), fakePi = join(home, "pi-fake"), pidFile = join(home, "descendant.pid");
+  mkdirSync(repo, { recursive: true });
+  execFileSync("git", ["init", "-q", repo]);
+  writeFileSync(join(repo, "README.md"), "fixture\n");
+  execFileSync("git", ["-C", repo, "add", "README.md"]);
+  execFileSync("git", ["-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "initial"]);
+  // Detached on Windows to leave the job libuv gives each child; only Topiary's own job still holds it there.
+  const descendant = `process.on("SIGTERM",()=>{});require("fs").writeFileSync(${JSON.stringify(pidFile)},String(process.pid));setInterval(()=>{},1000)`;
+  writeFileSync(fakePi, `#!/usr/bin/env node\nrequire("child_process").spawn(process.execPath, ["-e", ${JSON.stringify(descendant)}], { stdio: "ignore", detached: process.platform === "win32" });\nsetInterval(() => {}, 1000);\n`);
+  chmodSync(fakePi, 0o755);
+  const port = await freePort();
+  const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
+    cwd: process.cwd(),
+    env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, USERPROFILE: home, TOPIARY_DATA_DIR: dataDir, TOPIARY_PORT: String(port), TOPIARY_PI_BIN: fakePi, TOPIARY_WT_BIN: join(home, "no-wt") },
+    stdio: ["ignore", "pipe", "pipe", "ipc"],
+  });
+  let output = "", pid = 0;
+  child.stderr?.on("data", chunk => { output += chunk.toString(); });
+  try {
+    const url = `http://127.0.0.1:${port}`;
+    const post = async (path: string, input?: unknown) => (await fetch(`${url}/api${path}`, { method: "POST", headers: input ? { "Content-Type": "application/json" } : undefined, body: input ? JSON.stringify(input) : undefined })).json();
+    const deadline = Date.now() + 10_000;
+    while (true) {
+      try { await fetch(`${url}/api/boards`); break; }
+      catch {
+        if (Date.now() > deadline || child.exitCode !== null) throw new Error(`Server did not start: ${output}`);
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+    }
+    const boardId = (await post("/boards", { repo })).id;
+    const card = await post(`/boards/${boardId}/cards`, { title: "Hang", body: "" });
+    await post(`/boards/${boardId}/cards/${card.id}/status`, { status: "ready" });
+    await post(`/boards/${boardId}/cards/${card.id}/start`);
+    for (let i = 0; i < 200 && !(existsSync(pidFile) && readFileSync(pidFile, "utf8")); i++) await new Promise(resolve => setTimeout(resolve, 50));
+    pid = Number(readFileSync(pidFile, "utf8"));
+    assert.ok(alive(pid), "the descendant is running");
+
+    const exited = new Promise<number | null>(resolve => child.once("exit", code => resolve(code)));
+    if (process.platform === "win32") child.send({ type: "shutdown" }); else child.kill("SIGTERM");
+    const result = await Promise.race([exited, new Promise<"hung">(resolve => setTimeout(() => resolve("hung"), 20_000))]);
+    assert.equal(result, 0, `server exited with ${result}: ${output}`);
+    for (let i = 0; i < 50 && alive(pid); i++) await new Promise(resolve => setTimeout(resolve, 100));
+    assert.equal(alive(pid), false, "the descendant is gone once the server has exited");
+  } finally {
+    child.kill("SIGKILL");
+    if (pid) try { process.kill(pid, "SIGKILL"); } catch { /* Already gone. */ }
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("a replaced pull request draft settles once its grace period ends, even when a helper Pi started holds its output open", { skip: process.platform === "win32" && "ending the job stops the whole tree at once" }, () => withDir(async dir => {
+  mkdirSync(join(dir, ".github"), { recursive: true });
+  writeFileSync(join(dir, ".github", "pull_request_template.md"), "## Summary\n");
+  // Pi exits on SIGTERM, but leaves a helper that ignores SIGTERM and shares its stdout, so `close` waits on the helper.
+  const pidFile = join(dir, "helper.pid"), piPidFile = join(dir, "pi.pid"), pi = join(dir, "pi-helper");
+  writeFileSync(pi, `#!/usr/bin/env node
+require("fs").writeFileSync(${JSON.stringify(piPidFile)}, String(process.pid));
+require("child_process").spawn(process.execPath, ["-e", ${JSON.stringify(`process.on("SIGTERM", () => {}); require("fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000);`)}], { stdio: ["ignore", "inherit", "inherit"] });
+setInterval(() => {}, 1000);
+`);
+  chmodSync(pi, 0o755);
+  const helper = () => (existsSync(pidFile) ? Number(readFileSync(pidFile, "utf8")) : 0);
+  const abort = new AbortController();
+  mock.timers.enable({ apis: ["setTimeout"] });
+  let settled = false;
+  try {
+    const draft = draftPullRequest({ card: { id: "c", title: "t", body: "" } as never, run: { output: "" } as never, worktree: dir, diff: async () => ({ files: [], patch: "", truncated: false }), piBin: pi, models: [], signal: abort.signal });
+    void draft.finally(() => { settled = true; });
+    await until(() => helper() > 0);
+    abort.abort();
+    // Pi exits on SIGTERM; the draft must still be open, because the helper holds its output.
+    const piPid = Number(readFileSync(piPidFile, "utf8"));
+    await until(() => !alive(piPid));
+    assert.equal(alive(piPid), false, "Pi exited on SIGTERM");
+    assert.equal(settled, false);
+    mock.timers.tick(5_000);
+    await until(() => settled);
+    assert.equal(settled, true, "the draft settled after the grace period");
+    assert.match((await draft).problem, /newer attempt replaced/);
+    await until(() => !alive(helper()));
+    assert.equal(alive(helper()), false, "the helper is gone");
+  } finally {
+    mock.timers.reset();
+    try { process.kill(helper(), "SIGKILL"); } catch { /* Already gone. */ }
+  }
 }));

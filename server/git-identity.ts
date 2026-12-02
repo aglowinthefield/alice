@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync } from "./blocking.js";
 
 /**
  * Config arguments to put before a `commit` or `merge` that Topiary makes on the operator's behalf. Topiary commits as
@@ -8,7 +8,7 @@ import { execFileSync } from "node:child_process";
  */
 export function commitIdentityArgs(repo: string): string[] {
   const configured = (key: string) => {
-    try { return execFileSync("git", ["-C", repo, "config", "--get", key], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); }
+    try { return execFileSync("git-identity.commitIdentityArgs.config", "git", ["-C", repo, "config", "--get", key], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); }
     catch { return ""; }
   };
   const args: string[] = [];

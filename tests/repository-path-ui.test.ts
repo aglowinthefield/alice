@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { chromium } from "playwright";
-import { createServer } from "vite";
+import { createServer } from "./vite.js";
 
 test("repository path suggestions can be picked by keyboard or pointer without submitting", async () => {
   const server = await createServer({ server: { port: 0, strictPort: false } });
@@ -32,9 +32,10 @@ test("repository path suggestions can be picked by keyboard or pointer without s
         await route.fulfill({ json: { id: "board", repo: "/home/code" } });
         return;
       }
+      // One board already exists: with none, Add repository opens the setup screen instead of this dialog.
       await route.fulfill({ json: url.pathname === "/api/settings"
         ? { confirmRunStart: false, cardDetailsLayout: "dialog", theme: "default" }
-        : [] });
+        : url.pathname === "/api/boards" ? [{ id: "existing", repo: "/home/existing" }] : [] });
     });
     await page.goto(`http://127.0.0.1:${address.port}/`);
     await page.getByRole("button", { name: "Add repository" }).click();

@@ -4,7 +4,7 @@ This page covers what a Topiary run can read and write, which commands Topiary r
 
 ## Can an agent push to my remote?
 
-**Yes, if the Topiary server's account can.** Pi runs as that account, usually you, with the server's environment: its SSH agent, Git credential helper, `gh` login, and any tokens in the environment except `TOPIARY_DISCORD_WEBHOOK_URL`. Topiary doesn't sandbox it.
+**Yes, if the Topiary server's account can.** Pi runs as that account, usually you, with the server's environment: its SSH agent, Git credential helper, `gh` login, and any tokens in the environment except `TOPIARY_DISCORD_WEBHOOK_URL` and `ALICE_DISCORD_WEBHOOK_URL`. Topiary doesn't sandbox it.
 
 The prompt tells a card run not to commit, push, open a PR, merge, deploy, or post externally, and that instruction is the only thing stopping it.
 
@@ -30,7 +30,7 @@ Every Pi process Topiary starts runs with the server account's permissions. Its 
 - Board chat works in your main checkout. It is told to edit files there only when you ask.
 - The prompt for a CI fix run authorizes `gh pr edit`, `gh pr comment`, and `gh run rerun --failed` on that card's own pull request. It is still told not to push.
 - Every process can reach Topiary's API, which has no authentication. Card runs get `TOPIARY_URL` so `topiary attach` can save evidence, and board chat drives the board through the CLI. An agent could start, approve, or archive cards the same way you can.
-- `IMPRESSION_SESSION` is `read` for card runs and `off` for reviewers, drafts, and chat topics, so [Impression](https://github.com/aglowinthefield/impression) never uploads their transcripts. Chats and discussions run with your own setting.
+- `IMPRESSION_SESSION` is `read` for card runs and `off` for reviewers, drafts, and chat topics, so Impression never uploads their transcripts. Chats and discussions run with your own setting.
 
 ## Commands Topiary runs
 
@@ -43,7 +43,7 @@ Besides Pi, the server runs these as your user:
 - **`gh`**, for boards with a GitHub remote: reads (`gh api` for branch rules and protection, `gh pr list`, `gh pr view`, `gh run view --log-failed`, PR comments over GraphQL) and writes (`gh pr create`, `gh pr comment`, `gh pr ready`, and a reaction on `/topiary` comments it acts on).
 - **`pi --list-models`**, to fill the model pickers.
 - **`systemd-run --user --scope`**, when Topiary runs as a systemd user service: once at the first run to check it works, then for each card run, so the run's Pi gets its own transient scope (`topiary-run-<run id>.scope`, in the service's slice) and a service restart doesn't end it.
-- **`scripts/update.sh`**, under `topiary service`: a `git fetch` of Topiary's own checkout every 2 minutes. Installing (fast-forward, `npm install`, and a UI build) runs on its own when every pending change is UI-only, and waits for **Update and restart** when the update needs a restart.
+- **`scripts/update.sh`**, under `topiary service`: a `git fetch` of Topiary's own checkout every 2 minutes. Installing (fast-forward, `npm install`, and a UI build) runs on its own when every pending change is UI-only or nothing a restart waits for is running (card runs don't count), and otherwise waits for **Update and restart** when the update needs a restart.
 
 Topiary no longer runs a separate verification command. The agent reviewer runs the checks the repository's `AGENTS.md` and `CLAUDE.md` ask for, with all of its tools.
 
@@ -58,7 +58,7 @@ flowchart LR
   pi -->|prompts, files and command output the agent reads| provider[Model provider]
   pi -->|whatever your extensions and MCP servers do| other[Their services]
   server -->|fetch, push topiary/CARD, gh API| github[GitHub or your origin]
-  server -.->|opt-in: card title, run summary or error| discord[Discord webhook]
+  server -.->|opt-in: card title, repository, run summary or error| webhook[Your webhook URL]
   server -.->|opt-in: card title and repository, encrypted| webpush[Browser push service]
   server -.->|opt-in: anonymous counts| otlp[Your OTLP endpoint]
 ```
@@ -67,10 +67,10 @@ flowchart LR
 - **Your Git remote.** Topiary runs `git fetch origin` on any board whose repository has an `origin`, including local-merge boards. It pushes only in the cases below.
 - **GitHub, in pull request mode.** Pushed branches, PR titles and bodies (with the run summary), and Topiary's PR comments are visible to anyone who can see the repository. Card screenshots are never published.
 - **GitHub branch rules.** A board with a GitHub remote link calls `gh api` to check branch protection, whichever mode it uses.
-- **Discord webhook**, when you set one in Settings or `TOPIARY_DISCORD_WEBHOOK_URL`: the card title, the run summary or the error for a failed run, the attempt number, and the run's model cost.
+- **Your webhook**, when you set one in Settings (or, until the next release, `TOPIARY_DISCORD_WEBHOOK_URL` or `ALICE_DISCORD_WEBHOOK_URL`): the card title, the run summary or the error for a failed run, the attempt number and the run's model cost. The JSON format also sends the card and run ids and the repository path. It goes to whatever `http` or `https` URL is set, and anyone who can reach the server can change that URL.
 - **Web Push**, when you turn on notifications in a browser: the card title, repository name, and a short status, encrypted for that browser and delivered through the browser vendor's push service.
 - **Telemetry**, only with both `TOPIARY_TELEMETRY_ENDPOINT` set and the Settings toggle on. [docs/telemetry.md](telemetry.md) lists every field.
-- **Topiary's own updates**, under `topiary service`: a fetch from Topiary's repository every 2 minutes, and npm packages whenever an update installs, which UI-only updates do without asking.
+- **Topiary's own updates**, under `topiary service`: a fetch from Topiary's repository every 2 minutes, and npm packages whenever an update installs, which UI-only updates, and any update while nothing is running, do without asking.
 
 The server listens on `127.0.0.1` with no login. If you bind it elsewhere, anyone who can reach the port controls every board. See [Hosting on another machine](reference.md#hosting-on-another-machine).
 
@@ -78,14 +78,14 @@ The server listens on `127.0.0.1` with no login. If you bind it elsewhere, anyon
 
 Everything sits in `~/.local/share/topiary/` (`TOPIARY_DATA_DIR` changes it):
 
-- `topiary.sqlite`: boards, cards, attempts, run reports, assistant text from transcripts, costs, review and discussion comments, chat messages, settings, and Web Push subscriptions. The Discord webhook URL is stored here in plain text.
+- `topiary.sqlite`: boards, cards, attempts, run reports, assistant text from transcripts, costs, review and discussion comments, chat messages, settings, and Web Push subscriptions. The webhook URL is stored here in plain text.
 - Board chat messages store an excerpt of each tool call the chat agent made: up to 500 characters of its input and 4,000 of its output. The full chat session is separate, under `chat-sessions/`.
 - `runs/<run id>/`, while a card run is active, readable only by your account: the run's log (`events.jsonl`), which keeps only what Topiary reads from Pi's events (text, tool names and arguments, turn ends, usage, the report) and no tool results or prompts, with known secrets replaced before it is written, keys and text split across events included; the redacted tail of Pi's stderr and of the shim's own errors; Pi's exit; and the run's limits (`run.json`), which hold no prompt or command line. Pi's command and the secrets to hide reach the shim on stdin, never on disk. A restarted server reads these to pick the run up again; its checkpoint in the database holds hashes of the worktree listing and of the tool calls stuck detection compares, never the names. Topiary deletes the directory when the run finishes; it keeps only the transcript text above, and failure and stuck records can quote part of a tool call, such as the command or path a run was stuck on.
 - `worktrees/<card>/`: each card's checkout. Pull request boards remove it once the PR merges; local-merge boards keep it.
 - `attachments/<card>/`: files attached to cards and discussions, kept until you purge them.
 - `chat-sessions/`: Pi sessions and images for board chats.
 - `logs/topiary.log`: the server's console output, rotated at 10 MB with 3 old files kept. It includes Pi's stderr from failed runs, which can hold request details.
-- Topiary writes `[redacted]` in place of the Discord webhook and of environment values of 12 or more characters whose names contain `TOKEN`, `SECRET`, `KEY`, `PASSWORD` or `WEBHOOK`, in its log, stored transcripts, chats, and pull requests. Other secrets an agent reads, such as files or `gh` output, are stored as Pi wrote them.
+- Topiary writes `[redacted]` in place of the webhook URL and of environment values of 12 or more characters whose names contain `TOKEN`, `SECRET`, `KEY`, `PASSWORD` or `WEBHOOK`, in its log, stored transcripts, chats, and pull requests. Other secrets an agent reads, such as files or `gh` output, are stored as Pi wrote them.
 - `push-vapid.json` (mode `0600`), the Web Push key, plus `server.lock`, `wrap-up/`, and `integrations/` scratch space.
 
 Outside that directory:
@@ -98,7 +98,8 @@ Outside that directory:
 
 | When | What Topiary pushes | Who decided |
 | --- | --- | --- |
-| Local board, Approve | Nothing, unless **Push main to origin after merging** is on. Then `git push origin main`. | You. The agent reviewer never merges on a local board. |
+| Local board, Approve | Nothing, unless **Push main to origin after merging** is on. Then `git push origin main`. | You |
+| Unattended review approves an automatic conflict repair (local board) | The repaired card merges into local `main`; nothing is pushed unless **Push main to origin after merging** is on. Only when the repair changed nothing but the files that conflicted; see [Conflict repair on local boards](reference.md#conflict-repair-on-local-boards). | The agent reviewer. Otherwise the agent reviewer never merges on a local board. |
 | Pull request board, Approve | `topiary/<card>`, then `gh pr create` or an update to the open PR | You |
 | Unattended review approves (pull request board) | `topiary/<card>` and the PR | The agent reviewer |
 | **Open pull requests automatically** is on | `topiary/<card>` and its first PR, as soon as a run reaches Review | Nobody reviewed it; the PR comment says so |
@@ -108,7 +109,7 @@ Outside that directory:
 | **Publish as PR** | The approved commit to `topiary/<card>` | You |
 | `/topiary` comment on the card's PR | Nothing on its own. The new attempt goes through review like any run. | You, or the agent reviewer if unattended review is on |
 
-Unattended review starts on for every board you add, so on a pull-request board an agent's approval pushes unless you turn it off. Turning it off doesn't stop CI fixes and conflict repairs from pushing to an open PR.
+Unattended review starts on for every board you add, so on a pull-request board an agent's approval pushes unless you turn it off, and on a local board an agent-approved conflict repair merges into `main`. Turning it off doesn't stop CI fixes and conflict repairs from pushing to an open PR.
 
 CI fixes and conflict repairs share one automatic push. It waits for you when the run has draft review comments or requested changes, or when an approval is already in progress.
 

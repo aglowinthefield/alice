@@ -1,5 +1,6 @@
 @import "tailwindcss";
 @import "./styles/house.css";
+@import "./styles/house-topiary.css";
 @import "./theme-palettes.css";
 @import "./fonts/inter.css";
 /* Density scales Tailwind's spacing unit and type scale together. Every p-*, gap-*, size-* and text-* utility reads these. */
@@ -196,3 +197,14 @@ fieldset > legend + * { clear: both; }
 .repo-subnav > div { position: relative; min-height: 0; overflow: hidden; }
 .repo-subnav > div::before { content: ""; position: absolute; inset: 0 auto 0 0; width: 1px; background: var(--border); }
 @media (prefers-reduced-motion: reduce) { .repo-subnav { transition: none; } }
+
+/* The grow mark (src/grow.tsx): a strip of 16px frames slid one frame per 80 ms. Reduced motion holds one frame. */
+.grow-mark { display: inline-block; flex-shrink: 0; overflow: hidden; vertical-align: -3px; }
+.grow-mark > use {
+  animation: grow-strip calc(var(--grow-frames) * 80ms) steps(var(--grow-frames)) infinite;
+  animation-delay: calc(var(--grow-offset) * var(--grow-frames) * -80ms);
+}
+@keyframes grow-strip { to { transform: translateX(calc(var(--grow-frames) * -16px)); } }
+@media (prefers-reduced-motion: reduce) {
+  .grow-mark > use { animation: none; transform: translateX(calc(var(--grow-still) * -16px)); }
+}

@@ -7,6 +7,9 @@ import { posixShell } from "../server/platform.js";
 // environment carries Topiary's own remote-hosting settings, which would bind the test server to another address.
 delete process.env.TOPIARY_HOST;
 delete process.env.TOPIARY_ALLOWED_HOSTS;
+// A test server that inherited a legacy Discord webhook would post its test runs there. Fallback tests pass their own values.
+delete process.env.TOPIARY_DISCORD_WEBHOOK_URL;
+delete process.env.ALICE_DISCORD_WEBHOOK_URL;
 // A Topiary agent on a board with shared caches inherits them too; the worker tests check that only an enabled board sets them.
 delete process.env.TURBO_CACHE_DIR;
 delete process.env.TURBO_RUN_SUMMARY;
@@ -65,19 +68,21 @@ child.on("close", code => process.exit(code ?? 1));
 `);
     fs.writeFileSync(`${file}.cmd`, `@ECHO off\r\n"%~dp0\\${file.split(/[\\/]/).pop()}.cjs" %*\r\n`);
   };
-  // A process that was just stopped can hold its working directory for a moment after Windows reports it gone, so
-  // removing a test's temp directory right away fails with EPERM. Retrying is Node's documented answer; tests also
-  // close their databases and wait for the servers they start before removing anything.
-  // If the directory is still held after the retries, cleanup is abandoned with a warning: throwing from a test's
-  // `finally` would replace the assertion that actually failed, and a leftover temp directory is harmless.
-  const rmSync = fs.rmSync;
-  fs.rmSync = ((path: fs.PathLike, options?: fs.RmOptions) => {
-    if (!options?.recursive) return rmSync(path, options);
-    try { rmSync(path, { maxRetries: 8, retryDelay: 100, ...options }); }
-    catch (error) {
-      if (!["EPERM", "EBUSY", "ENOTEMPTY"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
-      console.warn(`left ${String(path)} behind: ${(error as Error).message}`);
-    }
-  }) as typeof fs.rmSync;
-  syncBuiltinESMExports();
 }
+
+// A process that was just stopped can hold its working directory for a moment after Windows reports it gone, so
+// removing a test's temp directory right away fails with EPERM. On macOS a process the server stopped, such as git,
+// can still write in the directory while it is removed, which fails with ENOTEMPTY. Retrying is Node's documented
+// answer; tests also close their databases and wait for the servers they start before removing anything.
+// If the directory is still held after the retries, cleanup is abandoned with a warning: throwing from a test's
+// `finally` would replace the assertion that actually failed, and a leftover temp directory is harmless.
+const rmSync = fs.rmSync;
+fs.rmSync = ((path: fs.PathLike, options?: fs.RmOptions) => {
+  if (!options?.recursive) return rmSync(path, options);
+  try { rmSync(path, { maxRetries: 8, retryDelay: 100, ...options }); }
+  catch (error) {
+    if (!["EPERM", "EBUSY", "ENOTEMPTY"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+    console.warn(`left ${String(path)} behind: ${(error as Error).message}`);
+  }
+}) as typeof fs.rmSync;
+syncBuiltinESMExports();

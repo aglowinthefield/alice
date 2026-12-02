@@ -1,0 +1,538 @@
+# Card, run and pull request lifecycle
+
+This page is the plan for giving the card, run and pull request lifecycle one owner, `server/lifecycle.ts`, in plain TypeScript (no XState).
+
+It covers how stages are derived, the transitions with today's guards, the planned guard changes, the holds that protect Git work, queued starts, pull request settlement, and the rules a model check proves. Subtask ids (c1 to c6, m0 to m9, d1, d2) are the cards planned from Topiary card d4ce868f.
+
+Until the module exists, "Writer today" says where each transition lives now. Functions are named instead of line numbers, because the lines move. "Latest run" is the card's run with the highest `attempt`.
+
+## Why one owner
+
+The stage of a card is spread over `cards.status`, `runs.status`, `approvals`, `auto_review_jobs`, `queued_starts`, `ci_feedback`, `merge_failures`, `review_comments` and the `cards.pr*` fields. Seven files write them: `server/board.ts`, `server/worker.ts`, `server/integration.ts`, `server/github.ts`, `server/auto-review.ts`, `server/auto-pickup.ts`, and the route table in `server/index.ts`.
+
+Each writer checks its own guards, and the guard matrix below shows where they disagree. Pushes are tracked only in memory (`Integration.progress`, and a `pushing` map in `server/index.ts` that feeds the running view), and no guard reads either.
+
+```mermaid
+flowchart LR
+  subgraph today[Today]
+    B[board.ts mutators] --> DB[(SQLite)]
+    W[worker.ts] --> B
+    I[integration.ts] --> B
+    G[github.ts sync] --> B
+    AR[auto-review.ts] --> B
+    AP[auto-pickup.ts] --> B
+    R[index.ts routes] --> B
+  end
+  subgraph planned[Planned]
+    W2[worker / integration / sync / reviewer / pickup / routes] -->|"apply(cardId, event)"| L[lifecycle.ts<br/>deriveStage + table + holds]
+    L -->|one transaction| DB2[(SQLite)]
+  end
+```
+
+## Stage derivation
+
+`deriveStage(facts)` is a pure function. `readFacts(db, cardId)` loads the facts for one card, and `Lifecycle.apply` reads them in the same transaction that writes. No `stage` column is added.
+
+### Top-level stage
+
+`cards.status` alone decides the top-level stage. The latest run's status does not override it.
+
+| Stage | Encoded by | Notes |
+|---|---|---|
+| `triage` | `status='triage'` | |
+| `ready` | `status='ready'`, `autoRetryAt` null or past | The latest run can be anything, including `review`, because `setStatus('ready')` moves a Review card here and keeps its runs. |
+| `ready.backoff` | `status='ready'`, `autoRetryAt` in the future | It turns into `ready` when the time passes, with no write. |
+| `running` | `status='running'` | |
+| `interrupted` | `status='interrupted'` | |
+| `failed` | `status='failed'` | The latest run may be `failed`, `interrupted`, or still `review` (after `closePullRequestUnmerged`). |
+| `review.*` | `status='review'` and the latest run in `review` | See the sub-stages below. |
+| `done.merged_local` | `status='done'`, `approvals.merged=1`, no `external_integrations` row | |
+| `done.merged_external` | `status='done'`, an `external_integrations` row | |
+| `done.closed` | `status='done'`, no integration row | Close, Accept findings and Mark Done store the same values. `card_events` tells them apart. |
+| `archived` | `status='archived'` | |
+
+### Review sub-stages today
+
+The wire values (`reviewWait`, `reviewAction` in `shared/wire.ts`) come from this rule today, in `Board.reviewWait`, `reviewWaitBesidesRerun` and `reviewAction`. c5 pins it, and `toReviewWait` and `toReviewAction` must reproduce it until a planned change says otherwise.
+
+First a base wait, tested in order. On a pull-request board:
+
+1. No `prState`, and the job is `running` or `awaitsAutoReview` holds: `agent_review` (sub-stage `review.agent_reviewing` or `review.agent_review_queued`).
+2. `prState='MERGED'`: `github` (`review.github`, waiting for the merge to reach `origin/main`).
+3. The PR is open, `prPushedRunId` is the latest run, and `autoReviewHandoff` is not null: no wait (`review.person`, the handoff draft). This beats step 6 even when checks are pending or green.
+4. The PR is not open, or there is no override and `prPushedRunId` is not the latest run: no wait (`review.person`, work not pushed).
+5. `conflict` or `comment` feedback: `ci_fix` (`review.ci_fix`).
+6. Checks not failing: `github` (`review.github`).
+7. Failing checks with `prCiPending=1` or `ci` feedback: `ci_fix`. Otherwise no wait.
+
+On a local board, step 1 without the `prState` condition, otherwise no wait.
+
+Then the rerun override: if the base wait is not `github`, a `queued_starts` row with `untilSlot=1` turns it into `rerun_queued` when any of these holds:
+
+- a reviewer send-back is waiting (no `prState`, `state='needs_human'`, `changes<>''`, `handoff=''`);
+- the person requested changes on the latest run;
+- a local board holds `conflict` feedback.
+
+The override beats `agent_review`, `ci_fix` and the handoff draft.
+
+`reviewAction` is set only with no wait. It is null when `changedFiles` is null, an approval is pending, or a `merge_failures` row exists. It is `accept_findings` for zero changed files. It is null for `prState='CLOSED'` or failing checks. Otherwise it is `agent_approved` (job `approved`), `needs_you` (job `needs_human`), or `pr_ready`.
+
+### Refinements
+
+These names refine "no wait" without changing today's wire values until a planned change says so:
+
+- `review.approving`: an `approvals` row with `merged=0`.
+- `review.pushing`: a `push` hold (see Holds).
+- `review.hook_fix_queued`: `push` or `commit` feedback.
+- `review.merge_conflict`: a `merge_failures` row.
+- `review.merged_unproven` (new in m5b): a verified merge whose work Topiary cannot tie to a run. See "PR settlement and cleanup".
+
+### Overlaps
+
+- Conflict repair writes `merge_failures` and `conflict` feedback together (`recordConflictRepair`). Queued, it is `rerun_queued` on a local board, and `ci_fix` behind a pushed PR. Started, the card is `running`. Neither started nor queued, it is `review.merge_conflict`.
+- Queueing or cancelling a start re-derives the stage. Cancelling restores whatever the base rule gives, which is not always `review.person`.
+- Adding the first draft comment makes `awaitsAutoReview` false, so `review.agent_review_queued` becomes `review.person`. Deleting the last draft reverses it.
+- A Failed card whose PR closed keeps its latest run in `review`.
+
+## Every input and its owner
+
+Each input that `deriveStage` or a guard reads has one owner group and moves in exactly one subtask. The final ownership test (d2) scans for writes to this same list.
+
+| Input | Writer methods today | Moves in |
+|---|---|---|
+| `INSERT INTO cards` | `createCard` (also via `createPlanCards` and follow-up cards) | m1 |
+| `cards.status` for person moves | `setStatus`, `moveToReadyWithDependencies`, `closeReview`, `setArchived`, `resolveInterrupted` | m1 |
+| `cards.status`, `autoRetryAt`, `autoRetries`, `prClosedNumber` and the PR reset on a rerun; `runs.status`, `retryScheduled`, `failureKind`, `finishedAt`; deleting the consumed `queued_starts` row; binding `repair_merges.runId` | `claim`, `finish`, `recoverInterruptedRuns` | m2 |
+| `review_comments`; `approvals`; `cards.status` on Approve and Accept findings | `addReviewComment`, `deleteReviewComment`, `requestChanges`, `recordApproval`, `recordPreparedMerge`, `cancelApproval`, `completeApproval`, `acceptFindings` | m3 |
+| `prPushedRunId`; `approvals` deletion, `cards.status` and PR fields on publish; `auto_pull_requests`; `push` and `commit` feedback | `recordPullRequestPush` (also called for an unchanged CI fix), `recordPublishedLocalMerge`, `claimAutoPullRequest`, `recordPushFailure` | m4a |
+| `cards.prPushedHead` (new column); `push_intents` (new table) | a migration, then the m4a events above write them | m4b |
+| `prNumber`, `prUrl`, `prState`, `prChecks`, `prCiPending`, `prOverrideUrl`, `cards.linkGeneration` (new column) | `recordPullRequest`, `setPullRequestOverride`, `closePullRequestUnmerged` | m5a |
+| `external_integrations`; `cards.status` on a merge; `cards.prMergeUnproven` (new column) | `recordPullRequestMerge`, `recordExternalIntegration` | m5b |
+| `ci`, `conflict` and `comment` feedback; `merge_failures`; `runs.ciFix`; `repair_merges` records; the owned cursors `ciReworkSha`, `ciReworks`, `conflictRepairKey`, `conflictRepairs`, `prCommentsSeen` | `recordCiFailure`, `recordConflictRepair`, `recordCommentRequests`, `dropCiFeedback`, `startCiFix`, `restoreCiFeedback`, `clearCiFeedback`, `recordMergeFailure`, `clearMergeFailure`, `recordRepairMerge`, `takeRepairMerge`, `markCiHandled`, `markConflictHandled`, `markCommentsSeen` | m6 |
+| `auto_review_jobs.state`, `requeued`, `changes`, `handoff`, `work`, `reusedFrom` | `beginAutoReview`, `finishAutoReview`, `keepAutoReview`, `requeueAutoReview`, `recoverAutoReviews`, `handOffSendBack`, `resolveHandoff`, `markAutoReviewMerged` | m7 |
+| `queued_starts`, plus new `intent` and `byPerson` columns | `queueStart`, `cancelQueuedStart`, `takeQueuedStarts` | m8 |
+
+The cursors are owned because they gate paid work (`runs/I2`). The `merge_failures` clears inside `finish`, `recordApproval`, `completeApproval`, `recordPullRequestMerge`, `recordExternalIntegration` and `recordPublishedLocalMerge` move with their parent method.
+
+These stay plain writes outside the owner, as the ownership test's explicit exceptions:
+
+- Migrations in `server/migrations/*.ts`.
+- Board configuration (`autoReviewEnabled`, `autoReviewEnabledAt`, `integration`, `autoPullRequestEnabled`, `autoPickupEnabled`, limits). These change the derived stage without an event (rule N6).
+- `runs.changedFiles` (`recordChangedFiles`), which switches `reviewAction` but never the stage.
+- Fields that cannot change the stage: `prError`, `prStatusComment`, run output, usage, report, `pid`, `worktree`, `stuck`, `turns`, job progress, `agent`, `humanChecksTicked`, `handoffPending`, and `pr_readiness`.
+- Scheduling markers that only defer or acknowledge work: `dependent_updates`, `conflict_checks`, `card_dependencies`, and `pr_request_acks`.
+
+## Transition table
+
+Every row is one event on one stage. "Guard today" is current behaviour, which c1 to c6 pin. Planned changes are listed separately (P1 to P13), so each characterization assertion stays valid until the subtask named there flips it.
+
+Each transition writes in one `BEGIN IMMEDIATE` transaction (a savepoint inside an outer one), with its `card_events` row and reason when the top-level stage changes (rule N6). "Re-derived" means the next stage is whatever `deriveStage` gives after the write.
+
+### Creation and person moves
+
+| Id | From | Event | Guard today | To | Writer today |
+|---|---|---|---|---|---|
+| L0 | none | create | idempotency key unused, dependencies valid | `ready`, or `triage` for undecided sources or `triage: true` | `createCard` |
+| L1 | `triage` | move to Ready | Triage dependencies move with it | `ready` | `setStatus`, `moveToReadyWithDependencies` |
+| L2 | `ready` | move to Triage | no runs | `triage` | `setStatus` |
+| L3 | `triage`, `ready` | mark Done | no runs, no approval | `done.closed` | `setStatus` |
+| L4 | `triage`, `ready`, `failed`, `review.*` | close | no approval | `done.closed` | `closeReview` |
+| L5 | `failed`, `review.*` | move to Ready | no approval | `ready` | `setStatus('ready')` |
+| L6 | `interrupted` | resolve | the process is gone | `failed` | `resolveInterrupted` |
+| L7 | `ready`, `failed`, `review.*` | queue start | not `triage`; ignored when a row exists | re-derived | `queueStart` |
+| L8 | any | cancel queued start | none; drops an unbound repair merge too | re-derived | `cancelQueuedStart` |
+
+### Runs
+
+| Id | From | Event | Guard today | To | Writer today |
+|---|---|---|---|---|---|
+| L10 | see "Start intents" | claim | shared checks plus the intent's own | `running` | `claim`, through `Worker.start` or directly (`retryWithoutNarration`) |
+| L11 | `running` | run succeeded | run still `running` | re-derived `review.*` | `finish` |
+| L12 | `running` | automatic run hit `transient` or `rate-limit` | `startedBy='auto'`, retryable (not stopped, timed out or over cost), retries left | `ready.backoff` | `finish` |
+| L13 | `running` | any other failure | none | `failed` | `finish` |
+| L14 | `running` | stop | the run belongs to this process | L13 on `close` | `Worker.stop` |
+| L15 | `running` | restart, process gone, previous attempt not interrupted | none | `failed` plus a slot-queued restart retry | `recoverInterruptedRuns` |
+| L16 | `running` | restart, process gone, previous attempt interrupted | none | `failed` | `recoverInterruptedRuns` |
+| L17 | `running` | restart, process may be alive | none | `interrupted` | `recoverInterruptedRuns` |
+
+### Review on any board
+
+| Id | From | Event | Guard today | To | Writer today |
+|---|---|---|---|---|---|
+| L20 | `review.agent_review_queued` | begin agent review | still a candidate, review and machine slots free | `review.agent_reviewing` | `beginAutoReview` |
+| L21 | `review.agent_review_queued` | keep the earlier handoff | out of send-backs, same card text, only main moved | `review.person` | `keepAutoReview` |
+| L22 | `review.agent_reviewing` | verdict request changes | send-back allowed, not a local repair run, send-backs left | L10 (send-back), `review.rerun_queued`, or `review.person` with a handoff | `finishAutoReview`, `Worker.start`, `queueStart`, `handOffSendBack` |
+| L23 | `review.agent_reviewing` | needs a person, request changes without send-backs, or failure | none; a repair run's merge record is taken | `review.person` (`needs_you`) | `finishAutoReview('needs_human')`, `takeRepairMerge` |
+| L24 | `review.agent_reviewing` | verdict approve, local board, or a PR board with no push callback | none | `review.person` (`agent_approved`), then L40 for a repair run | `finishAutoReview('approved')` |
+| L25 | `review.agent_reviewing` | restart | first interruption | `review.agent_review_queued` | `recoverAutoReviews` |
+| L26 | `review.agent_reviewing` | restart | second interruption | `review.person` | `recoverAutoReviews` |
+| L27 | `review.*` without an open PR or override | parent merged, work updated from main | no approval and no agent review running, otherwise deferred; rechecked in the write section, which does not await | re-derived | `Integration.updateDependent`, `requeueAutoReview` |
+| L28 | `review.person`, `review.agent_review_queued` | add or delete a draft comment | latest run, no approval, no requested changes, under 25 drafts | re-derived (see Overlaps) | `addReviewComment`, `deleteReviewComment` |
+| L29 | `review.person` | request changes | latest run, no approval, drafts only on the current fingerprint | L10 (person), L7, or same with a note when the PR waits on GitHub | `requestChanges`, route `request-changes` |
+| L30 | `review.person` (`accept_findings`) | accept findings | no agent review running (Integration), no approval (Board), fingerprint matches, no changed files | `done.closed` | `Integration.acceptFindings`, `Board.acceptFindings` |
+
+### Review on a local board
+
+| Id | From | Event | Guard today | To | Writer today |
+|---|---|---|---|---|---|
+| L31 | `review.person` | approve | main takes direct pushes, no agent review running, no requested or draft comments, main checked out and current, no local changes in the way, fingerprint matches (`delivery/I2`), all before `commitReviewed` | `review.approving` | `Integration.approve`, `recordApproval` |
+| L32 | `review.approving` | approve again (retry) | same run, worktree `HEAD` is the candidate and clean; a prepared head on main completes | `review.approving` or `done.merged_local` | `Integration.approve` |
+| L33 | `review.approving` | merge prepared | same approval and candidate | same | `recordPreparedMerge` |
+| L34 | `review.approving` | merge reached main | same approval, run and candidate | `done.merged_local` | `completeApproval` |
+| L35 | `review.approving` | merge conflicted | none | L37 | `cancelApproval`, `Integration.recordConflict` |
+| L36 | `review.approving` | merge check refused | none | `review.person` | `cancelApproval` |
+| L37 | `review.*`, local board | conflict found, at Approve or after main moved | for a repair: repairs left and this work's key not tried; checked only when no approval, review or feedback holds the card, otherwise deferred to `conflict_checks` | L10 (local repair), `review.rerun_queued` at the run limit, or `review.merge_conflict` | `Integration.recordConflict`, `checkReviewConflict` |
+| L38 | `review.approving` | withdraw | the prepared head is not on main | `review.person` | `Integration.withdraw` |
+| L39 | `review.person` (`agent_approved`) | Approve all | job `approved`, recorded work matches | as L31 | `Integration.approveAgentApproved` |
+| L40 | `review.person` (`agent_approved`), right after L24 on a repair run | repair merge | the repair record names this run with `ciFix=2`, no checks for a person, settings unchanged, the merge changes only conflicted files | `done.merged_local` with no human Approve | `mergeRepairedConflict`, `markAutoReviewMerged` |
+| L41 | as L40 | repair merge fallback | checks for a person, settings changed, or the merge check refused | `review.person` (`agent_approved`) with a note; a new conflict goes to L37 | `mergeRepairedConflict` |
+| L42 | `review.merge_conflict` | dismiss | none | re-derived | route `DELETE conflict`, `clearMergeFailure` |
+| L43 | `review.*`, `failed` | merge found outside Topiary | no approval, not integrated, latest run unchanged | `done.merged_external` | `Integration.reconcile`, `recordExternalIntegration` |
+
+### Review on a pull-request board
+
+| Id | From | Event | Guard today | To | Writer today |
+|---|---|---|---|---|---|
+| L50 | `review.person` | Approve (push) | no override, no requested or draft comments, fingerprint matches before the awaited PR lookup, title passes | `review.pushing` | route `approve`, `openPullRequest('operator')` |
+| L51 | `review.agent_reviewing` | verdict approve | settings unchanged, no deferred dependent update, card in Review, no override | `review.pushing` with the job still `running` | `AutoReview.process`, `openPullRequest('agent-review')` |
+| L52 | `review.person`, no PR | automatic PR | `awaitsAutoPullRequest`, agent slot claimed | `review.pushing` | `claimAutoPullRequest`, `AutoPullRequest` |
+| L53 | `review.person`, latest run a CI fix | push the CI fix | see "Automatic PR feedback" | `review.pushing` | `GitHubSync.pushCiFix` |
+| L54 | as L53 | CI fix changed nothing | worktree `HEAD` is the PR head and clean | re-derived; the run counts as pushed | `pushCiFix`, `recordPullRequestPush` |
+| L55 | `review.pushing` | push and PR succeeded | none | re-derived (`review.github`, or `review.person` for a handoff draft) | `recordPullRequest`, `recordPullRequestPush` |
+| L56 | `review.pushing`, or Review readiness | hook refused | readiness stops after 2 send-backs in a row; the push path has no cap; the claim refuses during an agent-review push, so that output is cleared | L10 (hook fix), or `review.hook_fix_queued` at the run limit or while draining | `sendBackRefusedPush`, `Readiness`, `sendBackHookFailure`, `recordPushFailure` |
+| L57 | `review.pushing` | push failed otherwise | none | re-derived, with the error | `trackPush`, `recordPullRequestError` |
+| L58 | `review.github` | CI failed | see "Automatic PR feedback" | `review.ci_fix`, then L10 (rework) | `recordCiFailure`, `startRework` |
+| L59 | `review.github` | PR conflicts with main | see "Automatic PR feedback" | `review.ci_fix`, then L10 | `recordConflictRepair` |
+| L60 | `review.github` | trusted `/topiary` request | see "Automatic PR feedback" | `review.ci_fix`, then L10 | `recordCommentRequests` |
+| L61 | `review.ci_fix` | failures went stale | `source='ci'` only | re-derived | `dropCiFeedback` |
+| L62 | `review.github` | out of fixes or repairs | none | `review.person` with `prError` | `markCiHandled`, `markConflictHandled` |
+| L63 | any linked card | PR observed | none: overwrites PR fields from what the sync read | re-derived | `recordPullRequest` |
+| L64 | `review.*` | PR closed unmerged | card in Review, PR not the one in `prClosedNumber` | `failed` | `closePullRequestUnmerged` |
+| L65 | `review.*`, `failed` | PR merged, merge on `origin/main` | not integrated; the latest run is named integrated | `done.merged_external`, then cleanup | `recordPullRequestMerge`, `removeWorktree` |
+| L66 | any but `done.*` and `archived` | link or clear a PR | none | re-derived, PR fields reset | `setPullRequestOverride` |
+
+### After Done
+
+| Id | From | Event | Guard today | To | Writer today |
+|---|---|---|---|---|---|
+| L70 | `done.*` | reopen | no approval, latest run `review`, never integrated | re-derived `review.*` | `setStatus('ready')` |
+| L71 | `done.*` | reopen | no approval, otherwise | `ready` | `setStatus('ready')` |
+| L72 | `done.merged_local` | publish as a PR | the same approved candidate is still `merged=1` | `review.github` | `publishLocalMerge`, `recordPublishedLocalMerge` |
+| L73 | `done.*` | archive | none | `archived` | `setArchived` |
+| L74 | `archived` | restore | none | `done.*` | `setArchived` |
+
+## Start intents
+
+Every intent ends in `claim`, which runs the shared checks: the card is not `running`, `interrupted`, `done`, `archived` or `triage`; dependencies are Done; no approval is pending; no agent review runs; the board's run limit holds when pickup is on; and the machine limit holds unless `byPerson` (`runs/I3`). Each intent adds its own eligibility, which the plan keeps (`runs/I1` to `runs/I4`).
+
+| Intent | Started by | `byPerson` today | Its own eligibility today |
+|---|---|---|---|
+| Person start | route `POST start` | yes | refused while `reviewWait='github'`; "on current main" needs Review; may claim during `ready.backoff` |
+| Person's requested changes | route `request-changes` | yes | skipped with a note while `reviewWait='github'` |
+| Person recovery | route `recover` | yes | latest run failed with `invalid-history`, not draining |
+| Pickup | `AutoPickup` | no | `status='ready'`, pickup on, no blocker, refusal or integration error, backoff elapsed |
+| Hook fix | `startHookFix` | no | card in Review with `push` or `commit` feedback |
+| Restart retry | queued by `recoverInterruptedRuns` | no | the first cut-off attempt in a row |
+| Reviewer send-back | `AutoReview` | no | send-backs left, not a local repair run |
+| PR rework | `GitHubSync.startRework` | no | the card is still in Review when the callback runs |
+| Local conflict repair | `Integration.recordConflict` | no | repairs left, the work's key not tried |
+| Automatic rejected-session recovery | `recoverAfterRejection` | no | the failed run is not a recovery, Topiary did not end it, not draining |
+| Retry without narration | `retryWithoutNarration` (calls `claim` directly) | no | output blocked with the narration instruction present (once), Topiary did not end it, not draining |
+
+The plan makes the intent explicit (m2): `claim(cardId, intent)` takes `{ kind, startedBy, byPerson }` and returns, or throws a refusal marked `wait` (keep the intent) or `cancel` (drop it). Queued intents are in the next section.
+
+## Queued starts
+
+Today `queued_starts` has one row per card (`cardId`, `queuedAt`, `untilSlot`, `why`). A second queue request for a card is ignored.
+
+| Row | Written by | Consumed today | Waits today | Dropped today |
+|---|---|---|---|---|
+| Drain (`untilSlot=0`) | routes `start` and `request-changes` while draining | at listen, `takeQueuedStarts` deletes every drain row first, then starts each with `byPerson` | `RunLimitError` re-queues it as a slot row, losing `byPerson` | skipped statuses silently; other refusals with a note |
+| Slot (`untilSlot=1`) | `RunLimitError` fallbacks, reviewer send-back, local repair, restart retry | each `AutoPickup` tick; any `claim` deletes the slot row | `reviewWait='github'`, board or machine capacity (for person-origin rows too), `RunLimitError` | wrong status, board removed, other start errors |
+
+The plan (m8, P10) changes three things:
+
+- A migration adds `intent` and `byPerson`. Each consumer re-applies that intent's eligibility, and a `byPerson` row skips the machine limit (`runs/I3`). A restart retry is claimed only while the card is still Failed on the same cut-off attempt, so it stays one-shot (`runs/I4`).
+- A row is deleted only by the `claim` that consumes it, or by a cancel. `takeQueuedStarts` becomes a read. When a drain start must wait, the same transaction turns it into a slot row with its `intent` and `byPerson` kept, so `AutoPickup` consumes it later.
+- A wait lasts only while its reason holds:
+  - Capacity ends when a run ends (E1).
+  - Draining ends at the restart.
+  - `review.github` ends when the PR fails, merges or closes. That can wait on a person (merging the PR), and on GitHub for a merge that never reaches `origin/main`. Such a card shows `github`, and the queued intent waits with it. E3 accepts that as a wait for a named person or outside action, not as progress Topiary owes.
+
+c6 pins today's queue behaviour, including a drain start that hits a GitHub wait. m8 adds a test that a waited drain start is claimed exactly once.
+
+## Automatic PR feedback
+
+These guards stop repeated paid work (`runs/I2`) and keep strangers from steering the agent. `GitHubSync.settle` runs in this order for an open PR on a Review card: the CI-fix push first, then comments, then conflict, then CI. It sends nothing back for a Failed card.
+
+### First admission
+
+| Row | Guard today, in order |
+|---|---|
+| L53 and L54, CI fix result | Card in Review, latest run `review` with `ciFix`, not yet pushed, no override. Then the unchanged check: if the worktree `HEAD` is the PR head and the tree is clean, the run is recorded as pushed with one comment (L54), before any approval or comment gate. Otherwise a push needs the `autoApprove` callback, no requested or draft comments, and no approval (L53). |
+| L58, CI failed | Rework on, no override, a head, failures exist (otherwise L61), not a draft PR, head not already sent (`ciReworkSha`), running checks waited for up to 10 minutes, worktree exists at the PR head and is clean, under `maxCiReworks` (otherwise L62 with one comment). |
+| L59, conflict | Rework on, no override, a head, no `ci` feedback waiting, worktree exists at the PR head and is clean, `origin/main` not already in the head, GitHub reports `CONFLICTING`, head not already tried (`conflictRepairKey`, `!` for declined), under `maxConflictRepairs`. |
+| L60, `/topiary` request | Rework on, no override, a head. The first look only sets the cursor (`prCommentsSeen`). A request counts only after the cursor, from an `OWNER`, `MEMBER` or `COLLABORATOR`, starting with `/topiary`. It is acknowledged once (`firstTime`). The worktree must exist at the PR head and be clean, otherwise one waiting comment is posted. `recordCommentRequests` moves the cursor in the same transaction. |
+
+### Retry of stored feedback
+
+When the first start hit the run limit, the feedback stays and a later sync retries the start.
+
+| Source | Retry today | Gap |
+|---|---|---|
+| `ci` | if `ciReworkSha` is the head and any feedback is waiting, `startRework` at once | skips the worktree head and clean checks, and fires for any waiting source |
+| `comment` | waiting `comment` feedback calls `startRework` at once | skips the head and clean checks |
+| `conflict` | retried after the head and clean checks | none |
+
+P11 (m6): a retry revalidates before it starts paid work. The card is still in Review on the latest run the feedback was recorded for (the feedback stores its run and head). The PR head and the worktree `HEAD` both still equal the stored head, the worktree is clean, there is no override, and the cap holds. Otherwise the feedback is dropped with a note. m6 adds a test that changed or superseded work starts no rework.
+
+Existing negative tests that must keep passing through m5 and m6:
+
+- `tests/github-pr-sync.test.ts`:
+  - "a draft PR failing CI is not sent back until it is marked ready"
+  - "a PR failing CI goes back to the agent with the failures, once per pushed commit"
+  - "CI fix runs retry a start that failed, stop at the limit, and leave work the operator is changing alone"
+  - "a CI fix run that changes nothing says so on the PR and the card, once"
+  - "any conflict is attempted, and an agent that leaves it alone says so on the PR once"
+  - "after three automatic conflict repairs a person is told, once"
+  - "topiaryRequests: reads /topiary comments from trusted authors, and whole reviews opened that way"
+  - "an /topiary comment on the PR sends the card back once, and its result waits for Approve"
+  - "a /topiary request the card can't take yet is acknowledged and explained on the PR, once"
+  - "a sync that read the Failed card before it ran again does not link the closed PR back"
+- `tests/github-pr.test.ts`: "an unsafe worktree (rebase in progress, detached HEAD) is not merged into and keeps its work".
+- `tests/local-conflict-repair.test.ts`: all of it.
+
+## Holds
+
+Operations that await, or write Git state outside a transaction, take a per-card hold through `Lifecycle.begin(cardId, kind, event)`, kept in memory. One server owns the data directory (`server/lock.ts`). Push intents cover restarts.
+
+A hold is taken before the operation's first Git write and released in `finally`. Guards read holds like stored facts. The model check does not assume releases happen: it checks them (E4).
+
+A card has one operation slot, and a hold is the token for it. Every input reaches the owner as a typed `LifecycleEvent`: a person's action, a claim, a run finishing, a verdict, a sync observation, an operation's outcome, or a recovery. `apply` stays synchronous, one transaction with no await. A long operation calls `begin(cardId, kind, event)`, which applies its starting event and returns an `Operation` token holding what it read (run, link generation, pushed run and head) and an `AbortSignal`. It ends with `end(op, result)`, which applies the outcome and frees the slot. An outcome whose token no longer owns the slot is dropped (N7). `whenFree(cardId, kind)` lets Approve wait for a preemptible readiness check to let go.
+
+What a new event does while the slot is taken is a policy table, written as data so the model check reads the same rules: refuse, wait, or preempt. It is the last column of the table below. Events never wait in a per-card line: Close during a push is refused (P3), and a claim during a readiness check preempts it. The evaluation behind this choice, and why a per-card event loop and a durable inbox were rejected, is in the vault note `Topiary/Per-card event queue evaluation.md`.
+
+| Operation | Hold | Taken | Released | Refused or deferred while held |
+|---|---|---|---|---|
+| Local Approve, retry, Approve all, repair merge (L31 to L41) | `approve` | after the guard check, before `commitReviewed` | after `completeApproval` or the cancel | claim, close, `setStatus`, comments, request changes, readiness, dependent update, a second approve |
+| PR push by any path (L50 to L53) | `push` | before the awaited PR lookup | after the outcome event (L55, L56 or L57) | a second push, claim, close, `setStatus`, override, comments, readiness, dependent update |
+| Publish a local merge (L72) | `push` | before the fetch, while the card is still Done | after `recordPublishedLocalMerge` | archive, reopen, a second publish |
+| Merge cleanup (L65) | `cleanup` | in the transaction that marks the card Done | after the last Git delete, or when cleanup gives up | reopen, claim, publish, readiness, dependent update, approve |
+| Readiness hook check | `worktree`, preemptible | before `checkHooks` stages and commits | in `finally`, or through the L56 outcome | claim and close abort it and wait for the release; push and approve wait for it through `prechecked` |
+| Dependent update write section (L27) | `worktree` | at the recheck before `update-ref` | after the index reset | claim, approve and push wait; the update itself defers when held |
+
+### Handing off without bypassing guards
+
+An operation's outcome event may release its own hold and claim in the same transaction. The claim then runs every shared guard. Only the hold this event releases stops counting. P8 (m4a) applies this to hook refusals:
+
+- On the agent reviewer's push (L51), the job is still `running`, so a normal claim refuses.
+  - Today `startHookFix` then clears the hook output and the review ends `needs_human`, so the output is lost.
+  - In the plan, `hook_refused` first finishes the matching job (`needs_human`, "the pre-push hook refused the push; sent back").
+  - Then it records the feedback, claims or queues the hook-fix run, and only then releases the hold.
+- Readiness refusals take the same path with the `worktree` hold.
+- Automatic hook send-backs (agent review, automatic PR, CI fix, readiness) share one streak per card, capped at `loopGuards.hookSendBacks` (`runs/I2`). Repeated reviewer approvals cannot reopen the loop. The operator's Approve counts toward the streak but is not refused by it.
+
+PR Approve (L50) checks the reviewed fingerprint before the awaited PR lookup today. P7 (m4a) checks it again after the last await and before `commitReviewed`, so nothing a person didn't see is committed (`delivery/I2`).
+
+m4a tests these interleavings: two pushes at once, claim during a push, an agent-review push refused by its hook, a readiness refusal, archive during publish, and a worktree change made during the PR lookup.
+
+### Push intents across a restart
+
+Before a push or publish writes Git state, a `push_intents` row records it (m4b, new table): `operation` (`review-push` or `publish`), `cardId`, `runId`, `candidate` (the authorized commit), `approvalCandidate` for a publish, `pushedBy`, and `remoteHead`. `remoteHead` is filled right after the push succeeds. The outcome event deletes the row and stores `cards.prPushedHead`.
+
+At startup, and on every sync tick for each leftover intent (publish cards are Done and outside `listPullRequestCards`, so intents are listed on their own):
+
+| What sync finds | Review push | Publish |
+|---|---|---|
+| The fetch or PR lookup failed | keep the intent, retry next tick | keep the intent, retry |
+| An open PR whose head is `candidate` | record the push for `runId` | complete `recordPublishedLocalMerge` |
+| A merged PR whose head is `candidate` | record the push, then settle the merge with the pushed head proved | complete the publish, then settle the merge |
+| A closed PR whose head is `candidate` | record the push, then L64 | keep the card Done and the local merge, with a note |
+| `origin/topiary/<id>` contains `candidate` (on origin, or origin ahead with it), no PR | note; the person's Approve opens the PR | note; Publish again opens the PR |
+| The lookup succeeded, and origin's branch is missing or lacks `candidate` | delete the intent with a note: nothing was pushed | delete the intent with a note |
+
+m4b tests a restart during publish, and a PR that merged before the push outcome was recorded.
+
+## PR settlement and cleanup (`delivery/I3`)
+
+Today `settle` reads each card at the start of a sync, awaits GitHub, then writes. `recordPullRequest` overwrites the PR fields. `recordPullRequestMerge` names the latest run as integrated. `removeWorktree` then removes the worktree and force-deletes the branch (`wt remove --force-delete`, or `git branch -D`).
+
+On a pull-request board, readiness commits each new run at Review. So an older PR that merges after a newer run can delete committed, unpushed work.
+
+### Observations (m5a, P5)
+
+Every sync result is an observation that carries what the card looked like when it was read: the link (`prOverrideUrl`, `prNumber`, `prClosedNumber`), `linkGeneration` (a new column, incremented by every override change and every new PR link), the latest run id, `prPushedRunId` and `prPushedHead`. It also carries what GitHub said: the PR's repository and number, the state, `headRefOid`, the merge commit, and the checks.
+
+`apply` drops the observation when any of the card-side values changed. The PR number alone is not enough, because the same PR gets new heads. An observed head that differs from `prPushedHead` with nothing else changed means someone else pushed. Its state and checks are recorded, and the first-admission guards already refuse automatic feedback for it.
+
+### Merge settlement (m5b, P6)
+
+A merge verified on `origin/main` settles one of three ways:
+
+1. Proved by push: `prPushedHead` is set, and the PR head is or contains it. The integrated run is `prPushedRunId`.
+2. Proved by content, for links and overrides with no pushed head: the worktree is clean and its `HEAD` is inside the PR head. The integrated run is the latest run.
+3. Not proved: no run is guessed and nothing is deleted. The card keeps its stage with `prState='MERGED'` and `prMergeUnproven=1` (`review.merged_unproven`, no wait, a note naming the merge). The person closes it, which keeps the work, or runs it again.
+
+Cases 1 and 2 move the card to `done.merged_external`. If the latest run is newer than the integrated one, the note names the attempt the merge left out, and cleanup is skipped.
+
+### Cleanup (m5b, P6)
+
+Cleanup runs under the `cleanup` hold, taken in the transaction that marks the card Done, so reopen, claim and worktree writers wait. It has two steps, and the model check interleaves events between them.
+
+1. Check: the worktree is clean (untracked files included), and its `HEAD` and the branch tip are inside the PR head.
+2. Delete, rechecking right before each Git write. Without Worktrunk, run `git worktree remove` without `--force` (Git refuses a dirty worktree), then `git update-ref -d refs/heads/topiary/<id> <checked tip>` (Git refuses if the tip moved). With Worktrunk, run `wt remove --no-delete-branch` without `--force`, then the same `update-ref -d`. Neither path force-deletes the branch any more.
+
+Any failure keeps what is left, with a note, and releases the hold.
+
+### Regression tests
+
+m5a:
+
+- A same-PR stale observation: sync reads PR #1 at head A, Topiary pushes run 2 as head B, and the result for head A arrives. Nothing is written.
+- A sync response arrives after the override changes. Nothing is written.
+
+m5b:
+
+- An older PR merges after a newer run. Run 1 is integrated, and run 2's commit stays on the kept branch.
+- A mutation between settlement and cleanup. Reopen and claim are refused during the hold, and an edit made in the worktree between check and delete keeps the worktree and branch. The test injects the edit through a hook between the steps, with no real wait.
+- A merge with no recorded pushed head: proved by content (Done, cleaned), and not proved (`review.merged_unproven`, nothing deleted).
+- A dirty worktree under a merged PR is kept, with and without Worktrunk.
+
+## Planned guard changes
+
+| Id | Change | Subtask |
+|---|---|---|
+| P1 | `setStatus` and `closeReview` refuse during `review.agent_reviewing` (G1) | m1 |
+| P2 | Comments, request changes, `recordApproval` and `Board.acceptFindings` refuse during an agent review (G1). Local Approve keeps every guard before `commitReviewed`, now through the table. | m3 |
+| P3 | `push` hold: a second push, claim, close, `setStatus`, override, archive and reopen refuse while a push or publish holds the card (G3). The operator's PR Approve refuses during an agent review (G1). | m4a |
+| P4 | `recordPullRequestPush` refuses a run that is not the latest (G6) | m4a |
+| P5 | Sync observations are dropped when the link or push generation changed | m5a |
+| P6 | Merge settlement proves the run or names none, and cleanup deletes only accounted work, rechecked at each Git write | m5b |
+| P7 | PR Approve rechecks the fingerprint after its last await, before `commitReviewed` | m4a |
+| P8 | Hook refusals hand off through an outcome event that settles the review job, and automatic hook send-backs share one capped streak | m4a |
+| P9 | Push intents recover publish and Review pushes after a restart | m4b |
+| P10 | Queued intents keep their row, intent and `byPerson` until claimed or cancelled. Every intent waits while the card is in `review.github` (G4), with one shared status rule (G5). | m8 |
+| P11 | Retries of stored feedback revalidate the head, clean worktree, run, override and cap | m6 |
+| P12 | Readiness and the dependent update take a `worktree` hold, and claim and close preempt readiness | m9 |
+| P13 | L21 also keeps the earlier handoff when the new attempt is an automatic CI fix or conflict repair and that handoff still waits on a person, so no paid review repeats findings nobody has read | m7 |
+
+## Guard matrix
+
+| Fact | Checked by | Not checked by |
+|---|---|---|
+| Agent review running (G1) | `claim`, `Integration.approve`, `Integration.acceptFindings`, `updateDependent` and `checkReviewConflict` (defer) | `setStatus`, `closeReview`, `Board.acceptFindings`, `recordApproval`, `requestChanges`, `addReviewComment`, `setPullRequestOverride`, the operator's PR Approve |
+| Approval in progress (G2) | `claim`, `setStatus`, `closeReview`, `Board.acceptFindings`, `requestChanges`, `addReviewComment`, `recordApproval`, `pushCiFix`, `updateDependent`, `checkReviewConflict`, `listExternalMergeCandidates` | `setPullRequestOverride` |
+| Push, publish or cleanup in progress (G3) | nothing | every writer: two pushes can both commit and both create a PR; `claim` can rebase mid-push; archive can land mid-publish; reopen or claim can land mid-cleanup |
+| PR waiting on GitHub (G4) | routes `start` and `request-changes`, the `AutoPickup` slot queue | `Worker.start`, so drain replay and hook fixes can start beside a waiting PR |
+| Which statuses may start (G5) | `claim` | `Worker.start` and `queueStart` refuse only `triage`; the slot queue keeps `ready`, `failed` and `review`; drain replay skips four statuses |
+| The acted-on run or PR is current (G6) | `recordApproval`, `completeApproval`, `acceptFindings`, `requestChanges`, `addReviewComment`, `recordExternalIntegration` | `recordPullRequestMerge` and `recordPullRequestPush` take any run; `recordPullRequest` takes any observation |
+
+## Rules
+
+What must never happen:
+
+- N1. A card has two runs running at once (`runs/I1`).
+- N2. A run starts from `triage`, `done`, `archived`, `interrupted`, `review.agent_reviewing`, `review.approving` or `review.pushing`, except through an outcome event that releases the operation's own hold (`runs/I1`).
+- N3. Two holds on one card overlap, apart from a preemptible readiness hold being aborted.
+- N4. A card reaches `done.merged_*` without a merge recorded in `approvals.merged=1` or `external_integrations` (`delivery/I1`). L40 is the only merge without a human Approve.
+- N5. A card leaves `review.approving`, `review.pushing` or the cleanup hold except through that operation's own outcome.
+- N6. A top-level stage changes without a `card_events` row that has a reason.
+  - An event that changes only a review sub-stage adds a note where the table says so: a queued send-back, a hook refusal, a conflict sent back.
+  - Derived changes carry no record: backoff expiry, board settings toggles, main moving. They are not events.
+- N7. A completion writes for a run, approval, push or PR link that is no longer current. Every multi-step operation's final event carries the generation it read, and `apply` compares it.
+- N8. Topiary deletes a worktree or branch holding work the verified merge does not contain (`delivery/I3`).
+
+What must eventually happen, on fair executions:
+
+- E1. A `running` card reaches `review.*`, `failed`, `ready.backoff` or `interrupted`.
+- E2. `review.agent_reviewing` ends.
+- E3. A queued start is claimed or cancelled, or it waits on a named person or outside action (see "Queued starts").
+- E4. Every hold is released and every push intent is settled.
+
+"Fair" means weak fairness for the steps Topiary controls or observes: a process exit, a Git or GitHub call returning or throwing, a release, a restart. Each must happen if it stays enabled. Person actions and GitHub's own decisions (merging, check results) get no fairness, because a person may never act.
+
+## Model check
+
+`tests/lifecycle.test.ts` checks the rules on an abstract model, in plain TypeScript. It searches guarded facts and interleavings of step-split operations, not stage-to-stage edges, because a stage walk cannot see two claims, a stale completion, or a lost release.
+
+The state holds:
+
+- the card status and up to three runs;
+- the approval, the latest job, the queued start with its intent, and the feedback with its run and head;
+- the PR: none, open, closed or merged, with its head;
+- `linkGeneration`, `prPushedRunId` and `prPushedHead`;
+- the holds, the push intents, and which run's work is in the worktree and on the branch;
+- the integrated run, and whether the worktree and branch exist.
+
+The actors take one step at a time, and an operation that awaits is several steps:
+
+- a person (start, close, `setStatus`, approve, request changes, reopen, archive, link a PR);
+- pickup and the slot queue;
+- the worker (spawn, then close);
+- the reviewer (begin, then verdict);
+- a pusher (hold, intent, lookup, push, PR, outcome, release, each able to fail);
+- sync (read, then apply the observation);
+- readiness (hold, commit, release, abortable);
+- cleanup (check, then delete);
+- a restart, which drops holds and live workers and runs recovery.
+
+Every step uses `transitions` and `deriveStage` from `server/lifecycle.ts`.
+
+The checks:
+
+- N1 to N8 hold in every reachable state.
+- Every stage is reachable from `triage`, and `done` is reachable from every stage.
+- E1 to E4 hold on fair executions:
+  - The test computes the strongly connected components of the reachable graph, restricted to states where the goal fails.
+  - A component is a counterexample unless some fair step is enabled in all its states but taken on none of its internal edges. That component is an unfair loop, for example one that keeps choosing other steps while a release is available.
+  - A component whose only exits are person or GitHub actions passes for E3 when the queued intent is marked as waiting on that action. Otherwise it fails.
+- One regression case per bug named above.
+
+## Subtasks, in order
+
+Each subtask is one card and one pull request. The c cards only add tests that pin today's behaviour, so they can run in parallel and change no code. Each m card moves one writer group into `server/lifecycle.ts`, flips the planned changes it names, and updates the c assertions those changes invalidate in the same pull request. The d cards remove what the moves left behind, and run last.
+
+| Order | Id | What | Writer group | Depends on | Flips | Verified by |
+|---|---|---|---|---|---|---|
+| 1 | c1 | Pin creation, person moves, runs and start intents | L0 to L17, "Start intents" | none | none | `tests/lifecycle-c1.test.ts` passes on main unchanged |
+| 1 | c2 | Pin review on any board | L20 to L30 | none | none | `tests/lifecycle-c2.test.ts` passes on main |
+| 1 | c3 | Pin review on a local board | L31 to L43 | none | none | `tests/lifecycle-c3.test.ts` passes on main |
+| 1 | c4 | Pin review on a pull-request board and automatic PR feedback | L50 to L66, "Automatic PR feedback" | none | none | `tests/lifecycle-c4.test.ts` passes on main, plus the existing negative tests listed above |
+| 1 | c5 | Pin the review sub-stage rule | `reviewWait`, `reviewAction` | none | none | a table test over every branch of "Review sub-stages today" |
+| 1 | c6 | Pin queued starts and after-Done moves | "Queued starts", L70 to L74 | none | none | `tests/lifecycle-c6.test.ts`, including a drain start that hits a GitHub wait |
+| 2 | m0 | Add `server/lifecycle.ts` with `readFacts`, `deriveStage`, the `LifecycleEvent` union, `apply`, the operation slot (`begin`, `end`, `whenFree`) with its policy table, and an empty transition table, plus `tests/lifecycle.test.ts` with the model check | none moved yet | c5 | none | `deriveStage` reproduces c5 on every case; the model check runs on the empty table and reads the policy table; a mutation that drops a release fails E4, and a stale token's outcome is dropped |
+| 3 | m1 | Person moves and card creation | `createCard`, `setStatus`, `moveToReadyWithDependencies`, `closeReview`, `setArchived`, `resolveInterrupted` | m0, c1 | P1 | c1 with the P1 rows updated |
+| 4 | m2 | Claim, finish and restart recovery, with explicit start intents | `claim`, `finish`, `recoverInterruptedRuns` | m1 | none | c1, c6 |
+| 5 | m3 | Comments, request changes, approvals, accept findings | the m3 row of the inputs table | m2, c2, c3 | P2 | c2, c3 |
+| 6 | m4a | Every PR push path takes the `push` slot, readiness takes the preemptible `worktree` slot, hook refusals are handed off through outcome events, and sync starts a CI-fix push as an operation instead of awaiting it (today one card's push delays the rest of that board's sync pass, `server/github.ts` `settle`) | the m4a row, readiness | m3, c4 | P3, P4, P7, P8, P12 for readiness | c4 and the m4a interleaving tests, including a claim that preempts a readiness check |
+| 7 | m4b | Push intents and `prPushedHead` | the m4b row | m4a | P9 | the m4b restart tests |
+| 8 | m5a | Sync observations carry the link and push generation | the m5a row | m4b | P5 | the m5a regression tests |
+| 9 | m5b | Merge settlement and safe cleanup | the m5b row | m5a | P6 | the m5b regression tests |
+| 10 | m6 | Automatic PR feedback and its cursors | the m6 row | m5b | P11 | c4 and the existing negative tests |
+| 11 | m7 | Agent review jobs | the m7 row | m6, c2 | P13 | c2 and a P13 test |
+| 12 | m8 | Queued starts keep their intent until claimed | the m8 row | m2, m7 | P10 | c6 and the m8 tests |
+| 13 | m9 | The dependent update takes the `worktree` slot | `updateDependent` | m4a, m8 | P12 for the dependent update | claim and approve wait for a dependent update's write section, and the update defers while the slot is taken |
+| 14 | d1 | Remove the guards the moves duplicated in the old writers | every row of the guard matrix | m1 to m9 | none | the full suite, with no lifecycle write left outside `apply` |
+| 15 | d2 | The ownership test: only `server/lifecycle.ts` writes an input in the inputs table | all | d1 | none | a test that fails on a write elsewhere; then promote the proposed `runs` invariant |
+
+After m5b, redo "Push every attempt to its open PR" (card fddf0bdd, PR #168 closed) on top of the owner. Its reviews list the races it must not reintroduce: a squash merge deleting an unpushed attempt (N8), unapproved work reaching a ready PR, an automatic push undoing someone else's force-push, and findings posted after Close.
+
+### Cases seen since the plan was written
+
+- A conflict repair on an open PR merged main into the worktree and pushed nothing. On 1 December, PR #172 then merged on GitHub with that attempt unpushed, and the card went Done. m5b covers it: proved by push, the integrated run is `prPushedRunId`, the note names the attempt the merge left out, and cleanup is skipped.
+- While a reviewer handoff waited on a person, each automatic repair attempt got a fresh paid review that repeated the handoff (card cf67c9dd: three reviews, nobody had read the first). P13 in m7 covers it.
+
+### Open questions from the last review
+
+The agent reviewer's last pass on this plan raised these. Each belongs to the subtask named, which answers it with a test before it changes behaviour.
+
+- m0: the model check should track progress per operation or intent, not per stage, and should report terminal deadlocks as well as unfair cycles. A restart must not count as fair when it could hide a missing release. Specify when recovery parks with a named external blocker instead of retrying lookups forever.
+- m2 and d2: the inputs table misses some writers: the `INSERT INTO runs` in `claim`, the `interruptions` counter in `recoverAutoReviews`, the `repair_merges` writes in `claim`, `cancelQueuedStart` and `completeApproval`, and the hook-feedback clears in `clearCiFeedback` and `restoreCiFeedback`. d2's scan finds any others.
+- c2, c4: rows L24 (the deferred-dependent-update approval), L28 (deleting a draft checks only that it belongs to the card), L29 (changes recorded while GitHub waits) and L62 (exhausting repairs may not end the GitHub wait) need correcting. `done.closed` excludes both merge records. The c tests settle these against the code.
+- m4a: Approve and push wait for readiness to release its `worktree` hold before taking their own, then revalidate. A person may retry Approve at the hook send-back cap, but no automatic source may start another paid hook fix there (`runs/I2`).
+- m4b: persist the authorization before the first remote write, and tell the approved candidate apart from the expected remote tip. Recovery handles a branch already ahead on origin, a publish that pushed a merge of the candidate, and a PR found at a different head. Test a crash after the remote write and before `remoteHead` is saved.
+- m5a: every sync-driven write compares the same repository, link, run and push generation, and settlement waits while a push or publish is in flight. `review.merged_unproven` takes precedence over the GitHub wait and clears on newer work or a new link.
+- m5b: non-forced Git removal still deletes ignored files, so the cleanup tests cover ignored files and a detached `HEAD` as well as dirty files and moved branch tips.
+- m6: P11 retries only the current feedback row for the same source, link, run and head, and consumes that row in the claim. A reserved CI or conflict round is not charged twice.
+- m8: the migration cancels legacy queue rows whose authorization it can't recover rather than giving them an intent that could start paid work, keeps person-origin starts (`runs/I3`), and binds a restart retry to its interrupted attempt (`runs/I4`).
+- N4: a merge record is evidence, not authorization. L40, the repair merge with no human Approve, stays a description of today's behaviour; its planned transition waits on the proposed `delivery/I1` exception.

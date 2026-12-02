@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -21,7 +22,7 @@ function home(active: boolean, extra = "") {
     chmodSync(join(bin, name), 0o755);
   }
   const run = (...args: string[]) => spawnSync(process.execPath, [cli, "service", ...args], {
-    encoding: "utf8", env: { ...process.env, HOME: dir, XDG_CONFIG_HOME: join(dir, "config"), PATH: `${bin}${delimiter}${process.env.PATH}` },
+    encoding: "utf8", env: { ...process.env, HOME: dir, XDG_CONFIG_HOME: join(dir, "config"), TOPIARY_DATA_DIR: join(dir, "data"), PATH: `${bin}${delimiter}${process.env.PATH}` },
   });
   const calls = () => existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [];
   return { dir, run, calls, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
@@ -57,42 +58,35 @@ test("service install writes the units and env file, starts a stopped server, an
   } finally { h.cleanup(); }
 });
 
-/** A process that looks like the server in `ps` and writes `flag` when it gets SIGUSR2. */
-async function fakeServer(flag: string) {
-  const child = spawn(process.execPath, ["-e", `process.on("SIGUSR2", () => { require("node:fs").writeFileSync(${JSON.stringify(flag)}, ""); process.exit(0); }); setInterval(() => {}, 1000); require("node:fs").writeFileSync(${JSON.stringify(`${flag}.ready`)}, "");`, "server/index.ts"], { stdio: "ignore" });
-  const end = Date.now() + 10_000;
-  while (!existsSync(`${flag}.ready`) && Date.now() < end) await new Promise(resolve => setTimeout(resolve, 20));
-  return child;
-}
-const waitForFile = async (path: string) => {
-  const end = Date.now() + 10_000;
-  while (!existsSync(path) && Date.now() < end) await new Promise(resolve => setTimeout(resolve, 20));
-  return existsSync(path);
-};
-
-test("service install and restart never end the runs of a running server; restart signals the server process alone", { skip: process.platform !== "linux" }, async () => {
+test("service install and restart never end the runs of a running server", { skip: process.platform !== "linux" }, async () => {
   const h = home(true);
-  const flag = join(h.dir, "usr2");
-  const server = await fakeServer(flag);
+  // A stand-in server that records SIGUSR2 and says when its handler is in place.
+  const drained = join(h.dir, "drained");
+  const server = spawn(process.execPath, ["-e", `process.on("SIGUSR2", () => { require("fs").writeFileSync(${JSON.stringify(drained)}, ""); process.exit(0); }); console.log("ready"); setInterval(() => {}, 1000);`], { stdio: ["ignore", "pipe", "ignore"] });
   try {
     assert.equal(h.run("install").status, 0);
     const calls = h.calls();
     assert.ok(calls.includes("systemctl --user enable topiary.service"));
     assert.ok(!calls.some(line => /restart|enable --now topiary\.service/.test(line)));
-    // The server's lock in its data directory names its pid; SIGUSR2 to the whole unit would also kill npm and chats.
-    const data = join(h.dir, ".local", "share", "topiary");
-    mkdirSync(data, { recursive: true });
-    writeFileSync(join(data, "server.lock"), `${server.pid}\n`);
+    mkdirSync(join(h.dir, "data"));
+    writeFileSync(join(h.dir, "data", "server.lock"), String(server.pid));
+    await once(server.stdout!, "data");
     const restart = h.run("restart");
     assert.equal(restart.status, 0, restart.stderr);
-    assert.ok(await waitForFile(flag), "the server got SIGUSR2");
-    assert.ok(!h.calls().some(line => /kill|restart/.test(line)), h.calls().join("\n"));
-    // Without a live server process behind the lock, systemd restarts the unit at once.
-    const fallback = h.run("restart");
-    assert.equal(fallback.status, 0, fallback.stderr);
-    assert.equal(h.calls().at(-1), "systemctl --user restart topiary.service");
-    assert.match(fallback.stdout, /restarted at once/);
+    await once(server, "exit");
+    assert.ok(existsSync(drained), "the server drains");
+    // `systemctl kill` signals every process in the service, its Pi runs included.
+    assert.ok(!h.calls().some(line => /kill/.test(line)), "nothing signals the whole service");
   } finally { server.kill(); h.cleanup(); }
+});
+
+test("service restart refuses when no live server holds the lock", { skip: process.platform !== "linux" }, () => {
+  const h = home(true);
+  try {
+    const restart = h.run("restart");
+    assert.notEqual(restart.status, 0);
+    assert.match(restart.stderr, /No running Topiary server holds .*server\.lock/);
+  } finally { h.cleanup(); }
 });
 
 for (const action of ["stop", "uninstall"]) test(`service ${action} stops the server, then ends the card runs it left, in the running service's data directory`, { skip: process.platform !== "linux" }, async () => {

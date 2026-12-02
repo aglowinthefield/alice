@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { chromium } from "playwright";
-import { createServer } from "vite";
+import { createServer } from "./vite.js";
 
 for (const integration of ["github-pr", "local"]) {
   test(`${integration} board: Review lanes ${integration === "github-pr" ? "split by whose turn it is" : "stay one lane"}`, async () => {

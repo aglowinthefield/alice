@@ -1,9 +1,9 @@
-import type { AutoReviewJob, Card, CardEvent, CardStatus, CloseReason, Run } from "./board.js";
+import type { AutoReviewJob, Card, CardEvent, CloseReason, Run } from "./board.js";
 
 const closeReasonLabels: Record<CloseReason, string> = { duplicate: "Duplicate", "wrong-approach": "Wrong approach", "not-needed": "Not needed", superseded: "Superseded", other: "Other" };
 
-/** One line in a card's history, oldest first. `from`/`to` are set when the line is a status change. */
-export type CardHistoryEntry = { at: string; from: CardStatus | null; to: CardStatus | null; text: string; detail?: string };
+export type { CardHistoryEntry } from "../shared/api.js";
+import type { CardHistoryEntry } from "../shared/api.js";
 
 /**
  * A card's history: when it was created, every status change with its reason, notes such as a failed restart, and the
@@ -28,6 +28,8 @@ export function cardHistory(card: Card, events: CardEvent[], runs: Run[], review
   }
   const attempts = new Map(runs.map(run => [run.id, run.attempt]));
   for (const review of reviews) {
+    // A hand-off repeated for a later attempt was no review; the card's note says it was kept.
+    if (review.reusedFrom) continue;
     const attempt = attempts.get(review.runId), of = attempt ? ` of attempt ${attempt}` : "";
     if (review.state === "running") { entries.push({ at: review.startedAt, from: null, to: null, text: `Agent review${of} started`, detail: review.details || undefined }); continue; }
     const at = review.finishedAt ?? review.startedAt;

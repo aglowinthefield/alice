@@ -1,32 +1,34 @@
 import { DatabaseSync } from "node:sqlite";
+import { z } from "zod";
 import { randomUUID } from "node:crypto";
+import { readlinkSync, realpathSync } from "node:fs";
 import { addAgent, type Usage } from "./agent.js";
 import type { CacheUsage } from "./turbo-summary.js";
 import { sharedCacheEnv } from "./shared-cache-env.js";
-import { validateSharedCaches, type SharedCache } from "../shared/shared-caches.js";
-import { defaultChatModel, parseAgentModels, parseBoardAgentModels, resolveAgentModel, validateAgentModel, validateAgentModels, validateBoardAgentModels, type AgentModel, type AgentModels, type AgentPhase, type BoardAgentModels } from "../shared/agent-models.js";
+import { validateSharedCaches } from "../shared/shared-caches.js";
+import { defaultChatModel, parseAgentModels, parseBoardAgentModels, resolveAgentModel, validateAgentModel, validateAgentModels, validateBoardAgentModels, type AgentModel, type AgentPhase } from "../shared/agent-models.js";
 import { githubRepo, parsePullRequestUrl } from "./github-url.js";
-import { atMachineCapacity, atRunCapacity, autoStartRefusal, machineAgentLimit, maxMachineAgents, budgetReached, dailyStartsReached, loopGuards, nextStartAt, runLimits } from "./repo-limits.js";
-import { runTimeoutMinutes, validateRunCostLimit, validateRunTimeoutMinutes } from "../shared/run-limits.js";
-import { classifyProviderFailure, isProviderFailureKind, type ProviderFailureKind } from "./provider-failure.js";
-import { summarizeFailure } from "./failure-summary.js";
+import { atMachineCapacity, atRunCapacity, autoStartRefusal, freeAgentSlots, freeReviewSlots, machineAgentLimit, maxMachineAgents, budgetReached, dailyStartsReached, loopGuards, nextStartAt, runLimits } from "./repo-limits.js";
+import { validateRunCostLimit, validateRunTimeoutMinutes } from "../shared/run-limits.js";
+import { isProviderFailureKind, type ProviderFailureKind } from "./provider-failure.js";
+import { isManualStop, isRunTimeout, summarizeFailure } from "./failure-summary.js";
 import { addWebhookSecret, redact, redactValue, settlePending, splitPending } from "./secrets.js";
-import type { ThemeName } from "../src/themes.js";
 import { parsePlan } from "../src/plan.js";
-import { defaultStaleReviewDays, validateStaleReviewDays } from "../src/stale-review.js";
+import { validateStaleReviewDays } from "../src/stale-review.js";
 import { conflictHotspotCards, conflictHotspotDays, type ConflictHotspot } from "../src/model.js";
 import { classifyRuns, type RunKind } from "../src/run-kinds.js";
-import { repoColors, repoIcons, retiredRepoIcons, type RepoColor, type RepoIcon } from "../src/repo-appearance.js";
-import type { StatsInput } from "./stats.js";
-import type { Card, CardPriority, CardSource, CardStatus, ReviewAction, ReviewWait, Run, UsageFields } from "../shared/wire.js";
+import { repoColors, repoIcons, type RepoColor, type RepoIcon } from "../src/repo-appearance.js";
+import { parseTime, type StatsInput } from "./stats.js";
+import type { ActiveWork } from "./metrics.js";
+import { migrate } from "./migrate.js";
+import { waitsOnDependencies } from "../shared/card-state.js";
+import type { Card, CardPriority, CardSource, CardStatus, ReviewAction, ReviewWait, Run } from "../shared/wire.js";
 export type { Card, CardPriority, CardSource, CardStatus, ReviewAction, ReviewWait, Run };
+import type { Attachment, AutoReviewJob, CardRef, Chat, ChatMessage, ChatPart, DiscussionMessage, MergeFailure, RepoBoard, ReviewComment, TopiarySettings } from "../shared/api.js";
+export type { Attachment, AutoReviewJob, Chat, ChatMessage, ChatPart, DiscussionMessage, MergeFailure, RepoBoard, ReviewComment, TopiarySettings } from "../shared/api.js";
 export { reviewActionLabels } from "../shared/card-state.js";
-export type RepoBoard = { id: string; repo: string; icon: RepoIcon; color: RepoColor; remoteUrl: string; autoReviewEnabled: boolean; autoReviewEnabledAt: string | null; limitsEnabled: boolean; autoReviewConcurrency: number; autoReviewMaxFiles: number; autoReviewMaxPatchChars: number; autoPickupEnabled: boolean; pickupConcurrency: number; pickupDailyLimit: number; autoPickupStarts: number; autoPickupNextAt: string | null; autoPickupEnabledAt: string | null; autoPickupError: string; agentModels: BoardAgentModels; pickupCostBudget: number | null; runCostLimit: number | null; runTimeoutMinutes: number; cost24h: number; autoPickupBudgetReached: boolean; integration: IntegrationMode; integrationError: string; integrationWarning: string; integrationSyncedAt: string | null; integrationChosen: boolean; githubMainProtected: boolean | null; integrationNote: string; pushMainAfterMerge: boolean; autoPullRequestEnabled: boolean; autoPullRequestEnabledAt: string | null; sharedCaches: SharedCache[];
-  /** Days a card may sit in Review before the board marks it stale and the push digest lists it; 0 is off. */
-  staleReviewDays: number };
 /** `local` merges into local main on Approve; `github-pr` opens a PR and waits for it to merge on GitHub. */
 export type IntegrationMode = "local" | "github-pr";
-export type TopiarySettings = { confirmRunStart: boolean; notifyOnReview: boolean; cardDetailsLayout: "dialog" | "side"; theme: ThemeName; density: "compact" | "default" | "cozy"; showCardModels: boolean; agentModels: AgentModels; discordWebhookUrl: string; telemetryEnabled: boolean; maxActiveAgents: number };
 type BoardRow = { id: string; repo: string; icon: RepoIcon; color: RepoColor; remoteUrl: string; autoReviewEnabled: number; autoReviewEnabledAt: string | null; limitsEnabled: number; autoReviewConcurrency: number; autoReviewMaxFiles: number; autoReviewMaxPatchChars: number; autoPickupEnabled: number; pickupConcurrency: number; pickupDailyLimit: number; autoPickupResetRunRowid: number; autoPickupEnabledAt: string | null; autoPickupError: string; agentModels: string; pickupCostBudget: number | null; runCostLimit: number | null; runTimeoutMinutes: number; integration: IntegrationMode; integrationError: string; integrationWarning: string; integrationSyncedAt: string | null; integrationChosen: number; githubMainProtected: number | null; integrationNote: string; pushMainAfterMerge: number; autoPullRequestEnabled: number; autoPullRequestEnabledAt: string | null; sharedCaches: string; staleReviewDays: number };
 const toRepoBoard = (row: BoardRow, starts: string[], cost24h: number): RepoBoard => ({
   id: row.id, repo: row.repo, icon: row.icon, color: row.color, remoteUrl: row.remoteUrl,
@@ -45,7 +47,6 @@ const toRepoBoard = (row: BoardRow, starts: string[], cost24h: number): RepoBoar
 const limitSettings = (row: BoardRow) => ({ ...row, limitsEnabled: row.limitsEnabled !== 0 });
 // Token and cost columns are NULL for attempts recorded before Topiary tracked usage; new attempts start at 0.
 const usageColumns = ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "cost"] as const;
-const usageDefinitions = "inputTokens INTEGER, outputTokens INTEGER, cacheReadTokens INTEGER, cacheWriteTokens INTEGER, cost REAL";
 const usageUpdate = usageColumns.map(column => `${column}=COALESCE(${column}, 0)+?`).join(", ");
 const usageValues = (usage: Usage) => usageColumns.map(column => usage[column]);
 // A card's usage sums its attempts and agent reviews; usageIncomplete is 1 when an older one has no record.
@@ -54,16 +55,21 @@ const usageValues = (usage: Usage) => usageColumns.map(column => usage[column]);
 const cardPriorities = { low: -10, normal: 0, high: 50, urgent: 100 } as const;
 type CardPriorityName = keyof typeof cardPriorities;
 const PRIORITY_MIN = -100, PRIORITY_MAX = 100;
-export function parsePriority(value: unknown): CardPriority {
-  if (typeof value === "string" && Object.hasOwn(cardPriorities, value)) return cardPriorities[value as CardPriorityName];
-  if (typeof value === "number" && Number.isInteger(value) && value >= PRIORITY_MIN && value <= PRIORITY_MAX) return value;
-  throw new Error("Priority must be a whole number from -100 to 100, or low, normal, high, or urgent");
+const priorityRule = { error: "Priority must be a whole number from -100 to 100, or low, normal, high, or urgent" };
+/** A priority from an API caller: a name, or a whole number in range. */
+export const cardPriority = z.union([
+  z.enum(Object.keys(cardPriorities) as CardPriorityName[], priorityRule).transform(name => cardPriorities[name] as CardPriority),
+  z.int(priorityRule).min(PRIORITY_MIN, priorityRule).max(PRIORITY_MAX, priorityRule),
+], priorityRule);
+function parsePriority(value: unknown): CardPriority {
+  const parsed = cardPriority.safeParse(value);
+  if (!parsed.success) throw new Error(priorityRule.error);
+  return parsed.data;
 }
 /** Why a card has feedback waiting for its next run: failed CI, a refused push, a merge conflict, or a request made on the PR. */
 export type CiFeedbackSource = "ci" | "push" | "commit" | "conflict" | "comment";
 /** Sources only Topiary itself sets; API callers may not claim them. */
 const serverOnlySources = new Set(["manual", "plan", "sentinel", "pr-comment"]);
-/** A source from an API caller: a lower-case name of up to 40 letters, digits, dots, dashes or underscores. */
 /**
  * Sources whose cards start in Triage: a follow-up is an agent's suggestion nobody has decided on, `api` is a caller that
  * did not say who it is, and PR comments and sentinels came from outside. Cards from the board (`ui`), the CLI, an
@@ -71,12 +77,11 @@ const serverOnlySources = new Set(["manual", "plan", "sentinel", "pr-comment"]);
  * decide when they run.
  */
 const undecidedSources = new Set(["api", "follow-up", "pr-comment", "sentinel"]);
-export function parseCardSource(value: unknown): CardSource | undefined {
-  if (value === undefined || value === null) return undefined;
-  if (typeof value !== "string" || !/^[a-z0-9][a-z0-9._-]{0,39}$/.test(value)) throw new Error("Source must be a lower-case name of up to 40 letters, digits, dots, dashes or underscores, such as hermes");
-  if (serverOnlySources.has(value)) throw new Error(`Source ${value} is set by Topiary itself`);
-  return value;
-}
+const sourceRule = { error: "Source must be a lower-case name of up to 40 letters, digits, dots, dashes or underscores, such as hermes" };
+/** A source from an API caller: a lower-case name of up to 40 letters, digits, dots, dashes or underscores. Absent or null means none. */
+export const cardSource = z.string(sourceRule).regex(/^[a-z0-9][a-z0-9._-]{0,39}$/, sourceRule)
+  .refine(value => !serverOnlySources.has(value), { error: issue => `Source ${String(issue.input)} is set by Topiary itself` })
+  .nullish().transform(value => value ?? undefined);
 /**
  * The source an idempotency key's prefix implies, or null when it implies none. Only prefixes one path writes count:
  * `topiary-local-` keys came from a bulk copy of plan, follow-up and typed cards alike, so they say nothing.
@@ -85,54 +90,41 @@ function sourceFromKey(key: string | null): CardSource | null {
   const prefix = key?.match(/^(hermes|plan|follow-up|sentinel|request):/)?.[1];
   return prefix === "request" ? "pr-comment" : prefix ?? null;
 }
-/** A card on the other end of a dependency edge, with enough to show and link it. */
-export type CardRef = { id: string; title: string; status: CardStatus };
 // A dependency is finished once it is Done or archived. Until then the dependent card is blocked.
 const finishedStatuses = "('done', 'archived')";
-/** Unstarted blocked cards wait; a card that already has attempts has its worktree and may retry. */
-const waitsOnDependencies = (card: Pick<Card, "blocked" | "attempts">) => card.blocked && card.attempts === 0;
 type CardRow = Omit<Card, "dependsOn" | "blocked" | "reviewWait" | "reviewQueue" | "reviewAction" | "startQueued" | "startQueuedForSlot" | "locallyMerged" | "planOnly" | "createdCardIds" | "failureSummary"> & { createdCardIds: string | null; dependsOn: string; blocked: number; locallyMerged: number; planOnly: number; failedError: string | null; failedKind: string | null };
-/** A file on a card. `messageId` is set when it was sent with a discussion message. */
-export type Attachment = { id: string; cardId: string; messageId: string | null; name: string; type: string; size: number; createdAt: string;
-  /** The card's run whose agent saved this file with `topiary attach`; null for files a person uploaded. */
-  runId: string | null };
-export type DiscussionMessage = { id: string; cardId: string; role: "user" | "agent" | "error"; body: string; createdAt: string; attachments: Attachment[] };
-/** A board chat: a general agent session about one repo and its board. Pi keeps the conversation; Topiary keeps what to show. */
-/**
- * `title` is the first line of the first message; `topic` is a few-word summary of it, empty until one is written.
- * `model` and `thinking` are this chat's Pi choice; "" leaves that flag to Pi's own default.
- * `unread` counts agent turns that finished while nobody was looking at the chat.
- */
-export type Chat = { id: string; boardId: string; title: string; topic: string; model: string; thinking: AgentModel["thinking"]; unread: number; createdAt: string; updatedAt: string };
-/** What an agent turn did, in order: reply text and the tools it ran. */
-export type ChatPart = { type: "text"; text: string } | { type: "tool"; id: string; name: string; input: string; output: string; status: "running" | "done" | "error" };
-export type ChatMessage = { id: string; chatId: string; role: "user" | "agent" | "error"; body: string; parts: ChatPart[]; createdAt: string };
 export type Approval = { cardId: string; runId: string; candidate: string; preparedHead: string | null; merged: number };
-/**
- * `handoff` is what Topiary posts on the draft pull request it opens when the review leaves the card for a person on a
- * board with automatic pull requests; empty for jobs from before it was kept.
- */
-export type AutoReviewJob = { cardId: string; runId: string; state: "running" | "needs_human" | "approved" | "merged" | "pull_request"; details: string; fingerprint: string; startedAt: string; finishedAt: string | null; agent: string; interruptions: number; requeued: number; changes: string; handoff: string; handoffPending: number;
-  /** JSON list of checks only a person can do, from an approve or needs_human verdict; empty when none. */
-  humanChecks: string;
-  /** JSON list of the indexes into `humanChecks` a person has ticked for this run. */
-  humanChecksTicked: string;
-  /** Goes up on every saved tick and whenever a review replaces the list, so a save sent for an older one is refused. */
-  humanChecksRevision: number;
-  /** Goes up only when a re-review is queued, starts or finishes, so a client knows a list was replaced even when its checks read the same. */
-  humanChecksGeneration: number;
-  /** The merge base with main and the Git tree a send-back reviewed, so the next review can diff what changed since; empty otherwise. */
-  reviewedBase: string;
-  reviewedTree: string } & UsageFields;
-export type MergeFailure = { cardId: string; files: string[]; details: string };
 export { conflictHotspotDays, type ConflictHotspot };
 // Conflict events older than this are pruned; only the hotspot window reads them.
 const conflictEventRetentionDays = 30;
-export type ReviewComment = { id: string; cardId: string; runId: string; fingerprint: string; path: string; line: number; fileLine: number | null; kind: "add" | "remove" | "context"; code: string; body: string; state: "draft" | "requested"; createdAt: string };
 const boardFields = "id, repo, icon, color, remoteUrl, autoReviewEnabled, autoReviewEnabledAt, limitsEnabled, autoReviewConcurrency, autoReviewMaxFiles, autoReviewMaxPatchChars, autoPickupEnabled, pickupConcurrency, pickupDailyLimit, autoPickupResetRunRowid, autoPickupEnabledAt, autoPickupError, agentModels, pickupCostBudget, runCostLimit, runTimeoutMinutes, integration, integrationError, integrationWarning, integrationSyncedAt, integrationChosen, githubMainProtected, integrationNote, pushMainAfterMerge, autoPullRequestEnabled, autoPullRequestEnabledAt, sharedCaches, staleReviewDays";
 /** Where a card was created: the board's own UI, or anywhere else (CLI, chat, agents, GitHub, plans). */
 export type CardOrigin = "ui" | "api";
 const now = () => new Date().toISOString();
+
+/**
+ * Whether a run's Pi process may still be running. On Linux a PID counts only while its working directory is the run's
+ * worktree, so a PID the system handed to another process doesn't hold the card. A process Topiary can't inspect counts
+ * as running, which is the safe direction.
+ */
+function runProcessAlive(pid: number | null | undefined, worktree: string | null | undefined): boolean {
+  if (!pid) return false;
+  if (process.platform === "linux" && worktree) {
+    let cwd: string;
+    try { cwd = readlinkSync(`/proc/${pid}/cwd`).replace(/ \(deleted\)$/, ""); }
+    catch (error) { return (error as NodeJS.ErrnoException).code !== "ENOENT"; }
+    if (cwd === worktree) return true;
+    try { return cwd === realpathSync(worktree); } catch { return false; }
+  }
+  try { process.kill(pid, 0); return true; }
+  catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
+}
+/** How many of `items` there are, reading no more than `most` of them. */
+function countUpTo(items: Iterable<unknown>, most: number): number {
+  let count = 0;
+  if (most > 0) for (const _ of items) if (++count >= most) break;
+  return count;
+}
 /** Minutes an automatic run that failed on a `transient` or `rate-limit` provider error waits before pickup retries its card. */
 const autoRetryDelaysMinutes = loopGuards.autoRetryDelaysMinutes;
 /** A status change (fromStatus/toStatus set) or a note (both null), with why it happened. */
@@ -140,7 +132,6 @@ export type CardEvent = { at: string; fromStatus: CardStatus | null; toStatus: C
 /** Why work was closed without merging. The operator may skip it, which stores '' instead. */
 export const closeReasons = ["duplicate", "wrong-approach", "not-needed", "superseded", "other"] as const;
 export type CloseReason = typeof closeReasons[number];
-export const isCloseReason = (value: unknown): value is CloseReason => closeReasons.includes(value as CloseReason);
 // One card's attempts and agent reviews. Per card, so a single-card lookup does not total every run on the board.
 const cardSpend = `(SELECT ${usageColumns.join(", ")} FROM runs spent WHERE spent.cardId=cards.id UNION ALL SELECT ${usageColumns.join(", ")} FROM auto_review_jobs spent WHERE spent.cardId=cards.id)`;
 // A send-back is an agent review that left changes for the implementer. The auto-review loop guard and the card's count share it.
@@ -152,7 +143,7 @@ const cardQuery = `SELECT cards.*, COALESCE(SUM(runs.turns), 0) AS turns, COALES
   (SELECT COUNT(DISTINCT rc.runId) FROM review_comments rc WHERE rc.cardId=cards.id AND rc.state='requested') AS reviewRounds,
   CASE WHEN EXISTS (SELECT 1 FROM boards b WHERE b.repo=cards.repo AND b.autoReviewEnabled=1) THEN ${reviewerSendBackCount} END AS reviewerSendBacks,
   COALESCE((SELECT latest.agent FROM runs latest WHERE latest.cardId=cards.id ORDER BY latest.attempt DESC LIMIT 1), '') AS runAgent,
-  COALESCE((SELECT job.agent FROM auto_review_jobs job WHERE job.cardId=cards.id ORDER BY job.startedAt DESC LIMIT 1), '') AS reviewAgent,
+  COALESCE((SELECT job.agent FROM auto_review_jobs job WHERE job.cardId=cards.id AND job.reusedFrom='' ORDER BY job.startedAt DESC LIMIT 1), '') AS reviewAgent,
   (SELECT latest.lastActivityAt FROM runs latest WHERE latest.cardId=cards.id ORDER BY latest.attempt DESC LIMIT 1) AS lastActivityAt,
   -- Cards that reached Review before status changes were recorded fall back to their last update.
   CASE WHEN cards.status='review' THEN COALESCE((SELECT MAX(e.at) FROM card_events e WHERE e.cardId=cards.id AND e.toStatus='review'), cards.updatedAt) END AS reviewSince,
@@ -165,16 +156,6 @@ const cardQuery = `SELECT cards.*, COALESCE(SUM(runs.turns), 0) AS turns, COALES
   CASE WHEN cards.status='failed' THEN (SELECT latest.failureKind FROM runs latest WHERE latest.cardId=cards.id ORDER BY latest.attempt DESC LIMIT 1) END AS failedKind,
   CASE WHEN cards.status='running' THEN (SELECT latest.stuck FROM runs latest WHERE latest.cardId=cards.id ORDER BY latest.attempt DESC LIMIT 1) END AS stuck
   FROM cards LEFT JOIN runs ON runs.cardId=cards.id`;
-
-/**
- * Older runs kept only the transcript. Their final message is the text after the last turn summary, since Topiary
- * writes a "Turn N:" line only for turns that used tools and the final reply uses none.
- */
-export function reportFromOutput(output: string): string | null {
-  const marker = [...output.matchAll(/(?:^|\n)Turn \d+:[^\n]*\n(?:worktree: [^\n]*\n)?/g)].at(-1);
-  if (!marker) return null;
-  return output.slice(marker.index + marker[0].length).trim() || null;
-}
 
 /** Pi restores a resumed session's earlier model and thinking when a flag is omitted, so an empty field means the chat default, never "no flag". */
 function chatChoice(choice: unknown): AgentModel {
@@ -215,299 +196,54 @@ export class Board {
   private pendingOutput = new Map<string, string>();
   constructor(path: string) {
     this.db = new DatabaseSync(path);
-    this.db.exec(`PRAGMA journal_mode = WAL;
-      CREATE TABLE IF NOT EXISTS cards (id TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL, repo TEXT NOT NULL, status TEXT NOT NULL, source TEXT NOT NULL, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0, unseen INTEGER NOT NULL DEFAULT 0);
-      CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, cardId TEXT NOT NULL REFERENCES cards(id), attempt INTEGER NOT NULL, status TEXT NOT NULL, pid INTEGER, worktree TEXT, sessionId TEXT NOT NULL, output TEXT NOT NULL DEFAULT '', error TEXT, startedAt TEXT, finishedAt TEXT, turns INTEGER NOT NULL DEFAULT 0, turnsIncomplete INTEGER NOT NULL DEFAULT 0, startedBy TEXT NOT NULL DEFAULT 'manual', ${usageDefinitions}, UNIQUE(cardId, attempt));
-      CREATE TABLE IF NOT EXISTS boards (id TEXT PRIMARY KEY, repo TEXT NOT NULL UNIQUE, archived INTEGER NOT NULL DEFAULT 0, icon TEXT NOT NULL DEFAULT 'juniper', color TEXT NOT NULL DEFAULT 'violet', remoteUrl TEXT NOT NULL DEFAULT '', autoReviewEnabled INTEGER NOT NULL DEFAULT 0, autoReviewEnabledAt TEXT, autoPickupEnabled INTEGER NOT NULL DEFAULT 0, pickupConcurrency INTEGER NOT NULL DEFAULT 2, pickupDailyLimit INTEGER NOT NULL DEFAULT 6, autoPickupResetRunRowid INTEGER NOT NULL DEFAULT 0, autoPickupEnabledAt TEXT, autoPickupError TEXT NOT NULL DEFAULT '', agentModels TEXT NOT NULL DEFAULT '{}', pickupCostBudget REAL);
-      CREATE TABLE IF NOT EXISTS approvals (cardId TEXT PRIMARY KEY, runId TEXT NOT NULL, candidate TEXT NOT NULL, preparedHead TEXT, merged INTEGER NOT NULL DEFAULT 0);
-      CREATE TABLE IF NOT EXISTS external_integrations (cardId TEXT PRIMARY KEY REFERENCES cards(id), runId TEXT NOT NULL REFERENCES runs(id), candidate TEXT NOT NULL, mergeCommit TEXT NOT NULL, integratedAt TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS queued_starts (cardId TEXT PRIMARY KEY REFERENCES cards(id), queuedAt TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS merge_failures (cardId TEXT PRIMARY KEY, files TEXT NOT NULL, details TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS conflict_events (id INTEGER PRIMARY KEY AUTOINCREMENT, repo TEXT NOT NULL, cardId TEXT NOT NULL, file TEXT NOT NULL, createdAt TEXT NOT NULL);
-      CREATE INDEX IF NOT EXISTS conflict_events_window ON conflict_events(createdAt, repo, file);
-      CREATE TABLE IF NOT EXISTS conflict_hotspot_dismissals (repo TEXT NOT NULL, file TEXT NOT NULL, lastEventId INTEGER NOT NULL, PRIMARY KEY(repo, file));
-      CREATE TABLE IF NOT EXISTS dependent_updates (cardId TEXT PRIMARY KEY, parentId TEXT NOT NULL, deferredAt TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS auto_review_jobs (cardId TEXT NOT NULL, runId TEXT NOT NULL PRIMARY KEY, state TEXT NOT NULL CHECK(state IN ('running','needs_human','approved','merged','pull_request')), details TEXT NOT NULL DEFAULT '', fingerprint TEXT NOT NULL DEFAULT '', startedAt TEXT NOT NULL, finishedAt TEXT, ${usageDefinitions});
-      CREATE TABLE IF NOT EXISTS auto_pull_requests (runId TEXT PRIMARY KEY, cardId TEXT NOT NULL, at TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS pr_readiness (runId TEXT PRIMARY KEY, cardId TEXT NOT NULL, data TEXT NOT NULL, updatedAt TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS review_comments (id TEXT PRIMARY KEY, cardId TEXT NOT NULL REFERENCES cards(id), runId TEXT NOT NULL REFERENCES runs(id), fingerprint TEXT NOT NULL, path TEXT NOT NULL, line INTEGER NOT NULL, fileLine INTEGER, kind TEXT NOT NULL CHECK(kind IN ('add','remove','context')), code TEXT NOT NULL, body TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'draft' CHECK(state IN ('draft','requested')), createdAt TEXT NOT NULL);
-      CREATE INDEX IF NOT EXISTS review_comments_card ON review_comments(cardId, runId, state);
-      CREATE TABLE IF NOT EXISTS discussion_messages (id TEXT PRIMARY KEY, cardId TEXT NOT NULL REFERENCES cards(id), role TEXT NOT NULL CHECK(role IN ('user','agent','error')), body TEXT NOT NULL, createdAt TEXT NOT NULL);
-      CREATE INDEX IF NOT EXISTS discussion_messages_card ON discussion_messages(cardId, createdAt);
-      -- Files attached to a card, or to one of its discussion messages (messageId), by the operator or by one of the card's runs (runId). The bytes live on disk; see server/attachments.ts.
-      CREATE TABLE IF NOT EXISTS attachments (id TEXT PRIMARY KEY, cardId TEXT NOT NULL REFERENCES cards(id), messageId TEXT REFERENCES discussion_messages(id), name TEXT NOT NULL, type TEXT NOT NULL, size INTEGER NOT NULL, createdAt TEXT NOT NULL, runId TEXT REFERENCES runs(id));
-      CREATE INDEX IF NOT EXISTS attachments_card ON attachments(cardId, createdAt);
-      CREATE INDEX IF NOT EXISTS cards_repo_status ON cards(repo, status);
-      CREATE TABLE IF NOT EXISTS chats (id TEXT PRIMARY KEY, boardId TEXT NOT NULL, title TEXT NOT NULL, topic TEXT NOT NULL DEFAULT '', createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL, model TEXT NOT NULL DEFAULT '', thinking TEXT NOT NULL DEFAULT '', unread INTEGER NOT NULL DEFAULT 0);
-      CREATE INDEX IF NOT EXISTS chats_board ON chats(boardId, updatedAt);
-      CREATE TABLE IF NOT EXISTS chat_messages (id TEXT PRIMARY KEY, chatId TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE, role TEXT NOT NULL CHECK(role IN ('user','agent','error')), body TEXT NOT NULL, parts TEXT NOT NULL DEFAULT '[]', createdAt TEXT NOT NULL);
-      CREATE INDEX IF NOT EXISTS chat_messages_chat ON chat_messages(chatId, createdAt);
-      CREATE TABLE IF NOT EXISTS card_dependencies (cardId TEXT NOT NULL REFERENCES cards(id), dependsOn TEXT NOT NULL REFERENCES cards(id), PRIMARY KEY (cardId, dependsOn));
-      CREATE INDEX IF NOT EXISTS card_dependencies_parent ON card_dependencies(dependsOn);
-      DELETE FROM card_dependencies WHERE cardId NOT IN (SELECT id FROM cards) OR dependsOn NOT IN (SELECT id FROM cards);
-      CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK(id=1), confirmRunStart INTEGER NOT NULL CHECK(confirmRunStart IN (0, 1)), cardDetailsLayout TEXT NOT NULL DEFAULT 'dialog' CHECK(cardDetailsLayout IN ('dialog', 'side')), theme TEXT NOT NULL DEFAULT 'default', notifyOnReview INTEGER NOT NULL DEFAULT 0 CHECK(notifyOnReview IN (0, 1)), agentModels TEXT NOT NULL DEFAULT '{}');
-      INSERT OR IGNORE INTO settings(id, confirmRunStart) VALUES (1, 0);
-      CREATE TABLE IF NOT EXISTS card_events (id INTEGER PRIMARY KEY AUTOINCREMENT, cardId TEXT NOT NULL, at TEXT NOT NULL, fromStatus TEXT, toStatus TEXT, reason TEXT NOT NULL DEFAULT '');
-      CREATE INDEX IF NOT EXISTS card_events_card ON card_events(cardId, id);
-      CREATE TABLE IF NOT EXISTS pr_request_acks (commentId TEXT PRIMARY KEY, at TEXT NOT NULL);
-      -- Every status change lands here, whichever code path made it. The method that made it then fills in the reason (see explain).
-      CREATE TRIGGER IF NOT EXISTS card_status_events AFTER UPDATE OF status ON cards WHEN OLD.status IS NOT NEW.status BEGIN
-        INSERT INTO card_events(cardId, at, fromStatus, toStatus) VALUES (NEW.id, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), OLD.status, NEW.status);
-      END;`);
-    // Scripts may pass an idempotency key so a re-run returns the card it already created on that board.
-    const cardColumns = new Set((this.db.prepare("PRAGMA table_info(cards)").all() as { name: string }[]).map(column => column.name));
-    if (!cardColumns.has("priority")) this.db.exec("ALTER TABLE cards ADD COLUMN priority INTEGER NOT NULL DEFAULT 0");
-    // Priorities used to be four levels (-1, 0, 1, 2); they are now numbers, so the old levels move to their shorthand values once.
-    if ((this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version < 1) {
-      this.db.exec("UPDATE cards SET priority = CASE priority WHEN -1 THEN -10 WHEN 1 THEN 50 WHEN 2 THEN 100 ELSE priority END; PRAGMA user_version = 1");
-    }
-    if (!cardColumns.has("idempotencyKey")) this.db.exec("ALTER TABLE cards ADD COLUMN idempotencyKey TEXT");
-    // Every card was 'manual' before sources were recorded. Cards whose key prefix names their path get that source once.
-    if ((this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version < 2) {
-      this.db.exec("BEGIN IMMEDIATE");
-      const keyed = this.db.prepare("SELECT id, idempotencyKey FROM cards WHERE source='manual' AND idempotencyKey IS NOT NULL").all() as { id: string; idempotencyKey: string }[];
-      const update = this.db.prepare("UPDATE cards SET source=? WHERE id=?");
-      for (const row of keyed) { const source = sourceFromKey(row.idempotencyKey); if (source) update.run(source, row.id); }
-      this.db.exec("PRAGMA user_version = 2; COMMIT");
-    }
-    // Sentinels are gone. Their job cards are archived once, so they don't land on the board; the status trigger keeps their old status in card_events.
-    if ((this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version < 3) {
-      const madeBySentinel = `idempotencyKey LIKE 'sentinel:%' OR idempotencyKey LIKE 'request:%'${cardColumns.has("sentinelId") ? " OR sentinelId IS NOT NULL" : ""}`;
-      this.db.exec(`UPDATE cards SET status='archived', updatedAt='${now()}' WHERE status!='archived' AND (${madeBySentinel}); PRAGMA user_version = 3`);
-    }
-    // 1 for a card made outside the board UI (CLI, chat, agents, scripts, plans) until the operator opens the board.
-    // Cards that exist before this column are not new, and a card made in the board UI never is.
-    if (!cardColumns.has("unseen")) this.db.exec("ALTER TABLE cards ADD COLUMN unseen INTEGER NOT NULL DEFAULT 0");
-    for (const column of ["prOverrideUrl TEXT", "prNumber INTEGER", "prUrl TEXT", "prState TEXT", "prChecks TEXT", "prError TEXT", "ciReworks INTEGER NOT NULL DEFAULT 0", "ciReworkSha TEXT", "prPushedRunId TEXT", "prCiPending INTEGER NOT NULL DEFAULT 0", "createdCardIds TEXT", "conflictRepairs INTEGER NOT NULL DEFAULT 0", "conflictRepairKey TEXT", "prCommentsSeen TEXT", "autoRetries INTEGER NOT NULL DEFAULT 0", "autoRetryAt TEXT"])
-      if (!cardColumns.has(column.split(" ")[0])) this.db.exec(`ALTER TABLE cards ADD COLUMN ${column}`);
-    if (!cardColumns.has("prPushedRunId")) {
-      // Before this column, a PR was opened from the latest run unless a CI fix run came after it. When a fix run may
-      // have, the card stays unknown and shows as needing you (Approve pushes the fix) rather than silently waiting.
-      this.db.exec(`UPDATE cards SET prPushedRunId=(SELECT id FROM runs WHERE runs.cardId=cards.id ORDER BY attempt DESC LIMIT 1)
-        WHERE prNumber IS NOT NULL AND prOverrideUrl IS NULL AND (ciReworks=0 OR (SELECT COUNT(*) FROM runs WHERE runs.cardId=cards.id)=1)`);
-    }
-    // CI failures from a card's PR, waiting to be handed to the card's next run.
-    this.db.exec("CREATE TABLE IF NOT EXISTS ci_feedback (cardId TEXT PRIMARY KEY REFERENCES cards(id), headSha TEXT NOT NULL, failures TEXT NOT NULL, createdAt TEXT NOT NULL)");
-    // 'ci' for a PR's failed checks, 'push' for a pre-push hook that refused the push, 'commit' for a commit hook that refused the commit.
-    if (!(this.db.prepare("PRAGMA table_info(ci_feedback)").all() as { name: string }[]).some(column => column.name === "source")) this.db.exec("ALTER TABLE ci_feedback ADD COLUMN source TEXT NOT NULL DEFAULT 'ci'");
-    // A close without merging records why ('' when skipped); every other event leaves it NULL. Closes from before the columns
-    // existed count as skipped, found by the text closeReview gave them. All or nothing, and a database left with only
-    // closeReason by an interrupted upgrade gets the rest.
-    const eventColumns = new Set((this.db.prepare("PRAGMA table_info(card_events)").all() as { name: string }[]).map(column => column.name));
-    if (!eventColumns.has("closeReason") || !eventColumns.has("closeNote")) {
-      this.db.exec("BEGIN IMMEDIATE");
-      try {
-        if (!eventColumns.has("closeReason")) this.db.exec("ALTER TABLE card_events ADD COLUMN closeReason TEXT");
-        if (!eventColumns.has("closeNote")) this.db.exec("ALTER TABLE card_events ADD COLUMN closeNote TEXT NOT NULL DEFAULT ''");
-        this.db.exec("UPDATE card_events SET closeReason='' WHERE closeReason IS NULL AND toStatus='done' AND (reason LIKE 'Closed without merging%' OR reason LIKE 'Closed from % without merging')");
-        this.db.exec("COMMIT");
-      } catch (error) { this.db.exec("ROLLBACK"); throw error; }
-    }
-    // A start the run limit refused waits for a free slot (untilSlot=1) with the reason its history line gives.
-    const queuedColumns = new Set((this.db.prepare("PRAGMA table_info(queued_starts)").all() as { name: string }[]).map(column => column.name));
-    for (const column of ["untilSlot INTEGER NOT NULL DEFAULT 0", "why TEXT NOT NULL DEFAULT ''"]) if (!queuedColumns.has(column.split(" ")[0])) this.db.exec(`ALTER TABLE queued_starts ADD COLUMN ${column}`);
-    this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS cards_idempotency_key ON cards(repo, idempotencyKey) WHERE idempotencyKey IS NOT NULL");
-    const commentColumns = new Set((this.db.prepare("PRAGMA table_info(review_comments)").all() as { name: string }[]).map(column => column.name));
-    const chatColumns = new Set((this.db.prepare("PRAGMA table_info(chats)").all() as { name: string }[]).map(column => column.name));
-    if (!chatColumns.has("topic")) this.db.exec("ALTER TABLE chats ADD COLUMN topic TEXT NOT NULL DEFAULT ''");
-    if (!chatColumns.has("unread")) this.db.exec("ALTER TABLE chats ADD COLUMN unread INTEGER NOT NULL DEFAULT 0");
-    if (!commentColumns.has("fileLine")) this.db.exec("ALTER TABLE review_comments ADD COLUMN fileLine INTEGER");
-    const settingsColumns = new Set((this.db.prepare("PRAGMA table_info(settings)").all() as { name: string }[]).map(column => column.name));
-    if (!settingsColumns.has("cardDetailsLayout")) this.db.exec("ALTER TABLE settings ADD COLUMN cardDetailsLayout TEXT NOT NULL DEFAULT 'dialog' CHECK(cardDetailsLayout IN ('dialog', 'side'))");
-    if (!settingsColumns.has("theme")) {
-      this.db.exec("ALTER TABLE settings ADD COLUMN theme TEXT NOT NULL DEFAULT 'default'");
-    } else {
-      // Older theme columns carry a CHECK that rejects newer themes. Themes are
-      // validated against src/themes.ts now, so rebuild the table without it.
-      const schema = (this.db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='settings'").get() as { sql: string }).sql;
-      if (schema.includes("CHECK(theme")) {
-        this.db.exec(`BEGIN IMMEDIATE;
-          CREATE TABLE settings_new (id INTEGER PRIMARY KEY CHECK(id=1), confirmRunStart INTEGER NOT NULL CHECK(confirmRunStart IN (0, 1)), cardDetailsLayout TEXT NOT NULL DEFAULT 'dialog' CHECK(cardDetailsLayout IN ('dialog', 'side')), theme TEXT NOT NULL DEFAULT 'default', notifyOnReview INTEGER NOT NULL DEFAULT 0 CHECK(notifyOnReview IN (0, 1)), agentModels TEXT NOT NULL DEFAULT '{}', density TEXT NOT NULL DEFAULT 'default' CHECK(density IN ('compact', 'default', 'cozy')));
-          INSERT INTO settings_new SELECT id, confirmRunStart, cardDetailsLayout, CASE WHEN theme='dark' THEN 'default' ELSE theme END, ${settingsColumns.has("notifyOnReview") ? "notifyOnReview" : "0"}, ${settingsColumns.has("agentModels") ? "agentModels" : "'{}'"}, ${settingsColumns.has("density") ? "density" : "'default'"} FROM settings;
-          DROP TABLE settings;
-          ALTER TABLE settings_new RENAME TO settings;
-          COMMIT;`);
-      }
-    }
-    const migratedSettings = new Set((this.db.prepare("PRAGMA table_info(settings)").all() as { name: string }[]).map(column => column.name));
-    if (!migratedSettings.has("notifyOnReview")) this.db.exec("ALTER TABLE settings ADD COLUMN notifyOnReview INTEGER NOT NULL DEFAULT 0 CHECK(notifyOnReview IN (0, 1))");
-    if (!migratedSettings.has("agentModels")) this.db.exec("ALTER TABLE settings ADD COLUMN agentModels TEXT NOT NULL DEFAULT '{}'");
-    if (!migratedSettings.has("showCardModels")) this.db.exec("ALTER TABLE settings ADD COLUMN showCardModels INTEGER NOT NULL DEFAULT 0 CHECK(showCardModels IN (0, 1))");
-    if (!migratedSettings.has("discordWebhookUrl")) this.db.exec("ALTER TABLE settings ADD COLUMN discordWebhookUrl TEXT NOT NULL DEFAULT ''");
-    if (!migratedSettings.has("telemetryEnabled")) this.db.exec("ALTER TABLE settings ADD COLUMN telemetryEnabled INTEGER NOT NULL DEFAULT 0 CHECK(telemetryEnabled IN (0, 1))");
-    // Agents at once across every board; 0 means automatic (see machineAgentLimit in server/repo-limits.ts).
-    if (!migratedSettings.has("maxActiveAgents")) this.db.exec("ALTER TABLE settings ADD COLUMN maxActiveAgents INTEGER NOT NULL DEFAULT 0");
-    if (!migratedSettings.has("density")) this.db.exec("ALTER TABLE settings ADD COLUMN density TEXT NOT NULL DEFAULT 'default' CHECK(density IN ('compact', 'default', 'cozy'))");
-    const boardColumns = new Set((this.db.prepare("PRAGMA table_info(boards)").all() as { name: string }[]).map(column => column.name));
-    if (!boardColumns.has("staleReviewDays")) this.db.exec(`ALTER TABLE boards ADD COLUMN staleReviewDays INTEGER NOT NULL DEFAULT ${defaultStaleReviewDays}`);
-    if (!(this.db.prepare("PRAGMA table_info(attachments)").all() as { name: string }[]).some(column => column.name === "runId")) this.db.exec("ALTER TABLE attachments ADD COLUMN runId TEXT REFERENCES runs(id)");
-    if (!boardColumns.has("sharedCaches")) this.db.exec("ALTER TABLE boards ADD COLUMN sharedCaches TEXT NOT NULL DEFAULT '[]'");
-    if (!boardColumns.has("pushMainAfterMerge")) this.db.exec("ALTER TABLE boards ADD COLUMN pushMainAfterMerge INTEGER NOT NULL DEFAULT 0");
-    if (!boardColumns.has("autoPullRequestEnabled")) this.db.exec("ALTER TABLE boards ADD COLUMN autoPullRequestEnabled INTEGER NOT NULL DEFAULT 0");
-    if (!boardColumns.has("autoPullRequestEnabledAt")) this.db.exec("ALTER TABLE boards ADD COLUMN autoPullRequestEnabledAt TEXT");
-    if (!boardColumns.has("archived")) this.db.exec("ALTER TABLE boards ADD COLUMN archived INTEGER NOT NULL DEFAULT 0");
-    if (!boardColumns.has("icon")) this.db.exec("ALTER TABLE boards ADD COLUMN icon TEXT NOT NULL DEFAULT 'juniper'");
-    // Retired icons (pastries, then Topiary's expressions): each board moves to a current icon once, spread so boards keep telling apart.
-    if ((this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version < 5) {
-      const cases = retiredRepoIcons.map((icon, index) => `WHEN '${icon}' THEN '${repoIcons[index % repoIcons.length]}'`).join(" ");
-      this.db.exec(`UPDATE boards SET icon = CASE icon ${cases} ELSE '${repoIcons[0]}' END WHERE icon NOT IN (${repoIcons.map(icon => `'${icon}'`).join(", ")}); PRAGMA user_version = 5`);
-    }
-    if (!boardColumns.has("color")) this.db.exec("ALTER TABLE boards ADD COLUMN color TEXT NOT NULL DEFAULT 'violet'");
-    if (!boardColumns.has("remoteUrl")) this.db.exec("ALTER TABLE boards ADD COLUMN remoteUrl TEXT NOT NULL DEFAULT ''");
-    if (!boardColumns.has("autoReviewEnabled")) this.db.exec("ALTER TABLE boards ADD COLUMN autoReviewEnabled INTEGER NOT NULL DEFAULT 0");
-    if (!boardColumns.has("autoReviewEnabledAt")) this.db.exec("ALTER TABLE boards ADD COLUMN autoReviewEnabledAt TEXT");
-    if (!boardColumns.has("autoPickupEnabled")) this.db.exec("ALTER TABLE boards ADD COLUMN autoPickupEnabled INTEGER NOT NULL DEFAULT 0");
-    if (!boardColumns.has("pickupConcurrency")) this.db.exec("ALTER TABLE boards ADD COLUMN pickupConcurrency INTEGER NOT NULL DEFAULT 2");
-    if (!boardColumns.has("autoReviewConcurrency")) this.db.exec("ALTER TABLE boards ADD COLUMN autoReviewConcurrency INTEGER NOT NULL DEFAULT 1");
-    if (!boardColumns.has("autoReviewMaxFiles")) this.db.exec("ALTER TABLE boards ADD COLUMN autoReviewMaxFiles INTEGER NOT NULL DEFAULT 40");
-    if (!boardColumns.has("autoReviewMaxPatchChars")) this.db.exec("ALTER TABLE boards ADD COLUMN autoReviewMaxPatchChars INTEGER NOT NULL DEFAULT 100000");
-    if (!boardColumns.has("pickupDailyLimit")) this.db.exec("ALTER TABLE boards ADD COLUMN pickupDailyLimit INTEGER NOT NULL DEFAULT 6");
-    // Spend limits (daily starts, cost budget, review diff caps) apply only when this is on; see server/repo-limits.ts.
-    if (!boardColumns.has("limitsEnabled")) this.db.exec("ALTER TABLE boards ADD COLUMN limitsEnabled INTEGER NOT NULL DEFAULT 0");
-    // Auto-review no longer runs a verification command or merges by itself, so these settings are gone.
-    for (const gone of ["verificationCommand", "autoReviewMergeLimit"]) if (boardColumns.has(gone)) this.db.exec(`ALTER TABLE boards DROP COLUMN ${gone}`);
-    if (!boardColumns.has("autoPickupResetRunRowid")) this.db.exec("ALTER TABLE boards ADD COLUMN autoPickupResetRunRowid INTEGER NOT NULL DEFAULT 0");
-    if (!boardColumns.has("autoPickupEnabledAt")) this.db.exec("ALTER TABLE boards ADD COLUMN autoPickupEnabledAt TEXT");
-    if (!boardColumns.has("autoPickupError")) this.db.exec("ALTER TABLE boards ADD COLUMN autoPickupError TEXT NOT NULL DEFAULT ''");
-    if (!boardColumns.has("pickupCostBudget")) this.db.exec("ALTER TABLE boards ADD COLUMN pickupCostBudget REAL");
-    // The run time limit used to be a fixed 60 minutes; existing boards keep it. NULL cost limit means off.
-    if (!boardColumns.has("runTimeoutMinutes")) this.db.exec(`ALTER TABLE boards ADD COLUMN runTimeoutMinutes INTEGER NOT NULL DEFAULT ${runTimeoutMinutes.default}`);
-    if (!boardColumns.has("runCostLimit")) this.db.exec("ALTER TABLE boards ADD COLUMN runCostLimit REAL");
-    // A failed automatic run no longer pauses pickup: the card waits in Failed and the rest of the board carries on.
-    // Boards paused for one by an older version resume.
-    this.db.prepare("UPDATE boards SET autoPickupEnabled=1, autoPickupEnabledAt=COALESCE(autoPickupEnabledAt, ?), autoPickupError='' WHERE autoPickupEnabled=0 AND autoPickupError IN (?, ?)")
-      .run(now(), "An automatic run failed; inspect it before re-enabling pickup", "An automatic run failed; inspect and integrate its card before pickup resumes");
-    if (boardColumns.has("autoPickupResumeOnResolution")) this.db.exec("ALTER TABLE boards DROP COLUMN autoPickupResumeOnResolution");
-    if (!boardColumns.has("agentModels")) this.db.exec("ALTER TABLE boards ADD COLUMN agentModels TEXT NOT NULL DEFAULT '{}'");
-    if (!boardColumns.has("integration")) this.db.exec("ALTER TABLE boards ADD COLUMN integration TEXT NOT NULL DEFAULT 'local' CHECK(integration IN ('local', 'github-pr'))");
-    if (!boardColumns.has("integrationError")) this.db.exec("ALTER TABLE boards ADD COLUMN integrationError TEXT NOT NULL DEFAULT ''");
-    // integrationWarning: a sync problem Topiary is riding out (a failed fetch it retries). integrationSyncedAt: last full sync.
-    if (!boardColumns.has("integrationWarning")) this.db.exec("ALTER TABLE boards ADD COLUMN integrationWarning TEXT NOT NULL DEFAULT ''");
-    if (!boardColumns.has("integrationSyncedAt")) this.db.exec("ALTER TABLE boards ADD COLUMN integrationSyncedAt TEXT");
-    // integrationChosen: the operator picked the mode, so detection never changes it. githubMainProtected: NULL until checked.
-    if (!boardColumns.has("integrationChosen")) this.db.exec("ALTER TABLE boards ADD COLUMN integrationChosen INTEGER NOT NULL DEFAULT 0");
-    if (!boardColumns.has("githubMainProtected")) this.db.exec("ALTER TABLE boards ADD COLUMN githubMainProtected INTEGER");
-    if (!boardColumns.has("integrationNote")) this.db.exec("ALTER TABLE boards ADD COLUMN integrationNote TEXT NOT NULL DEFAULT ''");
-
-    // Chats made before the picker move to the cheap chat default rather than the card-run model they used to share.
-    if (!chatColumns.has("model")) {
-      this.db.exec("ALTER TABLE chats ADD COLUMN model TEXT NOT NULL DEFAULT ''");
-      this.db.exec("ALTER TABLE chats ADD COLUMN thinking TEXT NOT NULL DEFAULT ''");
-      this.db.prepare("UPDATE chats SET model=?, thinking=?").run(defaultChatModel.model, defaultChatModel.thinking);
-    }
-
-    const runColumns = new Set((this.db.prepare("PRAGMA table_info(runs)").all() as { name: string }[]).map(column => column.name));
-    if (!runColumns.has("turns")) {
-      this.db.exec("ALTER TABLE runs ADD COLUMN turns INTEGER NOT NULL DEFAULT 0");
-      // Older transcripts lack event counts. Their highest visible activity marker is only an estimate.
-      const update = this.db.prepare("UPDATE runs SET turns=? WHERE id=?");
-      for (const row of this.db.prepare("SELECT id, output FROM runs").all() as { id: string; output: string }[]) {
-        let count = 0;
-        for (const match of row.output.matchAll(/(?:^|\n)Turn (\d+):/g)) count = Math.max(count, Number(match[1]));
-        update.run(count, row.id);
-      }
-    }
-    if (!runColumns.has("turnsIncomplete")) this.db.exec("ALTER TABLE runs ADD COLUMN turnsIncomplete INTEGER NOT NULL DEFAULT 1");
-    if (!runColumns.has("startedBy")) this.db.exec("ALTER TABLE runs ADD COLUMN startedBy TEXT NOT NULL DEFAULT 'manual'");
-    // Older runs did not record their agent; they keep an empty label rather than a guess.
-    if (!runColumns.has("agent")) this.db.exec("ALTER TABLE runs ADD COLUMN agent TEXT NOT NULL DEFAULT ''");
-    if (!runColumns.has("lastActivityAt")) this.db.exec("ALTER TABLE runs ADD COLUMN lastActivityAt TEXT");
-    // 1 when the run was handed a PR's CI failures; its result is pushed to the PR without a manual Approve.
-    if (!runColumns.has("cacheTasks")) {
-      this.db.exec("ALTER TABLE runs ADD COLUMN cacheTasks INTEGER NOT NULL DEFAULT 0");
-      this.db.exec("ALTER TABLE runs ADD COLUMN cacheHits INTEGER NOT NULL DEFAULT 0");
-      this.db.exec("ALTER TABLE runs ADD COLUMN cacheSavedMs INTEGER NOT NULL DEFAULT 0");
-    }
-    if (!runColumns.has("ciFix")) this.db.exec("ALTER TABLE runs ADD COLUMN ciFix INTEGER NOT NULL DEFAULT 0");
-    // Lets a Review tile say whether the next step is Approve or Accept findings without loading the diff.
-    if (!runColumns.has("changedFiles")) this.db.exec("ALTER TABLE runs ADD COLUMN changedFiles INTEGER");
-    // The agent's final message, kept apart from the transcript so the card can show it as markdown.
-    if (!runColumns.has("report")) {
-      this.db.exec("ALTER TABLE runs ADD COLUMN report TEXT");
-      const update = this.db.prepare("UPDATE runs SET report=? WHERE id=?");
-      for (const row of this.db.prepare("SELECT id, output FROM runs WHERE status!='running'").all() as { id: string; output: string }[])
-        update.run(reportFromOutput(row.output), row.id);
-    }
-    // Which kind of provider failure ended a run, so a retry can refuse to resume a session the provider rejects.
-    if (!runColumns.has("failureKind")) {
-      this.db.exec("ALTER TABLE runs ADD COLUMN failureKind TEXT");
-      const update = this.db.prepare("UPDATE runs SET failureKind=? WHERE id=?");
-      for (const row of this.db.prepare("SELECT id, error FROM runs WHERE status='failed' AND error LIKE '%Provider request failed%'").all() as { id: string; error: string }[])
-        update.run(classifyProviderFailure(row.error.slice(row.error.indexOf("Provider request failed"))), row.id);
-    }
-    // The failed run a fresh-session recovery run replaced. Later runs on the card resume the recovery run's session.
-    if (!runColumns.has("recoveryOf")) this.db.exec("ALTER TABLE runs ADD COLUMN recoveryOf TEXT");
-    // Lets the attempt after a run timeout check the session is still there before continuing it.
-    if (!runColumns.has("sessionFile")) this.db.exec("ALTER TABLE runs ADD COLUMN sessionFile TEXT");
-    if (!runColumns.has("retryScheduled")) this.db.exec("ALTER TABLE runs ADD COLUMN retryScheduled INTEGER NOT NULL DEFAULT 0");
-    if (!runColumns.has("stuck")) this.db.exec("ALTER TABLE runs ADD COLUMN stuck TEXT");
-    // What a restarted server needs to reattach to a run whose Pi outlived it (see Worker.reattach).
-    if (!runColumns.has("pidStart")) this.db.exec("ALTER TABLE runs ADD COLUMN pidStart TEXT");
-    if (!runColumns.has("eventsOffset")) this.db.exec("ALTER TABLE runs ADD COLUMN eventsOffset INTEGER NOT NULL DEFAULT 0");
-    if (!runColumns.has("heldOutput")) this.db.exec("ALTER TABLE runs ADD COLUMN heldOutput INTEGER NOT NULL DEFAULT 0");
-    if (!runColumns.has("followState")) this.db.exec("ALTER TABLE runs ADD COLUMN followState TEXT");
-    const jobColumns = new Set((this.db.prepare("PRAGMA table_info(auto_review_jobs)").all() as { name: string }[]).map(column => column.name));
-    if (!jobColumns.has("agent")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN agent TEXT NOT NULL DEFAULT ''");
-    if (!jobColumns.has("interruptions")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN interruptions INTEGER NOT NULL DEFAULT 0");
-    if (!jobColumns.has("changes")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN changes TEXT NOT NULL DEFAULT ''");
-    if (!jobColumns.has("requeued")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN requeued INTEGER NOT NULL DEFAULT 0");
-    if (!jobColumns.has("humanChecks")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN humanChecks TEXT NOT NULL DEFAULT ''");
-    if (!jobColumns.has("humanChecksTicked")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN humanChecksTicked TEXT NOT NULL DEFAULT ''");
-    if (!jobColumns.has("humanChecksRevision")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN humanChecksRevision INTEGER NOT NULL DEFAULT 0");
-    if (!jobColumns.has("humanChecksGeneration")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN humanChecksGeneration INTEGER NOT NULL DEFAULT 0");
-    if (!jobColumns.has("handoff")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN handoff TEXT NOT NULL DEFAULT ''");
-    if (!jobColumns.has("handoffPending")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN handoffPending INTEGER NOT NULL DEFAULT 0");
-    if (!jobColumns.has("reviewedBase")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN reviewedBase TEXT NOT NULL DEFAULT ''");
-    if (!jobColumns.has("reviewedTree")) this.db.exec("ALTER TABLE auto_review_jobs ADD COLUMN reviewedTree TEXT NOT NULL DEFAULT ''");
-    // Older attempts and reviews keep NULL usage so the UI shows "—" rather than an invented 0.
-    for (const [table, columns] of [["runs", runColumns], ["auto_review_jobs", jobColumns]] as const)
-      for (const definition of usageDefinitions.split(", "))
-        if (!columns.has(definition.split(" ")[0])) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${definition}`);
-    // Older job tables reject 'pull_request' (an agent approval that opened a PR) and 'approved' (an agent approval
-    // waiting for your Approve). SQLite cannot alter a CHECK, so rebuild the table from its current definition, which
-    // already lists every column added above, in order. Approvals used to be stored as needs_human with an
-    // "Agent approved: " prefix; those move to 'approved' in the same transaction.
-    const jobSchema = (this.db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='auto_review_jobs'").get() as { sql: string }).sql;
-    if (!jobSchema.includes("'approved'")) {
-      const rebuilt = jobSchema.replace(/^CREATE TABLE (?:"auto_review_jobs"|auto_review_jobs)/, "CREATE TABLE auto_review_jobs_new")
-        .replace(/CHECK\(state IN \('running','needs_human','merged'(?:,'pull_request')?\)\)/, "CHECK(state IN ('running','needs_human','approved','merged','pull_request'))");
-      if (!rebuilt.includes("'approved'") || !rebuilt.includes("auto_review_jobs_new")) throw new Error("Unrecognized auto_review_jobs schema; cannot add the approved state");
-      this.db.exec(`BEGIN IMMEDIATE;
-        ${rebuilt};
-        INSERT INTO auto_review_jobs_new SELECT * FROM auto_review_jobs;
-        DROP TABLE auto_review_jobs;
-        ALTER TABLE auto_review_jobs_new RENAME TO auto_review_jobs;
-        UPDATE auto_review_jobs SET state='approved', details=substr(details, 17) WHERE state='needs_human' AND substr(details, 1, 16)='Agent approved: ';
-        COMMIT;`);
-    }
-    // After any rebuild above, which drops the table's indexes. Card lookups total each card's review spend.
-    this.db.exec("CREATE INDEX IF NOT EXISTS auto_review_jobs_card ON auto_review_jobs(cardId)");
-    const approvalColumns = new Set((this.db.prepare("PRAGMA table_info(approvals)").all() as { name: string }[]).map(column => column.name));
-    if (!approvalColumns.has("preparedHead")) this.db.exec("ALTER TABLE approvals ADD COLUMN preparedHead TEXT");
-    if (!approvalColumns.has("merged")) this.db.exec("ALTER TABLE approvals ADD COLUMN merged INTEGER NOT NULL DEFAULT 0");
+    this.db.exec("PRAGMA journal_mode = WAL");
+    migrate(this.db);
     // Preserve old cards and runs. A stored repository path is never reinterpreted against today's cwd.
     // These boards existed before as card groups, so they keep auto-review off rather than taking the new-board default.
     for (const row of this.db.prepare("SELECT DISTINCT repo FROM cards WHERE repo NOT IN (SELECT repo FROM boards)").all() as { repo: string }[]) this.addRepo(row.repo, false);
-    addWebhookSecret(this.getSettings().discordWebhookUrl);
+    // The legacy column can still hold an older URL after a rollback and re-upgrade; it is a secret all the same.
+    addWebhookSecret(this.getSettings().webhookUrl);
+    addWebhookSecret((this.db.prepare("SELECT discordWebhookUrl FROM settings WHERE id=1").get() as { discordWebhookUrl: string }).discordWebhookUrl);
   }
   /** The database handle, for stores that keep their own tables beside the board's. */
   get sqlite(): DatabaseSync { return this.db; }
-  /** Marks every running run Interrupted except `keep`, the runs the worker reattached to. */
+  /** Ends every running run a restart cut off (see `cutOff`) except `keep`, the runs the worker reattaches to or is still ending. */
   recoverInterruptedRuns(keep: readonly string[] = []): void {
     // Only the server calls this under the exclusive data-directory lock.
-    const kept = JSON.stringify(keep);
-    this.db.prepare("UPDATE runs SET status='interrupted', error='Server restarted while this run was active', finishedAt=datetime('now') WHERE status='running' AND id NOT IN (SELECT value FROM json_each(?))").run(kept);
-    this.db.prepare("UPDATE cards SET status='interrupted' WHERE status='running' AND id NOT IN (SELECT cardId FROM runs WHERE id IN (SELECT value FROM json_each(?)) AND status='running')").run(kept);
-    this.db.exec("UPDATE card_events SET reason='The server restarted while Pi was running' WHERE toStatus='interrupted' AND reason=''");
+    this.transaction(() => {
+      const runs = this.db.prepare("SELECT * FROM runs WHERE status='running' AND id NOT IN (SELECT value FROM json_each(?))").all(JSON.stringify(keep)) as Run[];
+      for (const run of runs) this.cutOff(run, runProcessAlive(run.pid, run.worktree));
+    });
   }
-  /** Marks one running run Interrupted, once the worker has made sure nothing of it is left running. */
+  /** Ends one run a restart cut off, once the worker has made sure nothing of it is left running. */
   interruptRun(id: string): void {
     const run = this.getRun(id);
     if (run?.status !== "running") return;
     this.pendingOutput.delete(id);
-    this.db.prepare("UPDATE runs SET status='interrupted', error='Server restarted while this run was active', finishedAt=datetime('now') WHERE id=? AND status='running'").run(id);
-    this.db.prepare("UPDATE cards SET status='interrupted' WHERE id=? AND status='running'").run(run.cardId);
-    this.explain(run.cardId, "The server restarted while Pi was running");
+    this.transaction(() => this.cutOff(run, false));
+  }
+  /**
+   * A run a restart cut off. One whose Pi process is gone (`alive` false) is released to Failed and started again once,
+   * like an agent review cut off by a restart; a second interruption in a row stays in Failed for a person. One whose
+   * process may still be running waits in Interrupted for someone to inspect it. The retry waits for a free run slot
+   * like a refused send-back, so a restart never starts more runs than the board and machine allow.
+   */
+  private cutOff(run: Run, alive: boolean): void {
+    this.db.prepare("UPDATE runs SET status='interrupted', error='Server restarted while this run was active', finishedAt=datetime('now') WHERE id=?").run(run.id);
+    if (this.getCard(run.cardId)?.status !== "running") return;
+    if (alive) {
+      this.db.prepare("UPDATE cards SET status='interrupted', updatedAt=? WHERE id=?").run(now(), run.cardId);
+      this.explain(run.cardId, "The server restarted while Pi was running");
+      return;
+    }
+    this.db.prepare("UPDATE cards SET status='failed', updatedAt=? WHERE id=?").run(now(), run.cardId);
+    const previous = this.db.prepare("SELECT status FROM runs WHERE cardId=? AND attempt<? ORDER BY attempt DESC LIMIT 1").get(run.cardId, run.attempt) as { status: string } | undefined;
+    if (previous?.status === "interrupted") {
+      this.explain(run.cardId, "The server restarted while Pi was running, for the second attempt in a row; its process is gone, so the card waits in Failed");
+    } else {
+      this.explain(run.cardId, "The server restarted while Pi was running; its process is gone, so the card was released and will start again");
+      this.queueStart(run.cardId, { why: `after a server restart cut off attempt ${run.attempt}` });
+    }
   }
   recoverAutoReviews(): void {
     // Only the server may call this, after obtaining its exclusive data-directory lock.
@@ -535,7 +271,11 @@ export class Board {
     return rows.flatMap(row => { const card = this.getCard(row.cardId); return card ? [{ card, why: row.why }] : []; });
   }
   /** Drops a start queued during a restart drain. Returns whether one was queued. */
-  cancelQueuedStart(cardId: string): boolean { return this.db.prepare("DELETE FROM queued_starts WHERE cardId=?").run(cardId).changes > 0; }
+  cancelQueuedStart(cardId: string): boolean {
+    // A cancelled automatic conflict repair loses its merge without Approve; a later start is someone else's run.
+    this.db.prepare("DELETE FROM repair_merges WHERE cardId=? AND runId IS NULL").run(cardId);
+    return this.db.prepare("DELETE FROM queued_starts WHERE cardId=?").run(cardId).changes > 0;
+  }
   isStartQueued(cardId: string): boolean { return !!this.db.prepare("SELECT 1 FROM queued_starts WHERE cardId=?").get(cardId); }
   /** Returns the card ids queued during a restart drain, oldest first, and empties that queue. Starts waiting for a run slot stay. */
   takeQueuedStarts(): string[] {
@@ -545,8 +285,8 @@ export class Board {
   }
   close() { if (this.db.isOpen) this.db.close(); }
   getSettings(): TopiarySettings {
-    const row = this.db.prepare("SELECT confirmRunStart, notifyOnReview, cardDetailsLayout, theme, density, showCardModels, agentModels, discordWebhookUrl, telemetryEnabled, maxActiveAgents FROM settings WHERE id=1").get() as { maxActiveAgents: number; telemetryEnabled: number; discordWebhookUrl: string; confirmRunStart: number; notifyOnReview: number; cardDetailsLayout: TopiarySettings["cardDetailsLayout"]; theme: TopiarySettings["theme"]; density: TopiarySettings["density"]; showCardModels: number; agentModels: string };
-    return { confirmRunStart: row.confirmRunStart === 1, notifyOnReview: row.notifyOnReview === 1, cardDetailsLayout: row.cardDetailsLayout, theme: row.theme, density: row.density, showCardModels: row.showCardModels === 1, agentModels: parseAgentModels(row.agentModels), discordWebhookUrl: row.discordWebhookUrl, telemetryEnabled: row.telemetryEnabled === 1, maxActiveAgents: row.maxActiveAgents };
+    const row = this.db.prepare("SELECT confirmRunStart, notifyOnReview, cardDetailsLayout, theme, density, showCardModels, agentModels, webhookUrl, webhookFormat, telemetryEnabled, maxActiveAgents FROM settings WHERE id=1").get() as { maxActiveAgents: number; telemetryEnabled: number; webhookUrl: string; webhookFormat: TopiarySettings["webhookFormat"]; confirmRunStart: number; notifyOnReview: number; cardDetailsLayout: TopiarySettings["cardDetailsLayout"]; theme: TopiarySettings["theme"]; density: TopiarySettings["density"]; showCardModels: number; agentModels: string };
+    return { confirmRunStart: row.confirmRunStart === 1, notifyOnReview: row.notifyOnReview === 1, cardDetailsLayout: row.cardDetailsLayout, theme: row.theme, density: row.density, showCardModels: row.showCardModels === 1, agentModels: parseAgentModels(row.agentModels), webhookUrl: row.webhookUrl, webhookFormat: row.webhookFormat, telemetryEnabled: row.telemetryEnabled === 1, maxActiveAgents: row.maxActiveAgents };
   }
   updateSettings(settings: Partial<TopiarySettings>): TopiarySettings {
     const current = this.getSettings();
@@ -554,9 +294,9 @@ export class Board {
     const maxActiveAgents = settings.maxActiveAgents ?? current.maxActiveAgents;
     if (!Number.isSafeInteger(maxActiveAgents) || maxActiveAgents < 0 || maxActiveAgents > maxMachineAgents) throw new Error(`Agents at once must be 0 (automatic) or from 1 to ${maxMachineAgents}`);
     this.db.prepare("UPDATE settings SET maxActiveAgents=? WHERE id=1").run(maxActiveAgents);
-    this.db.prepare("UPDATE settings SET confirmRunStart=?, notifyOnReview=?, cardDetailsLayout=?, theme=?, density=?, showCardModels=?, agentModels=?, discordWebhookUrl=?, telemetryEnabled=? WHERE id=1").run((settings.confirmRunStart ?? current.confirmRunStart) ? 1 : 0, (settings.notifyOnReview ?? current.notifyOnReview) ? 1 : 0, settings.cardDetailsLayout ?? current.cardDetailsLayout, settings.theme ?? current.theme, settings.density ?? current.density, (settings.showCardModels ?? current.showCardModels) ? 1 : 0, JSON.stringify(agentModels), settings.discordWebhookUrl ?? current.discordWebhookUrl, (settings.telemetryEnabled ?? current.telemetryEnabled) ? 1 : 0);
+    this.db.prepare("UPDATE settings SET confirmRunStart=?, notifyOnReview=?, cardDetailsLayout=?, theme=?, density=?, showCardModels=?, agentModels=?, webhookUrl=?, webhookFormat=?, telemetryEnabled=? WHERE id=1").run((settings.confirmRunStart ?? current.confirmRunStart) ? 1 : 0, (settings.notifyOnReview ?? current.notifyOnReview) ? 1 : 0, settings.cardDetailsLayout ?? current.cardDetailsLayout, settings.theme ?? current.theme, settings.density ?? current.density, (settings.showCardModels ?? current.showCardModels) ? 1 : 0, JSON.stringify(agentModels), settings.webhookUrl ?? current.webhookUrl, settings.webhookFormat ?? current.webhookFormat, (settings.telemetryEnabled ?? current.telemetryEnabled) ? 1 : 0);
     const saved = this.getSettings();
-    addWebhookSecret(saved.discordWebhookUrl);
+    addWebhookSecret(saved.webhookUrl);
     return saved;
   }
   listRepos(): string[] { return this.listBoards().map(board => board.repo); }
@@ -575,8 +315,9 @@ export class Board {
     return row.total;
   }
   listBoards(): RepoBoard[] { return (this.db.prepare(`SELECT ${boardFields} FROM boards WHERE archived=0 ORDER BY repo`).all() as BoardRow[]).map(row => this.toBoard(row)); }
-  getBoard(id: string): RepoBoard | undefined {
-    const row = this.db.prepare(`SELECT ${boardFields} FROM boards WHERE id=? AND archived=0`).get(id) as BoardRow | undefined;
+  /** An archived board is left out unless `includeArchived`; it keeps its cards, so a lookup may still need it. */
+  getBoard(id: string, includeArchived = false): RepoBoard | undefined {
+    const row = this.db.prepare(`SELECT ${boardFields} FROM boards WHERE id=?${includeArchived ? "" : " AND archived=0"}`).get(id) as BoardRow | undefined;
     return row && this.toBoard(row);
   }
   addRepo(repo: string, autoReview = true): RepoBoard {
@@ -669,6 +410,10 @@ export class Board {
   recordPullRequestPush(cardId: string, runId: string): void {
     this.db.prepare("UPDATE cards SET prPushedRunId=? WHERE id=?").run(runId, cardId);
   }
+  /** Remembers Topiary's status comment on the card's PR (`owner/repo#number:commentId`). */
+  setPrStatusComment(cardId: string, value: string): void {
+    this.db.prepare("UPDATE cards SET prStatusComment=? WHERE id=?").run(value, cardId);
+  }
   recordPullRequestError(cardId: string, error: string): void {
     this.db.prepare("UPDATE cards SET prError=? WHERE id=?").run(redact(error).slice(0, 4000), cardId);
   }
@@ -707,6 +452,25 @@ export class Board {
         .run(cardId, headSha, redact(details).slice(0, 20_000), now());
       this.db.exec("COMMIT");
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
+  }
+  /**
+   * A local card's conflict is going to an automatic repair run: `candidate` is the card's work as it stood (the
+   * approved commit, or its Review work committed on the branch tip) and `files` the paths that conflicted. `claim`
+   * binds it to the run Topiary starts next, directly or from the slot queue; a start by a person, or cancelling the
+   * queued start, drops it. Only that run may merge without Approve; see `Integration.mergeRepairedConflict`.
+   */
+  recordRepairMerge(cardId: string, candidate: string, files: string[]): void {
+    this.db.prepare("INSERT INTO repair_merges(cardId, candidate, files, runId) VALUES (?, ?, ?, NULL) ON CONFLICT(cardId) DO UPDATE SET candidate=excluded.candidate, files=excluded.files, runId=NULL")
+      .run(cardId, candidate, JSON.stringify(files));
+  }
+  /** The automatic conflict repair run that may still merge without Approve, if any. */
+  repairMergeRun(cardId: string): string | null {
+    return (this.db.prepare("SELECT runId FROM repair_merges WHERE cardId=?").get(cardId) as { runId: string | null } | undefined)?.runId ?? null;
+  }
+  /** Removes and returns the card's waiting repair merge: each repair gets one chance to merge without Approve. */
+  takeRepairMerge(cardId: string): { candidate: string; files: string[]; runId: string | null } | undefined {
+    const row = this.db.prepare("DELETE FROM repair_merges WHERE cardId=? RETURNING candidate, files, runId").get(cardId) as { candidate: string; files: string; runId: string | null } | undefined;
+    return row && { candidate: row.candidate, files: JSON.parse(row.files) as string[], runId: row.runId };
   }
   /** Marks a conflict as seen without repairing it (too big, or out of rounds). */
   markConflictHandled(cardId: string, key: string): void {
@@ -966,9 +730,31 @@ export class Board {
     const row = this.db.prepare(`SELECT ${boardFields} FROM boards WHERE repo=? AND archived=0`).get(repo) as BoardRow | undefined;
     return row ? this.toBoard(row).autoPickupStarts : 0;
   }
-  /** Agents working now on every board: card runs and agent reviews. */
+  /**
+   * Agents Topiary runs outside card runs and agent reviews, by key: automatic pull requests (drafted with Pi and pushed
+   * through the repository's hooks) and pull request drafts written at Review. A review that opens its pull request
+   * already holds a slot. Only this process runs them, so a restart starts both sets empty.
+   */
+  private heldAgentSlots = new Set<string>();
+  /** Such work waiting for an agent slot, by key. `waitingForAgentSlot` counts it, so pickup leaves it a slot. */
+  private queuedForAgentSlot = new Set<string>();
+  /** Agents working now on every board: card runs, agent reviews and pull request drafts. */
   activeAgents(): number {
-    return (this.db.prepare("SELECT (SELECT COUNT(*) FROM cards WHERE status='running') + (SELECT COUNT(*) FROM auto_review_jobs WHERE state='running') AS n").get() as { n: number }).n;
+    return (this.db.prepare("SELECT (SELECT COUNT(*) FROM cards WHERE status='running') + (SELECT COUNT(*) FROM auto_review_jobs WHERE state='running') AS n").get() as { n: number }).n +
+      this.heldAgentSlots.size;
+  }
+  /** Queues work outside card runs and reviews for an agent slot; `holdAgentSlot` takes it. */
+  queueForAgentSlot(key: string): void { this.queuedForAgentSlot.add(key); }
+  /** Takes an agent slot for work outside card runs and reviews, which stops waiting if it was queued. */
+  holdAgentSlot(key: string): void { this.queuedForAgentSlot.delete(key); this.heldAgentSlots.add(key); }
+  /** Frees the slot `key` holds, or drops it from the queue. */
+  releaseAgentSlot(key: string): void { this.queuedForAgentSlot.delete(key); this.heldAgentSlots.delete(key); }
+  /** The card and start time of each of these runs, for the metrics' Running now table. Reads no transcripts. */
+  runsGoingNow(runIds: string[]): ActiveWork[] {
+    if (!runIds.length) return [];
+    const rows = this.db.prepare(`SELECT runs.cardId, runs.startedAt, cards.repo, cards.title FROM runs JOIN cards ON cards.id=runs.cardId WHERE runs.id IN (${runIds.map(() => "?").join(",")})`)
+      .all(...runIds) as { cardId: string; startedAt: string; repo: string; title: string }[];
+    return rows.map(row => ({ kind: "run", repo: row.repo, cardId: row.cardId, title: row.title, startedAt: parseTime(row.startedAt) ?? Date.now() }));
   }
   /** The machine's agent slots: the limit in force and how many are taken. */
   machineCapacity(): { limit: number; active: number; setting: number } {
@@ -979,10 +765,33 @@ export class Board {
   atMachineCapacity(): boolean {
     return atMachineCapacity(this.getSettings().maxActiveAgents, this.activeAgents());
   }
-  /** Why pickup may not start another card on this board now (machine, board capacity, daily starts or budget), or null. */
-  autoStartRefusal(repoBoard: RepoBoard): ReturnType<typeof autoStartRefusal> {
+  /**
+   * Why pickup may not start another card on this board now (machine, board capacity, daily starts or budget), or null.
+   * `waiting` is `waitingForAgentSlot()`, which a scan over every pickup board takes once; a claim leaves it out to count afresh.
+   */
+  autoStartRefusal(repoBoard: RepoBoard, waiting?: number): ReturnType<typeof autoStartRefusal> {
+    const setting = this.getSettings().maxActiveAgents, active = this.activeAgents();
     return autoStartRefusal(repoBoard, { running: this.runningCount(repoBoard.repo), starts: repoBoard.autoPickupStarts, cost24h: repoBoard.cost24h,
-      machine: { setting: this.getSettings().maxActiveAgents, active: this.activeAgents() } });
+      machine: { setting, active, waiting: waiting ?? this.waitingForAgentSlot(setting, active) } });
+  }
+  /**
+   * Finished cards that only the machine's agent limit keeps from their next step: work queued with
+   * `queueForAgentSlot`, agent reviews (on each board, up to its free review slots) and automatic pull requests. Pickup
+   * needs no more than the free agent slots, so counting stops there and a full machine reads no Review cards at all.
+   */
+  waitingForAgentSlot(setting = this.getSettings().maxActiveAgents, active = this.activeAgents()): number {
+    const free = freeAgentSlots(setting, active);
+    let waiting = Math.min(free, this.queuedForAgentSlot.size);
+    for (const repoBoard of this.listBoards()) {
+      if (waiting >= free) break;
+      if (repoBoard.autoReviewEnabled) {
+        const reviewing = (this.db.prepare("SELECT COUNT(*) AS n FROM auto_review_jobs JOIN cards ON cards.id=auto_review_jobs.cardId WHERE auto_review_jobs.state='running' AND cards.repo=?")
+          .get(repoBoard.repo) as { n: number }).n;
+        waiting += countUpTo(this.awaitingReview(repoBoard), Math.min(free - waiting, freeReviewSlots(repoBoard, reviewing)));
+      }
+      waiting += countUpTo(this.awaitingAutoPullRequest(repoBoard), free - waiting);
+    }
+    return waiting;
   }
   /** Days a card may sit in Review before it counts as stale (0 turns the mark and the digest off). */
   setStaleReviewDays(id: string, days: unknown): RepoBoard {
@@ -996,10 +805,13 @@ export class Board {
     this.db.prepare("UPDATE boards SET limitsEnabled=? WHERE id=?").run(enabled ? 1 : 0, id);
     return this.getBoard(id)!;
   }
-  listAutoPickupCandidates(): { card: Card; board: RepoBoard }[] {
+  /** `waiting` is `waitingForAgentSlot()` when the caller has it already; otherwise it is counted once for every board. */
+  listAutoPickupCandidates(waiting?: number): { card: Card; board: RepoBoard }[] {
     const result: { card: Card; board: RepoBoard }[] = [];
-    for (const repoBoard of this.listBoards().filter(item => item.autoPickupEnabled)) {
-      if (repoBoard.integrationError || this.autoStartRefusal(repoBoard)) continue;
+    const boards = this.listBoards().filter(item => item.autoPickupEnabled);
+    if (boards.length) waiting ??= this.waitingForAgentSlot();
+    for (const repoBoard of boards) {
+      if (repoBoard.integrationError || this.autoStartRefusal(repoBoard, waiting)) continue;
       // One query per board, not one card lookup per Ready card: pickup asks every 2 seconds.
       // A card waiting out its retry backoff is skipped until its time comes.
       const rows = this.db.prepare(`${cardQuery} WHERE cards.repo=? AND cards.status='ready' AND (cards.autoRetryAt IS NULL OR cards.autoRetryAt<=?)
@@ -1038,24 +850,30 @@ export class Board {
    * card it sends back reruns, so only a run whose review ended in a hand-off to a person (or that no review covers,
    * because it finished before auto-review was turned on) is a candidate here, and its PR opens as a draft.
    * Only a card's first PR is opened this way: updating a pushed PR still takes Approve (CI fixes excepted, which
-   * GitHub sync pushes). Each run is tried once, and a card at most `loopGuards.autoPullRequestPushes` times, so a pre-push
+   * GitHub sync pushes), and so does replacing a PR that closed unmerged. Each run is tried once, and a card at most `loopGuards.autoPullRequestPushes` times, so a pre-push
    * hook that keeps refusing the agent's fixes cannot loop forever.
    */
   listAutoPullRequestCandidates(): { card: Card; run: Run }[] {
-    const result: { card: Card; run: Run }[] = [];
-    for (const repoBoard of this.listBoards().filter(item => item.integration === "github-pr" && item.autoPullRequestEnabled)) {
-      const ids = this.db.prepare(`SELECT id FROM cards WHERE repo=? AND status='review'`).all(repoBoard.repo) as { id: string }[];
-      for (const { id } of ids) {
-        const card = this.getCard(id), run = this.listRuns(id)[0];
-        if (card && run && this.awaitsAutoPullRequest(repoBoard, card, run)) result.push({ card, run });
-      }
-    }
-    return result.sort((a, b) => a.run.finishedAt!.localeCompare(b.run.finishedAt!));
+    return this.listBoards().flatMap(repoBoard => [...this.awaitingAutoPullRequest(repoBoard)])
+      .sort((a, b) => a.run.finishedAt!.localeCompare(b.run.finishedAt!))
+      .flatMap(({ cardId, run }) => { const card = this.getCard(cardId); return card ? [{ card, run }] : []; });
   }
-  private awaitsAutoPullRequest(repoBoard: RepoBoard, card: Card, run: Run): boolean {
+  /**
+   * The board's Review cards waiting for an automatic pull request, in no particular order. It reads only the columns
+   * eligibility needs: a full card also places every Review card in the review queue, which counting cannot afford.
+   */
+  private *awaitingAutoPullRequest(repoBoard: RepoBoard): Generator<{ cardId: string; run: Run }> {
+    if (repoBoard.integration !== "github-pr" || !repoBoard.autoPullRequestEnabled) return;
+    const cards = this.db.prepare(`SELECT id, prOverrideUrl, prPushedRunId, prClosedNumber FROM cards WHERE repo=? AND status='review'`).all(repoBoard.repo) as Pick<Card, "id" | "prOverrideUrl" | "prPushedRunId" | "prClosedNumber">[];
+    for (const card of cards) {
+      const run = this.listRuns(card.id)[0];
+      if (run && this.awaitsAutoPullRequest(repoBoard, card, run)) yield { cardId: card.id, run };
+    }
+  }
+  private awaitsAutoPullRequest(repoBoard: RepoBoard, card: Pick<Card, "id" | "prOverrideUrl" | "prPushedRunId" | "prClosedNumber">, run: Run): boolean {
     const attempts = this.db.prepare("SELECT COUNT(*) AS n, SUM(runId=?) AS tried FROM auto_pull_requests WHERE cardId=?").get(run.id, card.id) as { n: number; tried: number | null };
     return run.status === "review" && !!run.finishedAt && !!repoBoard.autoPullRequestEnabledAt && run.finishedAt > repoBoard.autoPullRequestEnabledAt &&
-      !run.ciFix && !card.prOverrideUrl && !card.prPushedRunId && !attempts.tried && attempts.n < loopGuards.autoPullRequestPushes &&
+      !run.ciFix && !card.prOverrideUrl && !card.prPushedRunId && !card.prClosedNumber && !attempts.tried && attempts.n < loopGuards.autoPullRequestPushes &&
       !this.hasRequestedChanges(card.id, run.id) && !this.hasDraftReviewComments(card.id, run.id) && !this.agentReviewPending(repoBoard, card.id, run);
   }
   /** Whether the agent reviewer still has a say on this run before a pull request may open: it is queued, running, or sent the card back. */
@@ -1071,25 +889,34 @@ export class Board {
     // Requested changes stay on the job for a manual retry; a handoff marks them as findings for a person instead of a rerun.
     return job?.state === "needs_human" && (job.changes === "" || job.handoff !== "") ? job.handoff || "The agent review did not reach a verdict." : null;
   }
-  /** Records that Topiary is opening `runId`'s pull request on its own. False when the run is no longer a candidate. */
+  /**
+   * Records that Topiary is opening `runId`'s pull request on its own, which holds an agent slot until
+   * `finishAutoPullRequest`. False when the run is no longer a candidate.
+   */
   claimAutoPullRequest(cardId: string, runId: string): boolean {
     if (!this.listAutoPullRequestCandidates().some(item => item.card.id === cardId && item.run.id === runId)) return false;
-    return this.db.prepare("INSERT OR IGNORE INTO auto_pull_requests(runId, cardId, at) VALUES (?, ?, ?)").run(runId, cardId, now()).changes === 1;
+    const claimed = this.db.prepare("INSERT OR IGNORE INTO auto_pull_requests(runId, cardId, at) VALUES (?, ?, ?)").run(runId, cardId, now()).changes === 1;
+    if (claimed) this.holdAgentSlot(`pull-request:${runId}`);
+    return claimed;
   }
+  /** The automatic pull request `claimAutoPullRequest` started has opened or failed, and its agent slot is free. */
+  finishAutoPullRequest(runId: string): void { this.releaseAgentSlot(`pull-request:${runId}`); }
   /** The board's Review cards whose agent review has not started, oldest finished run first: the order they start in. */
   private reviewsAwaiting(repoBoard: RepoBoard): { cardId: string; run: Run }[] {
-    if (!repoBoard.autoReviewEnabled) return [];
+    return [...this.awaitingReview(repoBoard)].sort((a, b) => a.run.finishedAt!.localeCompare(b.run.finishedAt!));
+  }
+  private *awaitingReview(repoBoard: RepoBoard): Generator<{ cardId: string; run: Run }> {
+    if (!repoBoard.autoReviewEnabled) return;
     const ids = this.db.prepare(`SELECT id FROM cards WHERE repo=? AND status='review'`).all(repoBoard.repo) as { id: string }[];
-    const waiting: { cardId: string; run: Run }[] = [];
     for (const { id } of ids) {
       const run = this.listRuns(id)[0];
-      if (run && this.awaitsAutoReview(repoBoard, id, run)) waiting.push({ cardId: id, run });
+      if (run && this.awaitsAutoReview(repoBoard, id, run)) yield { cardId: id, run };
     }
-    return waiting.sort((a, b) => a.run.finishedAt!.localeCompare(b.run.finishedAt!));
   }
   /**
    * Topiary changed a Review card's work itself (brought it up to date with main), so a finished agent review of the
    * old work no longer counts and the card goes back in the queue. Returns whether an agent review is now waiting.
+   * A card out of reviewer send-backs whose own changes stayed the same keeps its hand-off there; see `AutoReview.keepHandoff`.
    */
   requeueAutoReview(cardId: string, runId: string): boolean {
     const card = this.getCard(cardId), run = this.getRun(runId), repoBoard = card && this.boardForRepo(card.repo);
@@ -1110,12 +937,14 @@ export class Board {
     if (card.status !== "review" || !repoBoard) return null;
     if (run?.status !== "review") return null;
     const wait = this.reviewWaitBesidesRerun(card, repoBoard, run);
-    // A reviewer send-back (see `AutoReview.process`) or a person's requested changes (the request-changes route) that the
-    // run limit refused waits in `queued_starts` for a slot. While the pushed PR waits on GitHub, AutoPickup holds it.
+    // A reviewer send-back (see `AutoReview.process`), a person's requested changes (the request-changes route) or an
+    // automatic conflict repair on a local board that the run limit refused waits in `queued_starts` for a slot. While
+    // the pushed PR waits on GitHub, AutoPickup holds it.
     if (wait === "github") return wait;
     const job = this.getAutoReviewJob(run.id);
     const sentBack = !card.prState && job?.state === "needs_human" && job.changes !== "" && job.handoff === "";
-    if ((sentBack || this.hasRequestedChanges(card.id, run.id)) &&
+    const localRepair = repoBoard.integration !== "github-pr" && this.getCiFeedback(card.id)?.source === "conflict";
+    if ((sentBack || localRepair || this.hasRequestedChanges(card.id, run.id)) &&
       this.db.prepare("SELECT 1 FROM queued_starts WHERE cardId=? AND untilSlot=1").get(card.id)) return "rerun_queued";
     return wait;
   }
@@ -1183,13 +1012,40 @@ export class Board {
   getAutoReviewJob(runId: string): AutoReviewJob | undefined {
     return this.db.prepare("SELECT * FROM auto_review_jobs WHERE runId=?").get(runId) as AutoReviewJob | undefined;
   }
-  /** Every run, agent review and card, for the Statistics page to aggregate; see server/stats.ts. */
-  statsInput(): StatsInput {
-    return {
-      runs: this.db.prepare(`SELECT cards.repo AS repo, runs.cardId, runs.status, runs.startedBy, runs.agent, runs.ciFix, runs.startedAt, runs.finishedAt, runs.cost, runs.inputTokens, runs.outputTokens, runs.cacheReadTokens, runs.cacheWriteTokens, runs.cacheTasks, runs.cacheHits, runs.cacheSavedMs FROM runs JOIN cards ON cards.id=runs.cardId WHERE runs.startedAt IS NOT NULL`).all() as StatsInput["runs"],
-      reviews: this.db.prepare(`SELECT cards.repo AS repo, job.state, job.agent, job.startedAt, job.finishedAt, job.cost FROM auto_review_jobs job JOIN cards ON cards.id=job.cardId`).all() as StatsInput["reviews"],
-      cards: this.db.prepare(`SELECT repo, status, createdAt, updatedAt, reviewRounds, ciReworks, attempts FROM (SELECT cards.*, (SELECT COUNT(*) FROM runs WHERE runs.cardId=cards.id) AS attempts, (SELECT COUNT(DISTINCT rc.runId) FROM review_comments rc WHERE rc.cardId=cards.id AND rc.state='requested') AS reviewRounds FROM cards)`).all() as StatsInput["cards"],
+  /**
+   * Every run, agent review (not hand-offs reused without one) and card, for the Statistics page and /metrics to aggregate; see server/stats.ts.
+   * `churn` adds what only the Statistics churn panel reads: each run's kind and whether Topiary timed it out or a person stopped it, and each send-back's text.
+   * It reads card history and review comments, so /metrics leaves it off.
+   */
+  statsInput({ churn = false } = {}): StatsInput {
+    const rows = this.db.prepare(`SELECT cards.repo AS repo, runs.id, runs.cardId, runs.attempt, runs.status, runs.startedBy, runs.agent, runs.ciFix, runs.startedAt, runs.finishedAt, runs.cost, runs.inputTokens, runs.outputTokens, runs.cacheReadTokens, runs.cacheWriteTokens, runs.cacheTasks, runs.cacheHits, runs.cacheSavedMs${churn ? ", runs.recoveryOf, runs.error" : ""} FROM runs JOIN cards ON cards.id=runs.cardId WHERE runs.startedAt IS NOT NULL`).all() as (Omit<StatsInput["runs"][number], "kind" | "timedOut" | "stopped"> & { recoveryOf?: string | null; error?: string | null })[];
+    const reviews = this.db.prepare(`SELECT cards.repo AS repo, job.cardId, job.state, job.agent, job.startedAt, job.finishedAt, job.cost${churn ? ", job.details, job.changes" : ""} FROM auto_review_jobs job JOIN cards ON cards.id=job.cardId WHERE job.reusedFrom=''`).all() as (StatsInput["reviews"][number] & { details?: string; changes?: string })[];
+    const input = {
+      cards: this.db.prepare(`SELECT repo, id, title, status, createdAt, updatedAt, reviewRounds, ciReworks, attempts FROM (SELECT cards.*, (SELECT COUNT(*) FROM runs WHERE runs.cardId=cards.id) AS attempts, (SELECT COUNT(DISTINCT rc.runId) FROM review_comments rc WHERE rc.cardId=cards.id AND rc.state='requested') AS reviewRounds FROM cards)`).all() as StatsInput["cards"],
       closes: this.db.prepare(`SELECT cards.repo AS repo, e.at, e.closeReason AS reason FROM card_events e JOIN cards ON cards.id=e.cardId WHERE e.closeReason IS NOT NULL`).all() as StatsInput["closes"],
+    };
+    if (!churn) return { ...input, runs: rows, reviews };
+    // Rework classification, as on the card's Attempts tab: start reasons from card history plus the operator's requested changes.
+    const events = new Map<string, { toStatus: string | null; reason: string }[]>();
+    for (const event of this.db.prepare("SELECT cardId, toStatus, reason FROM card_events WHERE toStatus='running' AND reason LIKE 'Attempt %'").all() as { cardId: string; toStatus: string; reason: string }[])
+      events.set(event.cardId, [...(events.get(event.cardId) ?? []), event]);
+    const requested = new Set((this.db.prepare("SELECT DISTINCT runId FROM review_comments WHERE state='requested'").all() as { runId: string }[]).map(row => row.runId));
+    const byCard = new Map<string, (typeof rows)[number][]>();
+    for (const row of rows) byCard.set(row.cardId, [...(byCard.get(row.cardId) ?? []), row]);
+    const kinds = new Map<string, RunKind>();
+    for (const [cardId, runs] of byCard) for (const [id, kind] of classifyRuns(runs, events.get(cardId) ?? [], requested)) kinds.set(id, kind);
+    return {
+      ...input,
+      // Timeouts and stops come from the line Topiary writes when it stops a run, as the worker reads it to continue a timed-out session.
+      runs: rows.map(({ recoveryOf: _recoveryOf, error = null, ...row }) => ({ ...row, kind: kinds.get(row.id) ?? "first", timedOut: isRunTimeout(error), stopped: isManualStop(error) })),
+      // Only a send-back saves the reviewer's requested changes, as reviewerSendBacks counts them. Its reason follows one of
+      // two prefixes: the send-back's own, or the one handOffSendBack writes when the rerun could not start.
+      reviews: reviews.map(({ details = "", changes = "", ...review }) => {
+        let comments: string[] = [];
+        try { comments = (JSON.parse(changes || "[]") as { comment?: string }[]).map(change => change.comment ?? ""); } catch { comments = []; }
+        const reason = details.replace(/^(?:Sent back to the implementer|Agent requested changes, but the rerun could not start): /, "");
+        return { ...review, sendBack: comments.length ? `${reason}\n${comments.join("\n")}`.trim() : null };
+      }),
     };
   }
   listAutoReviewJobs(cardId: string): AutoReviewJob[] {
@@ -1200,16 +1056,42 @@ export class Board {
     try {
       const candidate = this.listAutoReviewCandidates().find(item => item.card.id === cardId && item.run.id === runId);
       if (!candidate) throw new Error("Auto-review is not eligible for this card");
-      // A requeued job keeps its row, so the interrupted attempt's spend and agent still count.
+      // A requeued job keeps its row, so the interrupted attempt's spend and agent still count. A real review of a
+      // reused hand-off counts as a review again.
       this.db.prepare(`INSERT INTO auto_review_jobs(cardId,runId,state,startedAt,inputTokens,outputTokens,cacheReadTokens,cacheWriteTokens,cost) VALUES (?,?,'running',?,0,0,0,0,0)
-        ON CONFLICT(runId) DO UPDATE SET state='running', details='', fingerprint='', humanChecks='', humanChecksTicked='', humanChecksRevision=humanChecksRevision+1, humanChecksGeneration=humanChecksGeneration+1, startedAt=excluded.startedAt, finishedAt=NULL, requeued=0 WHERE requeued=1`).run(cardId, runId, now());
+        ON CONFLICT(runId) DO UPDATE SET state='running', details='', fingerprint='', work='', reviewedWork='', reusedFrom='', humanChecks='', humanChecksTicked='', humanChecksRevision=humanChecksRevision+1, humanChecksGeneration=humanChecksGeneration+1, startedAt=excluded.startedAt, finishedAt=NULL, requeued=0 WHERE requeued=1`).run(cardId, runId, now());
       this.db.exec("COMMIT");
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
   }
   finishAutoReview(runId: string, state: "needs_human" | "approved" | "merged" | "pull_request", details: string, fingerprint = "", changes?: { path: string; line?: number; comment: string }[], handoff = "",
-    { humanChecks, reviewed }: { humanChecks?: string[]; reviewed?: { base: string; tree: string } } = {}): void {
-    this.db.prepare("UPDATE auto_review_jobs SET state=?, details=?, fingerprint=?, finishedAt=?, changes=?, handoff=?, humanChecks=?, humanChecksTicked='', humanChecksRevision=humanChecksRevision+1, humanChecksGeneration=humanChecksGeneration+1, reviewedBase=?, reviewedTree=? WHERE runId=? AND state='running'")
-      .run(state, redact(details).slice(0, 4000), fingerprint, now(), changes ? JSON.stringify(redactValue(changes)) : "", redact(handoff), humanChecks?.length ? JSON.stringify(redactValue(humanChecks)) : "", reviewed?.base ?? "", reviewed?.tree ?? "", runId);
+    { humanChecks, reviewed, reviewedWork = "", work = "" }: { humanChecks?: string[]; reviewed?: { base: string; tree: string }; reviewedWork?: string; work?: string } = {}): void {
+    this.db.prepare("UPDATE auto_review_jobs SET state=?, details=?, fingerprint=?, work=?, finishedAt=?, changes=?, handoff=?, humanChecks=?, humanChecksTicked='', humanChecksRevision=humanChecksRevision+1, humanChecksGeneration=humanChecksGeneration+1, reviewedBase=?, reviewedTree=?, reviewedWork=? WHERE runId=? AND state='running'")
+      .run(state, redact(details).slice(0, 4000), fingerprint, work, now(), changes ? JSON.stringify(redactValue(changes)) : "", redact(handoff), humanChecks?.length ? JSON.stringify(redactValue(humanChecks)) : "", reviewed?.base ?? "", reviewed?.tree ?? "", reviewedWork, runId);
+  }
+  /**
+   * Keeps the reviewer hand-off on `fromRunId` (this run's own, or the card's previous run's) for `runId` at `fingerprint`
+   * instead of starting an agent review, and says why in the card's history. False when the run is no longer a candidate.
+   */
+  keepAutoReview(cardId: string, runId: string, fromRunId: string, fingerprint: string): boolean {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const kept = this.listAutoReviewCandidates().some(item => item.card.id === cardId && item.run.id === runId) && (runId === fromRunId
+        // The same run keeps its row, so its spend and ticked checks stay.
+        ? this.db.prepare("UPDATE auto_review_jobs SET fingerprint=?, requeued=0 WHERE runId=? AND requeued=1 AND state='needs_human'").run(fingerprint, runId).changes === 1
+        // A new run gets a copy marked reused: it cost nothing, names no agent, asks for no rerun, and is not a review.
+        : this.db.prepare(`INSERT OR IGNORE INTO auto_review_jobs(cardId,runId,state,details,fingerprint,startedAt,finishedAt,handoff,humanChecks,reviewedWork,reusedFrom,inputTokens,outputTokens,cacheReadTokens,cacheWriteTokens,cost)
+          SELECT cardId, ?, 'needs_human', details, ?, ?, ?, handoff, humanChecks, reviewedWork, CASE WHEN reusedFrom<>'' THEN reusedFrom ELSE runId END, 0, 0, 0, 0, 0
+          FROM auto_review_jobs WHERE runId=? AND cardId=? AND state='needs_human'`)
+          .run(runId, fingerprint, now(), now(), fromRunId, cardId).changes === 1);
+      this.db.exec("COMMIT");
+      const source = this.getRun(this.getAutoReviewJob(runId)?.reusedFrom || runId);
+      if (kept) this.noteCard(cardId, `Kept the agent reviewer's hand-off${source && source.id !== runId ? ` on attempt ${source.attempt}` : ""} without reviewing again: the card is out of reviewer send-backs, and only main moved under its changes since that review.`);
+      return kept;
+    } catch (error) { this.db.exec("ROLLBACK"); throw error; }
+  }
+  /** The agent reviewer's approval of this run merged it into local main without Approve (a repaired conflict). */
+  markAutoReviewMerged(runId: string): void {
+    this.db.prepare("UPDATE auto_review_jobs SET state='merged' WHERE runId=? AND state='approved'").run(runId);
   }
   /** Ticks or unticks one of the checks the agent reviewer left for a person on this run. Ticks belong to the run. */
   tickHumanCheck(cardId: string, runId: string, revision: number, index: number, ticked: boolean): AutoReviewJob {
@@ -1282,6 +1164,8 @@ export class Board {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       this.db.prepare("UPDATE cards SET repo=?, updatedAt=? WHERE repo=?").run(repo, now(), board.repo);
+      // Closed keys move with the cards, so a late create under one stays refused on the renamed board.
+      this.db.prepare("UPDATE closed_idempotency_keys SET repo=? WHERE repo=?").run(repo, board.repo);
       this.db.prepare("UPDATE boards SET repo=? WHERE id=?").run(repo, id);
       this.db.exec("COMMIT");
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
@@ -1397,6 +1281,8 @@ export class Board {
     if (key !== null && (!key.trim() || key.length > 200)) throw new Error("Idempotency key must be 1 to 200 characters");
     const existing = key === null ? undefined : this.getCardByIdempotencyKey(input.repo, key);
     if (existing) return existing;
+    if (key !== null && this.db.prepare("SELECT 1 FROM closed_idempotency_keys WHERE repo=? AND key=?").get(input.repo, key))
+      throw new CardChangedError("This create was replaced by an edited draft, so its key makes no card");
     const id = randomUUID(), time = now(), source = input.source ?? sourceFromKey(key) ?? (input.origin === "ui" ? "ui" : "api");
     const ready = !input.triage && !undecidedSources.has(source);
     this.addRepo(input.repo);
@@ -1411,9 +1297,22 @@ export class Board {
       // Created in its lane, so there is no status change to record; a note says why it skipped Triage.
       if (ready) this.noteCard(id, `Created in Ready: cards from ${source} skip Triage`);
       input.inTransaction?.(this.getCard(id)!);
+      // Read before COMMIT: a read that fails after it would report a failure for a card that exists.
+      const made = this.getCard(id)!;
       this.db.exec("COMMIT");
+      return made;
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
-    return this.getCard(id)!;
+  }
+  /**
+   * Settles a create whose reply never arrived: returns the card `key` made, or, when it made none, closes the key so a
+   * request under it that is still on its way makes no card either. A client asks this before it sends an edited draft
+   * under a new key, so the draft can't end up beside the card it replaced.
+   */
+  resolveIdempotencyKey(repo: string, key: string): Card | null {
+    const made = this.getCardByIdempotencyKey(repo, key);
+    if (made) return made;
+    this.db.prepare("INSERT OR IGNORE INTO closed_idempotency_keys(repo, key, closedAt) VALUES (?, ?, ?)").run(repo, key, now());
+    return null;
   }
   /**
    * Creates Ready cards from the plan in the card's latest run report and records their ids on the card. Each waits on
@@ -1476,7 +1375,7 @@ export class Board {
     if (card.status === "archived") throw new Error("Restore this archived card to Done first");
     if (this.getApproval(id)) throw new Error("Approval is in progress; retry Approve and merge into local main");
     if (status === "triage" && (card.status !== "ready" || this.listRuns(id).length)) throw new Error("Only unstarted Ready cards can move to Triage");
-    if (status === "done" && this.listRuns(id).length) throw new Error("Cards with run work cannot be marked Done without approval and integration");
+    if (status === "done" && this.listRuns(id).length) throw new Error("This card has run work, so Done needs Approve (to merge it) or Close without merging (`topiary close CARD_ID`), which keeps the work and can be reopened");
     // Recover cards closed by the old status-only action without launching another Pi run.
     if (status === "ready" && card.status === "done" && this.listRuns(id)[0]?.status === "review" && !this.wasIntegrated(id)) {
       this.db.prepare("UPDATE cards SET status='review', updatedAt=? WHERE id=?").run(now(), id);
@@ -1653,8 +1552,6 @@ export class Board {
       const card = this.getCard(cardId), run = this.listRuns(cardId)[0];
       if (card?.status !== "review" || run?.id !== runId || run.status !== "review" || this.getApproval(cardId)) throw new Error("Only the latest unapproved review accepts comments");
       if (this.hasRequestedChanges(cardId, runId)) throw new Error("Changes already requested for this review; run Pi again to revise it");
-      const count = this.db.prepare("SELECT COUNT(*) AS n FROM review_comments WHERE cardId=? AND runId=? AND state='draft'").get(cardId, runId) as { n: number };
-      if (count.n >= 25) throw new Error("Limit of 25 draft comments per review");
       const id = randomUUID();
       this.db.prepare("INSERT INTO review_comments(id,cardId,runId,fingerprint,path,line,fileLine,kind,code,body,createdAt) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
         .run(id, cardId, runId, fingerprint, path, line, fileLine, kind, code, redact(body.trim()), now());
@@ -1749,6 +1646,15 @@ export class Board {
   }
   hasDeferredDependentUpdate(cardId: string): boolean { return !!this.db.prepare("SELECT 1 FROM dependent_updates WHERE cardId=?").get(cardId); }
   clearDeferredDependentUpdate(cardId: string): void { this.db.prepare("DELETE FROM dependent_updates WHERE cardId=?").run(cardId); }
+  /**
+   * A local Review card that was busy (an agent review or approval in progress) when main moved waits here to be
+   * checked for conflicts with main once it is free; see `Integration.checkReviewConflicts`.
+   */
+  deferConflictCheck(cardId: string): void { this.db.prepare("INSERT OR IGNORE INTO conflict_checks(cardId, deferredAt) VALUES (?, ?)").run(cardId, now()); }
+  listDeferredConflictChecks(): string[] {
+    return (this.db.prepare("SELECT cardId FROM conflict_checks ORDER BY deferredAt, rowid").all() as { cardId: string }[]).map(row => row.cardId);
+  }
+  clearDeferredConflictCheck(cardId: string): void { this.db.prepare("DELETE FROM conflict_checks WHERE cardId=?").run(cardId); }
   getApproval(cardId: string): Approval | undefined {
     return this.db.prepare("SELECT * FROM approvals WHERE cardId=? AND merged=0").get(cardId) as Approval | undefined;
   }
@@ -1804,6 +1710,7 @@ export class Board {
       this.explain(cardId, `Attempt ${run.attempt} approved and merged into local main`);
       this.db.prepare("UPDATE approvals SET merged=1 WHERE cardId=?").run(cardId);
       this.clearMergeFailure(cardId);
+      this.db.prepare("DELETE FROM repair_merges WHERE cardId=?").run(cardId);
       this.db.exec("COMMIT");
       return this.getCard(cardId)!;
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
@@ -1812,10 +1719,7 @@ export class Board {
     const card = this.getCard(id);
     if (!card || card.status !== "interrupted") throw new Error("Card is not interrupted");
     const run = this.listRuns(id)[0];
-    if (run?.pid) {
-      try { process.kill(run.pid, 0); throw new Error(`Process ${run.pid} may still be running; stop and inspect it first`); }
-      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
-    }
+    if (runProcessAlive(run?.pid, run?.worktree)) throw new Error(`Process ${run!.pid} may still be running; stop and inspect it first`);
     this.db.prepare("UPDATE cards SET status='failed', updatedAt=? WHERE id=?").run(now(), id);
     this.explain(id, "Released after the interrupted run's process was confirmed gone");
     return this.getCard(id)!;
@@ -1853,11 +1757,17 @@ export class Board {
       // Later runs resume the session the card's latest run used, which is a fresh one after a recovery or a narration-free retry.
       const latest = this.db.prepare("SELECT sessionId FROM runs WHERE cardId=? ORDER BY attempt DESC LIMIT 1").get(cardId) as { sessionId: string } | undefined;
       const id = randomUUID(), sessionId = freshSession || recoveryOf ? `topiary-${cardId}-${attempt}` : latest?.sessionId ?? `topiary-${cardId}`;
-      this.db.prepare("INSERT INTO runs(id, cardId, attempt, status, sessionId, startedAt, startedBy, recoveryOf, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, cost) VALUES (?, ?, ?, 'running', ?, ?, ?, ?, 0, 0, 0, 0, 0)").run(id, cardId, attempt, sessionId, now(), startedBy, recoveryOf);
+      this.db.prepare("INSERT INTO runs(id, cardId, attempt, status, sessionId, startedAt, startedBy, recoveryOf, turnsIncomplete, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, cost) VALUES (?, ?, ?, 'running', ?, ?, ?, ?, 0, 0, 0, 0, 0, 0)").run(id, cardId, attempt, sessionId, now(), startedBy, recoveryOf);
       // Any start, manual or automatic, uses up a waiting retry; the retry count stays until a run succeeds.
       this.db.prepare("UPDATE cards SET status='running', autoRetryAt=NULL, updatedAt=? WHERE id=?").run(now(), cardId);
+      // Running again after the branch's PR closed unmerged makes work for a new PR, which Approve opens, so the card sets the closed one aside.
+      if (card.prState === "CLOSED" && !card.prOverrideUrl)
+        this.db.prepare("UPDATE cards SET prClosedNumber=prNumber, prNumber=NULL, prUrl=NULL, prState=NULL, prChecks=NULL, prError=NULL, prCiPending=0 WHERE id=?").run(cardId);
       // Any run, however started, is the attempt a start waiting for a slot asked for; it must not start another later.
       this.db.prepare("DELETE FROM queued_starts WHERE cardId=? AND untilSlot=1").run(cardId);
+      // A waiting automatic conflict repair is this run when Topiary started it, and void when a person did.
+      if (byPerson) this.db.prepare("DELETE FROM repair_merges WHERE cardId=? AND runId IS NULL").run(cardId);
+      else this.db.prepare("UPDATE repair_merges SET runId=? WHERE cardId=? AND runId IS NULL").run(id, cardId);
       this.explain(cardId, `Attempt ${attempt} started${why ? ` ${why}` : startedBy === "auto" ? " by auto-pickup" : ""}`);
       this.db.exec("COMMIT");
       const started = this.getRun(id)!;

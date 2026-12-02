@@ -25,14 +25,19 @@ export class AutoPullRequest {
     while (this.active.size) await new Promise(resolve => setTimeout(resolve, 50));
   }
   get activeCount(): number { return this.active.size; }
+  /** The cards being opened now, from their claim until the push settles. */
+  get inProgress(): ReadonlySet<string> { return this.active; }
   /** Starts every waiting card not already being opened, and resolves once those it started have finished. */
   async tick(): Promise<void> {
     if (this.draining) return;
     const started: Promise<void>[] = [];
     for (const { card, run } of this.board.listAutoPullRequestCandidates()) {
-      if (this.active.has(card.id) || !this.board.claimAutoPullRequest(card.id, run.id)) continue;
+      if (this.active.has(card.id)) continue;
+      // Drafting runs Pi and the push runs the repository's hooks, so each takes an agent slot; the rest wait for a later tick.
+      if (this.board.atMachineCapacity()) break;
+      if (!this.board.claimAutoPullRequest(card.id, run.id)) continue;
       this.active.add(card.id);
-      started.push(this.process(card, run.id).finally(() => this.active.delete(card.id)));
+      started.push(this.process(card, run.id).finally(() => { this.board.finishAutoPullRequest(run.id); this.active.delete(card.id); }));
     }
     await Promise.all(started);
   }

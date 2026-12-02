@@ -229,10 +229,10 @@ for (const [outcome, crash] of [["Review", false], ["Failed", true]] as const)
     });
   });
 
-test("a run whose shim died while the server was down is marked Interrupted only once its Pi is ended", { skip }, async () => {
-  await withServer(async ({ launch, stopServer, startRun, runDir }) => {
+test("a run whose shim died while the server was down ends only once its Pi is ended, and its card is released to try once more", { skip }, async () => {
+  await withServer(async ({ launch, stopServer, startRun, runDir, dataDir }) => {
     const first = await launch();
-    const { runId, run, card } = await startRun();
+    const { cardId, runId, run, card } = await startRun();
     await until(async () => lines((await run()).output).length === 5, "lines 1 to 5");
     const { shimPid, piPid } = readJson(join(runDir(runId), "shim.json"));
     await stopServer(first);
@@ -244,7 +244,11 @@ test("a run whose shim died while the server was down is marked Interrupted only
     assert.equal(processStartTime(piPid), null, "Pi was ended before the run counted as over");
     assert.equal(interrupted.status, "interrupted");
     assert.equal(interrupted.error, "Server restarted while this run was active");
-    assert.equal((await card()).status, "interrupted");
+    // Its Pi is confirmed gone, so runs/I4 releases the card to Failed and queues one retry instead of leaving it Interrupted.
+    assert.notEqual((await card()).status, "interrupted");
+    const board = new Board(join(dataDir, "topiary.sqlite"));
+    try { assert.ok(board.listCardEvents(cardId).some(event => /its process is gone, so the card was released and will start again/.test(event.reason))); }
+    finally { board.close(); }
     assert.equal(existsSync(runDir(runId)), false);
   });
 });

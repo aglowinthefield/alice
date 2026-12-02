@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { execFileSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
+import { insertCard, preMigrationDatabase } from "./pre-migration.js";
 import { Board } from "../server/board.js";
 import { PoisonedSessionError, Worker, wrapUpMessage, continuationMessage, sessionIntact } from "../server/worker.js";
 import { STUCK_MESSAGE } from "../server/stuck.js";
@@ -981,10 +982,8 @@ test("restart-time migration classifies provider failures already recorded, so t
   const dir = mkdtempSync(join(tmpdir(), "topiary-worker-"));
   try {
     const path = join(dir, "board.sqlite");
-    const first = new Board(path);
-    const card = first.createCard({ title: "Old", body: "", repo: dir });
-    first.close();
-    const db = new DatabaseSync(path);
+    const db = preMigrationDatabase(path), card = { id: "old" };
+    insertCard(db, { id: card.id, repo: dir, status: "failed" });
     db.exec("ALTER TABLE runs DROP COLUMN failureKind; ALTER TABLE runs DROP COLUMN recoveryOf");
     const error = `Pi exited (0); settled; Provider request failed (HTTP 400): ${JSON.parse(rejectedHistory)}; stderr: x`;
     db.prepare("INSERT INTO runs(id, cardId, attempt, status, sessionId, error, startedAt) VALUES ('r1', ?, 1, 'failed', 's', ?, '2026-01-01')").run(card.id, error);
@@ -1393,7 +1392,9 @@ const step = () => {
   }
   emit({ type: "turn_end" });
   if (steered && existsSync(${JSON.stringify(release)})) settle("I was rerunning a flaky test; the failure is in the fixture, not the code.");
-  else if (turn >= ${turns}) settle("Done.");
+  // A looping run keeps looping until it is steered: the extension checks for the message once a second, and a fast
+  // machine finishes 80 turns sooner than that.
+  else if (mode !== "loop" && turn >= ${turns}) settle("Done.");
   setTimeout(step, 0);
 };
 step();
@@ -1430,7 +1431,9 @@ test("a normal long run that keeps changing files is not flagged", async () => {
   const f = stuckFixture("long");
   try {
     const run = f.worker.start(f.board.getCard(f.card.id)!);
-    await waitFor(() => f.board.getRun(run.id)?.status !== "running", 15_000);
+    // Past IDLE_TURNS_BEFORE_CHANGE, so a worker that never saw a change would flag it. Each turn waits for Topiary's
+    // three Git calls on the worktree, about 240 ms a turn on a Windows CI runner, so 80 turns take about 20 s there.
+    await waitFor(() => f.board.getRun(run.id)?.status !== "running", 60_000);
     const finished = f.board.getRun(run.id)!;
     assert.equal(finished.status, "review", finished.error ?? "");
     assert.ok(finished.turns >= 80, `ran ${finished.turns} turns`);

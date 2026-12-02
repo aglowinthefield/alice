@@ -111,6 +111,8 @@ test("the reducer module and everything it imports do no I/O", () => {
     seen.add(file);
     const source = readFileSync(join(import.meta.dirname, "..", file), "utf8");
     for (const [, from] of source.matchAll(/^import\s[^;]*?(?:from\s+)?"([^"]+)"/gm)) {
+      // Zod, which shared/wire.ts declares the wire shapes with, does no I/O.
+      if (from === "zod") continue;
       // Siblings in server/, or shared/, which lint keeps free of Node built-ins.
       assert.match(from, /^\.\/|^\.\.\/shared\//, `${file} imports ${from}`);
       visit(posix.join(posix.dirname(file), from).replace(/\.js$/, ".ts"));

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { chromium, type Browser } from "playwright";
-import { createServer, type ViteDevServer } from "vite";
+import { createServer, type ViteDevServer } from "./vite.js";
 
 let server: ViteDevServer;
 let browser: Browser;
@@ -76,5 +76,59 @@ test("the telemetry toggle is hidden without an endpoint, and saves when shown",
     await toggle.check();
     await page.waitForFunction(() => true);
     assert.deepEqual(patches, [{ telemetryEnabled: true }]);
+  } finally { await page.close(); }
+});
+
+/** Settings > General with the webhook empty. `patches` records every settings PATCH; `saved()` resolves on the next one. */
+async function webhookPage() {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  let current: Record<string, unknown> = { ...settings, webhookUrl: "", webhookFormat: "json" };
+  const patches: unknown[] = [];
+  await page.route("**/api/**", async route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/api/status") return route.fulfill({ json: { draining: false, activeRuns: 0 } });
+    if (path === "/api/settings" && route.request().method() === "PATCH") { const patch = route.request().postDataJSON(); patches.push(patch); current = { ...current, ...patch }; }
+    if (path === "/api/settings") return route.fulfill({ json: current });
+    return route.fulfill({ json: [] });
+  });
+  await page.goto(new URL("/settings/general", url).href);
+  const saved = () => page.waitForRequest(request => request.method() === "PATCH" && new URL(request.url()).pathname === "/api/settings");
+  return { page, patches, saved, field: page.getByLabel("Webhook", { exact: true }), format: page.getByRole("combobox", { name: "Webhook format" }) };
+}
+
+test("the webhook field saves URL and format in one request, also when Format is clicked straight after typing", async () => {
+  const { page, patches, saved, field, format } = await webhookPage();
+  try {
+    await field.fill("https://example.com/hooks/topiary");
+    await format.click();
+    assert.equal(await format.isEnabled(), true, "moving to Format does not save and disable it");
+    let request = saved();
+    await format.selectOption("discord");
+    await request;
+    assert.equal(await format.inputValue(), "discord");
+    request = saved();
+    await field.fill("https://example.com/hooks/other");
+    await page.getByRole("heading").first().click();
+    await request;
+    assert.deepEqual(patches, [
+      { webhookUrl: "https://example.com/hooks/topiary", webhookFormat: "discord" },
+      { webhookUrl: "https://example.com/hooks/other", webhookFormat: "discord" },
+    ]);
+    await page.getByText("ALICE_DISCORD_WEBHOOK_URL").waitFor();
+  } finally { await page.close(); }
+});
+
+test("clicking the Format label after typing a URL saves nothing until a format is chosen", async () => {
+  const { page, patches, saved, field, format } = await webhookPage();
+  try {
+    await field.fill("https://example.com/hooks/topiary");
+    await page.getByText("Format", { exact: true }).click();
+    assert.equal(await format.evaluate(element => element === document.activeElement), true, "the label moves focus to Format");
+    assert.equal(await format.isEnabled(), true);
+    assert.deepEqual(patches, []);
+    const request = saved();
+    await format.selectOption("discord");
+    await request;
+    assert.deepEqual(patches, [{ webhookUrl: "https://example.com/hooks/topiary", webhookFormat: "discord" }]);
   } finally { await page.close(); }
 });

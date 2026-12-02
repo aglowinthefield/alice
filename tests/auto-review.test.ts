@@ -1,15 +1,20 @@
 import { test } from "node:test";
+import { blockingStats } from "../server/blocking.js";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
+import { insertCard, preMigrationDatabase } from "./pre-migration.js";
 import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Board } from "../server/board.js";
 import { Integration } from "../server/integration.js";
+import { agentApproved, approveInOrder } from "../shared/card-state.js";
 import { AutoReview, personaPaths, promptDiff, reviewerPrompt, reviewerVerdict, sinceInstruction } from "../server/auto-review.js";
 import { RunLimitError, StaleChecklistError } from "../server/board.js";
 import { AutoPickup } from "../server/auto-pickup.js";
+import { cardHistory } from "../server/card-history.js";
+import { renderMetrics } from "../server/metrics.js";
 import { Worker } from "../server/worker.js";
 
 function git(repo: string, ...args: string[]) { return execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" }).trim(); }
@@ -30,13 +35,13 @@ function fixture(verdict = '{"verdict":"approve","reason":"Diff is small and cor
   // The fake emits the same JSON events as --mode json; it never calls a model.
   writeFileSync(piBin, `#!/bin/sh\nprintf '%s' "$IMPRESSION_SESSION" > '${join(dir, "impression-session")}'\ncat <<'EVENTS'\n${settle(verdict)}EVENTS\n`); chmodSync(piBin, 0o755);
   const integration = new Integration(board, data), auto = new AutoReview(board, integration, piBin);
-  function reviewedCard() {
-    const card = board.createCard({ repo, title: "Add a new line", body: "Include a regression test" });
+  function reviewedCard(title = "Add a new line", file = "README.md") {
+    const card = board.createCard({ repo, title, body: "Include a regression test" });
     board.setStatus(card.id, "ready");
     const run = board.claim(card.id), worktree = join(data, "worktrees", card.id);
     git(repo, "worktree", "add", "-qb", `topiary/${card.id}`, worktree, "HEAD");
     board.attach(run.id, process.pid, worktree);
-    writeFileSync(join(worktree, "README.md"), `original\nnew ${card.id}\n`);
+    writeFileSync(join(worktree, file), file === "README.md" ? `original\nnew ${card.id}\n` : `${card.id}\n`);
     board.finish(run.id, "review");
     // The server records this when a run reaches Review; the card's next step depends on it.
     board.recordChangedFiles(run.id, 1);
@@ -442,6 +447,13 @@ test("reviewer can request changes with concrete items, and malformed requests a
   assert.throws(() => reviewerVerdict(settle('{"verdict":"request_changes","reason":"Off by one"}')), /invalid or ambiguous/);
   assert.throws(() => reviewerVerdict(settle('{"verdict":"request_changes","reason":"x","changes":[]}')), /invalid or ambiguous/);
   assert.throws(() => reviewerVerdict(settle('{"verdict":"approve","reason":"x","changes":[{"path":"a","comment":"b"}]}')), /invalid or ambiguous/);
+  // Length and count are prompt guidance: a finished review over them is used whole, not thrown away.
+  const changes = Array.from({ length: 12 }, (_, index) => ({ path: `file${index}.ts`, comment: "c".repeat(3000) }));
+  const long = reviewerVerdict(settle(JSON.stringify({ verdict: "request_changes", reason: "r".repeat(5000), changes })));
+  assert.equal(long.reason.length, 5000);
+  assert.deepEqual(long.changes, changes);
+  const checks = Array.from({ length: 9 }, (_, index) => `${index} ${"x".repeat(300)}`);
+  assert.deepEqual(reviewerVerdict(settle(JSON.stringify({ verdict: "needs_human", reason: "x", humanChecks: checks }))).humanChecks, checks);
 });
 
 test("reviewer can leave a checklist only a person can do, and malformed lists are rejected", () => {
@@ -454,12 +466,7 @@ test("reviewer can leave a checklist only a person can do, and malformed lists a
     '"humanChecks":"check the screenshots"',
     '"humanChecks":[1]',
     '"humanChecks":["  "]',
-    `"humanChecks":${JSON.stringify(["x".repeat(200)])}`,
-    // Padding counts: a 200-character item is too long even though it trims to 190.
-    `"humanChecks":${JSON.stringify([`     ${"x".repeat(190)}     `])}`,
-    `"humanChecks":${JSON.stringify(Array.from({ length: 9 }, (_, index) => `check ${index}`))}`,
   ]) assert.throws(() => reviewerVerdict(settle(`{"verdict":"needs_human","reason":"x",${bad}}`)), /invalid or ambiguous/, bad);
-  assert.equal(reviewerVerdict(settle(JSON.stringify({ verdict: "approve", reason: "x", humanChecks: ["x".repeat(199)] }))).humanChecks?.[0].length, 199);
   assert.throws(() => reviewerVerdict(settle('{"verdict":"request_changes","reason":"x","changes":[{"path":"a","comment":"b"}],"humanChecks":["y"]}')), /invalid or ambiguous/,
     "a send-back goes to the implementer, not a person");
   assert.match(reviewerPrompt({ title: "t", body: "b" }, "diff"), /"humanChecks"/);
@@ -565,6 +572,7 @@ test("reviewer progress reports elapsed time, turns, tool counts and narration w
     { type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "Checking the migration. Now running the tests." }] } },
   ]) progress.feed(JSON.stringify(event));
   progress.feed("not json");
+  assert.equal(progress.tool, "read", "the latest tool, for topiary running");
   const text = progress.text(95_000);
   assert.equal(text, "Reviewer agent working · 1m 35s · turn 1 · read ×2, bash ×1\nNow running the tests.");
   progress.feed(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: '{"verdict":"approve","reason":"ok"}' }] } }));
@@ -645,8 +653,7 @@ test("an older auto-review table is rebuilt to accept the pull_request state wit
   const dir = mkdtempSync(join(tmpdir(), "topiary-auto-review-schema-"));
   try {
     const path = join(dir, "board.sqlite");
-    new Board(path).close();
-    const db = new DatabaseSync(path);
+    const db = preMigrationDatabase(path);
     try {
       const sql = (db.prepare("SELECT sql FROM sqlite_master WHERE name='auto_review_jobs'").get() as { sql: string }).sql;
       db.exec(`DROP TABLE auto_review_jobs; ${sql.replace("'needs_human','approved','merged','pull_request'", "'needs_human','merged'")}`);
@@ -665,12 +672,14 @@ test("an older auto-review table is rebuilt to accept the pull_request state wit
 });
 
 test("old agent approvals stored as needs_human read as approved after the migration; real hand-offs stay", () => {
-  const item = fixture();
+  const dir = mkdtempSync(join(tmpdir(), "topiary-auto-review-schema-"));
   try {
-    const approved = item.reviewedCard(), handedOff = item.reviewedCard(), unpushed = item.reviewedCard();
-    const path = join(item.dir, "board.sqlite");
-    item.board.close();
-    const db = new DatabaseSync(path);
+    const path = join(dir, "board.sqlite"), db = preMigrationDatabase(path);
+    const [approved, handedOff, unpushed] = ["approved", "handed-off", "unpushed"].map(id => {
+      insertCard(db, { id, repo: join(dir, "repo"), status: "review" });
+      db.prepare("INSERT INTO runs(id, cardId, attempt, status, sessionId, startedAt, finishedAt, changedFiles) VALUES (?, ?, 1, 'review', 's', '2026-10-01', '2026-10-01', 1)").run(`run-${id}`, id);
+      return { card: { id }, run: { id: `run-${id}` } };
+    });
     try {
       // The table as it was before the approved state existed.
       const sql = (db.prepare("SELECT sql FROM sqlite_master WHERE name='auto_review_jobs'").get() as { sql: string }).sql;
@@ -690,7 +699,7 @@ test("old agent approvals stored as needs_human read as approved after the migra
       assert.equal(board.getCard(handedOff.card.id)?.reviewAction, "needs_you");
       assert.equal(board.getAutoReviewJob(unpushed.run.id)?.state, "needs_human", "an approval that still needs a person stays a hand-off");
     } finally { board.close(); }
-  } finally { rmSync(item.dir, { recursive: true, force: true }); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("queued agent reviews show their place, and a board runs as many at once as its concurrency allows", async () => {
@@ -855,6 +864,128 @@ test("auto-review is not stopped by the diff viewer's 200-file cap, but still re
   } finally { item.close(); }
 });
 
+/** Three cards the agent approved, oldest first, on separate files so each merges on its own. */
+async function approvedQueue() {
+  const item = fixture();
+  item.board.setAutoReview(item.repoBoard.id, true);
+  // Count every run below as finished after auto-review was turned on, without waiting on the clock.
+  item.board.sqlite.prepare("UPDATE boards SET autoReviewEnabledAt=? WHERE id=?").run("2000-01-01T00:00:00.000Z", item.repoBoard.id);
+  const cards = [item.reviewedCard("First", "first.txt"), item.reviewedCard("Second", "second.txt"), item.reviewedCard("Third", "third.txt")];
+  for (let ticks = 0; item.board.listAutoReviewCandidates().length && ticks < 10; ticks++) await item.auto.tick();
+  cards.forEach(({ card }, index) => item.board.sqlite.prepare("UPDATE cards SET updatedAt=? WHERE id=?").run(`2026-01-0${index + 1}T00:00:00.000Z`, card.id));
+  const integration = new Integration(item.board, item.data);
+  // What the web app's button and topiary approve-approved do: list the agent-approved cards, then approve each in turn.
+  const approveAll = () => approveInOrder(item.board.listCards(item.repo).filter(agentApproved), async card => integration.approveAgentApproved(card.id));
+  return { ...item, cards, integration, approveAll, ids: cards.map(({ card }) => card.id), status: (id: string) => item.board.getCard(id)!.status };
+}
+const names = (list: { title: string }[]) => list.map(card => card.title);
+
+test("Approve all merges the agent-approved cards oldest first and never touches the others", async () => {
+  const item = await approvedQueue();
+  try {
+    // Listed in creation order would put Second first: the order goes by when each card was last updated.
+    item.board.sqlite.prepare("UPDATE cards SET updatedAt=? WHERE id=?").run("2025-12-31T00:00:00.000Z", item.ids[1]);
+    const handedOff = item.reviewedCard("Handed off", "handed-off.txt");
+    await item.auto.tick();
+    item.board.sqlite.prepare("UPDATE auto_review_jobs SET state='needs_human' WHERE cardId=?").run(handedOff.card.id);
+    assert.equal(item.board.getCard(handedOff.card.id)!.reviewAction, "needs_you");
+    const result = await item.approveAll();
+    assert.deepEqual(names(result.merged), ["Second", "First", "Third"]);
+    assert.equal(result.stopped, null);
+    assert.deepEqual(result.notMerged, []);
+    assert.deepEqual(git(item.repo, "log", "--first-parent", "--format=%s", "-3", "main").split("\n"), ["Merge card: Third", "Merge card: First", "Merge card: Second"]);
+    for (const id of item.ids) assert.equal(item.status(id), "done");
+    assert.equal(item.status(handedOff.card.id), "review", "a card the agent handed to a person is left alone");
+    assert.throws(() => item.integration.approveAgentApproved(handedOff.card.id), /not agent-approved/);
+    assert.equal(item.status(handedOff.card.id), "review");
+  } finally { item.close(); }
+});
+
+test("Approve all stops at a conflict: earlier cards stay merged, the rest stay in Review with the reason", async () => {
+  const item = await approvedQueue();
+  try {
+    // Main moves after the reviews: First still merges, since its reviewed work is unchanged; Second conflicts.
+    writeFileSync(join(item.repo, "second.txt"), "main's own second\n");
+    git(item.repo, "add", "second.txt");
+    git(item.repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "conflicting main");
+    const result = await item.approveAll();
+    assert.deepEqual(names(result.merged), ["First"]);
+    assert.equal(result.stopped?.id, item.ids[1]);
+    assert.equal(result.stopped?.reason, "Changes conflict with current main");
+    assert.deepEqual(names(result.notMerged), ["Second", "Third"]);
+    assert.deepEqual(item.ids.map(item.status), ["done", "review", "review"]);
+    assert.deepEqual(item.board.listMergeFailures(item.repo).map(failure => failure.cardId), [item.ids[1]]);
+    assert.equal(item.board.getCard(item.ids[2])!.reviewAction, "agent_approved", "Third is untouched and still waits for Approve");
+  } finally { item.close(); }
+});
+
+test("Approve all stops at a card whose work changed after the agent reviewed it", async () => {
+  const item = await approvedQueue();
+  try {
+    writeFileSync(join(item.cards[1].worktree, "second.txt"), "edited after the agent approved it\n");
+    const result = await item.approveAll();
+    assert.deepEqual(names(result.merged), ["First"]);
+    assert.match(result.stopped!.reason, /changed since the agent reviewed it/);
+    assert.deepEqual(names(result.notMerged), ["Second", "Third"]);
+    assert.deepEqual([item.status(item.ids[1]), item.status(item.ids[2])], ["review", "review"]);
+    assert.equal(existsSync(join(item.repo, "second.txt")), false, "the changed work never reached main");
+  } finally { item.close(); }
+});
+
+test("Approve all stops when a card's branch moved onto another base, even with the same tree", async () => {
+  const item = await approvedQueue();
+  try {
+    // Main gains a file after the reviews. Moving Second's branch onto that commit keeps its tree, which lacks the
+    // file, so its diff now deletes it: a change the agent never saw.
+    writeFileSync(join(item.repo, "keep.txt"), "added on main\n");
+    git(item.repo, "add", "keep.txt");
+    git(item.repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "main adds keep.txt");
+    git(item.cards[1].worktree, "reset", "-q", "--soft", git(item.repo, "rev-parse", "main"));
+    const result = await item.approveAll();
+    assert.deepEqual(names(result.merged), ["First"]);
+    assert.match(result.stopped!.reason, /diff base changed since the agent reviewed it/);
+    assert.equal(readFileSync(join(item.repo, "keep.txt"), "utf8"), "added on main\n", "the unreviewed deletion never reached main");
+  } finally { item.close(); }
+});
+
+test("Approve all refuses a card whose approval became a hand-off after it was listed", async () => {
+  const item = await approvedQueue();
+  try {
+    // The list (and the card the route first read) still says agent-approved; the review then changes to needs a person.
+    const listed = item.board.listCards(item.repo).filter(agentApproved);
+    assert.equal(listed.length, 3);
+    item.board.sqlite.prepare("UPDATE auto_review_jobs SET state='needs_human' WHERE cardId=?").run(item.ids[1]);
+    const result = await approveInOrder(listed, async card => item.integration.approveAgentApproved(card.id));
+    assert.deepEqual(names(result.merged), ["First"]);
+    assert.match(result.stopped!.reason, /not agent-approved/);
+    assert.deepEqual(item.ids.map(item.status), ["done", "review", "review"]);
+  } finally { item.close(); }
+});
+
+test("approvals recorded before the reviewed work was kept all merge while their work is unchanged", async () => {
+  const item = await approvedQueue();
+  try {
+    // Such reviews kept only the fingerprint, which is matched against today's run, tree and diff base.
+    item.board.sqlite.prepare("UPDATE auto_review_jobs SET work=''").run();
+    const result = await item.approveAll();
+    assert.deepEqual(names(result.merged), ["First", "Second", "Third"]);
+    assert.equal(result.stopped, null);
+  } finally { item.close(); }
+});
+
+test("an approval recorded before the reviewed work was kept stops Approve all once its work changed", async () => {
+  const item = await approvedQueue();
+  try {
+    item.board.sqlite.prepare("UPDATE auto_review_jobs SET work=''").run();
+    writeFileSync(join(item.cards[1].worktree, "second.txt"), "edited after the agent approved it\n");
+    const result = await item.approveAll();
+    assert.deepEqual(names(result.merged), ["First"]);
+    assert.match(result.stopped!.reason, /older version of Topiary.*Run the agent review again/);
+    assert.deepEqual(names(result.notMerged), ["Second", "Third"]);
+    assert.equal(existsSync(join(item.repo, "second.txt")), false, "the changed work never reached main");
+  } finally { item.close(); }
+});
+
 const requestChanges = '{"verdict":"request_changes","reason":"Missing test","changes":[{"path":"README.md","line":1,"comment":"Add a regression test"}]}';
 function pullRequestBoard(item: ReturnType<typeof fixture>) {
   item.board.setRemoteUrl(item.repoBoard.id, "https://github.com/example/repo");
@@ -976,12 +1107,182 @@ test("on a pull-request board the reviewer is told that no pull request exists y
   try {
     pullRequestBoard(item);
     const prompt = join(item.dir, "prompt.txt");
-    writeFileSync(join(item.dir, "fake-pi"), `#!/bin/sh\ncat > ${prompt}\ncat <<'EVENTS'\n${settle('{"verdict":"approve","reason":"ok"}')}EVENTS\n`);
+    writeFileSync(join(item.dir, "fake-pi"), `#!/bin/sh\ncat > '${prompt}'\ncat <<'EVENTS'\n${settle('{"verdict":"approve","reason":"ok"}')}EVENTS\n`);
     await new Promise(resolve => setTimeout(resolve, 5));
     item.reviewedCard();
     await new AutoReview(item.board, new Integration(item.board, item.data), join(item.dir, "fake-pi"), undefined, async card => item.board.getCard(card.id)!).tick();
     assert.match(readFileSync(prompt, "utf8"), /none exists for this card yet[^.]*never a finding/);
   } finally { item.close(); }
+});
+
+/**
+ * A pull-request card that already used both reviewer send-backs and whose run is in Review, with a 20-line README so
+ * main and the card can edit it far apart. `origin/main` follows local main, as after a fetch.
+ */
+async function outOfSendBacks(fakePi = (calls: string) => `#!/bin/sh\necho reviewed >> '${calls}'\ncat <<'EVENTS'\n${settle('{"verdict":"needs_human","reason":"Binary files need a person"}')}EVENTS\n`) {
+  const item = fixture();
+  const calls = join(item.dir, "reviews"), piBin = join(item.dir, "fake-pi");
+  writeFileSync(piBin, fakePi(calls));
+  const lines = (edit: (line: string, n: number) => string) => Array.from({ length: 20 }, (_, i) => edit(i ? `line ${i + 1}` : "original", i + 1)).join("\n") + "\n";
+  const commitMain = (file: string, content: string, message: string) => {
+    writeFileSync(join(item.repo, file), content); git(item.repo, "add", file);
+    git(item.repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", message);
+    git(item.repo, "update-ref", "refs/remotes/origin/main", "main");
+  };
+  commitMain("README.md", lines(line => line), "longer readme");
+  pullRequestBoard(item);
+  await new Promise(resolve => setTimeout(resolve, 5));
+  const current = item.reviewedCard(), cardId = current.card.id;
+  writeFileSync(join(current.worktree, "README.md"), lines((line, n) => n === 18 ? "line 18 from the card" : line));
+  for (const id of ["old-1", "old-2"]) item.board.sqlite.prepare("INSERT INTO auto_review_jobs(cardId,runId,state,startedAt,changes) VALUES (?,?,'needs_human','2020-01-01T00:00:00.000Z','[{}]')").run(cardId, id);
+  const integration = new Integration(item.board, item.data), pushed: string[] = [];
+  const auto = new AutoReview(item.board, integration, piBin, () => { throw new Error("must not rerun"); }, async card => { pushed.push(card.id); return card; });
+  return {
+    item, current, cardId, integration, auto, pushed, lines, commitMain,
+    /** Brings the worktree up to date with main, keeping the card's uncommitted work. */
+    upToDate: () => git(current.worktree, "merge", "-q", "--ff-only", "--autostash", "main"),
+    /** Another attempt on the card's worktree: a CI fix, a conflict repair, or a manual retry. */
+    attempt(source: "ci" | "conflict" | null, work: () => void) {
+      const run = item.board.claim(cardId);
+      item.board.attach(run.id, process.pid, current.worktree);
+      if (source) item.board.startCiFix(cardId, run.id, source);
+      work();
+      item.board.finish(run.id, "review");
+      return run;
+    },
+    reviews: () => existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n").length : 0,
+    reviewMetric: () => renderMetrics(item.board.statsInput(), { runs: 0, reviews: 0, pullRequests: 0, work: [] }, "test", blockingStats()).split("\n").filter(line => line.startsWith("topiary_agent_reviews_total")),
+    history: () => cardHistory(item.board.getCard(cardId)!, item.board.listCardEvents(cardId), item.board.listRuns(cardId), item.board.listAutoReviewJobs(cardId)).map(entry => entry.text),
+  };
+}
+
+test("out of reviewer send-backs, a card only main moved under keeps its hand-off and draft pull request; a CI fix is still reviewed", async () => {
+  const f = await outOfSendBacks(), { item, cardId, current } = f;
+  try {
+    await f.auto.tick();
+    assert.equal(f.reviews(), 1);
+    const handedOff = item.board.getAutoReviewJob(current.run.id)!;
+    assert.match(handedOff.handoff, /Binary files need a person/);
+    // Topiary opened the draft pull request for the hand-off.
+    assert.ok(item.board.claimAutoPullRequest(cardId, current.run.id));
+    item.board.recordPullRequest(cardId, { number: 7, url: "https://github.com/example/repo/pull/7", state: "OPEN" });
+    item.board.recordPullRequestPush(cardId, current.run.id);
+    const reviewsCounted = item.board.statsInput().reviews.length, metricBefore = f.reviewMetric();
+    assert.ok(metricBefore.length);
+
+    // Main edits the card's own file far from the card's change, and the card is brought up to date cleanly.
+    f.commitMain("README.md", f.lines((line, n) => n === 2 ? "line 2 from main" : line), "another card");
+    f.upToDate();
+    assert.match(readFileSync(join(current.worktree, "README.md"), "utf8"), /line 2 from main[\s\S]*line 18 from the card/);
+    assert.equal(item.board.requeueAutoReview(cardId, current.run.id), true);
+    await f.auto.tick();
+    assert.equal(f.reviews(), 1, "no new agent review");
+    const kept = item.board.getAutoReviewJob(current.run.id)!;
+    assert.deepEqual({ state: kept.state, handoff: kept.handoff, details: kept.details, cost: kept.cost, requeued: kept.requeued, reusedFrom: kept.reusedFrom }, { state: "needs_human", handoff: handedOff.handoff, details: handedOff.details, cost: handedOff.cost, requeued: 0, reusedFrom: "" });
+    assert.notEqual(kept.fingerprint, handedOff.fingerprint);
+    assert.equal(kept.fingerprint, f.integration.reviewFingerprint(item.board.getCard(cardId)!), "the hand-off now covers the current work");
+    assert.match(item.board.listCardEvents(cardId).at(-1)?.reason ?? "", /^Kept the agent reviewer's hand-off without reviewing again/);
+    const card = item.board.getCard(cardId)!;
+    assert.deepEqual({ wait: card.reviewWait, action: card.reviewAction, pushedRun: card.prPushedRunId }, { wait: null, action: "needs_you", pushedRun: current.run.id }, "the draft stays the person's");
+    assert.deepEqual({ pushed: f.pushed, candidates: item.board.listAutoPullRequestCandidates(), pending: item.board.listPendingHandoffs(item.repo) }, { pushed: [], candidates: [], pending: [] }, "the draft pull request is not touched");
+
+    // A conflict repair that only merges newer main in changes none of the card's own changes either.
+    f.commitMain("third.txt", "third\n", "a third card");
+    const repair = f.attempt("conflict", f.upToDate);
+    await f.auto.tick();
+    assert.equal(f.reviews(), 1, "the repair is not reviewed again");
+    const copied = item.board.getAutoReviewJob(repair.id)!;
+    assert.deepEqual({ state: copied.state, handoff: copied.handoff, cost: copied.cost, agent: copied.agent, changes: copied.changes, reusedFrom: copied.reusedFrom },
+      { state: "needs_human", handoff: handedOff.handoff, cost: 0, agent: "", changes: "", reusedFrom: current.run.id });
+    assert.equal(item.board.reviewerSendBacks(cardId), 2, "a kept hand-off is not another send-back");
+    assert.equal(item.board.statsInput().reviews.length, reviewsCounted, "statistics count no review for the copy");
+    assert.deepEqual(f.reviewMetric(), metricBefore, "neither do metrics");
+    assert.deepEqual(f.history().filter(text => text.startsWith("Agent review of attempt")), ["Agent review of attempt 1 left this for you"], "History reports only the review that ran");
+    assert.match(f.history().at(-1) ?? "", /^Kept the agent reviewer's hand-off on attempt 1 without reviewing again/);
+
+    // A CI fix that merges newer main and only changes whitespace in the card's file is still an edit, and is reviewed.
+    f.commitMain("fourth.txt", "fourth\n", "a fourth card");
+    const fix = f.attempt("ci", () => {
+      f.upToDate();
+      writeFileSync(join(current.worktree, "README.md"), readFileSync(join(current.worktree, "README.md"), "utf8").replace("line 18 from the card", "line 18 from the card  "));
+    });
+    await f.auto.tick();
+    assert.equal(f.reviews(), 2, "the CI fix is reviewed");
+    const reviewed = item.board.getAutoReviewJob(fix.id)!;
+    assert.deepEqual({ details: reviewed.details, cost: reviewed.cost, reusedFrom: reviewed.reusedFrom }, { details: "Agent requested human review: Binary files need a person", cost: 0.03, reusedFrom: "" });
+    assert.equal(item.board.statsInput().reviews.length, reviewsCounted + 1);
+  } finally { item.close(); }
+});
+
+test("a reused hand-off whose attempt then changes is reviewed for real, and History, Statistics and metrics count that review", async () => {
+  const f = await outOfSendBacks(), { item, cardId, current } = f;
+  try {
+    await f.auto.tick();
+    f.commitMain("other.txt", "other\n", "another card");
+    const repair = f.attempt("conflict", f.upToDate);
+    await f.auto.tick();
+    assert.equal(item.board.getAutoReviewJob(repair.id)?.reusedFrom, current.run.id);
+    const counted = item.board.statsInput().reviews.length, metric = f.reviewMetric();
+
+    // The repair's work changes, and main moves again: Topiary brings it up to date and requeues its review.
+    writeFileSync(join(current.worktree, "README.md"), readFileSync(join(current.worktree, "README.md"), "utf8").replace("line 18 from the card", "line 18 changed again"));
+    f.commitMain("third.txt", "third\n", "a third card");
+    f.upToDate();
+    assert.equal(item.board.requeueAutoReview(cardId, repair.id), true);
+    await f.auto.tick();
+    assert.equal(f.reviews(), 2, "the changed attempt is reviewed");
+    const job = item.board.getAutoReviewJob(repair.id)!;
+    assert.deepEqual({ reusedFrom: job.reusedFrom, cost: job.cost }, { reusedFrom: "", cost: 0.03 });
+    assert.ok(f.history().includes("Agent review of attempt 2 left this for you"), "History shows the real review");
+    assert.equal(item.board.statsInput().reviews.length, counted + 1, "Statistics count it");
+    assert.notDeepEqual(f.reviewMetric(), metric, "metrics count it");
+  } finally { item.close(); }
+});
+
+test("a manual retry is reviewed even with the same files, whether or not main moved", async () => {
+  const f = await outOfSendBacks(), { item } = f;
+  try {
+    await f.auto.tick();
+    assert.equal(f.reviews(), 1);
+    f.attempt(null, () => {});
+    await f.auto.tick();
+    assert.equal(f.reviews(), 2, "same files, same main");
+    f.commitMain("other.txt", "other\n", "another card");
+    const retry = f.attempt(null, f.upToDate);
+    await f.auto.tick();
+    assert.equal(f.reviews(), 3, "same files on newer main");
+    assert.equal(item.board.getAutoReviewJob(retry.id)?.reusedFrom, "");
+  } finally { item.close(); }
+});
+
+test("a binary-file hand-off is reused when only main moved, but a reviewer failure is not", async () => {
+  const f = await outOfSendBacks(), { item, cardId, current } = f;
+  try {
+    writeFileSync(join(current.worktree, "logo.bin"), Buffer.from([0, 1, 2, 255, 0, 3]));
+    await f.auto.tick();
+    assert.equal(f.reviews(), 0, "binary files go to a person without the agent");
+    const handedOff = item.board.getAutoReviewJob(current.run.id)!;
+    assert.match(handedOff.handoff, /Binary, symlink, or submodule changes require human review/);
+    f.commitMain("other.txt", "other\n", "another card");
+    f.upToDate();
+    assert.equal(item.board.requeueAutoReview(cardId, current.run.id), true);
+    await f.auto.tick();
+    const kept = item.board.getAutoReviewJob(current.run.id)!;
+    assert.deepEqual({ startedAt: kept.startedAt, handoff: kept.handoff, requeued: kept.requeued }, { startedAt: handedOff.startedAt, handoff: handedOff.handoff, requeued: 0 }, "no new review job");
+    assert.match(item.board.listCardEvents(cardId).at(-1)?.reason ?? "", /^Kept the agent reviewer's hand-off/);
+  } finally { item.close(); }
+
+  const failing = await outOfSendBacks(calls => `#!/bin/sh\necho reviewed >> '${calls}'\necho provider down >&2\nexit 1\n`);
+  try {
+    await failing.auto.tick();
+    assert.equal(failing.reviews(), 1);
+    assert.match(failing.item.board.getAutoReviewJob(failing.current.run.id)!.handoff, /the agent reviewer failed/);
+    failing.commitMain("other.txt", "other\n", "another card");
+    failing.upToDate();
+    assert.equal(failing.item.board.requeueAutoReview(failing.cardId, failing.current.run.id), true);
+    await failing.auto.tick();
+    assert.equal(failing.reviews(), 2, "a failed review is tried again, never reused");
+  } finally { failing.item.close(); }
 });
 
 test("the reviewer prompt asks for one change per kind of problem, and a re-review checks the earlier changes first", () => {
@@ -1124,7 +1425,7 @@ test("the reviewer prompt reaches Pi whole on stdin, past Windows' command-line 
   const changes = Array.from({ length: 10 }, (_, index) => ({ path: `file${index}.ts`, comment: `${"x".repeat(1900)} END${index}` }));
   const item = fixture();
   try {
-    // A long card and report, as the reviewer reads up to 8,000 and 6,000 characters of them.
+    // A long card and report: the reviewer reads the whole body and up to 6,000 characters of the report.
     const { prompt } = await sentBackOnce(item, JSON.stringify({ verdict: "request_changes", reason: "Many problems", changes }), worktree => {
       const card = item.board.listCards(item.repo).find(entry => worktree.endsWith(entry.id))!;
       item.board.updateCard(card.id, { title: card.title, body: "b".repeat(8000), repo: card.repo });

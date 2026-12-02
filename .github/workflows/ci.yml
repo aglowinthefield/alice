@@ -20,6 +20,7 @@ jobs:
     outputs:
       test: ${{ steps.plan.outputs.test }}
       os: ${{ steps.plan.outputs.os }}
+      windows_tree: ${{ steps.plan.outputs.windows_tree }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -31,6 +32,7 @@ jobs:
           else
             echo 'test=true' >> "$GITHUB_OUTPUT"
             echo 'os=["ubuntu-latest","macos-latest","windows-latest"]' >> "$GITHUB_OUTPUT"
+            echo 'windows_tree=true' >> "$GITHUB_OUTPUT"
           fi
 
   test:
@@ -45,8 +47,6 @@ jobs:
         # Each OS splits the test files into three jobs; npm test is nearly all of a job's time. Three, not more, because
         # an account runs at most five macOS jobs at once across every pull request.
         shard: [1, 2, 3]
-    # Windows still has flaky tests, so its job reports without blocking. Drop this once a run of main passes there.
-    continue-on-error: ${{ matrix.os == 'windows-latest' }}
     steps:
       # Keep LF line endings on Windows so `oxfmt --check` in the build matches Linux.
       - run: git config --global core.autocrlf false
@@ -71,3 +71,24 @@ jobs:
           NODE_OPTIONS: --test-shard=${{ matrix.shard }}/3
       - if: matrix.shard == 1
         run: npm run build
+
+  # Stop and the run timeout end a run's whole process tree, which Windows does with a job object. These focused tests
+  # run on Windows for changes to that code (scripts/ci-changes.mjs), even when the full Windows suite above does not.
+  process-tree-windows:
+    name: process tree (windows-latest)
+    needs: plan
+    if: needs.plan.outputs.windows_tree == 'true'
+    runs-on: windows-latest
+    steps:
+      # The worker test commits in a temporary repository.
+      - run: |
+          git config --global user.name "Topiary CI"
+          git config --global user.email "ci@topiary.invalid"
+          git config --global init.defaultBranch main
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: node --import tsx --import ./tests/setup.ts --test --test-force-exit --test-timeout=120000 tests/platform.test.ts tests/kill-tree-callers.test.ts

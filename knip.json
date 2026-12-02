@@ -6,7 +6,9 @@
     "server/pi-shim.mjs",
     "public/sw.js",
     "desktop/connection.{js,css}",
-    "tests/*.test.{ts,tsx,mjs}"
+    "tests/*.test.{ts,tsx,mjs}",
+    "tests/global-setup.ts",
+    "server/migrations/*.ts"
   ],
   "ignore": ["src/components/ui/**"],
   "ignoreBinaries": ["xdotool", "systemd-run"]

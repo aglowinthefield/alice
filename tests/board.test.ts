@@ -1,12 +1,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Board, reportFromOutput, CardChangedError } from "../server/board.js";
+import { Board, CardChangedError } from "../server/board.js";
 import { cardHistory } from "../server/card-history.js";
+import { reportFromOutput } from "../server/migrations/00000000T0000-baseline.js";
 import { emptyAgentModels, validateAgentModels } from "../shared/agent-models.js";
 import { DatabaseSync } from "node:sqlite";
+import { insertCard, preMigrationDatabase } from "./pre-migration.js";
 
 test("a follow-up decision sent from Triage changes nothing once the card has left Triage", () => {
   const dir = mkdtempSync(join(tmpdir(), "topiary-test-"));
@@ -165,13 +169,13 @@ test("a card records where it came from, and older cards get the source their ke
     assert.equal(board.createCard({ title: "Agent", body: "", repo: dir, source: "hermes" }).source, "hermes");
     assert.equal(board.createCard({ title: "Old Hermes", body: "", repo: dir, idempotencyKey: "hermes:t_new" }).source, "hermes", "a key prefix stands in for a missing source");
     assert.equal(board.createCard({ title: "CLI", body: "", repo: dir, idempotencyKey: "plan:x:y", source: "cli" }).source, "cli", "an explicit source wins over the key");
-    const keys = ["hermes:t_1", "plan:card:a", "follow-up:run:0", "sentinel:4:abc:def", "request:issues/comments:9", "topiary-local-1234", "nightly-1", null];
-    const ids = keys.map((key, index) => board.createCard({ title: `Legacy ${index}`, body: "", repo: dir, idempotencyKey: key }).id);
     board.close();
-    const raw = new DatabaseSync(path);
-    raw.exec("UPDATE cards SET source='manual'; PRAGMA user_version = 1");
+    const legacy = join(dir, "legacy.sqlite"), raw = preMigrationDatabase(legacy);
+    const keys = ["hermes:t_1", "plan:card:a", "follow-up:run:0", "sentinel:4:abc:def", "request:issues/comments:9", "topiary-local-1234", "nightly-1", null];
+    const ids = keys.map((idempotencyKey, index) => { insertCard(raw, { id: `legacy-${index}`, repo: dir, idempotencyKey }); return `legacy-${index}`; });
+    raw.exec("PRAGMA user_version = 1");
     raw.close();
-    const migrated = new Board(path);
+    const migrated = new Board(legacy);
     assert.deepEqual(ids.map(id => migrated.getCard(id)!.source), ["hermes", "plan", "follow-up", "sentinel", "pr-comment", "manual", "manual", "manual"]);
     migrated.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -181,15 +185,14 @@ test("job cards left by the removed sentinels are archived once, keeping their o
   const dir = mkdtempSync(join(tmpdir(), "topiary-test-"));
   try {
     const path = join(dir, "board.sqlite");
-    const board = new Board(path);
-    const ids = ["sentinel:4:abc:def", "request:c1", null, "plan:x:y"].map(key => board.createCard({ title: String(key), body: "", repo: dir, idempotencyKey: key }).id);
-    const [fix, request, linked, plain] = ids;
-    board.close();
-    const raw = new DatabaseSync(path);
+    const raw = preMigrationDatabase(path);
     raw.exec("ALTER TABLE cards ADD COLUMN sentinelId TEXT; PRAGMA user_version = 2");
-    raw.prepare("UPDATE cards SET status='review' WHERE id IN (?, ?)").run(fix, plain);
-    raw.prepare("UPDATE cards SET status='failed', sentinelId=NULL WHERE id=?").run(request);
-    raw.prepare("UPDATE cards SET status='done', sentinelId='sentinel-1' WHERE id=?").run(linked);
+    const ids = ["fix", "request", "linked", "plain"], [fix, request, linked, plain] = ids;
+    insertCard(raw, { id: fix, repo: dir, status: "review", idempotencyKey: "sentinel:4:abc:def" });
+    insertCard(raw, { id: request, repo: dir, status: "failed", idempotencyKey: "request:c1" });
+    insertCard(raw, { id: linked, repo: dir, status: "done" });
+    raw.prepare("UPDATE cards SET sentinelId='sentinel-1' WHERE id=?").run(linked);
+    insertCard(raw, { id: plain, repo: dir, status: "review", idempotencyKey: "plan:x:y" });
     raw.close();
     const migrated = new Board(path);
     assert.deepEqual(ids.map(id => migrated.getCard(id)!.status), ["archived", "archived", "archived", "review"]);
@@ -208,19 +211,19 @@ test("settings default to notifications off and persist across restarts", () => 
   const dir = mkdtempSync(join(tmpdir(), "topiary-test-"));
   try {
     const path = join(dir, "board.sqlite"), first = new Board(path);
-    assert.deepEqual(first.getSettings(), { confirmRunStart: false, notifyOnReview: false, cardDetailsLayout: "dialog", theme: "default", density: "default", showCardModels: false, agentModels: emptyAgentModels(), discordWebhookUrl: "", telemetryEnabled: false, maxActiveAgents: 0 });
-    assert.deepEqual(first.updateSettings({ confirmRunStart: true }), { confirmRunStart: true, notifyOnReview: false, cardDetailsLayout: "dialog", theme: "default", density: "default", showCardModels: false, agentModels: emptyAgentModels(), discordWebhookUrl: "", telemetryEnabled: false, maxActiveAgents: 0 });
+    assert.deepEqual(first.getSettings(), { confirmRunStart: false, notifyOnReview: false, cardDetailsLayout: "dialog", theme: "default", density: "default", showCardModels: false, agentModels: emptyAgentModels(), webhookUrl: "", webhookFormat: "json", telemetryEnabled: false, maxActiveAgents: 0 });
+    assert.deepEqual(first.updateSettings({ confirmRunStart: true }), { confirmRunStart: true, notifyOnReview: false, cardDetailsLayout: "dialog", theme: "default", density: "default", showCardModels: false, agentModels: emptyAgentModels(), webhookUrl: "", webhookFormat: "json", telemetryEnabled: false, maxActiveAgents: 0 });
     assert.equal(first.updateSettings({ density: "cozy" }).density, "cozy");
     assert.equal(first.updateSettings({ showCardModels: true }).showCardModels, true);
     assert.equal(first.updateSettings({ showCardModels: false }).showCardModels, false);
     assert.equal(first.updateSettings({ density: "default" }).density, "default");
-    assert.deepEqual(first.updateSettings({ cardDetailsLayout: "side" }), { confirmRunStart: true, notifyOnReview: false, cardDetailsLayout: "side", theme: "default", density: "default", showCardModels: false, agentModels: emptyAgentModels(), discordWebhookUrl: "", telemetryEnabled: false, maxActiveAgents: 0 });
-    assert.deepEqual(first.updateSettings({ theme: "compline", notifyOnReview: true }), { confirmRunStart: true, notifyOnReview: true, cardDetailsLayout: "side", theme: "compline", density: "default", showCardModels: false, agentModels: emptyAgentModels(), discordWebhookUrl: "", telemetryEnabled: false, maxActiveAgents: 0 });
+    assert.deepEqual(first.updateSettings({ cardDetailsLayout: "side" }), { confirmRunStart: true, notifyOnReview: false, cardDetailsLayout: "side", theme: "default", density: "default", showCardModels: false, agentModels: emptyAgentModels(), webhookUrl: "", webhookFormat: "json", telemetryEnabled: false, maxActiveAgents: 0 });
+    assert.deepEqual(first.updateSettings({ theme: "compline", notifyOnReview: true }), { confirmRunStart: true, notifyOnReview: true, cardDetailsLayout: "side", theme: "compline", density: "default", showCardModels: false, agentModels: emptyAgentModels(), webhookUrl: "", webhookFormat: "json", telemetryEnabled: false, maxActiveAgents: 0 });
     first.close();
     const second = new Board(path);
-    assert.deepEqual(second.getSettings(), { confirmRunStart: true, notifyOnReview: true, cardDetailsLayout: "side", theme: "compline", density: "default", showCardModels: false, agentModels: emptyAgentModels(), discordWebhookUrl: "", telemetryEnabled: false, maxActiveAgents: 0 });
-    assert.deepEqual(second.updateSettings({ theme: "light" }), { confirmRunStart: true, notifyOnReview: true, cardDetailsLayout: "side", theme: "light", density: "default", showCardModels: false, agentModels: emptyAgentModels(), discordWebhookUrl: "", telemetryEnabled: false, maxActiveAgents: 0 });
-    assert.deepEqual(second.updateSettings({ theme: "default" }), { confirmRunStart: true, notifyOnReview: true, cardDetailsLayout: "side", theme: "default", density: "default", showCardModels: false, agentModels: emptyAgentModels(), discordWebhookUrl: "", telemetryEnabled: false, maxActiveAgents: 0 });
+    assert.deepEqual(second.getSettings(), { confirmRunStart: true, notifyOnReview: true, cardDetailsLayout: "side", theme: "compline", density: "default", showCardModels: false, agentModels: emptyAgentModels(), webhookUrl: "", webhookFormat: "json", telemetryEnabled: false, maxActiveAgents: 0 });
+    assert.deepEqual(second.updateSettings({ theme: "light" }), { confirmRunStart: true, notifyOnReview: true, cardDetailsLayout: "side", theme: "light", density: "default", showCardModels: false, agentModels: emptyAgentModels(), webhookUrl: "", webhookFormat: "json", telemetryEnabled: false, maxActiveAgents: 0 });
+    assert.deepEqual(second.updateSettings({ theme: "default" }), { confirmRunStart: true, notifyOnReview: true, cardDetailsLayout: "side", theme: "default", density: "default", showCardModels: false, agentModels: emptyAgentModels(), webhookUrl: "", webhookFormat: "json", telemetryEnabled: false, maxActiveAgents: 0 });
     second.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
@@ -234,8 +237,46 @@ test("existing settings databases gain the Default theme without losing preferen
     legacy.exec("INSERT INTO settings VALUES (1, 1, 'side')");
     legacy.close();
     const board = new Board(path);
-    assert.deepEqual(board.getSettings(), { confirmRunStart: true, notifyOnReview: false, cardDetailsLayout: "side", theme: "default", density: "default", showCardModels: false, agentModels: emptyAgentModels(), discordWebhookUrl: "", telemetryEnabled: false, maxActiveAgents: 0 });
+    assert.deepEqual(board.getSettings(), { confirmRunStart: true, notifyOnReview: false, cardDetailsLayout: "side", theme: "default", density: "default", showCardModels: false, agentModels: emptyAgentModels(), webhookUrl: "", webhookFormat: "json", telemetryEnabled: false, maxActiveAgents: 0 });
     board.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+/** A settings table as the Discord-only Topiary left it. */
+function legacyWebhookDatabase(dir: string, discordWebhookUrl: string) {
+  const path = join(dir, "board.sqlite");
+  const legacy = new DatabaseSync(path);
+  legacy.exec("CREATE TABLE settings (id INTEGER PRIMARY KEY CHECK(id=1), confirmRunStart INTEGER NOT NULL, cardDetailsLayout TEXT NOT NULL DEFAULT 'dialog', theme TEXT NOT NULL DEFAULT 'default', discordWebhookUrl TEXT NOT NULL DEFAULT '')");
+  legacy.prepare("INSERT INTO settings(id, confirmRunStart, discordWebhookUrl) VALUES (1, 0, ?)").run(discordWebhookUrl);
+  legacy.close();
+  return path;
+}
+
+test("a blank legacy Discord webhook leaves the general webhook empty in JSON", () => {
+  const dir = mkdtempSync(join(tmpdir(), "topiary-webhook-migration-"));
+  try {
+    const board = new Board(legacyWebhookDatabase(dir, ""));
+    assert.deepEqual([board.getSettings().webhookUrl, board.getSettings().webhookFormat], ["", "json"]);
+    board.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a saved Discord webhook moves over in Discord format, and survives a rollback and a re-upgrade", () => {
+  const dir = mkdtempSync(join(tmpdir(), "topiary-webhook-migration-"));
+  try {
+    const path = legacyWebhookDatabase(dir, "https://discord.com/api/webhooks/1/a");
+    const upgraded = new Board(path);
+    assert.deepEqual([upgraded.getSettings().webhookUrl, upgraded.getSettings().webhookFormat], ["https://discord.com/api/webhooks/1/a", "discord"]);
+    upgraded.updateSettings({ webhookUrl: "https://example.com/hook", webhookFormat: "json" });
+    upgraded.close();
+    // An older Topiary still reads and writes its own column.
+    const rolledBack = new DatabaseSync(path);
+    assert.equal((rolledBack.prepare("SELECT discordWebhookUrl FROM settings WHERE id=1").get() as { discordWebhookUrl: string }).discordWebhookUrl, "https://discord.com/api/webhooks/1/a");
+    rolledBack.exec("UPDATE settings SET discordWebhookUrl='https://discord.com/api/webhooks/2/b' WHERE id=1");
+    rolledBack.close();
+    const reupgraded = new Board(path);
+    assert.deepEqual([reupgraded.getSettings().webhookUrl, reupgraded.getSettings().webhookFormat], ["https://example.com/hook", "json"]);
+    reupgraded.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -247,8 +288,8 @@ test("a Compline database can save Light without losing its preferences", () => 
     old.exec("CREATE TABLE settings (id INTEGER PRIMARY KEY CHECK(id=1), confirmRunStart INTEGER NOT NULL, cardDetailsLayout TEXT NOT NULL, theme TEXT NOT NULL DEFAULT 'default' CHECK(theme IN ('default', 'compline'))); INSERT INTO settings VALUES (1, 1, 'side', 'compline')");
     old.close();
     const board = new Board(path);
-    assert.deepEqual(board.getSettings(), { confirmRunStart: true, notifyOnReview: false, cardDetailsLayout: "side", theme: "compline", density: "default", showCardModels: false, agentModels: emptyAgentModels(), discordWebhookUrl: "", telemetryEnabled: false, maxActiveAgents: 0 });
-    assert.deepEqual(board.updateSettings({ theme: "light" }), { confirmRunStart: true, notifyOnReview: false, cardDetailsLayout: "side", theme: "light", density: "default", showCardModels: false, agentModels: emptyAgentModels(), discordWebhookUrl: "", telemetryEnabled: false, maxActiveAgents: 0 });
+    assert.deepEqual(board.getSettings(), { confirmRunStart: true, notifyOnReview: false, cardDetailsLayout: "side", theme: "compline", density: "default", showCardModels: false, agentModels: emptyAgentModels(), webhookUrl: "", webhookFormat: "json", telemetryEnabled: false, maxActiveAgents: 0 });
+    assert.deepEqual(board.updateSettings({ theme: "light" }), { confirmRunStart: true, notifyOnReview: false, cardDetailsLayout: "side", theme: "light", density: "default", showCardModels: false, agentModels: emptyAgentModels(), webhookUrl: "", webhookFormat: "json", telemetryEnabled: false, maxActiveAgents: 0 });
     board.close();
     const reopened = new Board(path);
     assert.equal(reopened.getSettings().theme, "light");
@@ -265,7 +306,7 @@ test("a database from before Hearth can save it without losing density or models
       INSERT INTO settings VALUES (1, 1, 'side', 'light', 1, '{}', 'cozy');`);
     old.close();
     const board = new Board(path);
-    assert.deepEqual(board.updateSettings({ theme: "hearth" }), { confirmRunStart: true, notifyOnReview: true, cardDetailsLayout: "side", theme: "hearth", density: "cozy", showCardModels: false, agentModels: emptyAgentModels(), discordWebhookUrl: "", telemetryEnabled: false, maxActiveAgents: 0 });
+    assert.deepEqual(board.updateSettings({ theme: "hearth" }), { confirmRunStart: true, notifyOnReview: true, cardDetailsLayout: "side", theme: "hearth", density: "cozy", showCardModels: false, agentModels: emptyAgentModels(), webhookUrl: "", webhookFormat: "json", telemetryEnabled: false, maxActiveAgents: 0 });
     board.close();
     const reopened = new Board(path);
     assert.equal(reopened.getSettings().theme, "hearth");
@@ -281,7 +322,7 @@ test("an older Dark preference maps to the unchanged Default palette", () => {
     old.exec("CREATE TABLE settings (id INTEGER PRIMARY KEY CHECK(id=1), confirmRunStart INTEGER NOT NULL, cardDetailsLayout TEXT NOT NULL, theme TEXT NOT NULL DEFAULT 'dark' CHECK(theme IN ('dark', 'light'))); INSERT INTO settings VALUES (1, 1, 'side', 'dark')");
     old.close();
     const board = new Board(path);
-    assert.deepEqual(board.getSettings(), { confirmRunStart: true, notifyOnReview: false, cardDetailsLayout: "side", theme: "default", density: "default", showCardModels: false, agentModels: emptyAgentModels(), discordWebhookUrl: "", telemetryEnabled: false, maxActiveAgents: 0 });
+    assert.deepEqual(board.getSettings(), { confirmRunStart: true, notifyOnReview: false, cardDetailsLayout: "side", theme: "default", density: "default", showCardModels: false, agentModels: emptyAgentModels(), webhookUrl: "", webhookFormat: "json", telemetryEnabled: false, maxActiveAgents: 0 });
     assert.equal(board.updateSettings({ theme: "compline" }).theme, "compline");
     board.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -491,20 +532,13 @@ test("existing cards become repository boards without losing runs", () => {
 test("older approval tables gain prepared merge columns without losing pending approvals", () => {
   const dir = mkdtempSync(join(tmpdir(), "topiary-test-"));
   try {
-    const path = join(dir, "board.sqlite"), first = new Board(path);
-    const closed = first.createCard({ title: "Collapse", body: "", repo: dir });
-    first.setStatus(closed.id, "ready");
-    const closedRun = first.claim(closed.id);
-    first.finish(closedRun.id, "review");
-    const pending = first.createCard({ title: "Pending", body: "", repo: dir });
-    first.setStatus(pending.id, "ready");
-    const pendingRun = first.claim(pending.id);
-    first.finish(pendingRun.id, "review");
-    first.close();
-    const legacy = new DatabaseSync(path);
+    const path = join(dir, "board.sqlite"), legacy = preMigrationDatabase(path);
+    const closed = { id: "closed" }, pending = { id: "pending" }, pendingRun = { id: "run-pending" };
+    insertCard(legacy, { id: closed.id, repo: dir, status: "done" });
+    insertCard(legacy, { id: pending.id, repo: dir, status: "review" });
+    for (const id of [closed.id, pending.id]) legacy.prepare("INSERT INTO runs(id, cardId, attempt, status, sessionId, startedAt, finishedAt, changedFiles) VALUES (?, ?, 1, 'review', 's', '2026-10-01', '2026-10-01', 1)").run(`run-${id}`, id);
     legacy.exec("DROP TABLE approvals; CREATE TABLE approvals (cardId TEXT PRIMARY KEY, runId TEXT NOT NULL, candidate TEXT NOT NULL)");
     legacy.prepare("INSERT INTO approvals VALUES (?, ?, ?)").run(pending.id, pendingRun.id, "old-commit");
-    legacy.prepare("UPDATE cards SET status='done' WHERE id=?").run(closed.id);
     legacy.close();
 
     const upgraded = new Board(path);
@@ -521,14 +555,9 @@ test("existing repository boards gain removal support on upgrade", () => {
   const dir = mkdtempSync(join(tmpdir(), "topiary-test-"));
   try {
     const path = join(dir, "board.sqlite"), repo = join(dir, "repo");
-    const first = new Board(path);
-    const item = first.addRepo(repo);
-    first.close();
-    const legacy = new DatabaseSync(path);
-    legacy.exec("ALTER TABLE boards RENAME TO boards_new");
-    legacy.exec("CREATE TABLE boards (id TEXT PRIMARY KEY, repo TEXT NOT NULL UNIQUE)");
-    legacy.exec("INSERT INTO boards(id, repo) SELECT id, repo FROM boards_new");
-    legacy.exec("DROP TABLE boards_new");
+    const item = { id: "b1" }, legacy = preMigrationDatabase(path);
+    legacy.exec("DROP TABLE boards; CREATE TABLE boards (id TEXT PRIMARY KEY, repo TEXT NOT NULL UNIQUE)");
+    legacy.prepare("INSERT INTO boards(id, repo) VALUES (?, ?)").run(item.id, repo);
     legacy.close();
     const reopened = new Board(path);
     assert.equal(reopened.getBoard(item.id)?.repo, repo);
@@ -543,22 +572,74 @@ test("existing repository boards gain removal support on upgrade", () => {
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("restart preserves interrupted work as blocked rather than dispatching it again", () => {
+test("restart keeps a run whose Pi process is still running interrupted until it is gone", async () => {
   const dir = mkdtempSync(join(tmpdir(), "topiary-test-"));
+  const pi = spawn(process.execPath, ["-e", "setInterval(() => {}, 1e6)"], { cwd: dir, stdio: "ignore" });
   try {
     const path = join(dir, "board.sqlite");
     const first = new Board(path);
     const card = first.createCard({ title: "A ticket", body: "", repo: dir });
     first.setStatus(card.id, "ready");
-    first.claim(card.id);
+    first.attach(first.claim(card.id).id, pi.pid!, dir);
     first.close();
     const second = new Board(path);
     second.recoverInterruptedRuns();
-    assert.equal(second.listCards()[0]?.status, "interrupted");
+    assert.equal(second.getCard(card.id)?.status, "interrupted");
+    assert.equal(second.isStartQueued(card.id), false);
     assert.throws(() => second.claim(card.id), /interrupted/);
+    assert.throws(() => second.resolveInterrupted(card.id), /may still be running/);
+    pi.kill();
+    await once(pi, "exit");
     assert.equal(second.resolveInterrupted(card.id).status, "failed");
     assert.equal(second.claim(card.id).attempt, 2);
     second.close();
+  } finally { pi.kill(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("restart releases a run whose Pi process is gone and starts it again once", () => {
+  const dir = mkdtempSync(join(tmpdir(), "topiary-test-"));
+  try {
+    const path = join(dir, "board.sqlite");
+    const first = new Board(path);
+    // A PID no process has, and on Linux a live PID (this test's) whose directory isn't the run's worktree.
+    const pids = [4_194_305, ...(process.platform === "linux" ? [process.pid] : [])];
+    const cards = pids.map(pid => {
+      const card = first.createCard({ title: `PID ${pid}`, body: "", repo: dir });
+      first.setStatus(card.id, "ready");
+      first.attach(first.claim(card.id).id, pid, join(dir, "worktree"));
+      return card;
+    });
+    first.close();
+    const second = new Board(path);
+    second.recoverInterruptedRuns();
+    for (const card of cards) {
+      assert.equal(second.getCard(card.id)?.status, "failed", card.title);
+      assert.equal(second.listRuns(card.id)[0]?.status, "interrupted");
+      assert.match(second.listCardEvents(card.id).at(-1)?.reason ?? "", /process is gone, so the card was released/);
+    }
+    // The retry waits for a run slot rather than replaying straight away like a start queued during a drain.
+    assert.deepEqual(second.takeQueuedStarts(), []);
+    assert.deepEqual(second.listSlotQueuedStarts().map(item => [item.card.id, item.why]), cards.map(card => [card.id, "after a server restart cut off attempt 1"]));
+    second.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a second interruption in a row leaves the card in Failed without starting it again", () => {
+  const dir = mkdtempSync(join(tmpdir(), "topiary-test-"));
+  try {
+    const path = join(dir, "board.sqlite");
+    const board = new Board(path);
+    const card = board.createCard({ title: "A ticket", body: "", repo: dir });
+    board.setStatus(card.id, "ready");
+    board.claim(card.id);
+    board.recoverInterruptedRuns();
+    assert.deepEqual(board.listSlotQueuedStarts().map(item => item.card.id), [card.id]);
+    assert.equal(board.claim(card.id).attempt, 2);
+    board.recoverInterruptedRuns();
+    assert.equal(board.getCard(card.id)?.status, "failed");
+    assert.equal(board.isStartQueued(card.id), false);
+    assert.match(board.listCardEvents(card.id).at(-1)?.reason ?? "", /second attempt in a row/);
+    board.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -586,7 +667,7 @@ test("older databases gain inheriting Pi model settings; repository overrides re
     legacy.prepare("INSERT INTO boards(id, repo) VALUES (?, ?)").run("old", dir);
     legacy.close();
     const board = new Board(path);
-    assert.deepEqual(board.getSettings(), { confirmRunStart: true, notifyOnReview: true, cardDetailsLayout: "side", theme: "light", density: "default", showCardModels: false, agentModels: emptyAgentModels(), discordWebhookUrl: "", telemetryEnabled: false, maxActiveAgents: 0 });
+    assert.deepEqual(board.getSettings(), { confirmRunStart: true, notifyOnReview: true, cardDetailsLayout: "side", theme: "light", density: "default", showCardModels: false, agentModels: emptyAgentModels(), webhookUrl: "", webhookFormat: "json", telemetryEnabled: false, maxActiveAgents: 0 });
     assert.deepEqual(board.getBoard("old")?.agentModels, emptyAgentModels());
     assert.deepEqual(board.agentModelFor(dir, "work"), { model: "", thinking: "" });
     assert.throws(() => board.updateSettings({ agentModels: { work: { model: "--version", thinking: "" } } as never }), /model must be/);
@@ -731,10 +812,8 @@ test("creating cards from a plan records their ids and refuses a second set", ()
 test("the four old priority levels move to their numeric values once", () => {
   const path = join(mkdtempSync(join(tmpdir(), "topiary-priority-")), "board.db");
   const repo = "/tmp/priority-repo";
-  const first = new Board(path);
-  const ids = [-1, 0, 1, 2].map(priority => first.createCard({ title: `p${priority}`, body: "", repo }).id);
-  const db = new DatabaseSync(path);
-  [-1, 0, 1, 2].forEach((priority, index) => db.prepare("UPDATE cards SET priority=? WHERE id=?").run(priority, ids[index]));
+  const db = preMigrationDatabase(path);
+  const ids = [-1, 0, 1, 2].map(priority => { insertCard(db, { id: `p${priority}`, repo, priority }); return `p${priority}`; });
   db.exec("PRAGMA user_version = 0");
   db.close();
   const migrated = new Board(path);

@@ -3,13 +3,13 @@ version: alpha
 name: Topiary
 description: A dense, quiet board for running coding agents across repos, used all day on desktop, web and iOS.
 colors:
-  primary: "#151417"
-  light-paper: "#F8F8F7"
-  light-raised: "#FFFFFF"
-  light-ink: "#151417"
-  light-ink-muted: "#5D5966"
-  light-ink-faint: "#8E8A96"
-  light-hairline: "#C4C1C9"
+  primary: "#232822"
+  light-paper: "#F5F9F4"
+  light-raised: "#FEFFFD"
+  light-ink: "#232822"
+  light-ink-muted: "#555F52"
+  light-ink-faint: "#869084"
+  light-hairline: "#BFC5BD"
   light-pen: "#3049B8"
   light-pen-wash: "#EBEDF6"
   light-status-neutral: "#626B72"
@@ -19,20 +19,23 @@ colors:
   light-status-danger: "#9D3038"
   light-status-warning: "#926621"
   light-status-other: "#5E5675"
-  light-code: "#efeef0"
+  light-code: "#eef1ed"
   light-selection: "#c8d6e0"
   light-diff-add: "#e1f2e6"
   light-diff-add-text: "#184a30"
   light-diff-remove: "#fae6e7"
   light-diff-remove-text: "#882b34"
-  dark-paper: "#121214"
-  dark-raised: "#1B1B1F"
-  dark-ink: "#EEEDF0"
-  dark-ink-muted: "#A6A3B0"
-  dark-ink-faint: "#77737F"
-  dark-hairline: "#3E3D44"
-  dark-pen: "#8C9BEA"
-  dark-pen-wash: "#1E2030"
+  light-grow-dark: "#2C5139"
+  light-grow-mid: "#3F7350"
+  light-grow-light: "#568C66"
+  dark-paper: "#22282C"
+  dark-raised: "#2E383C"
+  dark-ink: "#D3C6AA"
+  dark-ink-muted: "#9DA9A0"
+  dark-ink-faint: "#859289"
+  dark-hairline: "#495156"
+  dark-pen: "#7FBBB3"
+  dark-pen-wash: "#384B55"
   dark-status-neutral: "#8B919A"
   dark-status-attention: "#D4CCB4"
   dark-status-info: "#B4BCC4"
@@ -40,17 +43,20 @@ colors:
   dark-status-danger: "#CDACAC"
   dark-status-warning: "#C6AD89"
   dark-status-other: "#ABA5BD"
-  dark-code: "#1b1b1f"
+  dark-code: "#2e383c"
   dark-selection: "#676d77"
   dark-diff-add: "#193529"
   dark-diff-add-text: "#b6e5c5"
   dark-diff-remove: "#3b2528"
   dark-diff-remove-text: "#f0b5b5"
+  dark-grow-dark: "#5A7148"
+  dark-grow-mid: "#7F9B62"
+  dark-grow-light: "#A7C080"
 typography:
   display:
-    fontFamily: Rampart One, ui-sans-serif, system-ui, sans-serif
-    fontSize: 76px
-    fontWeight: 400
+    fontFamily: Fraunces Variable, Georgia, serif
+    fontSize: 48px
+    fontWeight: 500
     lineHeight: 1
     letterSpacing: -0.02em
   body:
@@ -75,7 +81,7 @@ typography:
     lineHeight: 1.3
     letterSpacing: 0.1em
   pen:
-    fontFamily: Hachi Maru Pop, cursive
+    fontFamily: Inter, ui-sans-serif, system-ui, sans-serif
     fontSize: 15px
     fontWeight: 400
     lineHeight: 1.5
@@ -108,19 +114,18 @@ components:
     backgroundColor: "{colors.light-ink}"
     textColor: "{colors.light-paper}"
     rounded: "{rounded.house}"
-  bubble:
-    backgroundColor: "{colors.light-paper}"
+  pen-line:
     textColor: "{colors.light-pen}"
     typography: "{typography.pen}"
 ---
 
 # Topiary design
 
-Topiary follows the `house-style` skill and takes its parts from the [@house registry](https://aglowinthefield.github.io/house/). This file records Topiary's values and the places it goes beyond or departs from that skill. The values live in `src/styles/house.css` (vendored), `src/theme-palettes.css` and `src/style.css`; update this file with them.
+Topiary follows the `house-style` skill and takes its parts from the [@house registry](https://aglowinthefield.github.io/house/). This file records Topiary's values and the places it goes beyond or departs from that skill. Its default look is house-topiary, the house style made quieter and greener, in `src/styles/house-topiary.css` on top of the vendored `src/styles/house.css`. Other values live in `src/theme-palettes.css` and `src/style.css`; update this file with them.
 
 ## Overview
 
-A tool Tom keeps open all day to dispatch, watch and review agent work across repos. It reads like Linear's issue board crossed with a macOS sidebar app, printed in ink on paper: compact rows, quiet neutrals, colour only for card status and diffs, and a blue pen for Topiary's own voice.
+A tool its operator keeps open all day to dispatch, watch and review agent work across repos. It reads like Linear's issue board crossed with a macOS sidebar app, printed in ink on paper: compact rows, quiet neutrals, colour only for card status and diffs, and a pen colour for Topiary's own voice. House draws Topiary as a girl with a speech bubble and a handwriting face; house-topiary keeps none of that, and its one drawing is the grow mark.
 
 ## The registry
 
@@ -128,7 +133,7 @@ A tool Tom keeps open all day to dispatch, watch and review agent work across re
 
 ## Colors
 
-Default is the house palette: paper and ink in light, the same print inverted in dark. The primary colour is ink. Pen marks focus rings and Topiary's own marks; status tones mark lane icons, card stripes and badges, with the label beside them in ink. Code, diff and syntax colours have no house role, so Topiary keeps its own (syntax after GitHub's).
+Default is the house-topiary palette. Light keeps house's lightness with the neutrals turned from a faint violet to a faint sage, and ink lifted off black. Dark follows Everforest's dark hard: its warm beige ink on blue-grey paper set between Everforest's `bg_dim` and `bg0`, and its blue-green as the pen, since house's blue fell under 5.5:1 there. Status tones stay house. The primary colour is ink. Pen marks focus rings and Topiary's own marks; status tones mark lane icons, card stripes and badges, with the label beside them in ink. Code, diff and syntax colours have no house role, so Topiary keeps its own (syntax after GitHub's).
 
 Card statuses map onto the house tones: Triage and Done neutral, Ready attention, Running info, Review success, Failed danger, Interrupted warning, Archived other. `statusTone` in `src/model.ts` and the `--status-*` variables in `src/style.css` hold the same map.
 
@@ -136,7 +141,7 @@ Users can switch palettes in Settings: Default, Compline, Hearth, Gruvbox and No
 
 ## Typography
 
-Inter for the interface, system monospace for code, IDs and paths. Each page has at most one display title in Rampart One at 76px. Dates, tallies and section heads under it are small print: 11px tracked monospace capitals in the muted ink. Topiary speaks in Hachi Maru Pop, in pen, and never sets labels, buttons or data in it. Sidebar sizes are fixed (13px items, 11px metadata) and ignore the density setting; everything else scales with it.
+Inter for the interface, system monospace for code, IDs and paths. Each page has at most one display title in Fraunces at 48px, weight 500, fully soft (`SOFT` 100). Only its soft subset loads. Dates, tallies and section heads under it are small print: 11px tracked monospace capitals in the muted ink. Topiary speaks in the pen colour, set in Inter like everything else. Sidebar sizes are fixed (13px items, 11px metadata) and ignore the density setting; everything else scales with it.
 
 ## Layout
 
@@ -154,11 +159,13 @@ House parts use `--radius-house`, 3px, and so do the board, the card dialog, Sta
 
 Built on the house parts (Radix underneath) with Lucide icons. Buttons come in four weights: main (solid ink, one per view), row (outlined with a 2px hard shadow, repeated on every row), secondary (outlined) and text (underlined). Dialogs fade in over 160 ms and pop over 180 ms, and close without an exit animation; view transitions are off.
 
-Today follows the hub's reference build: the date in small print over the display title, the tallies, the capture field, then ruled small-print section heads over dense rows. Topiary's line drawing stands at the right, cropped by the page edge, and says one thing in a pen bubble: which stale card has waited longest. The pen circles that card's age and stars cards twice past their board's stale threshold. Topiary and her bubble only show once the page is wide enough that they cover nothing.
+Today opens with the date in small print over the display title, the tallies, one pen line naming the stale card that has waited longest, and the capture field. Below, two columns under ruled small-print heads: what needs you on the left (stale reviews with Approve, Run again and Close at the right of each row, then the rest of Needs you, then Agent approved) and what is live on the right (In progress, then Finished since your last visit). Below 64rem of content width the right column drops under the left. The pen circles the oldest card's age and stars cards twice past their board's stale threshold. A running card in progress carries the grow mark (`src/grow.tsx`): a 16px pixel hedge that grows a few leaves a frame, is clipped row by row into a ball, cube, cone or stacked balls while clippings fall, then drops its leaves. It steps at 12.5 frames a second in the four hedge greens, and holds still under reduced motion.
 
-The board, Statistics, Logs and Settings open the same way through `PageHeader` (`src/page-header.tsx`): small print above the display title, small-print tallies below it, the page's controls at the right. The board's small print names how Approve integrates and links the remote; its tallies count cards by lane and the last 24 hours' spend. No figure, bubble or star leaves Today. Elsewhere the pen marks only the current sidebar entry, the current settings category and the current card tab.
+Setup, shown while there are no boards, is built the same way: "First run" in small print over the display title, then ruled sections for the checks, the repository and a first card. Each check is a dense row with its status badge; a problem's fix sits under it with commands set as code, selected whole in one click. A pen line under the title names the next step.
 
-Each lane heads with a status Badge ruled across to its count, as Today heads its sections. A card is a button holding a house Card. Only your review (success) and failures (danger) get the status stripe, since the lane already names every other status. States on a card are Badges, with a hollow dot while something still moves; the failure summary is one line in the danger tone; repo, turns and age sit in small print. A new card is outlined in pen. Notices above the lanes are Cards toned warning or danger.
+The board, Statistics, Logs and Settings open the same way through `PageHeader` (`src/page-header.tsx`), in two lines: small print above, then the display title with the page's controls at its right. The board's small print names how Approve integrates, links the remote, and gives auto pickup and the last 24 hours' spend; lane counts stay on the lanes. Only Today has stars and a circled age. Elsewhere the pen marks only the current sidebar entry, the current settings category and the current card tab.
+
+Each lane heads with a status Badge ruled across to its count, as Today heads its sections. A card is a button holding a house Card, edged in hairline instead of ink. Only failures (danger) get the status stripe, since the lane and the card's badges already name every other status, your review included. States on a card are Badges, with a hollow dot while something still moves; the failure summary is one line in the danger tone; repo, turns and age sit in small print. A new card is outlined in pen. Notices above the lanes are Cards toned warning or danger.
 
 The card dialog stays on the house dialog through `src/dialog.tsx`, which renders DialogPanel's surface inside a portal with focus handling. Its status is a Badge, its sections are house Tabs, and its report, live status, reviews and errors are Cards.
 
@@ -172,7 +179,7 @@ The Windows desktop app has no native frame. A 32px title bar row in the sidebar
 
 ## Do's and Don'ts
 
-- Do keep live progress motion: the orbit on a card whose agent is working, the slow breathe on one waiting, the pulse on cards that move along during a drag. These are Topiary's spinner equivalents and stop under reduced motion.
+- Do keep live progress motion: the orbit on a card whose agent is working, the slow breathe on one waiting, the pulse on cards that move along during a drag, the grow mark in Today. These are Topiary's spinner equivalents and stop under reduced motion.
 - Don't add new looping motion beyond progress indicators.
 - Do keep the sidebar at its fixed sizes when changing density.
 - Don't use type below 11px. Small print and sidebar metadata sit at that floor.

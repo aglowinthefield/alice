@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { chromium } from "playwright";
-import { createServer } from "vite";
+import { createServer } from "./vite.js";
 import { emptyAgentModels } from "../shared/agent-models.js";
 
 test("a repository's Card retries model is saved with its other models and is not in global Settings", async () => {

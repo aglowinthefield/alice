@@ -1,20 +1,17 @@
-import { execFile, execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
+import { execFileSync } from "./blocking.js";
 import { cpSync, existsSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 
 // Updates for a hosted Topiary checkout. A timer fetches origin/main (scripts/update.sh); this lists what the fetch
 // brought in, plus anything merged into the checked-out main since the server started (approving a card merges it
-// locally), so the UI can show a changelog. It installs only on request.
+// locally), so the UI can show a changelog.
 // An update that touches only the browser UI swaps the new build in at once. Anything the server process runs (its
 // own files, the src modules it imports, dependencies, scripts) needs a restart, which the caller does after
-// draining active runs.
+// draining active runs; the timer installs those only while nothing is running.
 
-export type UpdateCommit = { sha: string; subject: string };
-/**
- * `restart`: whether installing the pending commits restarts the server (and so waits for active runs).
- * `ui`: the commit the served UI was built from; it changes when a UI-only update is swapped in, so open pages reload.
- */
-export type UpdateState = { commits: UpdateCommit[]; installing: boolean; error: string | null; restart: boolean; ui: string | null };
+export type { UpdateCommit, UpdateState } from "../shared/api.js";
+import type { UpdateCommit, UpdateState } from "../shared/api.js";
 type Install = () => Promise<void>;
 
 /** Runs `scripts/update.sh install` (fast-forward, npm install, UI build into dist-next) in `root`. */
@@ -46,7 +43,7 @@ export class Updates {
     private onInstalled: () => void,
     private onUiInstalled: () => void = () => promoteStagedUi(root, { keepOldAssets: true }),
   ) {
-    this.serverHead = this.installedHead = this.revParse("HEAD");
+    this.serverHead = this.installedHead = this.revParse("updates.constructor.rev-parse", "HEAD");
     this.serverFiles = serverModules(root);
   }
 
@@ -60,11 +57,11 @@ export class Updates {
    */
   refresh(): void {
     try {
-      if (this.git("rev-parse", "--abbrev-ref", "HEAD") !== "main") { this.commits = []; this.restart = false; return; }
+      if (this.git("updates.refresh.rev-parse", "rev-parse", "--abbrev-ref", "HEAD") !== "main") { this.commits = []; this.restart = false; return; }
       // Newest first: what origin/main would bring in, then what was merged locally since startup. Merge commits are
       // left out: approving a card adds a "Merge card:" commit on top of the card's own, which would list it twice.
       const ranges = [this.originMain() && "HEAD..refs/remotes/origin/main", this.installedHead && `${this.installedHead}..HEAD`];
-      const log = ranges.filter((range): range is string => !!range).map(range => this.git("log", "--no-merges", "--format=%h%x09%s", range)).filter(Boolean).join("\n");
+      const log = ranges.filter((range): range is string => !!range).map(range => this.git("updates.refresh.log", "log", "--no-merges", "--format=%h%x09%s", range)).filter(Boolean).join("\n");
       // A reworked card lands one commit per attempt under the same subject; list it once, under the newest.
       const seen = new Set<string>();
       this.commits = (log ? log.split("\n") : []).flatMap(line => {
@@ -84,14 +81,14 @@ export class Updates {
   }
 
   /**
-   * The update timer's tick: re-reads what is pending and installs it straight away when it is UI-only. Updates that
-   * need a restart wait for someone to ask, since they pause new runs. A failed automatic install is not retried
-   * until something new lands.
+   * The update timer's tick: re-reads what is pending and installs it straight away when it is UI-only, or when
+   * `idle` says nothing is running. A restart while work runs would pause new runs until it drains, so that waits
+   * for someone to ask. A failed automatic install is not retried until something new lands.
    */
-  async poll(): Promise<void> {
+  async poll(idle = false): Promise<void> {
     if (this.installing) return;
     this.refresh();
-    if (this.commits.length === 0 || this.restart) return;
+    if (this.commits.length === 0 || (this.restart && !idle)) return;
     if (this.target() === this.failedTarget) return;
     await this.apply();
     // Read after the attempt: a fast-forward can land before the build fails.
@@ -135,7 +132,7 @@ export class Updates {
       console.error(`UI update failed: ${this.error}`);
       return;
     }
-    this.installedHead = this.revParse("HEAD");
+    this.installedHead = this.revParse("updates.run.rev-parse", "HEAD");
     this.installing = false;
     console.log(`Installed UI-only update (${count}); no restart needed.`);
     this.refresh();
@@ -144,21 +141,21 @@ export class Updates {
   /** Whether moving from the running server's commit to `target` changes anything the server process loads. */
   private needsRestart(target: string): boolean {
     if (!this.serverHead) return true;
-    const changed = this.git("diff", "--name-only", this.serverHead, target).split("\n").filter(Boolean);
+    const changed = this.git("updates.needsRestart.diff", "diff", "--name-only", this.serverHead, target).split("\n").filter(Boolean);
     return changed.some(path => !uiOnly(path, this.serverFiles));
   }
 
   /** What an install would land on: the fetched origin/main and the checked-out HEAD. */
-  private target(): string { return `${this.originMain() ?? ""}:${this.revParse("HEAD") ?? ""}`; }
+  private target(): string { return `${this.originMain() ?? ""}:${this.revParse("updates.target.rev-parse", "HEAD") ?? ""}`; }
 
-  private originMain(): string | null { return this.revParse("refs/remotes/origin/main"); }
+  private originMain(): string | null { return this.revParse("updates.originMain.rev-parse", "refs/remotes/origin/main"); }
 
-  private revParse(ref: string): string | null {
-    try { return this.git("rev-parse", "--verify", "-q", ref); } catch { return null; }
+  private revParse(site: string, ref: string): string | null {
+    try { return this.git(site, "rev-parse", "--verify", "-q", ref); } catch { return null; }
   }
 
-  private git(...args: string[]): string {
-    return execFileSync("git", ["-C", this.root, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  private git(site: string, ...args: string[]): string {
+    return execFileSync(site, "git", ["-C", this.root, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
   }
 }
 

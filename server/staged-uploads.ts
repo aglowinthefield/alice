@@ -1,7 +1,11 @@
 import { mkdirSync, renameSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
+import type { Board, Card } from "./board.js";
+import { attachmentPath } from "./attachments.js";
+import type { StagedUpload as StagedUploadWire } from "../shared/api.js";
 
-export type StagedUpload = { id: string; repo: string; name: string; type: string; size: number };
+/** A staged upload as the API answers it, and the board's repository it was uploaded to. */
+export type StagedUpload = StagedUploadWire & { repo: string };
 
 /**
  * Files uploaded for a card that doesn't exist yet. The new-card dialog uploads them first, then the create that lists
@@ -37,30 +41,46 @@ export class StagedUploads {
   }
 
   /**
-   * Runs `create`, which moves each upload's file onto the card with `move`. Once `create` returns, those uploads are
-   * used up. If it throws, every file it moved goes back, so the same draft can try again.
+   * Runs `create`, which moves each upload's file onto the card with `move` before it commits, so a file that can't be
+   * moved makes no card. If `create` throws, every file it moved goes back, so the same draft can try again. Once it
+   * returns, the card holds those files and nothing here moves them again: an upload folder that can't be removed is
+   * left for the startup sweep.
    */
   attach<T>(create: (move: (upload: StagedUpload, to: string) => void) => T): T {
     const moved: { id: string; from: string; to: string }[] = [];
+    let result: T;
     try {
-      const result = create((upload, to) => {
+      result = create((upload, to) => {
         const from = this.path(upload.id, upload.name);
         mkdirSync(dirname(to), { recursive: true, mode: 0o700 });
         renameSync(from, to);
         moved.push({ id: upload.id, from, to });
       });
-      for (const { id } of moved) this.drop(id);
-      return result;
     } catch (error) {
       for (const { from, to } of moved.reverse()) {
         try { renameSync(to, from); } catch { /* The file stays on the card's folder, where the startup sweep finds it. */ }
       }
       throw error;
     }
+    for (const { id } of moved) this.drop(id);
+    return result;
   }
 
   private drop(id: string) {
     this.items.delete(id);
-    rmSync(join(this.root, id), { recursive: true, force: true });
+    try { rmSync(join(this.root, id), { recursive: true, force: true }); } catch { /* The startup sweep removes it. */ }
   }
+}
+
+/**
+ * Makes a card with these uploads attached in the card's own transaction, so it is made with every file or not at all:
+ * a file that can't be moved, or any failure before the commit, leaves no card and puts the files back for a retry.
+ */
+export function createWithUploads(board: Board, staged: StagedUploads, dataDir: string, input: Omit<Parameters<Board["createCard"]>[0], "inTransaction">, uploads: StagedUpload[]): Card {
+  return staged.attach(move => board.createCard({ ...input, inTransaction: made => {
+    for (const upload of uploads) {
+      board.addAttachment({ id: upload.id, cardId: made.id, name: upload.name, type: upload.type, size: upload.size });
+      move(upload, attachmentPath(dataDir, { cardId: made.id, id: upload.id, name: upload.name }));
+    }
+  } }));
 }

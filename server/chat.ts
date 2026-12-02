@@ -1,16 +1,16 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { mkdirSync, readdirSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
-import { command, killTree } from "./platform.js";
+import { killTree, spawnTree } from "./platform.js";
 import { settledReply } from "./agent.js";
 import { piModelArgs } from "../shared/agent-models.js";
 import { publishChatImages } from "./chat-images.js";
 import { pendingSecretLength, redact, redactedTail, redactValue } from "./secrets.js";
-import type { Board, Card, Chat, ChatMessage, ChatPart, RepoBoard } from "./board.js";
+import type { Board, Card, ChatMessage, ChatPart, RepoBoard } from "./board.js";
 
 /** The reply being written: the parts so far. Null when the chat is idle. */
-export type ChatLive = { startedAt: string; parts: ChatPart[] } | null;
-export type ChatEvent = { type: "live"; live: ChatLive } | { type: "message"; message: ChatMessage } | { type: "chat"; chat: Chat };
+export type { ChatEvent, ChatLive } from "../shared/api.js";
+import type { ChatEvent, ChatLive } from "../shared/api.js";
 
 /**
  * Live parts reach the UI before they are stored, so they are redacted here too. The part still being written also
@@ -116,7 +116,7 @@ export function parseTopic(stream: string): string {
 export function writeTopic(piBin: string, cwd: string, models: string[], message: string): Promise<string> {
   const args = ["--print", "--mode", "json", "--no-session", "--no-tools", "--no-mcp", "--no-skills", "--no-context-files", "--thinking", "off", ...models, "--", topicPrompt(message)];
   return new Promise((resolve, reject) => {
-    const child = spawn(...command(piBin, args), { cwd, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, IMPRESSION_SESSION: "off" } });
+    const child = spawnTree(piBin, args, { cwd, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, IMPRESSION_SESSION: "off" } });
     let stdout = "", stderr = "";
     const timer = setTimeout(() => killTree(child), 60_000);
     child.stdout?.on("data", (chunk: Buffer) => { stdout += chunk.toString(); if (stdout.length > 200_000) killTree(child); });
@@ -206,7 +206,7 @@ export class Chats {
     this.name(repoBoard, chatId, message);
     const prompt = chatSystemPrompt(repoBoard, this.board.listCards(repoBoard.repo), this.options.cli);
     const args = ["--print", "--mode", "json", "--session-dir", this.options.sessionDir, "--session-id", chatId, "--append-system-prompt", prompt, ...piModelArgs(chat), "--", message];
-    const child = spawn(...command(this.options.piBin, args), { cwd: repoBoard.repo, env: this.options.env, stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32" });
+    const child = spawnTree(this.options.piBin, args, { cwd: repoBoard.repo, env: this.options.env, stdio: ["ignore", "pipe", "pipe"] });
     const turn: Turn = { child, live: { startedAt: saved.createdAt, parts: [] }, stopped: false };
     this.turns.set(chatId, turn);
     this.emit(chatId, { type: "live", live: turn.live });
@@ -297,8 +297,6 @@ export class Chats {
   }
 
   shutdown() { for (const id of this.turns.keys()) this.stop(id); }
-  /** Replies in progress, which a planned restart waits for. */
-  get activeCount() { return this.turns.size; }
   /** Resolves once no reply is running. The caller stops new messages first. */
   drain(): Promise<void> { return this.turns.size ? new Promise(resolve => this.idleWaiters.push(resolve)) : Promise.resolve(); }
 }

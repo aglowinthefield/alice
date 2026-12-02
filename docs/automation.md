@@ -19,7 +19,7 @@ The server starts Ready cards for you, highest priority first, then oldest first
 
 ## Unattended review
 
-A separate Pi agent reviews finished cards without you. On a local board an approved card waits for your **Approve**, and on a [GitHub pull request](github.md) board Topiary opens the PR and GitHub decides the merge. The one exception is an automatic [conflict repair on a local board](#conflict-repair-on-local-boards), which merges into local `main` once the reviewer approves it.
+A separate Pi agent reviews finished cards without you. On a local board an approved card waits for your **Approve**, and on a [GitHub pull request](github.md) board Topiary opens the PR and can merge it under the board's **Merge automatically** [rules](github.md). The one exception is an automatic [conflict repair on a local board](#conflict-repair-on-local-boards), which merges into local `main` once the reviewer approves it.
 
 ```mermaid
 flowchart LR
@@ -27,6 +27,7 @@ flowchart LR
   C -- request_changes --> S[Sent back to the implementer<br/>at most twice]
   C -- approve, local board --> H[Waits for your Approve]
   C -- approve, pull-request board --> P[Pushes and opens the PR]
+  P -. Merge automatically, checks pass .-> M[Merges the PR]
   C -. needs a person or unclear verdict .-> H
 ```
 

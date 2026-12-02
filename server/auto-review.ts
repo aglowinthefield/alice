@@ -398,7 +398,8 @@ export class AutoReview {
         console.error(`Auto-review left card ${card.id} for a human: ${verdict.verdict}`);
         return;
       }
-      const checks = { humanChecks: verdict.humanChecks };
+      // The tree is what automatic merging later matches against the PR head (delivery/I5), so a re-push needs a new approval.
+      const checks = { humanChecks: verdict.humanChecks, approvedTree: reviewed.tree };
       // The work is verified unchanged, so a failed draft or push below still leaves this list for the person.
       approvedChecks = verdict.humanChecks;
       // On a local board, and on a pull-request board where Topiary cannot push, the agent's approval is advice and the

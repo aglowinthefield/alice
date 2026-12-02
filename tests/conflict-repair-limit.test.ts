@@ -54,7 +54,7 @@ test("github-pr: a conflict repair that merged main is repaired again when main 
       f.setPrs([{ ...pr, headRefOid: fixed, mergeable: "CONFLICTING", statusCheckRollup: [] }]);
     }
     await sync.syncBoard(f.repoBoard.id);
-    await waitFor(() => f.board.listRuns(card.id)[0].attempt === 6);
+    await waitFor(() => f.board.listRuns(card.id)[0].attempt === 6 && f.board.listRuns(card.id)[0].status === "review");
     const after = f.board.getCard(card.id)!;
     assert.equal(after.conflictRepairs, 5, "a fifth repair started");
     assert.equal(after.conflictRepairFailures, 0, "none failed");
@@ -77,7 +77,7 @@ test("github-pr: a conflict repair that rewrote the files to fit main without me
     mainEdits(f, "feature.txt", "main 2\n");
     f.setPrs([{ ...pr, headRefOid: fixed, mergeable: "CONFLICTING", statusCheckRollup: [] }]);
     await sync.syncBoard(f.repoBoard.id);
-    await waitFor(() => f.board.listRuns(card.id)[0].attempt === 3);
+    await waitFor(() => f.board.listRuns(card.id)[0].attempt === 3 && f.board.listRuns(card.id)[0].status === "review");
     const after = f.board.getCard(card.id)!;
     assert.equal(after.conflictRepairs, 2, "a second repair started");
     assert.equal(after.conflictRepairFailures, 0, "the first repair resolved its conflict");

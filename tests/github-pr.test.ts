@@ -511,7 +511,7 @@ test("github-pr with Worktrunk: wt removes a squash-merged Done card and rebases
     await approve(f, card.id);
     const [pr] = f.prs().filter(item => item.headRefName === `topiary/${card.id}`);
     const merge = f.squashMerge(`topiary/${card.id}`);
-    f.setPrs([{ ...pr, state: "MERGED", mergedAt: new Date().toISOString(), mergeCommit: { oid: merge } }]);
+    f.setPrs([{ ...pr, state: "MERGED", mergedAt: new Date().toISOString(), mergeCommit: { oid: merge }, headRefOid: git(f.origin, "rev-parse", `topiary/${card.id}`) }]);
     await f.sync.syncBoard(f.repoBoard.id);
     assert.equal(f.board.getCard(card.id)?.status, "done", f.board.getBoard(f.repoBoard.id)?.integrationError);
     assert.equal(existsSync(worktree), false, "wt removed the worktree");

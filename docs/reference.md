@@ -2,9 +2,9 @@
 
 How Topiary works on the board: cards, dependencies, review and merge. For an overview, see the [README](../README.md).
 
-Topiary is a local kanban board that hands coding tasks to Pi agents, one Git worktree per card. Nothing reaches your `main` branch until you approve it, apart from an agent-approved [conflict repair](automation.md#conflict-repair-on-local-boards).
+Topiary is a local kanban board that hands coding tasks to Pi agents, one Git worktree per card. Nothing reaches your `main` branch until you approve it, apart from an agent-approved [local conflict repair](automation.md#conflict-repair-on-local-boards) or an [automatic pull request merge](github.md).
 
-New boards start with [unattended review](automation.md#unattended-review) on. On a GitHub pull request board, an agent reviewer's approval pushes `topiary/<card>` and opens a PR without you; turn review off in the board's settings to stop that. On a local board, an agent-approved conflict repair merges into local `main` without you. Apart from that, Topiary doesn't push, deploy, or write to an issue tracker unless you turn it on. PRs open only on GitHub pull request boards, and a board can opt in to pushing `main` after each local merge (see [Reviewing and merging](#reviewing-and-merging)).
+New boards start with [unattended review](automation.md#unattended-review) on. On a GitHub pull request board, an agent reviewer's approval pushes `topiary/<card>` and opens a PR without you. With **Merge automatically** on (the default), Topiary can also merge it after checks pass. Turn that setting off to keep the merge manual. On a local board, an agent-approved conflict repair merges into local `main` without you. Apart from that, Topiary doesn't push, deploy, or write to an issue tracker unless you turn it on. PRs open only on GitHub pull request boards, and a board can opt in to pushing `main` after each local merge (see [Reviewing and merging](#reviewing-and-merging)).
 
 ## Contents
 

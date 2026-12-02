@@ -1346,6 +1346,24 @@
                       "autoMergePausedSha": {
                         "type": "string"
                       },
+                      "mergeMethod": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "enum": [
+                              "direct",
+                              "mergify",
+                              "trunk"
+                            ]
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "mergeMethodChosen": {
+                        "type": "boolean"
+                      },
                       "autoPullRequestEnabled": {
                         "type": "boolean"
                       },
@@ -1459,6 +1477,8 @@
                       "pushMainAfterMerge",
                       "autoMergeEnabled",
                       "autoMergePausedSha",
+                      "mergeMethod",
+                      "mergeMethodChosen",
                       "autoPullRequestEnabled",
                       "autoPullRequestEnabledAt",
                       "sharedCaches",
@@ -1810,6 +1830,38 @@
             }
           }
         ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "url": {
+                    "type": "string"
+                  },
+                  "method": {
+                    "type": "string",
+                    "enum": [
+                      "direct",
+                      "mergify",
+                      "trunk"
+                    ]
+                  },
+                  "head": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{40}$"
+                  }
+                },
+                "required": [
+                  "url",
+                  "method",
+                  "head"
+                ]
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "OK",
@@ -1818,13 +1870,18 @@
                 "schema": {
                   "type": "object",
                   "properties": {
-                    "ok": {
-                      "type": "boolean",
-                      "const": true
+                    "outcome": {
+                      "type": "string",
+                      "enum": [
+                        "merged",
+                        "queued",
+                        "posted",
+                        "open"
+                      ]
                     }
                   },
                   "required": [
-                    "ok"
+                    "outcome"
                   ],
                   "additionalProperties": false
                 }
@@ -1877,6 +1934,9 @@
                         "type": "string"
                       },
                       "headRefName": {
+                        "type": "string"
+                      },
+                      "headRefOid": {
                         "type": "string"
                       },
                       "isDraft": {
@@ -2020,6 +2080,7 @@
                       "title",
                       "url",
                       "headRefName",
+                      "headRefOid",
                       "isDraft",
                       "updatedAt",
                       "card"
@@ -2511,6 +2572,31 @@
                     ],
                     "additionalProperties": false,
                     "title": "autoMerge"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "mergeMethod": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "enum": [
+                              "direct",
+                              "mergify",
+                              "trunk"
+                            ]
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "mergeMethod"
+                    ],
+                    "additionalProperties": false,
+                    "title": "mergeMethod"
                   },
                   {
                     "type": "object",
@@ -8231,6 +8317,24 @@
           "autoMergePausedSha": {
             "type": "string"
           },
+          "mergeMethod": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "direct",
+                  "mergify",
+                  "trunk"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "mergeMethodChosen": {
+            "type": "boolean"
+          },
           "autoPullRequestEnabled": {
             "type": "boolean"
           },
@@ -8288,6 +8392,8 @@
           "pushMainAfterMerge",
           "autoMergeEnabled",
           "autoMergePausedSha",
+          "mergeMethod",
+          "mergeMethodChosen",
           "autoPullRequestEnabled",
           "autoPullRequestEnabledAt",
           "sharedCaches",

@@ -108,7 +108,8 @@ function fixture(body: string, data = "data") {
  * `script` replaces that fake's body.
  */
 async function withServer(check: (f: {
-  launch: (env?: NodeJS.ProcessEnv) => Promise<ChildProcess>;
+  /** Starts a server; `cwd` is the checkout it serves and updates (this one by default, which isn't on main). */
+  launch: (env?: NodeJS.ProcessEnv, cwd?: string) => Promise<ChildProcess>;
   stopServer: (child: ChildProcess) => Promise<void>;
   startRun: () => Promise<{ cardId: string; runId: string; run: () => Promise<any>; card: () => Promise<any> }>;
   gate: (name: "go" | "go2" | "crash") => void;
@@ -134,9 +135,9 @@ async function withServer(check: (f: {
     writeFileSync(fakePi, `#!/bin/sh\nexec "${process.execPath}" "${file}"\n`);
     chmodSync(fakePi, 0o755);
     const port = await freePort(), url = `http://127.0.0.1:${port}`;
-    const launch = async (env: NodeJS.ProcessEnv = {}) => {
-      const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
-        cwd: process.cwd(),
+    const launch = async (env: NodeJS.ProcessEnv = {}, cwd = process.cwd()) => {
+      const child = spawn(process.execPath, ["--import", import.meta.resolve("tsx"), join(import.meta.dirname, "..", "server", "index.ts")], {
+        cwd,
         env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, TOPIARY_DATA_DIR: dataDir, TOPIARY_PORT: String(port), TOPIARY_PI_BIN: fakePi, TOPIARY_WT_BIN: "", ...env },
         stdio: ["ignore", "pipe", "pipe"],
       });
@@ -587,6 +588,36 @@ test("a transcript tail one server held back is restored by a server that doesn'
     assert.equal(finished.status, "review", finished.error ?? "");
     assert.match(finished.output, /hello sample world\n/);
   }, `emit({ type: "agent_start" }); say("hello "); await wait("go"); say("sample"); await wait("go2"); say(" world\\n"); settle("Done.");`);
+});
+
+test("a hosted server installs a restart update by itself while only card runs in their shims are going", { skip }, async () => {
+  await withServer(async ({ launch, stopServer, startRun }) => {
+    // A checkout on main whose fetched origin/main changes a server file, so installing it restarts the server. Its
+    // update script only records that it ran.
+    const checkout = mkdtempSync(join(tmpdir(), "topiary-update-")), installed = join(checkout, "installed");
+    try {
+      const git = (...args: string[]) => execFileSync("git", ["-C", checkout, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", ...args], { encoding: "utf8" }).trim();
+      git("init", "-q", "-b", "main");
+      mkdirSync(join(checkout, "scripts"));
+      writeFileSync(join(checkout, "scripts", "update.sh"), `[ "$1" = install ] && touch '${installed}'\n`);
+      git("add", "."); git("commit", "-qm", "initial");
+      mkdirSync(join(checkout, "server"));
+      writeFileSync(join(checkout, "server", "next.ts"), "export {};\n");
+      git("add", "."); git("commit", "-qm", "server change");
+      git("update-ref", "refs/remotes/origin/main", "HEAD");
+      git("reset", "-q", "--hard", "HEAD~1");
+
+      // The run starts under a server that has no updates, then outlives it.
+      const first = await launch();
+      const { run } = await startRun();
+      await until(async () => lines((await run()).output).length === 5, "lines 1 to 5");
+      await stopServer(first);
+      // The next server follows the run again, and its first update check finds only that run going.
+      await launch({}, checkout);
+      await until(() => existsSync(installed), "the restart update to install");
+      assert.equal((await run()).status, "running", "the card run keeps going");
+    } finally { rmSync(checkout, { recursive: true, force: true }); }
+  });
 });
 
 for (const [what, breakSpec] of [["missing", (path: string) => rmSync(path)], ["invalid", (path: string) => writeFileSync(path, JSON.stringify({ deadline: "soon" }))]] as const) {

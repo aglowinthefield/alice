@@ -56,6 +56,8 @@ printf '%s\\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_d
     const other = (await request(`/boards/${board.id}/chats`, "POST", {})).data;
     assert.equal((await request(`/boards/${board.id}/chats/${chat.id}/messages`, "POST", { message: "Hello" })).status, 202);
     await until(() => existsSync(started), "the chat's Pi to start");
+    // The topic call runs Pi too and would count toward the drain; it answers at once.
+    await until(async () => !!(await request(`/boards/${board.id}/chats/${chat.id}`)).data.chat.topic, "the chat's topic");
 
     child.send({ type: "drain" });
     await until(() => messages.some(message => message.type === "draining"), "the drain to start");

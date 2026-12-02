@@ -100,11 +100,7 @@ const readiness = new Readiness(board, integration, {
   draft: (card, run, onProgress, signal) => draftPullRequest({ card, run, worktree: run.worktree!, diff: chars => integration.draftDiff(card, chars), piBin,
     models: piModelArgs(board.agentModelFor(card.repo, "draft")), onProgress, signal }),
   sendBack: (card, error) => sendBackHookFailure(card, error),
-  // A draft runs Pi in the server, so a restart drain waits for it.
-  track: draft => void drained(draft),
 });
-/** Starts a Review card's draft and hook check, unless a restart drain has begun: the next server starts them instead. */
-const prepareReadiness = (card: Card) => { if (!draining.on) readiness.prepare(card); };
 /** Approve's push on a github-pr board: skips the pre-push hook for a commit that passed it at Review. */
 const openPullRequest = (card: Card, fingerprint: string, draft?: { title: string; body: string }, pushedBy?: "operator" | "ci-fix" | "agent-review" | "auto-pull-request", handoff?: string) =>
   integration.openPullRequest(card, fingerprint, github, draft, pushedBy, () => readiness.passedCommit(card.id), handoff);
@@ -116,10 +112,10 @@ board.onRun((event, run) => {
   }
   const card = event === "finished" && run.status === "review" ? board.getCard(run.cardId) : undefined;
   if (card) integration.recordChangedFiles(card);
-  if (card) setImmediate(() => prepareReadiness(board.getCard(card.id) ?? card));
+  if (card) setImmediate(() => readiness.prepare(board.getCard(card.id) ?? card));
 });
 // Review cards whose readiness a restart interrupted, or that reached Review before Topiary prepared it.
-setImmediate(() => { for (const card of board.listCards().filter(item => item.status === "review")) prepareReadiness(card); });
+setImmediate(() => { for (const card of board.listCards().filter(item => item.status === "review")) readiness.prepare(card); });
 // Runs that reached Review before the count was kept; one at a time so a big backlog does not hold the server up.
 void (async () => {
   for (const card of board.listCards().filter(item => item.status === "review" && board.listRuns(item.id)[0]?.changedFiles === null)) {
@@ -835,9 +831,10 @@ worker.reattach();
 server.listen(port, bindHost, () => { console.log(`Topiary listening on http://${bindHost}:${(server.address() as { port: number }).port}`); process.send?.({ type: "listening" }); autoReview.start(); autoPickup.start(); telemetry.start(); push.start();
   autoPullRequest.start(); githubSync.start(); pullFeed.start();
   if (updates) {
-    // UI-only updates install on their own. Ones that restart the server do too while no agent, review, draft or
-    // chat turn is running; otherwise they wait for the button. Work started during the install is drained as usual.
-    const idle = () => !draining.on && worker.activeCount + autoReview.activeCount + autoPullRequest.activeCount + readiness.activeWork.length + chats.active === 0;
+    // UI-only updates install on their own. Ones that restart the server do too while nothing a restart waits for is
+    // going (card runs in their shims outlive it); otherwise they wait for the button. Work started during the install
+    // is drained as usual.
+    const idle = () => !draining.on && drainCount() === 0;
     void updates.poll(idle());
     updateTimer = setInterval(() => void updates.poll(idle()), 30_000);
   }
@@ -863,7 +860,7 @@ server.listen(port, bindHost, () => { console.log(`Topiary listening on http://$
 // Set once the dev supervisor asks for a drain. /api/status reports it so the UI can say a restart is coming.
 const draining = { on: false };
 /**
- * Chat topics, card discussion replies, pull request drafts (Review's own included), CI fix pushes and the operator's
+ * Chat topics, card discussion replies, pull request drafts someone asked for, CI fix pushes and the operator's
  * Git work (Approve, Publish, local main reset) in progress, which a restart waits for.
  */
 const inFlight = new Set<Promise<unknown>>();
@@ -877,7 +874,7 @@ function refuseWhileDraining() {
   if (draining.on) throw new Error("Topiary is restarting to load code changes; try again after the restart");
 }
 /** Work a planned restart waits for. Card runs whose shim outlives the server are not among it. */
-function drainCount() { return worker.blockingCount + autoReview.activeCount + autoPullRequest.activeCount + chats.active + inFlight.size; }
+function drainCount() { return worker.blockingCount + autoReview.activeCount + autoPullRequest.activeCount + chats.active + readiness.activeCount + inFlight.size; }
 let shuttingDown = false;
 const shutdown = (signal: "SIGINT" | "SIGTERM" | "SIGBREAK" | "SIGHUP") => {
   // A second signal (systemctl restart after an update already began shutdown) must not close the database twice.
@@ -898,7 +895,7 @@ const startDrain = (onDrained: () => void) => {
   autoPickup.shutdown();
   process.send?.({ type: "draining", activeRuns: drainCount() });
   // New work of each kind is refused from here on, so each settles once.
-  void Promise.all([worker.drain(), autoReview.drain(), autoPullRequest.drain(), chats.drain(), Promise.allSettled(inFlight)]).then(onDrained);
+  void Promise.all([worker.drain(), autoReview.drain(), autoPullRequest.drain(), chats.drain(), readiness.drain(), Promise.allSettled(inFlight)]).then(onDrained);
 };
 process.on("message", (message: unknown) => {
   const type = (message as { type?: unknown } | null)?.type;

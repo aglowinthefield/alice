@@ -316,7 +316,12 @@ test("on a pull-request board, a dependent out of send-backs brought up to date 
     const repoBoard = f.board.boardForRepo(f.repo)!;
     f.board.setRemoteUrl(repoBoard.id, "https://github.com/example/repo");
     f.board.setIntegration(repoBoard.id, "github-pr");
-    git(f.repo, "update-ref", "refs/remotes/origin/main", "main");
+    // A real origin: a pull-request board's review fetches it.
+    const origin = join(f.dir, "origin.git");
+    execFileSync("git", ["init", "-q", "--bare", "-b", "main", origin]);
+    git(f.repo, "remote", "add", "origin", origin);
+    git(f.repo, "push", "-q", "origin", "main");
+    git(f.repo, "fetch", "-q", "origin");
     const enabledAt = f.board.setAutoReview(repoBoard.id, true).autoReviewEnabledAt!;
     while (new Date().toISOString() <= enabledAt) { /* The child's run must finish after auto-review was enabled. */ }
     writeFileSync(join(f.child.worktree, "notes.txt"), "notes\nfrom child\n");
@@ -331,7 +336,8 @@ test("on a pull-request board, a dependent out of send-backs brought up to date 
     writeFileSync(join(f.parent.worktree, "parent.txt"), "from parent\n");
     git(f.parent.worktree, "add", "parent.txt");
     git(f.parent.worktree, ...commitArgs, "parent");
-    git(f.repo, "update-ref", "refs/remotes/origin/main", git(f.parent.worktree, "rev-parse", "HEAD"));
+    git(f.repo, "push", "-q", "origin", `${git(f.parent.worktree, "rev-parse", "HEAD")}:refs/heads/main`);
+    git(f.repo, "fetch", "-q", "origin");
     const [result] = await f.integration.updateDependents(f.parent.card.id);
     assert.equal(result.outcome, "updated", result.detail);
     assert.equal(git(f.child.worktree, "rev-parse", "HEAD"), git(f.repo, "rev-parse", "refs/remotes/origin/main"), "the child has origin/main");

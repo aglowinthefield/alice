@@ -144,13 +144,15 @@ function workerFixture(stderr: string) {
   writeFileSync(join(repo, "README.md"), "fixture\n");
   execFileSync("git", ["-C", repo, "add", "README.md"]);
   execFileSync("git", ["-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "initial"]);
-  writeFileSync(fakePi, `#!/bin/sh\nprintf '%s\\n' '${stderr}' >&2\ntouch '${marker}'\nexec sleep 30\n`);
+  writeFileSync(fakePi, `#!/bin/sh\nprintf '%s\\n' 'fixture diagnostic' '${stderr}' >&2\ntouch '${marker}'\nexec sleep 30\n`);
   chmodSync(fakePi, 0o755);
   const board = new Board(join(dir, "board.sqlite")), worker = new Worker(board, join(dir, "data"), fakePi);
   const card = board.createCard({ title: "Hangs", body: "", repo });
   board.setStatus(card.id, "ready");
   const churn = () => buildStats(board.statsInput({ churn: true }), { days: null, repo: null }).churn[0];
-  return { board, worker, card, marker, churn, cleanup: () => { board.close(); rmSync(dir, { recursive: true, force: true }); } };
+  // The shim can add diagnostics before Pi's stderr. Both lines must still be in stderr, outside the worker's reason.
+  const assertStderr = (error: string | null) => assert.deepEqual(error?.split("; stderr: ")[1]?.split("\n").slice(-2), ["fixture diagnostic", stderr]);
+  return { board, worker, card, marker, churn, assertStderr, cleanup: () => { board.close(); rmSync(dir, { recursive: true, force: true }); } };
 }
 
 test("a run killed at the run timeout counts as a timeout, though its stderr names a provider error", async () => {
@@ -160,7 +162,7 @@ test("a run killed at the run timeout counts as a timeout, though its stderr nam
     const run = f.worker.start(f.board.getCard(f.card.id)!);
     await waitFor(() => f.board.getRun(run.id)?.status !== "running");
     const finished = f.board.getRun(run.id)!;
-    assert.match(finished.error ?? "", /stderr: overloaded \[rate-limit/);
+    f.assertStderr(finished.error);
     assert.deepEqual([f.churn().timeouts, f.churn().stops], [1, 0]);
   } finally { f.cleanup(); }
 });
@@ -173,7 +175,7 @@ test("a run the operator stopped counts as stopped, though its stderr names a ru
     f.worker.stop(run.id);
     await waitFor(() => f.board.getRun(run.id)?.status !== "running");
     const finished = f.board.getRun(run.id)!;
-    assert.match(finished.error ?? "", /stderr: Pi exited \(null\); Topiary sent SIGTERM: 60-minute run timeout/);
+    f.assertStderr(finished.error);
     assert.deepEqual([f.churn().timeouts, f.churn().stops], [0, 1]);
   } finally { f.cleanup(); }
 });

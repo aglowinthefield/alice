@@ -6138,22 +6138,6 @@
             }
           }
         ],
-        "requestBody": {
-          "required": false,
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "properties": {
-                  "currentMain": {
-                    "type": "boolean"
-                  }
-                },
-                "additionalProperties": {}
-              }
-            }
-          }
-        },
         "responses": {
           "202": {
             "description": "Accepted",

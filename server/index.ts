@@ -617,11 +617,11 @@ const routes = routeTable([
     send(res, 200, board.listFollowUps(repoBoard.repo, runId));
   }),
   route("GET", "/api/boards/:board/cards/:card/runs", {}, ({ res, params }) => send(res, 200, board.listRunsWithKinds(cardOf(params).item.id))),
-  route("GET", "/api/boards/:board/cards/:card/auto-review", {}, ({ res, params }) => {
-    const { item } = cardOf(params), again = integration.reviewAgainJob(item)?.runId;
+  route("GET", "/api/boards/:board/cards/:card/auto-review", {}, async ({ res, params }) => {
+    const { item } = cardOf(params), again = (await integration.reviewAgainJob(item))?.runId;
     send(res, 200, board.listAutoReviewJobs(item.id).map(job => ({ ...job, reviewAgain: job.runId === again })));
   }),
-  route("POST", "/api/boards/:board/cards/:card/review-again", {}, ({ res, params }) => send(res, 202, integration.reviewAgain(cardOf(params).item))),
+  route("POST", "/api/boards/:board/cards/:card/review-again", {}, async ({ res, params }) => send(res, 202, await integration.reviewAgain(cardOf(params).item))),
   route("POST", "/api/boards/:board/cards/:card/human-checks", {}, async ({ res, params, body }) => {
     const { item } = cardOf(params), { runId, revision, index, ticked } = await body();
     send(res, 200, board.tickHumanCheck(item.id, runId, revision, index, ticked));
@@ -692,16 +692,13 @@ const routes = routeTable([
     send(res, 200, comments);
   }),
   route("DELETE", "/api/boards/:board/cards/:card/conflict", {}, ({ res, params }) => { board.clearMergeFailure(cardOf(params).item.id); send(res, 200, { ok: true }); }),
-  route("POST", "/api/boards/:board/cards/:card/start", {}, async ({ res, params, body }) => {
+  route("POST", "/api/boards/:board/cards/:card/start", {}, ({ res, params }) => {
     const { item } = cardOf(params), id = item.id;
     if (item.reviewWait === "github") throw new Error("Waiting on GitHub CI; run again once the checks finish");
-    // During a restart drain, remember the start and replay it once the new server is up.
-    // "Run again on current main" (a stale Review card): the run first brings the work up to date with main.
-    const { currentMain } = await body();
-    if (currentMain && item.status !== "review") throw new Error("Only a Review card can run again on current main");
-    if (draining.on && currentMain) throw new Error("Topiary is restarting to load code changes; run again on current main after the restart");
+    // During a restart drain, remember the start and replay it once the new server is up. Every start brings the
+    // card's work up to date with main first (see `Worker.catchUp`).
     if (draining.on) { board.queueStart(id); send(res, 202, { queued: true, cardId: id }); return; }
-    send(res, 202, worker.start(item, "manual", currentMain ? "on current main" : "", undefined, true, !!currentMain));
+    send(res, 202, worker.start(item, "manual", "", undefined, true));
   }),
   route("DELETE", "/api/boards/:board/cards/:card/start", {}, ({ res, params }) => send(res, 200, { cancelled: board.cancelQueuedStart(cardOf(params).item.id) })),
   route("GET", "/api/boards/:board/cards/:card/pr-draft", {}, ({ res, params }) => { const { progress, hooks } = readiness.status(cardOf(params).item.id); send(res, 200, { ...progress, hooks }); }),

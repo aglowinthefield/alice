@@ -1,7 +1,7 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { execFileSync } from "./blocking.js";
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, utimesSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Board, RunLimitError, type AutoReviewJob, type Card } from "./board.js";
@@ -15,6 +15,7 @@ import { githubRepo } from "./github-url.js";
 import { commitIdentityArgs } from "./git-identity.js";
 import { behindOriginMessage, compareWithOriginMain, fetchOriginBestEffort, hasOrigin, syncMainWithOrigin } from "./origin.js";
 import { redact, redactedTail } from "./secrets.js";
+import { applyCatchUp, CatchUpChanged, CatchUpGitError, planCatchUp } from "./catch-up.js";
 
 /** Git printed more than the call's buffer holds. Node then reports no stderr, so the output must not become the message. */
 class GitOutputTooLarge extends Error {}
@@ -85,6 +86,7 @@ function mergeTreeAsync(repo: string, sides: string[]): Promise<{ tree: string; 
     });
   });
 }
+const reviewKey = (run: string, base: string, tree: string) => createHash("sha256").update(JSON.stringify({ run, base, tree })).digest("hex");
 /** The tree `mergeTreeAsync` writes, synchronously, for checks inside Approve. Conflicted files keep their markers in it. */
 function mergedTree(repo: string, sides: string[]): string {
   try { return execFileSync("integration.mergedTree.merge-tree", "git", ["-C", repo, "merge-tree", "--write-tree", "-z", ...sides], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024 }).split("\0")[0].trim(); }
@@ -93,20 +95,6 @@ function mergedTree(repo: string, sides: string[]): string {
     if (failed.status === 1 && failed.stdout) return failed.stdout.split("\0")[0].trim();
     throw new Error(`merge-tree failed: ${(failed.stderr || failed.stdout || String(error)).trim().slice(0, 4000)}`);
   }
-}
-/**
- * Paths an update from tree `from` to tree `to` would create in `worktree` where a local file already sits that Git
- * does not track, such as an ignored `.env` that main starts tracking. `from` holds every file Git sees (`add -A`),
- * so anything already on disk at an added path, or a file where an added path needs a directory, is ignored.
- * `read-tree -u` would overwrite those without asking.
- */
-async function ignoredCollisions(worktree: string, from: string, to: string): Promise<string[]> {
-  const added = (await gitCommandAsync(worktree, ["diff", "--no-renames", "--name-only", "-z", "--diff-filter=A", from, to], true)).split("\0").filter(Boolean);
-  const kind = (path: string) => { try { return lstatSync(join(worktree, path)).isDirectory() ? "dir" : "file"; } catch { return ""; } };
-  return added.filter(path => {
-    const parts = path.split("/");
-    return !!kind(path) || parts.slice(0, -1).some((_, i) => kind(parts.slice(0, i + 1).join("/")) === "file");
-  });
 }
 /**
  * The worktree as it stands, uncommitted and untracked files included, as a tree, written through a copy of its index
@@ -143,7 +131,7 @@ function worktreeProblem(facts: WorktreeFacts, repo: string, worktree: string, c
  * What auto-review needs of a diff: the changed paths and, when asked, the patch's size. No patches are held and no size cap applies.
  * `work` names the reviewed run and its tree. `git add -A` leaves out untracked files Git ignores, so build output does not
  * change it; every tracked file counts, ignored or not. Unlike `fingerprint`, it ignores the merge base.
- * `base` (see `Integration.ownBase`, empty when Git cannot tell) and `tree` are kept with a hand-off for `onlyMainMoved` later.
+ * `base` (the merge base with the main the diff is measured from) and `tree` are kept with a hand-off for `onlyMainMoved` later.
  */
 export type ReviewSummary = { fingerprint: string; work: string; paths: string[]; patchChars: number | null; unsupported: boolean; base: string; tree: string };
 export type { ReviewDiff } from "../shared/api.js";
@@ -407,13 +395,23 @@ export class Integration {
   }
 
 
-  private snapshot(card: Card, includeFiles: boolean, summary?: { measureChars: boolean }) {
+  /**
+   * The main a card's diff is measured from: origin/main on a pull-request board, where cards start and are brought up
+   * to date, and local main otherwise or before origin/main was ever fetched. Local main can lag origin/main, or hold
+   * changes nobody pushed, so on a pull-request board it would count upstream commits as the card's work.
+   */
+  private mainTip(repo: string): string {
+    if (this.board.integrationFor(repo) === "github-pr") try { return git("integration.mainTip.origin-main", repo, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"); } catch { /* Never fetched. */ }
+    return git("integration.mainTip.main", repo, "rev-parse", "main");
+  }
+  /** `summary.main` pins the main the diff is measured from (see `mainTip`), as an agent review does. */
+  private snapshot(card: Card, includeFiles: boolean, summary?: { measureChars: boolean; main?: string }) {
     const { repo, worktree, run } = this.location(card);
     // The fingerprint keys on the merge base, not the branch tip: committing the reviewed work (as opening a PR
     // does) moves HEAD without changing the tree, and must not mark the loaded diff stale. It leaves out main's tip:
     // the diff shown is base to tree, which another card merging does not change. Approve merges with the main of that
     // moment, and refuses if main moves while it does.
-    const main = git("integration.snapshot.main", repo, "rev-parse", "main"), branch = git("integration.snapshot.head", worktree, "rev-parse", "HEAD");
+    const main = summary?.main ?? this.mainTip(repo), branch = git("integration.snapshot.head", worktree, "rev-parse", "HEAD");
     const base = git("integration.snapshot.merge-base", worktree, "merge-base", main, branch);
     const temp = mkdtempSync(join(tmpdir(), "topiary-review-"));
     try {
@@ -431,7 +429,7 @@ export class Integration {
       catch { gitCommand("integration.snapshot.read-tree", worktree, ["read-tree", "HEAD"], index); }
       gitCommand("integration.snapshot.add", worktree, ["add", "-A"], index);
       const tree = gitCommand("integration.snapshot.write-tree", worktree, ["write-tree"], index);
-      const fingerprint = createHash("sha256").update(JSON.stringify({ run: run.id, base, tree })).digest("hex");
+      const fingerprint = reviewKey(run.id, base, tree);
       // The run, the tree and the base the diff is taken from. Main moving on keeps the base; a branch moved onto another
       // base does not, since the same tree on a new base is a different diff (it can delete what the new base added).
       const work = `${run.id}:${tree}:${base}`;
@@ -490,14 +488,27 @@ export class Integration {
    * The card's latest agent review when it stopped without a verdict (see `Board.reviewAgainJob`) and the work is
    * unchanged since, so another review sees exactly what it did. Git runs only for such a card.
    */
-  reviewAgainJob(card: Card): AutoReviewJob | undefined {
+  async reviewAgainJob(card: Card): Promise<AutoReviewJob | undefined> {
     const job = this.board.reviewAgainJob(card.id);
-    try { return job && this.reviewFingerprint(card) === job.fingerprint ? job : undefined; }
+    if (!job) return undefined;
+    try {
+      const { repo, worktree, run } = await this.locationAsync(card);
+      let main = "main";
+      if (this.board.integrationFor(repo) === "github-pr") try { main = await readGit(repo, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"); } catch { /* Never fetched. */ }
+      const tip = await readGit(repo, "rev-parse", main), base = await readGit(worktree, "merge-base", tip, "HEAD");
+      if (base !== tip) return undefined; // Catching up before review would change the work this retry is for.
+      const temp = mkdtempSync(join(tmpdir(), "topiary-review-"));
+      try {
+        const tree = await workTree(worktree, join(temp, "index"));
+        const fingerprint = reviewKey(run.id, base, tree), current = this.board.reviewAgainJob(card.id);
+        return current?.runId === run.id && current.fingerprint === fingerprint ? current : undefined;
+      } finally { rmSync(temp, { recursive: true, force: true }); }
+    }
     catch { return undefined; } // A missing or moved worktree has nothing to review.
   }
   /** Review again: queues `reviewAgainJob`'s run for another agent review and returns the card, or throws when it no longer may. */
-  reviewAgain(card: Card): Card {
-    this.board.reviewAgain(card.id, this.reviewAgainJob(card)?.runId ?? "");
+  async reviewAgain(card: Card): Promise<Card> {
+    this.board.reviewAgain(card.id, (await this.reviewAgainJob(card))?.runId ?? "");
     return this.board.getCard(card.id)!;
   }
 
@@ -532,11 +543,12 @@ export class Integration {
     return { files, patch: text, truncated };
   }
 
-  /** Changed paths, and the patch size when `measureChars`, without the diff viewer's 200-file and 2 MB caps. */
-  reviewSummary(card: Card, measureChars: boolean): ReviewSummary {
-    const { fingerprint, work, paths, patchChars, unsupported, tree } = this.snapshot(card, false, { measureChars });
-    let base = "";
-    try { base = this.ownBase(card); } catch { /* No main to compare with later, so the review is never reused. */ }
+  /**
+   * Changed paths, and the patch size when `measureChars`, without the diff viewer's 200-file and 2 MB caps, measured
+   * from `main` (see `mainTip`) when given.
+   */
+  reviewSummary(card: Card, measureChars: boolean, main?: string): ReviewSummary {
+    const { fingerprint, work, paths, patchChars, unsupported, tree, base } = this.snapshot(card, false, { measureChars, main });
     return { fingerprint, work, paths, patchChars, unsupported, base, tree };
   }
 
@@ -684,20 +696,18 @@ export class Integration {
   private async updateDependentNoted(card: Card, parent: Card): Promise<DependentUpdate> {
     let result: DependentUpdate;
     try { result = await this.updateDependent(card, parent); }
-    catch (error) { result = { cardId: card.id, outcome: "skipped", detail: `Topiary could not bring this card up to date after "${parent.title}" merged: ${error instanceof Error ? error.message : String(error)}` }; }
+    catch (error) {
+      const message = error instanceof CatchUpGitError ? `${error.message}: ${redact(error.detail).slice(0, 1000)}` : error instanceof Error ? error.message : String(error);
+      result = { cardId: card.id, outcome: "skipped", detail: `Topiary could not bring this card up to date after "${parent.title}" merged: ${message}` };
+    }
     if (result.outcome !== "deferred") this.board.clearDeferredDependentUpdate(card.id);
     if (result.outcome !== "current" && result.detail) this.board.noteCard(card.id, result.detail);
     return result;
   }
   /**
-   * Merges current main into one dependent card's worktree, keeping its uncommitted work uncommitted. Review
-   * worktrees usually hold the agent's work as uncommitted changes, which a plain rebase or merge would refuse, so
-   * the merge is first worked out on Git objects alone (`merge-tree`): the branch with main, then the uncommitted
-   * work on top of that. A conflict in either records the usual merge failure and changes nothing. A clean result
-   * moves the branch (a fast-forward, or a merge commit when the branch has commits of its own) and updates the files
-   * with `read-tree -m -u`, which refuses rather than overwrite a file edited after the snapshot. Staged changes are
-   * merged the same way on their own and stay staged. Everything that could stop the update (a conflict in the work or
-   * in what is staged, an ignored local file in the way) is found before anything changes, and changes nothing.
+   * Merges current main into one dependent card's worktree (`planCatchUp`, then `applyCatchUp`), keeping its uncommitted work
+   * uncommitted. Review worktrees usually hold the agent's work as uncommitted changes, which a plain rebase or merge
+   * would refuse. A conflict records the usual merge failure and changes nothing.
    */
   private async updateDependent(card: Card, parent: Card): Promise<DependentUpdate> {
     const result = (outcome: DependentUpdate["outcome"], detail: string): DependentUpdate => ({ cardId: card.id, outcome, detail });
@@ -714,62 +724,30 @@ export class Integration {
     };
     if (busy()) return defer();
     const { repo, worktree } = await this.locationAsync(card);
-    for (const name of ["MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD"])
-      if (existsSync(resolve(worktree, await readGit(worktree, "rev-parse", "--git-path", name)))) return result("skipped", `Not brought up to date with main ${after}: the card worktree is in the middle of a Git operation (${name})`);
     const prMode = this.board.integrationFor(card.repo) === "github-pr";
-    const mainName = prMode ? "origin/main" : "main";
+    const mainName = prMode ? "origin/main" : "main", cardRef = `topiary/${card.id}`;
     const main = await readGit(repo, "rev-parse", "--verify", prMode ? "refs/remotes/origin/main" : "refs/heads/main");
-    const head = await readGit(worktree, "rev-parse", "HEAD");
-    if (await isAncestorAsync(worktree, main, head)) return result("current", "");
-    const temp = mkdtempSync(join(tmpdir(), "topiary-dependent-"));
+    const planned = await planCatchUp(worktree, main, cardRef);
+    if (planned.outcome === "current") return result("current", "");
+    if (planned.outcome === "blocked") return result("skipped", `Not brought up to date with main ${after}: ${planned.reason}`);
+    if (planned.outcome === "conflict") {
+      const details = `Bringing the card up to date with ${mainName} (${main.slice(0, 12)}) ${after} ${planned.what} ${planned.files.join(", ")}. Topiary changed nothing in the card worktree.`;
+      this.board.recordMergeFailure(card.id, planned.files, details);
+      return result("conflict", `${details} Choose Fix conflict with Pi, or resolve it yourself`);
+    }
+    let merged: boolean;
     try {
-      const index = join(temp, "index");
-      const work = await workTree(worktree, index);
-      // What is staged, from a copy of the real index so it is only read. Usually the same as HEAD.
-      const stagedIndex = join(temp, "staged");
-      copyFileSync(resolve(worktree, await readGit(worktree, "rev-parse", "--git-path", "index")), stagedIndex);
-      const staged = await gitCommandAsync(worktree, ["write-tree"], false, stagedIndex);
-      const headTree = await readGit(worktree, "rev-parse", `${head}^{tree}`);
-      const conflict = (files: string[], what = "conflicts in") => {
-        const details = `Bringing the card up to date with ${mainName} (${main.slice(0, 12)}) ${after} ${what} ${files.join(", ")}. Topiary changed nothing in the card worktree.`;
-        this.board.recordMergeFailure(card.id, files, details);
-        return result("conflict", `${details} Choose Fix conflict with Pi, or resolve it yourself`);
-      };
-      // The branch's own commits with main: a fast-forward when it has none.
-      const ownCommits = !await isAncestorAsync(worktree, head, main);
-      const branch = ownCommits ? await mergeTreeAsync(worktree, [head, main]) : { tree: await readGit(worktree, "rev-parse", `${main}^{tree}`), conflicts: [] };
-      if (branch.conflicts.length) return conflict(branch.conflicts);
-      const merged = await mergeTreeAsync(worktree, [`--merge-base=${head}`, branch.tree, work]);
-      if (merged.conflicts.length) return conflict(merged.conflicts);
-      const stagedMerge = staged === headTree ? { tree: branch.tree, conflicts: [] } : await mergeTreeAsync(worktree, [`--merge-base=${head}`, branch.tree, staged]);
-      if (stagedMerge.conflicts.length) return conflict(stagedMerge.conflicts, "conflicts with changes staged in");
-      const collisions = await ignoredCollisions(worktree, work, merged.tree);
-      if (collisions.length) return conflict(collisions, "would overwrite local files Git ignores:");
       // From here on nothing awaits, so no request can approve or start the card halfway through.
-      const current = this.board.getCard(card.id);
-      if (current?.status !== "review" || this.board.listRuns(card.id)[0]?.id !== run.id) return result("skipped", `Not brought up to date with main ${after}: the card changed while Topiary was checking it`);
+      if (this.board.getCard(card.id)?.status !== "review" || this.board.listRuns(card.id)[0]?.id !== run.id) return result("skipped", `Not brought up to date with main ${after}: the card changed while Topiary was checking it`);
       if (busy()) return defer();
-      const cardRef = `topiary/${card.id}`, ref = `refs/heads/${cardRef}`;
-      const newHead = ownCommits
-        ? git("integration.updateDependent.commit-tree", worktree, ...commitIdentityArgs(worktree), "commit-tree", branch.tree, "-p", head, "-p", main, "-m", `Merge ${mainName} into ${cardRef}`, "-m", `${parent.title} (${parent.id}) merged; Topiary brought this card up to date.`)
-        : main;
-      git("integration.updateDependent.update-ref", worktree, "update-ref", "-m", `topiary: update onto ${mainName} ${after}`, ref, newHead, head);
-      try { gitCommand("integration.updateDependent.read-tree", worktree, ["read-tree", "-m", "-u", work, merged.tree], index); }
-      catch (error) {
-        git("integration.updateDependent.update-ref-undo", worktree, "update-ref", ref, head, newHead);
-        throw error;
-      }
-      // The branch moved under the real index. Point it at the new commit, so the card's work stays unstaged as before,
-      // or at the merged staged changes when some were staged. A refresh after `read-tree` only updates file stats.
-      if (staged === headTree) git("integration.updateDependent.reset", worktree, "reset", "-q");
-      else {
-        git("integration.updateDependent.read-tree-staged", worktree, "read-tree", stagedMerge.tree);
-        try { git("integration.updateDependent.update-index", worktree, "update-index", "-q", "--refresh"); } catch { /* Exit 1 only lists files that differ from the index. */ }
-      }
-      this.board.clearMergeFailure(card.id);
-      const requeued = this.board.requeueAutoReview(card.id, run.id);
-      return result("updated", `Brought up to date with ${mainName} (${main.slice(0, 12)}) ${after}${ownCommits ? ", with a merge commit on the card branch" : ""}.${requeued ? " Agent review is queued again on the result." : " Refresh the diff to review it against the new main."}`);
-    } finally { rmSync(temp, { recursive: true, force: true }); }
+      merged = applyCatchUp(planned.plan, [`Merge ${mainName} into ${cardRef}`, `${parent.title} (${parent.id}) merged; Topiary brought this card up to date.`], `topiary: update onto ${mainName} ${after}`);
+    } catch (error) {
+      if (error instanceof CatchUpChanged) return result("skipped", `Not brought up to date with main ${after}: ${error.message}`);
+      throw error;
+    } finally { planned.plan.dispose(); }
+    this.board.clearMergeFailure(card.id);
+    const requeued = this.board.requeueAutoReview(card.id, run.id);
+    return result("updated", `Brought up to date with ${mainName} (${main.slice(0, 12)}) ${after}${merged ? ", with a merge commit on the card branch" : ""}.${requeued ? " Agent review is queued again on the result." : " Refresh the diff to review it against the new main."}`);
   }
 
   /**
@@ -904,7 +882,7 @@ export class Integration {
     if (this.board.getCard(card.id)?.prState === "MERGED" && !this.board.wasIntegrated(card.id)) throw new Error("This pull request has merged; wait for GitHub sync to finish");
     if (card.prOverrideUrl) throw new Error(`This card is linked to ${card.prOverrideUrl}. Topiary only pushes topiary/${card.id}; update that pull request yourself, or clear the link`);
     const slug = boardGithubRepo(repoBoard);
-    return this.trackPush(card.id, async (step, push) => {
+    const open = () => this.trackPush(card.id, async (step, push) => {
       step("Checking GitHub access");
       await github.check();
       let passed: string | null = null;
@@ -974,7 +952,10 @@ export class Integration {
       // never saw ("on-origin", which fast-forwarded the worktree to them), the draft stays for a person to review.
       if (pushedBy === "agent-review" && existing?.state === "OPEN" && existing.isDraft && card.prPushedRunId === run.id) {
         if (state !== "push") throw new Error(`The agent reviewer approved, but draft pull request #${pr.number} has commits on origin that it did not review, so Topiary left it a draft. Refresh the diff and review the work`);
-        try { await github.ready(slug, pr.number); }
+        const live = await github.findByBranch(slug, branch);
+        if (live?.state !== "OPEN" || live.number !== card.prNumber || live.number !== existing.number || live.number !== pr.number || live.headRefName !== branch || live.headRefOid !== candidate)
+          throw new Error("The draft pull request or its head changed after review. Refresh the diff and review the work");
+        try { if (live.isDraft) await github.ready(slug, pr.number); }
         catch (error) { throw new Error(`The agent reviewer approved, but Topiary could not mark draft pull request #${pr.number} ready for review: ${error instanceof Error ? error.message : String(error)}. Approve marks it ready`); }
       }
       this.board.recordPullRequest(card.id, { number: pr.number, url: pr.url, state: "OPEN" });
@@ -985,6 +966,7 @@ export class Integration {
       this.board.recordPullRequestPush(card.id, run.id, verified ? candidate : null, failedRepair);
       return this.board.getCard(card.id)!;
     });
+    return pushedBy === "operator" ? this.board.withPullRequestApproval(card.id, open) : open();
   }
 
   /**

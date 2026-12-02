@@ -5,7 +5,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { Board } from "../server/board.js";
-import { currentMainInstructions } from "../server/worker.js";
 import { defaultStaleReviewDays, isStaleReview, reviewAgeDays, validateStaleReviewDays } from "../src/stale-review.js";
 
 const day = 24 * 60 * 60_000;
@@ -57,13 +56,4 @@ test("a Review card carries when it entered Review, and each board keeps its own
     assert.equal(board.listBoards()[0].staleReviewDays, 7);
     assert.throws(() => board.setStaleReviewDays(repoBoard.id, 61), /0 \(off\) to 60/);
   } finally { board.close(); rmSync(dir, { recursive: true, force: true }); }
-});
-
-test("Run again on current main tells the agent which main to catch up with, without committing local work", () => {
-  const local = currentMainInstructions(false, "abc123");
-  assert.match(local, /current local `main` \(abc123\)/);
-  assert.match(local, /Do not commit the card's work/);
-  const pr = currentMainInstructions(true, "");
-  assert.match(pr, /contains current origin\/main: check/);
-  assert.match(pr, /commit the merge there/);
 });

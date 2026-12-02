@@ -734,12 +734,18 @@ test("every route answers what the contract says", async () => {
     );
     assert.equal(stale.code, "checklist_stale");
     await hit("POST /api/boards/:board/cards/:card/withdraw", on(S, W.id), 200);
+    // Git cannot finish the snapshot until the same server answers a second request.
+    // A synchronous snapshot would deadlock until the clean filter's failure timeout.
+    writeFileSync(join(repos.stopped, ".git/info/attributes"), "stopped.txt filter=ping\n");
+    git(repos.stopped, "config", "filter.ping.required", "true");
+    git(repos.stopped, "config", "filter.ping.clean", `node -e 'fetch("${base}/api/boards",{signal:AbortSignal.timeout(5000)}).then(r=>{if(!r.ok)process.exit(1);process.stdin.pipe(process.stdout)})'`);
     const [stopped] = await hit(
       "GET /api/boards/:board/cards/:card/auto-review",
       on(SR, RA),
       200,
     );
     assert.equal(stopped.reviewAgain, true);
+    rmSync(join(repos.stopped, ".git/info/attributes"));
     const again = await hit(
       "POST /api/boards/:board/cards/:card/review-again",
       on(SR, RA),

@@ -477,10 +477,11 @@ test("auto-merge: an unreadable or waiting GitHub request holds a green PR", asy
   try {
     const { card } = await pushedCard(f);
     f.board.markCommentsSeen(card.id, "2026-01-01");
-    f.github.prComments = async () => { throw new Error("GitHub unavailable"); };
+    setPr(f, { reviewsError: true });
     await sync(f);
     assert.deepEqual(merges(f), []);
-    f.github.prComments = async () => [{ id: "change", at: "2026-01-02", author: "sam", association: "OWNER", body: "/topiary change this" }];
+    setPr(f, { reviewsError: false });
+    writeFileSync(join(f.ghDir, "pr-comments.json"), JSON.stringify({ data: { repository: { pullRequest: { comments: { nodes: [{ id: "change", createdAt: "2026-01-02", author: { login: "sam" }, authorAssociation: "OWNER", body: "/topiary change this" }] }, reviews: { nodes: [] } } } } }));
     rmSync(join(f.data, "worktrees", card.id), { recursive: true });
     let starts = 0;
     const poll = new GitHubSync(f.board, f.data, f.github, undefined, 60_000, () => { starts++; });

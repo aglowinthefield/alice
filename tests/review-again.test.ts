@@ -44,9 +44,14 @@ function fixture(t: TestContext) {
   const reviewerRuns = () => existsSync(join(dir, "runs")) ? readFileSync(join(dir, "runs"), "utf8").trim().split("\n").length : 0;
   const reply = (text: string, code = 0) => { writeFileSync(join(dir, "events"), settle(text)); writeFileSync(join(dir, "exit"), String(code)); };
   const integration = new Integration(board, data), auto = new AutoReview(board, integration, piBin);
-  function reviewedCard(title = "Add a line") {
+  function reviewedCard(title = "Add a line", repair = false) {
     const card = board.createCard({ repo, title, body: "Add one line to the README" });
     board.setStatus(card.id, "ready");
+    if (repair) {
+      const head = git(repo, "rev-parse", "main");
+      board.recordConflictRepair(card.id, "conflict", head, ["README.md"], "README conflicts");
+      board.recordRepairMerge(card.id, head, ["README.md"]);
+    }
     const run = board.claim(card.id), worktree = join(data, "worktrees", card.id);
     git(repo, "worktree", "add", "-qb", `topiary/${card.id}`, worktree, "HEAD");
     board.attach(run.id, process.pid, worktree);
@@ -56,7 +61,7 @@ function fixture(t: TestContext) {
     t.mock.timers.tick(1000);
     return { card: board.getCard(card.id)!, run: board.getRun(run.id)!, worktree };
   }
-  const offered = (cardId: string) => integration.reviewAgainJob(board.getCard(cardId)!)?.runId;
+  const offered = async (cardId: string) => (await integration.reviewAgainJob(board.getCard(cardId)!))?.runId;
   const reopened: Board[] = [];
   const restart = () => {
     const next = new Board(path), nextIntegration = new Integration(next, data);
@@ -77,14 +82,14 @@ test("a review that stopped without a verdict is reviewed again on the same run,
   assert.equal(stopped.state, "needs_human");
   assert.equal(stopped.noVerdict, 1, "an unusable reply is no verdict");
   assert.equal(item.board.getCard(card.id)!.reviewWait, null, "the card waits for a person meanwhile");
-  assert.equal(item.offered(card.id), run.id);
+  assert.equal(await item.offered(card.id), run.id);
 
   item.reply('{"verdict":"approve","reason":"The line is there"}');
-  const queued = item.integration.reviewAgain(item.board.getCard(card.id)!);
+  const queued = await item.integration.reviewAgain(item.board.getCard(card.id)!);
   assert.equal(queued.reviewWait, "agent_review", "the card is the agent's turn again");
   assert.deepEqual(queued.reviewQueue, { position: 1, of: 1 });
-  assert.equal(item.offered(card.id), undefined, "a queued review is not offered twice");
-  assert.throws(() => item.integration.reviewAgain(item.board.getCard(card.id)!), /stopped without a verdict/);
+  assert.equal(await item.offered(card.id), undefined, "a queued review is not offered twice");
+  await assert.rejects(() => item.integration.reviewAgain(item.board.getCard(card.id)!), /stopped without a verdict/);
   assert.ok(item.board.listCardEvents(card.id).some(event => /Queued another agent review of attempt 1/.test(event.reason)), "the card's history says who asked");
 
   await item.auto.tick();
@@ -93,7 +98,34 @@ test("a review that stopped without a verdict is reviewed again on the same run,
   assert.equal(reviewed.noVerdict, 0);
   assert.equal(reviewed.cost, 0.02, "the stopped review's spend still counts");
   assert.equal(item.board.listRuns(card.id).length, 1, "no new work attempt");
-  assert.equal(item.offered(card.id), undefined, "a verdict ends the offer");
+  assert.equal(await item.offered(card.id), undefined, "a verdict ends the offer");
+});
+
+test("a manual retry of a local conflict repair waits for human Approve", async t => {
+  const item = fixture(t), { card, run } = item.reviewedCard("Repair", true);
+  const main = git(item.repo, "rev-parse", "main");
+  assert.equal(item.board.repairMergeRun(card.id), run.id);
+  assert.equal(run.ciFix, 2);
+  item.reply("no verdict");
+  await item.auto.tick();
+  await item.integration.reviewAgain(card);
+  item.reply('{"verdict":"approve","reason":"Fine"}');
+  await item.auto.tick();
+  assert.equal(item.board.getAutoReviewJob(run.id)?.state, "approved");
+  assert.equal(git(item.repo, "rev-parse", "main"), main);
+  assert.equal(item.board.getCard(card.id)?.status, "review");
+  assert.equal(item.board.repairMergeRun(card.id), null);
+});
+
+test("a local Approve clears the retry while it waits for a reviewer", async t => {
+  const item = fixture(t), { card, run } = item.reviewedCard();
+  item.reply("no verdict");
+  await item.auto.tick();
+  await item.integration.reviewAgain(card);
+  assert.equal(item.integration.approve(card, item.integration.reviewFingerprint(card)).status, "done");
+  assert.equal(item.board.queuedRetry(run.id), undefined);
+  assert.equal(item.board.getAutoReviewJob(run.id)?.requeued, 0);
+  await item.integration.dependentUpdatesSettled();
 });
 
 test("a review that ended with a verdict does not offer Review again", async t => {
@@ -107,8 +139,8 @@ test("a review that ended with a verdict does not offer Review again", async t =
     const { card, run } = item.reviewedCard(verdict);
     await item.auto.tick();
     assert.equal(item.board.getAutoReviewJob(run.id)!.noVerdict, 0, verdict);
-    assert.equal(item.offered(card.id), undefined, verdict);
-    assert.throws(() => item.integration.reviewAgain(item.board.getCard(card.id)!), /stopped without a verdict/, verdict);
+    assert.equal(await item.offered(card.id), undefined, verdict);
+    await assert.rejects(() => item.integration.reviewAgain(item.board.getCard(card.id)!), /stopped without a verdict/, verdict);
   }
 });
 
@@ -118,7 +150,7 @@ test("a crashed reviewer is offered, a refusal of the work itself is not", async
   const crashed = item.reviewedCard("Crashed");
   await item.auto.tick();
   assert.match(item.board.getAutoReviewJob(crashed.run.id)!.details, /Agent review failed \(3\)/);
-  assert.equal(item.offered(crashed.card.id), crashed.run.id);
+  assert.equal(await item.offered(crashed.card.id), crashed.run.id);
 
   // Binary changes always go to a person; another review would refuse them the same way.
   item.reply('{"verdict":"approve","reason":"Fine"}');
@@ -126,7 +158,7 @@ test("a crashed reviewer is offered, a refusal of the work itself is not", async
   writeFileSync(join(binary.worktree, "logo.bin"), Buffer.from([0, 1, 2, 0, 255]));
   await item.auto.tick();
   assert.match(item.board.getAutoReviewJob(binary.run.id)!.details, /Binary/);
-  assert.equal(item.offered(binary.card.id), undefined);
+  assert.equal(await item.offered(binary.card.id), undefined);
 });
 
 test("Review again waits while the work differs from what the stopped review saw", async t => {
@@ -134,15 +166,15 @@ test("Review again waits while the work differs from what the stopped review saw
   item.reply("no verdict here");
   const { card, run, worktree } = item.reviewedCard();
   await item.auto.tick();
-  assert.equal(item.offered(card.id), run.id);
+  assert.equal(await item.offered(card.id), run.id);
   writeFileSync(join(worktree, "README.md"), "edited by a person\n");
-  assert.equal(item.offered(card.id), undefined, "changed work is not what the review saw");
-  assert.throws(() => item.integration.reviewAgain(item.board.getCard(card.id)!), /unchanged since/);
+  assert.equal(await item.offered(card.id), undefined, "changed work is not what the review saw");
+  await assert.rejects(() => item.integration.reviewAgain(item.board.getCard(card.id)!), /unchanged since/);
   writeFileSync(join(worktree, "README.md"), `original\nnew ${card.id}\n`);
-  assert.equal(item.offered(card.id), run.id, "the same work again is offered again");
+  assert.equal(await item.offered(card.id), run.id, "the same work again is offered again");
   // Turning auto-review off leaves no reviewer to queue it for.
   item.board.setAutoReview(item.repoBoard.id, false);
-  assert.equal(item.offered(card.id), undefined);
+  assert.equal(await item.offered(card.id), undefined);
 });
 
 test("a review queued again counts toward the board's reviewer concurrency", async t => {
@@ -151,7 +183,7 @@ test("a review queued again counts toward the board's reviewer concurrency", asy
   item.reply("no verdict here");
   const first = item.reviewedCard("First");
   await item.auto.tick();
-  item.integration.reviewAgain(item.board.getCard(first.card.id)!);
+  await item.integration.reviewAgain(item.board.getCard(first.card.id)!);
   item.reply('{"verdict":"approve","reason":"Fine"}');
   const second = item.reviewedCard("Second");
   assert.deepEqual(item.board.getCard(first.card.id)!.reviewQueue, { position: 1, of: 2 }, "it queues by its run's finish, like any review");
@@ -168,7 +200,7 @@ test("a review queued again counts toward the board's reviewer concurrency", asy
  * A cancelled Review again leaves the job as the stopped review it repeated, details and fingerprint included, and the
  * card in Review for a person; putting the reviewed work back offers Review again once more.
  */
-function assertBackToStopped(item: ReturnType<typeof fixture>, board: Board, integration: Integration, stopped: AutoReviewJob, worktree: string) {
+async function assertBackToStopped(item: ReturnType<typeof fixture>, board: Board, integration: Integration, stopped: AutoReviewJob, worktree: string) {
   const job = board.getAutoReviewJob(stopped.runId)!;
   const pick = (from: AutoReviewJob) => ({ state: from.state, requeued: from.requeued, noVerdict: from.noVerdict, retry: from.retry, details: from.details, handoff: from.handoff,
     fingerprint: from.fingerprint, startedAt: from.startedAt, finishedAt: from.finishedAt });
@@ -177,9 +209,9 @@ function assertBackToStopped(item: ReturnType<typeof fixture>, board: Board, int
   assert.equal(card.reviewWait, null, "the person's turn again");
   assert.equal(card.reviewAction, "needs_you");
   assert.ok(board.listCardEvents(card.id).some(event => /Cancelled Review again: the work changed/.test(event.reason)));
-  assert.equal(integration.reviewAgainJob(card), undefined, "changed work is not offered");
+  assert.equal(await integration.reviewAgainJob(card), undefined, "changed work is not offered");
   writeFileSync(join(worktree, "README.md"), `original\nnew ${card.id}\n`);
-  assert.equal(integration.reviewAgainJob(board.getCard(card.id)!)?.runId, stopped.runId, "the reviewed work is offered again");
+  assert.equal((await integration.reviewAgainJob(board.getCard(card.id)!))?.runId, stopped.runId, "the reviewed work is offered again");
   assert.equal(item.reviewerRuns(), 1, "Pi never ran on work the retry was not for");
 }
 
@@ -195,7 +227,7 @@ test("a Review again whose work changed while it waited for a slot is cancelled 
   item.board.setStatus(busy.id, "ready");
   const busyRun = item.board.claim(busy.id);
   item.reply('{"verdict":"approve","reason":"Fine"}');
-  item.integration.reviewAgain(item.board.getCard(card.id)!);
+  await item.integration.reviewAgain(item.board.getCard(card.id)!);
   const queued = item.board.getAutoReviewJob(run.id)!;
   assert.deepEqual({ requeued: queued.requeued, expects: item.board.queuedRetry(run.id)?.fingerprint }, { requeued: 1, expects: stopped.fingerprint }, "queued and bound to the stopped review's work in one row");
   await item.auto.tick();
@@ -206,7 +238,7 @@ test("a Review again whose work changed while it waited for a slot is cancelled 
   const after = item.restart();
   after.board.finish(busyRun.id, "failed", "Done holding the slot");
   await after.auto.tick();
-  assertBackToStopped(item, after.board, after.integration, stopped, worktree);
+  await assertBackToStopped(item, after.board, after.integration, stopped, worktree);
 });
 
 test("a Review again whose work changes while its review is prepared is cancelled just before Pi starts", async t => {
@@ -215,14 +247,62 @@ test("a Review again whose work changes while its review is prepared is cancelle
   const { card, run, worktree } = item.reviewedCard();
   await item.auto.tick();
   const stopped = item.board.getAutoReviewJob(run.id)!;
-  item.integration.reviewAgain(item.board.getCard(card.id)!);
+  await item.integration.reviewAgain(item.board.getCard(card.id)!);
   item.reply('{"verdict":"approve","reason":"Fine"}');
   // The work changes after the snapshot was checked, while the reviewer's evidence is gathered.
   const listAttachments = item.board.listAttachments.bind(item.board);
   item.board.listAttachments = (cardId: string) => { writeFileSync(join(worktree, "README.md"), "edited while the review was prepared\n"); return listAttachments(cardId); };
   await item.auto.tick();
   item.board.listAttachments = listAttachments;
-  assertBackToStopped(item, item.board, item.integration, stopped, worktree);
+  await assertBackToStopped(item, item.board, item.integration, stopped, worktree);
+});
+
+test("Review again does not update or review a different tree when main moves", async t => {
+  const item = fixture(t), { card, worktree } = item.reviewedCard();
+  item.reply("no verdict");
+  await item.auto.tick();
+  await item.integration.reviewAgain(card);
+  const head = git(worktree, "rev-parse", "HEAD");
+  writeFileSync(join(item.repo, "another"), "landed\n");
+  git(item.repo, "add", "another"); git(item.repo, ...commitArgs, "landed");
+  await item.auto.tick();
+  assert.equal(item.reviewerRuns(), 1);
+  assert.equal(git(worktree, "rev-parse", "HEAD"), head);
+  assert.equal(await item.offered(card.id), undefined);
+});
+
+test("a retry whose snapshot cannot be read restores the stopped review", async t => {
+  const item = fixture(t), { card, run, worktree } = item.reviewedCard();
+  item.reply("no verdict");
+  await item.auto.tick();
+  const stopped = item.board.getAutoReviewJob(run.id)!;
+  await item.integration.reviewAgain(card);
+  git(worktree, "checkout", "--detach", "-q");
+  await item.auto.tick();
+  assert.equal(item.reviewerRuns(), 1);
+  assert.equal(item.board.getAutoReviewJob(run.id)?.details, stopped.details);
+  assert.equal(await item.offered(card.id), undefined);
+  git(worktree, "checkout", "-q", `topiary/${card.id}`);
+  assert.equal(await item.offered(card.id), run.id);
+});
+
+test("a clean filter can make another HTTP request during the eligibility check", async t => {
+  const item = fixture(t), { card } = item.reviewedCard();
+  item.reply("no verdict");
+  await item.auto.tick();
+  let answered = false;
+  const server = createServer((_req, res) => {
+    item.board.setAutoReview(item.repoBoard.id, false);
+    answered = true;
+    res.end();
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  writeFileSync(join(item.repo, ".git/info/attributes"), "README.md filter=ping\n");
+  git(item.repo, "config", "filter.ping.clean", `node -e 'fetch("${url}",{signal:AbortSignal.timeout(5000)}).then(()=>process.stdin.pipe(process.stdout))'`);
+  assert.equal(await item.offered(card.id), undefined, "eligibility is checked again after Git returns");
+  assert.ok(answered, "the sibling request completed before Git returned");
 });
 
 test("a Review again cut off by a restart is checked against its work again, and a cancel keeps the stopped review", async t => {
@@ -231,7 +311,7 @@ test("a Review again cut off by a restart is checked against its work again, and
   const { card, run, worktree } = item.reviewedCard();
   await item.auto.tick();
   const stopped = item.board.getAutoReviewJob(run.id)!;
-  item.integration.reviewAgain(item.board.getCard(card.id)!);
+  await item.integration.reviewAgain(item.board.getCard(card.id)!);
   // The retry starts, then the server stops before the reviewer answers.
   item.board.beginAutoReview(card.id, run.id);
   const after = item.restart();
@@ -240,7 +320,7 @@ test("a Review again cut off by a restart is checked against its work again, and
   assert.equal(after.board.queuedRetry(run.id)?.fingerprint, stopped.fingerprint, "and is still a retry of the same work");
   writeFileSync(join(worktree, "README.md"), "edited during the restart\n");
   await after.auto.tick();
-  assertBackToStopped(item, after.board, after.integration, stopped, worktree);
+  await assertBackToStopped(item, after.board, after.integration, stopped, worktree);
 });
 
 test("Topiary's own requeue of updated work replaces a waiting Review again, and that review runs", async t => {
@@ -248,7 +328,7 @@ test("Topiary's own requeue of updated work replaces a waiting Review again, and
   item.reply("no verdict here");
   const { card, run, worktree } = item.reviewedCard();
   await item.auto.tick();
-  item.integration.reviewAgain(item.board.getCard(card.id)!);
+  await item.integration.reviewAgain(item.board.getCard(card.id)!);
   // As when Topiary brings the card up to date with main: the work changes and the card is queued for review.
   writeFileSync(join(worktree, "README.md"), "brought up to date\n");
   item.board.requeueAutoReview(card.id, run.id);
@@ -280,9 +360,9 @@ async function stoppedReviewWithPR(title: string, legacyDraft = false) {
   const handedOff = f.board.getCard(card.id)!;
   await integration.openPullRequest(handedOff, integration.review(handedOff).fingerprint, f.github, undefined, "auto-pull-request", undefined, f.board.autoReviewHandoff(run.id)!);
   assert.equal(isDraft(f), false, "new hand-offs open ready for review");
-  if (legacyDraft) f.setPrs(f.prs().map(pr => ({ ...pr, isDraft: true })));
+  if (legacyDraft) f.setPrs(f.prs().map(pr => ({ ...pr, isDraft: true, headRefOid: gitIn(f.origin, "rev-parse", pr.headRefName) })));
   assert.equal(f.board.getCard(card.id)!.reviewWait, null, "the hand-off is the person's turn");
-  const queued = integration.reviewAgain(f.board.getCard(card.id)!);
+  const queued = await integration.reviewAgain(f.board.getCard(card.id)!);
   assert.equal(queued.reviewWait, "agent_review", "a retry on the PR is the agent's turn");
   answer('{"verdict":"approve","reason":"Feature added"}');
   return { f, card, run, integration, auto, reviewerRuns };
@@ -303,9 +383,19 @@ test("Review again on a ready hand-off records the reviewed tree and preserves t
 });
 
 test("an approved Review again marks the run's hand-off draft ready", async () => {
-  const { f, card, run, auto } = await stoppedReviewWithPR("Readied", true);
+  const { f, card, run, integration, auto } = await stoppedReviewWithPR("Readied", true);
   try {
+    let refused = false;
+    const check = f.github.check.bind(f.github);
+    f.github.check = async () => {
+      f.github.check = check;
+      const current = f.board.getCard(card.id)!;
+      await assert.rejects(integration.openPullRequest(current, integration.reviewFingerprint(current), f.github), /Agent review is in progress/);
+      refused = true;
+      await check();
+    };
     await auto.tick();
+    assert.ok(refused, "the human approval could not overlap the active reviewer");
     assert.equal(isDraft(f), false, "the approved draft is ready for review");
     assert.equal(f.board.getAutoReviewJob(run.id)!.state, "pull_request");
     assert.equal(f.board.getCard(card.id)!.reviewWait, "github");
@@ -350,11 +440,41 @@ test("an approved Review again leaves the draft for a person when origin's branc
   } finally { f.cleanup(); }
 });
 
+test("a push during the retry's PR update leaves the newer head in draft", async t => {
+  const { f, card, run, auto } = await stoppedReviewWithPR("Head race", true);
+  try {
+    const lookup = f.github.findByBranch.bind(f.github);
+    let lookups = 0;
+    t.mock.method(f.github, "findByBranch", async (repo: string, branch: string) => {
+      const found = await lookup(repo, branch);
+      // The second lookup belongs to the PR update, after the retry pushed and fetched the draft.
+      if (++lookups === 2) {
+        gitIn(f.upstream, "fetch", "-q", "origin", branch);
+        gitIn(f.upstream, "checkout", "-q", "--detach", "FETCH_HEAD");
+        gitIn(f.upstream, ...commitArgs, "unreviewed head", "--allow-empty");
+        gitIn(f.upstream, "push", "-q", "origin", `HEAD:refs/heads/${branch}`);
+        f.setPrs(f.prs().map(pr => ({ ...pr, headRefOid: gitIn(f.origin, "rev-parse", branch) })));
+      }
+      return found;
+    });
+    await auto.tick();
+    assert.equal(isDraft(f), true);
+    assert.equal(f.board.getCard(card.id)?.reviewAction, "needs_you");
+    assert.match(f.board.getAutoReviewJob(run.id)!.details, /head changed/);
+  } finally { f.cleanup(); }
+});
+
 test("a person's Approve before a reviewer slot opens supersedes the queued Review again", async () => {
   const { f, card, run, integration, auto, reviewerRuns } = await stoppedReviewWithPR("Approved first");
   try {
     const current = f.board.getCard(card.id)!;
-    await integration.openPullRequest(current, integration.review(current).fingerprint, f.github);
+    let release!: () => void;
+    f.github.check = () => new Promise<void>(resolve => { release = resolve; });
+    const approving = integration.openPullRequest(current, integration.review(current).fingerprint, f.github);
+    try {
+      await auto.tick();
+      assert.equal(reviewerRuns(), 1, "the queued reviewer waits for the human approval");
+    } finally { release(); await approving; }
     const job = f.board.getAutoReviewJob(run.id)!;
     assert.deepEqual({ state: job.state, requeued: job.requeued, retry: job.retry }, { state: "pull_request", requeued: 0, retry: "" });
     assert.equal(isDraft(f), false);
@@ -382,7 +502,7 @@ test("the migration marks reviews that already stopped without a verdict, and on
 });
 
 test("the CLI shows Review again on a card that offers it and queues it with --yes", async t => {
-  const repo = "/tmp/topiary-review-again-cli", boardId = "board-cli", base = `/api/boards/${boardId}/cards/card-stopped`;
+  const repo = join(tmpdir(), "topiary-review-again-cli"), boardId = "board-cli", base = `/api/boards/${boardId}/cards/card-stopped`;
   const card = { id: "card-stopped", title: "Stopped review", body: "", repo, status: "review", reviewWait: null, attempts: 1 };
   const posts: string[] = [];
   const server = createServer((req, res) => {

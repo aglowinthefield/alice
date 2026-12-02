@@ -199,6 +199,7 @@ export class Board {
   private pendingOutput = new Map<string, string>();
   /** Cards whose pull request GitHub sync is merging right now. No run starts on one meanwhile (runs/I1). */
   private merging = new Set<string>();
+  private readonly approvingPullRequests = new Set<string>();
   constructor(path: string) {
     this.db = new DatabaseSync(path);
     this.db.exec("PRAGMA journal_mode = WAL");
@@ -1041,11 +1042,19 @@ export class Board {
   private awaitsAutoReview(repoBoard: RepoBoard, cardId: string, run: Run): boolean {
     return this.reviewable(repoBoard, cardId, run) && !(this.getAutoReviewJob(run.id)?.requeued === 0);
   }
+  /** A human PR approval spans async GitHub checks. Claim the card before the first await. */
+  async withPullRequestApproval<T>(cardId: string, approve: () => Promise<T>): Promise<T> {
+    const run = this.listRuns(cardId)[0];
+    if (run && this.getAutoReviewJob(run.id)?.state === "running") throw new Error("Agent review is in progress; wait for its result");
+    if (this.approvingPullRequests.has(cardId)) throw new Error("Approval is already in progress");
+    this.approvingPullRequests.add(cardId);
+    try { return await approve(); } finally { this.approvingPullRequests.delete(cardId); }
+  }
   /** `awaitsAutoReview` before its job is counted: whether an agent review of the run may be queued at all. */
   private reviewable(repoBoard: RepoBoard, cardId: string, run: Run): boolean {
     return repoBoard.autoReviewEnabled &&
       run.status === "review" && !!run.finishedAt && !!repoBoard.autoReviewEnabledAt && run.finishedAt > repoBoard.autoReviewEnabledAt &&
-      !this.getApproval(cardId) && !this.getMergeFailure(cardId) &&
+      !this.approvingPullRequests.has(cardId) && !this.getApproval(cardId) && !this.getMergeFailure(cardId) &&
       !this.hasRequestedChanges(cardId, run.id) && !this.hasDraftReviewComments(cardId, run.id);
   }
   /** See `ReviewWait`. Anything this does not recognize as someone else's turn is the person's turn. */
@@ -1834,6 +1843,7 @@ export class Board {
       if (card?.status !== "review" || run?.id !== runId || run.status !== "review" || approval?.candidate !== candidate || approval.runId !== runId) throw new Error("Approval state changed");
       this.db.prepare("UPDATE cards SET status='done', updatedAt=? WHERE id=?").run(now(), cardId);
       this.explain(cardId, `Attempt ${run.attempt} approved and merged into local main`);
+      this.db.prepare("UPDATE auto_review_jobs SET retry='', requeued=0 WHERE runId=? AND retry<>''").run(runId);
       this.db.prepare("UPDATE approvals SET merged=1 WHERE cardId=?").run(cardId);
       this.clearMergeFailure(cardId);
       this.db.prepare("DELETE FROM repair_merges WHERE cardId=?").run(cardId);

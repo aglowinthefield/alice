@@ -161,6 +161,12 @@ function hasCommit(site: string, repo: string, rev: string) {
   try { execFileSync(site, "git", ["-C", repo, "rev-parse", "--verify", "--quiet", `${rev}^{commit}`], { stdio: "ignore" }); return true; }
   catch { return false; }
 }
+/** Refuses, before anything is pushed, a new pull request title that would fail the repository's title check. */
+function refuseTitle(root: string, title: string, fix: string) {
+  const semantic = readPullRequestRules(root).semantic;
+  const problem = semantic ? semanticTitleProblem(title, semantic) : "";
+  if (problem) throw new Error(`Pull request title "${title}" would fail ${semantic!.source}: ${problem}. ${fix}`);
+}
 /** Why a locally merged card's candidate cannot become a PR as it is, or "". */
 function publishBlocker(repo: string, card: Card, candidate: string): string {
   if (card.prOverrideUrl) return `Linked to ${card.prOverrideUrl}; Topiary only pushes topiary/${card.id}`;
@@ -903,14 +909,13 @@ export class Integration {
       const existing = await github.findByBranch(slug, branch);
       const hasOpenPr = existing?.state === "OPEN";
       const title = draft ? draft.title.replace(/\s+/g, " ").trim().slice(0, 250) : cardTitle(card);
-      const semantic = readPullRequestRules(worktree).semantic;
-      const problem = !hasOpenPr && semantic ? semanticTitleProblem(title, semantic) : "";
-      if (problem) throw new Error(`Pull request title "${title}" would fail ${semantic!.source}: ${problem}. Edit the title in the Approve dialog`);
+      // Fetched before the title check, which reads a title policy file from origin/main as the PR's base will have it.
+      step("Fetching origin");
+      await fetchOrigin(repo);
+      if (!hasOpenPr) refuseTitle(worktree, title, "Edit the title in the Approve dialog");
       if (draft && !title) throw new Error("Pull request title is required");
       step("Committing the reviewed work");
       const candidate = this.commitReviewed(card, worktree, inspected.tree);
-      step("Fetching origin");
-      await fetchOrigin(repo);
       if (!git("integration.openPullRequest.rev-list", repo, "rev-list", "refs/remotes/origin/main.." + candidate)) throw new Error("This card has no commits that are not already on origin/main");
       const state = remoteBranchState(repo, branch, candidate, null);
       if (state === "diverged") {
@@ -939,7 +944,7 @@ export class Integration {
       step(hasOpenPr ? "Updating the pull request" : "Opening the pull request");
       const why = { "operator": "changes the operator reviewed and approved in Topiary", "ci-fix": "a fix for the failing CI, pushed automatically without human review", "agent-review": "changes Topiary's agent reviewer approved, pushed automatically without human review", "auto-pull-request": "changes pushed automatically when the run reached Review, without human review" }[pushedBy];
       const pushed = state === "push" ? { sha: candidate, why } : null;
-      const pr = await this.ensurePullRequest(card, run.output, slug, github, pushed, { title, body: draft ? draft.body : card.body }, handoff);
+      const pr = await this.ensurePullRequest(card, run.output, slug, github, pushed, hasOpenPr ? null : { title, body: draft ? draft.body : card.body }, handoff);
       // A failed findings comment is kept and retried by the GitHub sync rather than lost.
       if (handoff && !pr.handoffPosted) this.board.setHandoffPending(run.id, true);
       // Earlier versions opened handoffs as drafts. Approve still releases those.
@@ -991,7 +996,7 @@ export class Integration {
    * The open PR from `topiary/<id>`, or a new one with `content` (default: the card title and body) plus the footer and
    * run summary. `pushed` is what Topiary just pushed, added to an open PR's status comment; null when nothing was pushed.
    */
-  private async ensurePullRequest(card: Card, output: string, slug: string, github: GitHub, pushed: { sha: string; why: string } | null, content?: { title: string; body: string }, handoff?: string): Promise<{ number: number; url: string; isDraft: boolean; handoffPosted: boolean }> {
+  private async ensurePullRequest(card: Card, output: string, slug: string, github: GitHub, pushed: { sha: string; why: string } | null, content: { title: string; body: string } | null, handoff?: string): Promise<{ number: number; url: string; isDraft: boolean; handoffPosted: boolean }> {
     const branch = `topiary/${card.id}`;
     const existing = await github.findByBranch(slug, branch);
     let url = existing?.state === "OPEN" ? existing.url : "";
@@ -1000,8 +1005,10 @@ export class Integration {
     let handoffPosted = true;
     if (!url) {
       // Put the findings in the body so the first reviewer sees them even if comments fail.
-      const body = pullRequestBody(content?.body ?? card.body, card, { output });
-      url = await github.create(slug, branch, content?.title ?? cardTitle(card), handoff ? `${githubMarkdown(handoff)}\n\n---\n\n${body}` : body);
+      // Null content means the caller found the PR open and checked no title, so a PR that closed since gets none.
+      if (!content) throw new Error(`The pull request for ${branch} closed while Topiary was pushing, so no new one was opened with an unchecked title. ${pushed ? `${branch} is pushed. ` : ""}Try again to open a new pull request`);
+      const body = pullRequestBody(content.body, card, { output });
+      url = await github.create(slug, branch, content.title, handoff ? `${githubMarkdown(handoff)}\n\n---\n\n${body}` : body);
       this.delivered("pr", undefined);
     } else if (handoff && existing?.state === "OPEN") {
       // An existing pull request gets the findings as a comment; if it fails, the caller records it as pending.
@@ -1050,6 +1057,9 @@ export class Integration {
       if (blocker) throw new Error(blocker);
       if (isAncestor("integration.publishLocalMerge.is-ancestor", repo, candidate, "refs/remotes/origin/main")) throw new Error("This card's approved work is already on origin/main; there is nothing to publish");
       const branch = `topiary/${card.id}`;
+      // An open PR keeps its title; a new one gets the card title, which must pass the repository's title check first.
+      const content = (await github.findByBranch(slug, branch))?.state === "OPEN" ? null : { title: cardTitle(card), body: card.body };
+      if (content) refuseTitle(repo, content.title, "Rename the card so its title passes, then publish again");
       const state = remoteBranchState(repo, branch, candidate, null);
       let toPush = candidate;
       let merged = 0;
@@ -1076,7 +1086,7 @@ export class Integration {
         await push(repo, `${candidate}:refs/heads/${branch}`);
       }
       step("Opening the pull request");
-      const pr = await this.ensurePullRequest(card, this.board.listRuns(card.id)[0]?.output ?? "", slug, github, state === "on-origin" ? null : { sha: toPush, why: merged ? `work the operator approved in Topiary and merged into local main earlier, merged with ${merged} commit${merged === 1 ? "" : "s"} already on the branch, now published as a pull request` : "work the operator approved in Topiary and merged into local main earlier, now published as a pull request" });
+      const pr = await this.ensurePullRequest(card, this.board.listRuns(card.id)[0]?.output ?? "", slug, github, state === "on-origin" ? null : { sha: toPush, why: merged ? `work the operator approved in Topiary and merged into local main earlier, merged with ${merged} commit${merged === 1 ? "" : "s"} already on the branch, now published as a pull request` : "work the operator approved in Topiary and merged into local main earlier, now published as a pull request" }, content);
       return { card: this.board.recordPublishedLocalMerge(card.id, candidate, pr), main: this.mainRecovery(repo) };
     });
   }

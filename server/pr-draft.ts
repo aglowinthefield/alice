@@ -6,6 +6,7 @@ import { settledReply } from "./agent.js";
 import { githubMarkdown } from "./github-markdown.js";
 import { defaultSemanticTypes, semanticTitleProblem, type SemanticTitleRules } from "../src/pr-title.js";
 import { redact, redactedTail } from "./secrets.js";
+import { execFileSync } from "./blocking.js";
 
 /** What a repository requires of a pull request title and body, read from its own files. */
 export type PullRequestRules = {
@@ -55,6 +56,9 @@ function yamlList(source: string, key: string): string[] | undefined {
 const yamlFlag = (source: string, key: string) => new RegExp(`^\\s*${key}:\\s*["']?true["']?\\s*(#.*)?$`, "m").test(source);
 
 function findSemanticRules(root: string): SemanticTitleRules | null {
+  // The base branch's policy comes first: the worktree's workflow files are the card's, which can add or loosen one.
+  const policy = titlePolicy(root);
+  if (policy) return policy;
   const workflows = join(root, ".github", "workflows");
   let names: string[] = [];
   try { names = readdirSync(workflows).filter(name => /\.ya?ml$/.test(name)).sort(); } catch { /* No workflows. */ }
@@ -76,10 +80,41 @@ function findSemanticRules(root: string): SemanticTitleRules | null {
   return null;
 }
 
-/** Reads the pull request rules from a checkout of the repository (the card worktree, which starts at origin/main). */
+/**
+ * A repository's own title check reading `config/pr-title-policy.json`: `{"types": [...], "scopes": [...] | null}`,
+ * where a null or missing `scopes` allows any scope and the scope is optional. The file is read from origin/main, the
+ * target branch, as of the last fetch: a check that runs on the base commit (`pull_request_target`) never sees a
+ * policy the card itself changes. A file the checker cannot parse fails every title, so it is reported, not ignored.
+ */
+function titlePolicy(root: string): SemanticTitleRules | null {
+  const path = "config/pr-title-policy.json";
+  let source: string;
+  try { source = execFileSync("pr-draft.titlePolicy.show", "git", ["-C", root, "show", `refs/remotes/origin/main:${path}`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }); }
+  catch { return null; }
+  const rules = { types: [] as string[], scopes: [] as string[], requireScope: false, source: `${path} on origin/main`, exactScope: true };
+  const invalid = (why: string) => ({ ...rules, invalid: `The policy ${why}, so the repository's title check fails every title until it is fixed on main` });
+  let policy: unknown;
+  try { policy = JSON.parse(source); } catch { return invalid("is not valid JSON"); }
+  const { types, scopes = null } = (policy && typeof policy === "object" ? policy : {}) as { types?: unknown; scopes?: unknown };
+  const list = (value: unknown): value is string[] => Array.isArray(value) && value.length > 0 && value.every(item => typeof item === "string" && item);
+  if (!list(types)) return invalid("has no list of types");
+  if (scopes !== null && !list(scopes)) return invalid("has a scopes value that is neither null nor a list of scopes");
+  return { ...rules, types, scopes: scopes ?? [] };
+}
+
+/** Reads the pull request rules from a checkout of the repository (the card worktree, which starts at origin/main); a title policy file comes from origin/main itself. */
 export function readPullRequestRules(root: string): PullRequestRules {
   if (!existsSync(root)) return { template: null, semantic: null };
   return { template: findTemplate(root), semantic: findSemanticRules(root) };
+}
+
+/**
+ * A kept draft with the title rules read again, so a policy that changed on main since it was drafted is the one the
+ * Approve dialog and the automatic pushes check. A kept draft's only problem is its title's (see Readiness.draft).
+ */
+export function withCurrentTitleRules(draft: PullRequestDraft, worktree: string): PullRequestDraft {
+  const semantic = readPullRequestRules(worktree).semantic;
+  return { ...draft, semantic, problem: semantic ? semanticTitleProblem(draft.title, semantic) : "" };
 }
 
 /** The title Topiary used before repository rules: the card title on one line. */
@@ -108,8 +143,8 @@ function fileSummary(files: string[]): string {
 }
 
 export function draftPrompt(card: Card, run: Run, rules: PullRequestRules, diff: DraftDiff): string {
-  const title = rules.semantic
-    ? `The title must pass the repository's semantic PR check (${rules.semantic.source}): Conventional Commits "type(scope): subject" with type one of ${rules.semantic.types.join(", ")}${rules.semantic.scopes.length ? ` and scope, if any, one of ${rules.semantic.scopes.join(", ")}` : ""}${rules.semantic.requireScope ? "; a scope is required" : "; the scope is optional"}. Keep it under 72 characters, imperative, lower-case subject.`
+  const title = rules.semantic && !rules.semantic.invalid
+    ? `The title must pass the repository's semantic PR check (${rules.semantic.source}): Conventional Commits "type(scope): subject" with type one of ${rules.semantic.types.join(", ")}${rules.semantic.scopes.length ? ` and scope, if any, ${rules.semantic.exactScope ? "exactly one of" : "one of"} ${rules.semantic.scopes.join(", ")}` : ""}${rules.semantic.requireScope ? "; a scope is required" : "; the scope is optional"}. Keep it under 72 characters, imperative, lower-case subject.`
     : "Write a short, specific title under 72 characters.";
   const body = rules.template
     ? `The body must follow the repository's pull request template (${rules.template.path}) below: keep its headings and order, fill every section from the evidence, keep checklist items and tick only what the evidence shows, and where a section asks for something you cannot supply (screenshots, manual QA, issue links), use the form the template's own comments allow for that case or leave a clearly marked TODO for the operator. Do not invent URLs, issue numbers, or test results.\n\n<template>\n${rules.template.text.slice(0, 16_000)}\n</template>`

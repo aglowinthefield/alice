@@ -33,6 +33,7 @@ import { pushSubscription } from "./push.js";
 import { card, doctorCheck, logEntry, run, stats } from "../shared/wire.js";
 import {
   attachment,
+  autoReviewEntry,
   autoReviewJob,
   cardHistoryEntry,
   chat,
@@ -381,7 +382,11 @@ export const api = {
     responses: { 200: z.array(run) },
   },
   "GET /api/boards/:board/cards/:card/auto-review": {
-    responses: { 200: z.array(autoReviewJob) },
+    responses: { 200: z.array(autoReviewEntry) },
+  },
+  // Review again: queues another agent review of a run whose review stopped without a verdict.
+  "POST /api/boards/:board/cards/:card/review-again": {
+    responses: { 202: card },
   },
   "POST /api/boards/:board/cards/:card/human-checks": {
     body: humanCheck,

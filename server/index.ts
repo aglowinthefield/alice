@@ -624,7 +624,11 @@ const routes = routeTable([
     send(res, 200, board.listFollowUps(repoBoard.repo, runId));
   }),
   route("GET", "/api/boards/:board/cards/:card/runs", {}, ({ res, params }) => send(res, 200, board.listRunsWithKinds(cardOf(params).item.id))),
-  route("GET", "/api/boards/:board/cards/:card/auto-review", {}, ({ res, params }) => send(res, 200, board.listAutoReviewJobs(cardOf(params).item.id))),
+  route("GET", "/api/boards/:board/cards/:card/auto-review", {}, async ({ res, params }) => {
+    const { item } = cardOf(params), again = (await integration.reviewAgainJob(item))?.runId;
+    send(res, 200, board.listAutoReviewJobs(item.id).map(job => ({ ...job, reviewAgain: job.runId === again })));
+  }),
+  route("POST", "/api/boards/:board/cards/:card/review-again", {}, async ({ res, params }) => send(res, 202, await integration.reviewAgain(cardOf(params).item))),
   route("POST", "/api/boards/:board/cards/:card/human-checks", {}, async ({ res, params, body }) => {
     const { item } = cardOf(params), { runId, revision, index, ticked } = await body();
     send(res, 200, board.tickHumanCheck(item.id, runId, revision, index, ticked));

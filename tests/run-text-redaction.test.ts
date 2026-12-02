@@ -62,8 +62,9 @@ test("a failed fetch's warning is redacted before it is cut", () => {
   const repo = mkdtempSync(join(tmpdir(), "topiary-cut-"));
   try {
     execFileSync("git", ["init", "-q", repo]);
-    // git names the missing remote path in its error, about 30 characters in.
-    execFileSync("git", ["-C", repo, "remote", "add", "origin", join(repo, "a".repeat(200), `${"b".repeat(230)}${token}`)]);
+    // Git prints "fatal: '<remote>'". A relative remote puts the token at byte 490 regardless of TMPDIR.
+    const remote = `${"a".repeat(200)}/${"b".repeat(200)}/${"c".repeat(80)}${token}`;
+    execFileSync("git", ["-C", repo, "remote", "add", "origin", remote]);
     const warning = fetchOriginBestEffort(repo)!;
     assertNoPart(warning);
   } finally { rmSync(repo, { recursive: true, force: true }); }

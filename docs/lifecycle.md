@@ -48,7 +48,7 @@ flowchart LR
 | `review.*` | `status='review'` and the latest run in `review` | See the sub-stages below. |
 | `done.merged_local` | `status='done'`, `approvals.merged=1`, no `external_integrations` row | |
 | `done.merged_external` | `status='done'`, an `external_integrations` row | |
-| `done.closed` | `status='done'`, no integration row | Close, Accept findings and Mark Done store the same values. `card_events` tells them apart. |
+| `done.closed` | `status='done'`, no `approvals.merged=1` and no `external_integrations` row | Close, Accept findings and Mark Done store the same values. `card_events` tells them apart. |
 | `archived` | `status='archived'` | |
 
 ### Review sub-stages today
@@ -157,19 +157,21 @@ Each transition writes in one `BEGIN IMMEDIATE` transaction (a savepoint inside 
 
 ### Review on any board
 
+L20 to L26 describe eligibility and the stored review job, not an assumed visible sub-stage. The stage is derived afterwards: an open, pushed PR can keep `review.github` when its review begins, and restart recovery can requeue the job without the card showing `review.agent_review_queued` (`runs/I4`).
+
 | Id | From | Event | Guard today | To | Writer today |
 |---|---|---|---|---|---|
-| L20 | `review.agent_review_queued` | begin agent review | still a candidate, review and machine slots free | `review.agent_reviewing` | `beginAutoReview` |
-| L21 | `review.agent_review_queued` | keep the earlier handoff | out of send-backs, same card text, only main moved | `review.person` | `keepAutoReview` |
-| L22 | `review.agent_reviewing` | verdict request changes | send-back allowed, not a local repair run, send-backs left | L10 (send-back), `review.rerun_queued`, or `review.person` with a handoff | `finishAutoReview`, `Worker.start`, `queueStart`, `handOffSendBack` |
-| L23 | `review.agent_reviewing` | needs a person, request changes without send-backs, or failure | none; a repair run's merge record is taken | `review.person` (`needs_you`) | `finishAutoReview('needs_human')`, `takeRepairMerge` |
-| L24 | `review.agent_reviewing` | verdict approve, local board, or a PR board with no push callback | none | `review.person` (`agent_approved`), then L40 for a repair run | `finishAutoReview('approved')` |
-| L25 | `review.agent_reviewing` | restart | first interruption | `review.agent_review_queued` | `recoverAutoReviews` |
-| L26 | `review.agent_reviewing` | restart | second interruption | `review.person` | `recoverAutoReviews` |
-| L27 | `review.*` without an open PR or override | parent merged, work updated from main | no approval and no agent review running, otherwise deferred; rechecked in the write section, which does not await | re-derived | `Integration.updateDependent`, `requeueAutoReview` |
-| L28 | `review.person`, `review.agent_review_queued` | add or delete a draft comment | latest run, no approval, no requested changes, under 25 drafts | re-derived (see Overlaps) | `addReviewComment`, `deleteReviewComment` |
-| L29 | `review.person` | request changes | latest run, no approval, drafts only on the current fingerprint | L10 (person), L7, or same with a note when the PR waits on GitHub | `requestChanges`, route `request-changes` |
-| L30 | `review.person` (`accept_findings`) | accept findings | no agent review running (Integration), no approval (Board), fingerprint matches, no changed files | `done.closed` | `Integration.acceptFindings`, `Board.acceptFindings` |
+| L20 | eligible run, no current review job | begin agent review | still a candidate: auto-review on and turned on before the run finished; no job on the run unless it is requeued (a running job blocks too); no approval, `merge_failures` row, draft or requested comment. Not draining, and a board review slot and a machine agent slot are free | stored job `running`; visible stage re-derived | `beginAutoReview` |
+| L21 | eligible run with an earlier handoff | keep the earlier handoff | out of send-backs; the card's latest review job (by start time) is a hand-off from the work itself, not a reviewer failure; that job is this run's own, or this run is a CI fix or repair (the job may then be on any earlier run, not only the previous one); same card text; main moved and only main moved | stored handoff kept; visible stage re-derived | `keepAutoReview` |
+| L22 | stored review job `running` | verdict request changes | the reviewer has a send-back callback, not a local repair run, send-backs left | L10 (send-back), `review.rerun_queued`, or `review.person` with a handoff | `finishAutoReview`, `Worker.start`, `queueStart`, `handOffSendBack` |
+| L23 | stored review job `running` | needs a person, request changes with no send-back (none left, no send-back callback, or a local repair run), or failure | none; on a verdict other than approve, a local repair run's merge record is taken; a reviewer failure keeps it | stored job `needs_human`; visible stage re-derived, usually `review.person` | `finishAutoReview('needs_human')`, `takeRepairMerge` |
+| L24 | stored review job `running` | verdict approve, on a local board, a PR board with no push callback, or a PR board whose dependent update was deferred during the review | none | stored job `approved`; visible stage re-derived, then L40 for a repair run; the deferred update then requeues the review (L27) | `finishAutoReview('approved')` |
+| L25 | stored review job `running` | restart | first interruption | stored job `needs_human` with `requeued=1`; visible stage re-derived (`runs/I4`) | `recoverAutoReviews` |
+| L26 | stored review job `running` | restart | second interruption | stored job `needs_human` without a requeue; visible stage re-derived | `recoverAutoReviews` |
+| L27 | `review.*` without an open PR or override | parent merged, work updated from main | latest run in Review; no approval and no agent review running, otherwise deferred; skipped while the worktree is mid-merge or mid-rebase. Conflict reporting can happen before the final check. The clean Git write section does not await and rechecks the card, run and busy state, so a late approval or review still defers the write | re-derived; a conflict records `merge_failures` (`review.merge_conflict`) | `Integration.updateDependent`, `requeueAutoReview` |
+| L28 | adding: any `review.*` that meets the guards; deleting: any stage | add or delete a draft comment | adding: card in Review on its latest run, no approval, no requested changes, the route's fingerprint matches; no cap on drafts. Deleting: only that it is a draft of this card, on any run, in any card status, even during an approval | re-derived (see Overlaps) | `addReviewComment`, `deleteReviewComment` |
+| L29 | any `review.*` that meets the guards | request changes | the route's fingerprint matches; card in Review on its latest run, no approval, not already requested, at least one draft and only on the current fingerprint | The drafts become requested. Then the route starts L10 (person) or L7, or notes a failed start; while `reviewWait='github'` it starts and queues nothing, notes that, and the card stays `review.github` | `requestChanges`, route `request-changes` |
+| L30 | any `review.*` that meets the guards (offered as `accept_findings`) | accept findings | Integration: no agent review running, fingerprint matches, no changed files. Board: card in Review on its latest run, no approval | `done.closed` | `Integration.acceptFindings`, `Board.acceptFindings` |
 
 ### Review on a local board
 
@@ -420,12 +422,12 @@ m5b:
 
 | Fact | Checked by | Not checked by |
 |---|---|---|
-| Agent review running (G1) | `claim`, `Integration.approve`, `Integration.acceptFindings`, `updateDependent` and `checkReviewConflict` (defer) | `setStatus`, `closeReview`, `Board.acceptFindings`, `recordApproval`, `requestChanges`, `addReviewComment`, `setPullRequestOverride`, the operator's PR Approve |
-| Approval in progress (G2) | `claim`, `setStatus`, `closeReview`, `Board.acceptFindings`, `requestChanges`, `addReviewComment`, `recordApproval`, `pushCiFix`, `updateDependent`, `checkReviewConflict`, `listExternalMergeCandidates` | `setPullRequestOverride` |
+| Agent review running (G1) | `claim`, `Integration.approve`, `Integration.acceptFindings`, `updateDependent` and `checkReviewConflict` (defer) | `setStatus`, `closeReview`, `Board.acceptFindings`, `recordApproval`, `requestChanges`, `addReviewComment`, `deleteReviewComment`, `setPullRequestOverride`, the operator's PR Approve |
+| Approval in progress (G2) | `claim`, `setStatus`, `closeReview`, `Board.acceptFindings`, `requestChanges`, `addReviewComment`, `recordApproval`, `pushCiFix`, `updateDependent`, `checkReviewConflict`, `listExternalMergeCandidates` | `setPullRequestOverride`, `deleteReviewComment` |
 | Push, publish or cleanup in progress (G3) | nothing | every writer: two pushes can both commit and both create a PR; `claim` can rebase mid-push; archive can land mid-publish; reopen or claim can land mid-cleanup |
 | PR waiting on GitHub (G4) | routes `start` and `request-changes`, the `AutoPickup` slot queue | `Worker.start`, so drain replay and hook fixes can start beside a waiting PR |
 | Which statuses may start (G5) | `claim` | `Worker.start` and `queueStart` refuse only `triage`; the slot queue keeps `ready`, `failed` and `review`; drain replay skips four statuses |
-| The acted-on run or PR is current (G6) | `recordApproval`, `completeApproval`, `acceptFindings`, `requestChanges`, `addReviewComment`, `recordExternalIntegration` | `recordPullRequestMerge` and `recordPullRequestPush` take any run; `recordPullRequest` takes any observation |
+| The acted-on run or PR is current (G6) | `recordApproval`, `completeApproval`, `acceptFindings`, `requestChanges`, `addReviewComment`, `recordExternalIntegration` | `recordPullRequestMerge` and `recordPullRequestPush` take any run; `recordPullRequest` takes any observation; `deleteReviewComment` takes a draft on any run |
 
 ## Rules
 
@@ -528,7 +530,7 @@ The agent reviewer's last pass on this plan raised these. Each belongs to the su
 
 - m0: the model check should track progress per operation or intent, not per stage, and should report terminal deadlocks as well as unfair cycles. A restart must not count as fair when it could hide a missing release. Specify when recovery parks with a named external blocker instead of retrying lookups forever.
 - m2 and d2: the inputs table misses some writers: the `INSERT INTO runs` in `claim`, the `interruptions` counter in `recoverAutoReviews`, the `repair_merges` writes in `claim`, `cancelQueuedStart` and `completeApproval`, and the hook-feedback clears in `clearCiFeedback` and `restoreCiFeedback`. d2's scan finds any others.
-- c2: rows L24 (the deferred-dependent-update approval), L28 (deleting a draft checks only that it belongs to the card) and L29 (changes recorded while GitHub waits) need correcting. c4 settled L62: running out of conflict repairs keeps the GitHub wait while checks pass. `done.closed` excludes both merge records. The c tests settle these against the code.
+- c2 settled L24, L28, L29 and the `done.closed` encoding in `tests/lifecycle-c2.test.ts`. c4 settled L62: running out of conflict repairs keeps the GitHub wait while checks pass (`tests/lifecycle-c4.test.ts`).
 - m4a: Approve and push wait for readiness to release its `worktree` hold before taking their own, then revalidate. A person may retry Approve at the hook send-back cap, but no automatic source may start another paid hook fix there (`runs/I2`).
 - m4b: persist the authorization before the first remote write, and tell the approved candidate apart from the expected remote tip. Recovery handles a branch already ahead on origin, a publish that pushed a merge of the candidate, and a PR found at a different head. Test a crash after the remote write and before `remoteHead` is saved.
 - m5a: every sync-driven write compares the same repository, link, run and push generation, and settlement waits while a push or publish is in flight. `review.merged_unproven` takes precedence over the GitHub wait and clears on newer work or a new link.

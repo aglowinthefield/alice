@@ -10,8 +10,9 @@ Don't move the data directory. The database and Git both record each card worktr
 
 On a GitHub pull-request board, Topiary 0.2.0 finds a card's PR only from its `topiary/<card>` branch. While the old server still runs, go through the open PRs from `alice/<card>` and `bakery/<card>` branches:
 
-- Merge the ones that are ready on GitHub. At its next sync, the old server moves a merged PR's card from Review to Done.
-- Leave the rest open. After the upgrade, either link each one to its card with `topiary pr CARD_ID URL`, or let the card's next Approve open a new PR from `topiary/<card>` and close the old one yourself. Topiary follows a linked PR's checks and merge, but never pushes to it, so make further changes on its branch by hand.
+- Before merging a legacy PR, pause new attempts and check the card's worktree. `git status --porcelain --untracked-files=all` must print nothing. From that repository, fetch the PR's **current head** (`git fetch origin refs/pull/NUMBER/head`) and run `git merge-base --is-ancestor LOCAL_CARD_BRANCH FETCH_HEAD`. Continue only if it exits zero. The old poller may remove the worktree and branch after a merge. If either check fails, keep the PR open and preserve the missing work first. Repeat the checks if either tip moves.
+- To keep the old PR after upgrading, link it with `topiary pr CARD_ID URL`. Topiary follows its checks and merge but never pushes to it. Verify the renamed local branch and the PR head as above before merging.
+- To replace the PR instead, first save its fetched head on a local branch. Reconcile any remote-only commits with the renamed card branch and check that both tips are included. Close the old PR without deleting its branch, clear the card's cached link with `topiary pr CARD_ID off`, then use Approve to open the replacement. If the histories don't reconcile cleanly, stop and keep both copies.
 
 Don't delete any of these branches. They hold the cards' unmerged work.
 
@@ -28,8 +29,8 @@ Older and newer versions applied these rules differently, so confirm the directo
 ## 3. Stop the old server and back up
 
 1. Stop the server so nothing writes to the database:
-   - For a service, run `alice service uninstall --yes`. It removes the `alice.service` or `bakery.service` units, or the `dev.alice.*` or `dev.bakery.*` launch agents on macOS, and keeps the env file and the data directory.
-   - If the checkout has already updated and has no `alice` command, run `systemctl --user disable --now alice.service alice-update.timer` (or the `bakery` names), or remove the launch agents.
+   - From the old checkout, run `npm run alice -- service uninstall --yes`, or `npm run bakery -- service uninstall --yes` if that was its name. This keeps the settings and data.
+   - If the checkout already updated, disable the installed Linux units with `systemctl --user disable --now alice-update.timer alice.service` (or the installed Bakery names). On macOS, find the old server and updater plists under `~/Library/LaunchAgents`. For each, run `launchctl bootout gui/$(id -u) /absolute/path/to/the.plist` before removing the plist. Check that both jobs have stopped; removing a file alone doesn't stop a loaded job.
    - Stop a server you run by hand, or from Task Scheduler on Windows, the way you started it.
 2. Check that no process holds the data directory's `server.lock` or database, as in [Checking that no server owns the data directory](troubleshooting.md#checking-that-no-server-owns-the-data-directory). Use the database name from step 2.
 3. With all servers stopped, copy the data directory (including the database, its sidecars and `attachments/`) and the old env file, if present, into a new private backup directory. Verify the copies before renaming anything.

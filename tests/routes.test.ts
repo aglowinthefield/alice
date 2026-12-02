@@ -1,34 +1,18 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawn, execFileSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-
-async function freePort(): Promise<number> {
-  const listener = createServer();
-  await new Promise<void>(resolve => listener.listen(0, "127.0.0.1", resolve));
-  const address = listener.address();
-  if (!address || typeof address === "string") throw new Error("No test port");
-  await new Promise<void>(resolve => listener.close(() => resolve()));
-  return address.port;
-}
+import { startServer } from "./server.js";
 
 test("the route table checks bodies against their schemas and answers only declared routes", async () => {
   const home = mkdtempSync(join(tmpdir(), "topiary-routes-"));
   const repo = join(home, "repo");
   mkdirSync(repo);
   execFileSync("git", ["init", "-q", repo]);
-  const port = await freePort();
-  const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
-    cwd: process.cwd(),
-    env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, USERPROFILE: home, TOPIARY_DATA_DIR: join(home, "data"), TOPIARY_PORT: String(port), TOPIARY_PI_BIN: join(home, "no-pi"), TOPIARY_GH_BIN: join(home, "no-gh"), TOPIARY_WT_BIN: "" },
-    stdio: ["ignore", "pipe", "pipe", "ipc"],
-  });
-  let output = "";
-  child.stderr?.on("data", chunk => { output += chunk.toString(); });
-  const url = `http://127.0.0.1:${port}/api`;
+  const { child, url: origin } = await startServer({ HOME: home, USERPROFILE: home, TOPIARY_DATA_DIR: join(home, "data"), TOPIARY_PI_BIN: join(home, "no-pi"), TOPIARY_GH_BIN: join(home, "no-gh"), TOPIARY_WT_BIN: "" });
+  const url = `${origin}/api`;
   const send = async (path: string, method: string, type: string, text: string) => {
     const response = await fetch(url + path, { method, headers: { "Content-Type": type }, body: text });
     return { status: response.status, data: await response.json() as any };
@@ -38,14 +22,6 @@ test("the route table checks bodies against their schemas and answers only decla
     return { status: response.status, data: await response.json() as any };
   };
   try {
-    const deadline = Date.now() + 60_000;
-    while (true) {
-      try { await fetch(`${url}/boards`); break; }
-      catch {
-        if (child.exitCode !== null || Date.now() > deadline) throw new Error(`Server did not start: ${output}`);
-        await new Promise(resolve => setTimeout(resolve, 25));
-      }
-    }
     const board = (await call("/boards", "POST", { repo })).data;
     const cards = `/boards/${board.id}/cards`;
     const card = (await call(cards, "POST", { title: "Routed", body: "" })).data;

@@ -1,8 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -10,6 +9,7 @@ import { preMigrationDatabase } from "./pre-migration.js";
 import { Board } from "../server/board.js";
 import { Chats, applyPiEvent, chatSystemPrompt, parseTopic, replyText, topicPrompt, writeTopic, type ChatEvent } from "../server/chat.js";
 import type { ChatPart } from "../server/board.js";
+import { startServer } from "./server.js";
 
 function fixture() {
   const dir = mkdtempSync(join(tmpdir(), "topiary-chat-"));
@@ -412,18 +412,8 @@ test("the API reports each board's unread chat total, and a looking view clears 
   mkdirSync(repo);
   execFileSync("git", ["init", "-q", repo]);
   const pi = okPi(home);
-  const listener = createNetServer();
-  await new Promise<void>(resolve => listener.listen(0, "127.0.0.1", resolve));
-  const port = (listener.address() as { port: number }).port;
-  await new Promise<void>(resolve => listener.close(() => resolve()));
-  const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
-    cwd: process.cwd(),
-    env: { ...process.env, HOME: home, TOPIARY_DATA_DIR: join(home, "data"), TOPIARY_PORT: String(port), TOPIARY_PI_BIN: pi },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  let output = "";
-  child.stderr?.on("data", chunk => { output += chunk.toString(); });
-  const url = `http://127.0.0.1:${port}/api`;
+  const { child, url: origin, output } = await startServer({ HOME: home, TOPIARY_DATA_DIR: join(home, "data"), TOPIARY_PI_BIN: pi });
+  const url = `${origin}/api`;
   const request = async (path: string, method = "GET", input?: unknown) => {
     const response = await fetch(`${url}${path}`, { method, headers: input ? { "Content-Type": "application/json" } : undefined, body: input ? JSON.stringify(input) : undefined });
     return { status: response.status, data: await response.json() };
@@ -431,13 +421,12 @@ test("the API reports each board's unread chat total, and a looking view clears 
   const until = async (check: () => Promise<boolean>, what: string) => {
     const deadline = Date.now() + 10_000;
     while (!(await check())) {
-      if (Date.now() > deadline || child.exitCode !== null) throw new Error(`Timed out waiting for ${what}: ${output}`);
+      if (Date.now() > deadline || child.exitCode !== null) throw new Error(`Timed out waiting for ${what}: ${output()}`);
       await new Promise(resolve => setTimeout(resolve, 25));
     }
   };
   const stream = new AbortController();
   try {
-    await until(() => fetch(`${url}/boards`).then(() => true, () => false), "the server");
     const repoBoard = (await request("/boards", "POST", { repo })).data;
     assert.equal((await request("/boards")).data[0].chatUnread, 0);
     const chat = (await request(`/boards/${repoBoard.id}/chats`, "POST", {})).data;

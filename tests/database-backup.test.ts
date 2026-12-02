@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { backupDatabase } from "../server/backup.js";
 import { Board } from "../server/board.js";
 import { migrate, migrations } from "../server/migrate.js";
+import { refusedStart } from "./server.js";
 
 const cli = fileURLToPath(new URL("../scripts/topiary.mjs", import.meta.url));
 const scratch = (t: TestContext) => {
@@ -81,13 +82,9 @@ test("the server refuses to start after a failed migration and names the backup"
   db.exec("PRAGMA journal_mode = WAL; CREATE TABLE keep (note TEXT); INSERT INTO keep VALUES ('precious'); CREATE VIEW cards AS SELECT 1 AS id");
   db.close();
   const before = readFileSync(path);
-  const server = fileURLToPath(new URL("../server/index.ts", import.meta.url));
-  const child = spawn(process.execPath, ["--import", "tsx", server], { cwd: process.cwd(), env: { ...process.env, HOME: dir, TOPIARY_DATA_DIR: dir, TOPIARY_PORT: "0" } });
-  let stderr = "";
-  child.stderr.on("data", chunk => { stderr += chunk; });
-  const [code] = await once(child, "exit") as [number];
-  assert.notEqual(code, 0);
-  assert.match(stderr, /Migration 00000000T0000-baseline failed: .+ No migration was applied; the copy taken before migrating is .+backups[\\/]topiary-0-\d{8}T\d{9}Z\.sqlite/);
+  const refusal = await refusedStart({ HOME: dir, TOPIARY_DATA_DIR: dir });
+  assert.match(refusal, /exited with [1-9]/);
+  assert.match(refusal, /Migration 00000000T0000-baseline failed: .+ No migration was applied; the copy taken before migrating is .+backups[\\/]topiary-0-\d{8}T\d{9}Z\.sqlite/);
   assert.ok(readFileSync(path).equals(before), "the database file is byte for byte unchanged");
   assert.equal(existsSync(join(dir, "server.lock")), false, "the lock is released");
 });

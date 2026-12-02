@@ -1,23 +1,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawn, execFileSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { attachmentPath, removeCardAttachmentFiles, safeFileName, sweepOrphanAttachments } from "../server/attachments.js";
 import { Board } from "../server/board.js";
 import { Worker } from "../server/worker.js";
+import { startServer } from "./server.js";
 
-async function freePort(): Promise<number> {
-  const listener = createServer();
-  await new Promise<void>(resolve => listener.listen(0, "127.0.0.1", resolve));
-  const address = listener.address();
-  if (!address || typeof address === "string") throw new Error("No test port");
-  await new Promise<void>(resolve => listener.close(() => resolve()));
-  return address.port;
-}
 async function waitFor(check: () => boolean, ms = 10_000) {
   const deadline = Date.now() + ms;
   while (!check()) {
@@ -41,28 +33,13 @@ test("a multi-MB upload streams to disk, lists, downloads intact, and its path r
   execFileSync("git", ["init", "-q", repo]);
   writeFileSync(fakePi, `#!/bin/sh\nprintf '%s' "$6" > '${promptFile}'\nprintf '%s\\n' '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"seen"}]}}' '{"type":"agent_settled"}'\n`);
   chmodSync(fakePi, 0o755);
-  const port = await freePort();
-  const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
-    cwd: process.cwd(),
-    env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, TOPIARY_DATA_DIR: data, TOPIARY_PORT: String(port), TOPIARY_PI_BIN: fakePi },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  let output = "";
-  child.stderr?.on("data", chunk => { output += chunk.toString(); });
+  const { child, url: origin } = await startServer({ HOME: home, TOPIARY_DATA_DIR: data, TOPIARY_PI_BIN: fakePi });
   try {
-    const url = `http://127.0.0.1:${port}/api`;
+    const url = `${origin}/api`;
     const json = async (path: string, method = "GET", input?: unknown) => {
       const response = await fetch(`${url}${path}`, { method, headers: input ? { "Content-Type": "application/json" } : undefined, body: input ? JSON.stringify(input) : undefined });
       return { status: response.status, data: await response.json() };
     };
-    const deadline = Date.now() + 5000;
-    while (true) {
-      try { await fetch(`${url}/boards`); break; }
-      catch {
-        if (Date.now() > deadline || child.exitCode !== null) throw new Error(`Server did not start: ${output}`);
-        await new Promise(resolve => setTimeout(resolve, 25));
-      }
-    }
     assert.equal((await json("/boards", "POST", { repo })).status, 201);
     const boardId = (await json("/boards")).data[0].id as string;
     const card = (await json(`/boards/${boardId}/cards`, "POST", { title: "Shots", body: "see the file" })).data;

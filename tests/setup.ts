@@ -3,7 +3,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { chromium, webkit } from "playwright";
 import { posixShell } from "../server/platform.js";
 
-// Tests that spawn `server/index.ts` poll http://127.0.0.1:<port>. When the suite runs inside a Topiary agent, the
+// Tests that start `server/index.ts` reach it on http://127.0.0.1:<port>. When the suite runs inside a Topiary agent, the
 // environment carries Topiary's own remote-hosting settings, which would bind the test server to another address.
 delete process.env.TOPIARY_HOST;
 delete process.env.TOPIARY_ALLOWED_HOSTS;

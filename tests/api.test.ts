@@ -1,8 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawn, execFileSync, type ChildProcess } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { chmodSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
 import { request as httpRequest } from "node:http";
 import { once } from "node:events";
 import { DatabaseSync } from "node:sqlite";
@@ -10,31 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { emptyAgentModels } from "../shared/agent-models.js";
 import { Board } from "../server/board.js";
-
-/**
- * Resolves once the server answers, and fails at once if it exits first. A cold `tsx` start on a busy CI runner
- * (macOS, four test files at a time) can take more than 5 seconds, so the bound is a backstop well under the test
- * timeout, not a speed requirement.
- */
-async function serverStarted(url: string, child: ChildProcess, output: () => string): Promise<void> {
-  const backstop = Date.now() + 60_000;
-  while (true) {
-    try { await fetch(`${url}/api/boards`); return; }
-    catch {
-      if (child.exitCode !== null || child.signalCode !== null) throw new Error(`Server exited before it started: ${output()}`);
-      if (Date.now() > backstop) throw new Error(`Server did not start within 60 seconds: ${output()}`);
-      await new Promise(resolve => setTimeout(resolve, 25));
-    }
-  }
-}
-async function freePort(): Promise<number> {
-  const listener = createServer();
-  await new Promise<void>(resolve => listener.listen(0, "127.0.0.1", resolve));
-  const address = listener.address();
-  if (!address || typeof address === "string") throw new Error("No test port");
-  await new Promise<void>(resolve => listener.close(() => resolve()));
-  return address.port;
-}
+import { startServer } from "./server.js";
 
 /** Settings without the machine's live agent count and core-dependent limit, which the agents test checks. */
 function prefs(data: Record<string, unknown>) {
@@ -51,21 +26,12 @@ test("repository boards expand home paths, inherit roots, and isolate cards", as
   mkdirSync(join(home, "code", "alpine"));
   mkdirSync(join(alpha, "subfolder"));
   for (const repo of [alpha, beta, gamma]) execFileSync("git", ["init", "-q", repo]);
-  const port = await freePort();
-  const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
-    cwd: process.cwd(),
-    env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, USERPROFILE: home, TOPIARY_DATA_DIR: join(home, "data"), TOPIARY_PORT: String(port) },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  let output = "";
-  child.stderr?.on("data", chunk => { output += chunk.toString(); });
+  const { child, port, url, output } = await startServer({ HOME: home, USERPROFILE: home, TOPIARY_DATA_DIR: join(home, "data") });
   try {
-    const url = `http://127.0.0.1:${port}`;
     async function request(path: string, method = "GET", input?: unknown) {
       const response = await fetch(`${url}/api${path}`, { method, headers: input ? { "Content-Type": "application/json" } : undefined, body: input ? JSON.stringify(input) : undefined });
       return { status: response.status, data: await response.json() };
     }
-    await serverStarted(url, child, () => output);
     // /api/status reports package.json's version and the short Git commit the server started on.
     const status = (await request("/status")).data;
     assert.equal(status.version, JSON.parse(readFileSync("package.json", "utf8")).version);
@@ -453,7 +419,7 @@ test("repository boards expand home paths, inherit roots, and isolate cards", as
     assert.match((await request(`/boards/${first.id}/cards/${followUp.id}/follow-ups?runId=nope`)).data.error, /runId must name one of this card's runs/);
   } catch (error) {
     // A reset connection says nothing about why the server went away, so keep what it printed and how it ended.
-    throw new Error(`${error instanceof Error ? error.stack : error}\nserver exit=${child.exitCode} signal=${child.signalCode} stderr: ${output}`, { cause: error });
+    throw new Error(`${error instanceof Error ? error.stack : error}\nserver exit=${child.exitCode} signal=${child.signalCode} stderr: ${output()}`, { cause: error });
   } finally {
     if (child.exitCode === null && child.signalCode === null) {
       child.kill("SIGTERM");
@@ -473,21 +439,12 @@ echo "$@" >> '${calls}'
 printf '%s\\n' 'provider      model              context  max-out  thinking  images' 'anthropic     claude-sonnet-4-5  200K     64K      yes       yes' 'openai-codex  gpt-5.5            400K     128K     yes       yes'
 `);
   chmodSync(fakePi, 0o755);
-  const port = await freePort();
-  const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
-    cwd: process.cwd(),
-    env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, USERPROFILE: home, TOPIARY_DATA_DIR: join(home, "data"), TOPIARY_PORT: String(port), TOPIARY_PI_BIN: fakePi },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  let output = "";
-  child.stderr?.on("data", chunk => { output += chunk.toString(); });
+  const { child, url } = await startServer({ HOME: home, USERPROFILE: home, TOPIARY_DATA_DIR: join(home, "data"), TOPIARY_PI_BIN: fakePi });
   try {
-    const url = `http://127.0.0.1:${port}`;
     async function request(path: string, method = "GET", input?: unknown) {
       const response = await fetch(`${url}/api${path}`, { method, headers: input ? { "Content-Type": "application/json" } : undefined, body: input ? JSON.stringify(input) : undefined });
       return { status: response.status, data: await response.json() };
     }
-    await serverStarted(url, child, () => output);
     writeFileSync(join(home, "fail"), "");
     const failed = await request("/models");
     assert.equal(failed.status, 200);
@@ -531,21 +488,12 @@ test("POST start while the server drains answers 202 queued and does not start a
   mkdirSync(repo, { recursive: true });
   execFileSync("git", ["init", "-q", repo]);
   execFileSync("git", ["-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "initial"]);
-  const port = await freePort();
-  const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
-    cwd: process.cwd(),
-    env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, USERPROFILE: home, TOPIARY_DATA_DIR: join(home, "data"), TOPIARY_PORT: String(port) },
-    stdio: ["ignore", "pipe", "pipe", "ipc"],
-  });
-  let output = "";
-  child.stderr?.on("data", chunk => { output += chunk.toString(); });
+  const { child, url } = await startServer({ HOME: home, USERPROFILE: home, TOPIARY_DATA_DIR: join(home, "data") });
   try {
-    const url = `http://127.0.0.1:${port}`;
     async function request(path: string, method = "GET", input?: unknown) {
       const response = await fetch(`${url}/api${path}`, { method, headers: input ? { "Content-Type": "application/json" } : undefined, body: input ? JSON.stringify(input) : undefined });
       return { status: response.status, data: await response.json() };
     }
-    await serverStarted(url, child, () => output);
     const board = (await request("/boards", "POST", { repo })).data;
     const card = (await request(`/boards/${board.id}/cards`, "POST", { title: "Queued", body: "" })).data;
     assert.equal((await request(`/boards/${board.id}/cards/${card.id}/status`, "POST", { status: "ready" })).data.status, "ready");
@@ -585,21 +533,12 @@ ${event({ type: "turn_end" })}
 ${event({ type: "agent_settled", aborted: false })}
 `);
   chmodSync(fakePi, 0o755);
-  const port = await freePort();
-  const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
-    cwd: process.cwd(),
-    env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, USERPROFILE: home, TOPIARY_DATA_DIR: join(home, "data"), TOPIARY_PORT: String(port), TOPIARY_PI_BIN: fakePi, TOPIARY_WT_BIN: join(home, "no-wt") },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  let output = "";
-  child.stderr?.on("data", chunk => { output += chunk.toString(); });
+  const { child, url } = await startServer({ HOME: home, USERPROFILE: home, TOPIARY_DATA_DIR: join(home, "data"), TOPIARY_PI_BIN: fakePi, TOPIARY_WT_BIN: join(home, "no-wt") });
   try {
-    const url = `http://127.0.0.1:${port}`;
     async function request(path: string, method = "GET", input?: unknown) {
       const response = await fetch(`${url}/api${path}`, { method, headers: input ? { "Content-Type": "application/json" } : undefined, body: input ? JSON.stringify(input) : undefined });
       return { status: response.status, data: await response.json() };
     }
-    await serverStarted(url, child, () => output);
     const board = (await request("/boards", "POST", { repo })).data;
     const card = (await request(`/boards/${board.id}/cards`, "POST", { title: "Live", body: "" })).data;
     const lists = async () => [
@@ -649,21 +588,12 @@ echo "$@" >> '${log}'
 echo '${JSON.stringify({ type: "agent_settled", aborted: false })}'
 `);
   chmodSync(fakePi, 0o755);
-  const port = await freePort();
-  const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
-    cwd: process.cwd(),
-    env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, USERPROFILE: home, TOPIARY_DATA_DIR: join(home, "data"), TOPIARY_PORT: String(port), TOPIARY_PI_BIN: fakePi, TOPIARY_WT_BIN: join(home, "no-wt") },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  let output = "";
-  child.stderr?.on("data", chunk => { output += chunk.toString(); });
+  const { child, url, output } = await startServer({ HOME: home, USERPROFILE: home, TOPIARY_DATA_DIR: join(home, "data"), TOPIARY_PI_BIN: fakePi, TOPIARY_WT_BIN: join(home, "no-wt") });
   try {
-    const url = `http://127.0.0.1:${port}`;
     async function request(path: string, method = "GET", input?: unknown) {
       const response = await fetch(`${url}/api${path}`, { method, headers: input ? { "Content-Type": "application/json" } : undefined, body: input ? JSON.stringify(input) : undefined });
       return { status: response.status, data: await response.json() };
     }
-    await serverStarted(url, child, () => output);
     const board = (await request("/boards", "POST", { repo })).data;
     const card = (await request(`/boards/${board.id}/cards`, "POST", { title: "Rework", body: "" })).data;
     const base = `/boards/${board.id}/cards/${card.id}`;
@@ -676,7 +606,7 @@ echo '${JSON.stringify({ type: "agent_settled", aborted: false })}'
         if (runs.length === attempts && runs[0].status === status) return;
         await new Promise(resolve => setTimeout(resolve, 50));
       }
-      throw new Error(`Expected ${attempts} attempts, latest ${status}: ${output}`);
+      throw new Error(`Expected ${attempts} attempts, latest ${status}: ${output()}`);
     };
     await wait(1, "review");
     const fingerprint = (await request(`${base}/review?fingerprint=1`)).data.fingerprint;
@@ -723,21 +653,13 @@ case "$*" in *Blocker*) while [ ! -f '${release}' ]; do sleep 0.05; done;; esac
 echo '${JSON.stringify({ type: "agent_settled", aborted: false })}'
 `);
   chmodSync(fakePi, 0o755);
-  const port = await freePort();
-  const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
-    cwd: process.cwd(),
-    env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, USERPROFILE: home, TOPIARY_DATA_DIR: join(home, "data"), TOPIARY_PORT: String(port), TOPIARY_PI_BIN: fakePi, TOPIARY_WT_BIN: join(home, "no-wt") },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  let output = "", db: DatabaseSync | undefined;
-  child.stderr?.on("data", chunk => { output += chunk.toString(); });
+  const { child, url, output } = await startServer({ HOME: home, USERPROFILE: home, TOPIARY_DATA_DIR: join(home, "data"), TOPIARY_PI_BIN: fakePi, TOPIARY_WT_BIN: join(home, "no-wt") });
+  let db: DatabaseSync | undefined;
   try {
-    const url = `http://127.0.0.1:${port}`;
     async function request(path: string, method = "GET", input?: unknown) {
       const response = await fetch(`${url}/api${path}`, { method, headers: input ? { "Content-Type": "application/json" } : undefined, body: input ? JSON.stringify(input) : undefined });
       return { status: response.status, data: await response.json() };
     }
-    await serverStarted(url, child, () => output);
     const boardId = (await request("/boards", "POST", { repo })).data.id as string;
     // These tests are about the run limit. Auto-review checks every 5 seconds, and on a slow machine a check lands while
     // the cards wait in Review and hands each one to a person, which hides "waiting on GitHub".
@@ -745,7 +667,7 @@ echo '${JSON.stringify({ type: "agent_settled", aborted: false })}'
     const until = async (what: string, check: () => Promise<boolean>) => {
       const deadline = Date.now() + 15_000;
       while (!(await check())) {
-        if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}: ${output}`);
+        if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}: ${output()}`);
         await new Promise(resolve => setTimeout(resolve, 50));
       }
     };
@@ -844,22 +766,16 @@ test("requesting changes while waiting on GitHub or an unfinished dependency kee
   const fakePi = join(home, "fake-pi");
   writeFileSync(fakePi, `#!/bin/sh\necho '${JSON.stringify({ type: "agent_settled", aborted: false })}'\n`);
   chmodSync(fakePi, 0o755);
-  const port = await freePort();
-  const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
-    cwd: process.cwd(),
-    env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, USERPROFILE: home, TOPIARY_DATA_DIR: join(home, "data"), TOPIARY_PORT: String(port), TOPIARY_PI_BIN: fakePi, TOPIARY_WT_BIN: join(home, "no-wt") },
-    stdio: ["ignore", "pipe", "pipe", "ipc"],
-  });
-  let output = "", db: DatabaseSync | undefined;
-  child.stderr?.on("data", chunk => { output += chunk.toString(); });
+  const { child, url, output } = await startServer({ HOME: home, USERPROFILE: home, TOPIARY_DATA_DIR: join(home, "data"), TOPIARY_PI_BIN: fakePi, TOPIARY_WT_BIN: join(home, "no-wt") });
+  let db: DatabaseSync | undefined;
   try {
-    const url = `http://127.0.0.1:${port}`;
     async function request(path: string, method = "GET", input?: unknown) {
       const response = await fetch(`${url}/api${path}`, { method, headers: input ? { "Content-Type": "application/json" } : undefined, body: input ? JSON.stringify(input) : undefined });
       return { status: response.status, data: await response.json() };
     }
-    await serverStarted(url, child, () => output);
     const board = (await request("/boards", "POST", { repo })).data;
+    // This fixture models a pushed PR waiting on CI. A review handoff would put it back in the person's hands.
+    assert.equal((await request(`/boards/${board.id}/settings`, "PATCH", { autoReviewEnabled: false })).data.autoReviewEnabled, false);
     const toReview = async (title: string) => {
       const card = (await request(`/boards/${board.id}/cards`, "POST", { title, body: "" })).data;
       const base = `/boards/${board.id}/cards/${card.id}`;
@@ -867,7 +783,7 @@ test("requesting changes while waiting on GitHub or an unfinished dependency kee
       assert.equal((await request(`${base}/start`, "POST")).status, 202);
       const until = Date.now() + 15_000;
       while ((await request(`${base}/runs`)).data[0]?.status !== "review") {
-        if (Date.now() > until) throw new Error(`Run did not reach review: ${output}`);
+        if (Date.now() > until) throw new Error(`Run did not reach review: ${output()}`);
         await new Promise(resolve => setTimeout(resolve, 50));
       }
       return { card, base };
@@ -948,22 +864,13 @@ test("comments and requested changes on a stale snapshot are refused and change 
   seed.attach(run.id, process.pid, worktree);
   seed.finish(run.id, "review");
   seed.close();
-  const port = await freePort();
-  const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
-    cwd: process.cwd(),
-    // Startup reconciliation's background `git status` must not take this fixture's index while the test writes it.
-    env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, USERPROFILE: home, TOPIARY_DATA_DIR: data, TOPIARY_PORT: String(port), TOPIARY_PI_BIN: join(home, "no-pi"), TOPIARY_WT_BIN: join(home, "no-wt") },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  let output = "";
-  child.stderr?.on("data", chunk => { output += chunk.toString(); });
+  // Startup reconciliation's background `git status` must not take this fixture's index while the test writes it.
+  const { child, url } = await startServer({ GIT_OPTIONAL_LOCKS: "0", HOME: home, USERPROFILE: home, TOPIARY_DATA_DIR: data, TOPIARY_PI_BIN: join(home, "no-pi"), TOPIARY_WT_BIN: join(home, "no-wt") });
   try {
-    const url = `http://127.0.0.1:${port}`;
     async function request(path: string, method = "GET", input?: unknown) {
       const response = await fetch(`${url}/api${path}`, { method, headers: input ? { "Content-Type": "application/json" } : undefined, body: input ? JSON.stringify(input) : undefined });
       return { status: response.status, data: await response.json() };
     }
-    await serverStarted(url, child, () => output);
     const base = `/boards/${repoBoard.id}/cards/${card.id}`;
     const comments = async () => ((await request(`${base}/comments`)).data as { body: string; state: string }[]).map(item => `${item.state}:${item.body}`).sort();
     const listed = async () => ((await request(`/boards/${repoBoard.id}/cards`)).data as { id: string; startQueued: boolean }[]).find(item => item.id === card.id)!;
@@ -1019,21 +926,12 @@ test("changing the daily limit, budget or concurrency of pickup paused on an acc
   const fakePi = join(home, "fake-pi"), errorMessage = '401 {"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}';
   writeFileSync(fakePi, `#!/bin/sh\nprintf '%s\\n' '${JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage } })}'\nprintf '%s\\n' '{"type":"agent_settled","aborted":false}'\n`);
   chmodSync(fakePi, 0o755);
-  const port = await freePort();
-  const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
-    cwd: process.cwd(),
-    env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, USERPROFILE: home, TOPIARY_DATA_DIR: join(home, "data"), TOPIARY_PORT: String(port), TOPIARY_PI_BIN: fakePi, TOPIARY_WT_BIN: join(home, "no-wt") },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  let output = "";
-  child.stderr?.on("data", chunk => { output += chunk.toString(); });
+  const { child, url, output } = await startServer({ HOME: home, USERPROFILE: home, TOPIARY_DATA_DIR: join(home, "data"), TOPIARY_PI_BIN: fakePi, TOPIARY_WT_BIN: join(home, "no-wt") });
   try {
-    const url = `http://127.0.0.1:${port}`;
     async function request(path: string, method = "GET", input?: unknown) {
       const response = await fetch(`${url}/api${path}`, { method, headers: input ? { "Content-Type": "application/json" } : undefined, body: input ? JSON.stringify(input) : undefined });
       return { status: response.status, data: await response.json() };
     }
-    await serverStarted(url, child, () => output);
     const board = (await request("/boards", "POST", { repo })).data;
     for (const title of ["Bad key", "Waiting"]) {
       const card = (await request(`/boards/${board.id}/cards`, "POST", { title, body: "" })).data;
@@ -1044,7 +942,7 @@ test("changing the daily limit, budget or concurrency of pickup paused on an acc
     const until = Date.now() + 60_000;
     let paused = await current();
     while (paused.autoPickupEnabled) {
-      if (Date.now() > until) throw new Error(`Pickup did not pause: ${output}`);
+      if (Date.now() > until) throw new Error(`Pickup did not pause: ${output()}`);
       await new Promise(resolve => setTimeout(resolve, 50));
       paused = await current();
     }
@@ -1083,21 +981,13 @@ test("a person ticks the reviewer's checks over HTTP and reads them back from th
   mkdirSync(repo, { recursive: true });
   execFileSync("git", ["init", "-q", repo]);
   execFileSync("git", ["-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "initial"]);
-  const port = await freePort();
-  const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
-    cwd: process.cwd(),
-    env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, USERPROFILE: home, TOPIARY_DATA_DIR: join(home, "data"), TOPIARY_PORT: String(port) },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  let output = "", db: DatabaseSync | undefined;
-  child.stderr?.on("data", chunk => { output += chunk.toString(); });
+  const { child, url } = await startServer({ HOME: home, USERPROFILE: home, TOPIARY_DATA_DIR: join(home, "data") });
+  let db: DatabaseSync | undefined;
   try {
-    const url = `http://127.0.0.1:${port}`;
     async function request(path: string, method = "GET", input?: unknown) {
       const response = await fetch(`${url}/api${path}`, { method, headers: input ? { "Content-Type": "application/json" } : undefined, body: input ? JSON.stringify(input) : undefined });
       return { status: response.status, data: await response.json() };
     }
-    await serverStarted(url, child, () => output);
     const board = (await request("/boards", "POST", { repo })).data;
     const card = (await request(`/boards/${board.id}/cards`, "POST", { title: "Checked by hand", body: "" })).data;
     const base = `/boards/${board.id}/cards/${card.id}`;

@@ -80,15 +80,19 @@ const port = Number(process.env.TOPIARY_PORT ?? 4317);
 const bindHost = process.env.TOPIARY_HOST || "127.0.0.1";
 // The chat agent drives the board through topiary, so it needs an address this server answers on.
 const cliHost = bindHost === "0.0.0.0" || bindHost === "::" ? "127.0.0.1" : bindHost;
+const agentUrl = (to: number) => `http://${cliHost.includes(":") ? `[${cliHost}]` : cliHost}:${to}`;
+// Agents read these when they start, so with TOPIARY_PORT=0 the bound port replaces 0 once the server listens.
+const chatEnv = { ...process.env, TOPIARY_URL: agentUrl(port), TOPIARY_ALLOW_REMOTE: "1" };
+const workEnv = { TOPIARY_URL: agentUrl(port), TOPIARY_ALLOW_REMOTE: "1" };
 const chats = new Chats(board, {
   piBin, sessionDir: join(dataDir, "chat-sessions"), cli: `node ${join(import.meta.dirname, "..", "scripts", "topiary.mjs")}`,
-  env: { ...process.env, TOPIARY_URL: `http://${cliHost.includes(":") ? `[${cliHost}]` : cliHost}:${port}`, TOPIARY_ALLOW_REMOTE: "1" },
+  env: chatEnv,
   topic: (repoBoard, message) => writeTopic(piBin, repoBoard.repo, piModelArgs(board.agentModelFor(repoBoard.repo, "draft")), message),
 });
 // Work agents save screenshots and other evidence as card attachments through the CLI, which finds this server through its environment.
 const worker = new Worker(board, dataDir, piBin, process.env.TOPIARY_WT_BIN ?? "wt", {
   cli: join(import.meta.dirname, "..", "scripts", "topiary.mjs"),
-  env: { TOPIARY_URL: `http://${cliHost.includes(":") ? `[${cliHost}]` : cliHost}:${port}`, TOPIARY_ALLOW_REMOTE: "1" },
+  env: workEnv,
 });
 const integration = new Integration(board, dataDir);
 // A local card that conflicts with main (at Approve, or after another card merges) goes to Pi unattended, like a PR's conflict.
@@ -808,8 +812,8 @@ const server = createServer(async (req, res) => {
   }
 });
 server.on("error", (error) => { board.close(); closeSync(lock); unlinkSync(lockPath); console.error(error); process.exitCode = 1; });
-// TOPIARY_PORT=0 takes any free port; the log line names the one bound.
-server.listen(port, bindHost, () => { console.log(`Topiary listening on http://${bindHost}:${(server.address() as { port: number }).port}`); process.send?.({ type: "listening" }); autoReview.start(); autoPickup.start(); telemetry.start(); push.start();
+// TOPIARY_PORT=0 takes any free port; the log line and the supervisor's message name the one bound.
+server.listen(port, bindHost, () => { const bound = (server.address() as { port: number }).port; chatEnv.TOPIARY_URL = workEnv.TOPIARY_URL = agentUrl(bound); console.log(`Topiary listening on http://${bindHost}:${bound}`); process.send?.({ type: "listening", port: bound }); autoReview.start(); autoPickup.start(); telemetry.start(); push.start();
   autoPullRequest.start(); githubSync.start(); pullFeed.start();
   if (updates) {
     // UI-only updates install on their own. Ones that restart the server do too while no agent, review, draft or

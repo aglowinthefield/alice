@@ -81,7 +81,7 @@ test("with acceptance criteria the prompt carries them and sets the bar for requ
   // AC1: judge against them and report each.
   assert.match(prompt, /in your reason say which criteria you checked and whether each is met/);
   // AC2: request_changes only for these, approve otherwise.
-  assert.match(prompt, /Use request_changes only for one of these, when the implementing agent can fix it without a human decision: an acceptance criterion that is not met, a regression, a broken persona invariant, a failing check, or a bug the diff introduces;/);
+  assert.match(prompt, /Use request_changes only for one of these, when the implementing agent can fix it without a human decision: an acceptance criterion that is not met, a regression, a broken persona invariant, a failing check, or a bug the diff introduces\. With request_changes the object must also carry/);
   assert.match(prompt, /When every acceptance criterion is met and none of those apply, the verdict is approve/);
   // AC3: everything else is a follow-up.
   assert.match(prompt, /goes in "followUps":\[\{"title":"short title","body":"[^"]+"\}\], at most 10 items, never in "changes"/);
@@ -112,7 +112,8 @@ test("a re-review against criteria states one rule: unresolved valid requests, r
   assert.match(prompt, /If an acceptance criterion is not met and the rule allows no change for it, say so in your reason and answer needs_human, not approve/);
   assert.match(prompt, /repeat in "followUps" each that still applies, with its "key" unchanged: \[\{"title":"Audit enums","body":"Check every enum","key":"follow-up:r1:2"\}\]/, "earlier follow-ups are not lost");
   assert.equal(prompt.match(/The re-review rule/g)?.length, 1, "the rule is stated once");
-  assert.doesNotMatch(prompt, /concrete bug|Every real bug still counts/, "the legacy wording is for cards without criteria");
+  assert.doesNotMatch(prompt, /concrete problem in the code|unresolved earlier finding that still describes a bug|Record other findings as follow-ups in "reason"/,
+    "the send-back rules for cards without criteria are not part of it");
 
   const afterApproval = reviewerPrompt(criteriaCard, "DIFF", { previous: { changes: [], since: "run `git diff aaa bbb`" } });
   assert.match(afterApproval, /This is a re-review: the agent reviewer already reviewed an earlier version of this card's work\. It requested no changes\. Review what changed since that review: run `git diff aaa bbb`\./,
@@ -120,16 +121,16 @@ test("a re-review against criteria states one rule: unresolved valid requests, r
   assert.match(afterApproval, /The re-review rule/);
 });
 
-test("without acceptance criteria the reviewer keeps its old bar", () => {
+test("without acceptance criteria the reviewer keeps main's bar", () => {
   const first = reviewerPrompt(openCard, "DIFF");
   assert.match(first, /Look for correctness regressions, security issues, missing tests, and changes unrelated to the card\./);
   assert.match(first, /Use request_changes for a concrete problem in the code that the implementing agent can fix without a human decision \(a bug, a failing check, a missing test, an unrelated change to drop\)/);
   assert.doesNotMatch(first, /followUps|Acceptance criteria, from the card body/);
   const again = reviewerPrompt(openCard, "DIFF", { previous: { changes: [{ path: "a.ts", comment: "fix" }], followUps: [{ title: "t", body: "b", key: "follow-up:r:0" }] } });
   assert.match(again, /This is a re-review\. On the previous attempt of this card the agent reviewer sent the work back/);
-  assert.match(again, /Last, review the rest of the diff\. Every real bug still counts wherever it is;/);
-  assert.match(again, /still describes a concrete bug\.$/m);
-  assert.doesNotMatch(again, /followUps|The re-review rule/);
+  assert.match(again, /Use request_changes only for an unresolved earlier finding that still describes a bug, an unmet card requirement, or a violation of a repository invariant/);
+  assert.match(again, /Record other findings as follow-ups in "reason"/, "without criteria, follow-ups stay in the reason");
+  assert.doesNotMatch(again, /"followUps"|The re-review rule/);
   assert.doesNotMatch(reviewerPrompt(openCard, "DIFF", { previous: { changes: [], since: "x" } }), /re-review/, "an approval is never a re-review without criteria");
 });
 

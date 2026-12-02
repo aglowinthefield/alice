@@ -12,7 +12,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -56,8 +56,10 @@ const processTest = { timeout: 60_000 };
 /** Runs the fixture's fake Pi on the card and resolves on the run's finished event, in Review with an uncommitted feature.txt. */
 async function runToReview(f: Fixture, cardId: string, signal: AbortSignal) {
   const finished = new Promise<void>(resolve => f.board.onRun((event, run) => { if (event === "finished" && run.cardId === cardId) resolve(); }));
-  new Worker(f.board, f.data, f.fakePi).start(f.board.getCard(cardId)!);
-  await Promise.race([finished, abortedBy(signal, `a run of card ${cardId} to finish`)]);
+  const worker = new Worker(f.board, f.data, f.fakePi);
+  worker.start(f.board.getCard(cardId)!);
+  try { await Promise.race([finished, abortedBy(signal, `a run of card ${cardId} to finish`)]); }
+  catch (error) { await worker.shutdown("test aborted"); throw error; }
   const run = f.board.listRuns(cardId)[0];
   assert.equal(run.status, "review", run.error ?? "");
   return { card: f.board.getCard(cardId)!, run };
@@ -95,10 +97,26 @@ function startServer(f: Fixture, signal: AbortSignal) {
     void ended.then(why => reject(new Error(`The server ${why} before logging ${pattern}:\n${output}`)));
     abortedBy(signal, `the server to log ${pattern}`).catch(error => reject(new Error(`${error.message}:\n${output}`)));
   });
-  const stop = async () => {
-    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+  let stopping: Promise<string> | undefined;
+  const stop = () => stopping ??= (async () => {
+    if (child.exitCode !== null || child.signalCode !== null) return ended;
+    // The server's normal IPC path waits for its Pi children before closing SQLite. Keep a failure-only fallback so a
+    // broken server cannot hang fixture cleanup; its own process group also catches any detached descendants.
+    let fallback: NodeJS.Timeout;
+    const kill = () => {
+      try { if (process.platform === "win32") child.kill("SIGKILL"); else process.kill(-child.pid!, "SIGKILL"); }
+      catch { /* The server exited between the state check and the signal. */ }
+    };
+    const forced = new Promise<void>(resolve => {
+      fallback = setTimeout(() => { kill(); resolve(); }, 5_000);
+      fallback.unref();
+    });
+    if (child.connected) child.send({ type: "shutdown" }, error => { if (error) kill(); });
+    else kill();
+    await Promise.race([ended, forced]);
+    clearTimeout(fallback!);
     return ended;
-  };
+  })();
   return { logged, stop, output: () => output };
 }
 
@@ -171,7 +189,7 @@ test("slot queue: AutoPickup waits on GitHub and on board or machine capacity, e
     // GitHub again. The row waits with it (G4 holds here, unlike the drain replay).
     const github = f.ran("Waits on GitHub", "review"), pr = { number: 7, url: "https://github.com/acme/widgets/pull/7", state: "OPEN" as const };
     f.board.recordPullRequest(github.card.id, { ...pr, checks: "failing" });
-    f.board.recordPullRequestPush(github.card.id, github.run.id);
+    f.board.recordPullRequestPush(github.card.id, github.run.id, null);
     assert.equal(f.board.getCard(github.card.id)!.reviewWait, null);
     requestChanges(github.card.id, github.run.id);
     f.board.recordPullRequest(github.card.id, { ...pr, checks: "pending" });
@@ -232,7 +250,7 @@ test("drain replay: a person's start queued during the drain claims a run beside
     // Then its earlier push was observed: an open PR on this run, checks running.
     const url = "https://github.com/acme/widgets/pull/100";
     f.board.recordPullRequest(waiting.id, { number: 100, url, state: "OPEN" });
-    f.board.recordPullRequestPush(waiting.id, first.id);
+    f.board.recordPullRequestPush(waiting.id, first.id, null);
     f.setPrs([{ number: 100, url, state: "OPEN", mergedAt: null, mergeCommit: null, headRefName: `topiary/${waiting.id}`, headRefOid: "",
       statusCheckRollup: [{ status: "IN_PROGRESS", conclusion: "" }], title: "Waits on GitHub", body: "", base: "main", isDraft: false }]);
     assert.equal(f.board.getCard(waiting.id)!.reviewWait, "github");
@@ -258,10 +276,15 @@ test("drain replay: a person's start queued during the drain claims a run beside
       server!.logged(new RegExp(`\\] ${event} card=${cardId.slice(0, 8)} .* attempt=${attempt}\\b`));
     // The replay logs its starts in the same tick as the listen line, so they are in the output before any Pi exits.
     await run(picked.id, "finished", 1);
-    assert.match(server.output(), new RegExp(`\\] started card=${picked.id.slice(0, 8)} .* attempt=1 by=auto`), "pickup took the machine's only agent first");
-    assert.match(server.output(), new RegExp(`\\] started card=${waiting.id.slice(0, 8)} .* attempt=2 by=manual`), "the replay started the waiting card past the machine limit");
+    const pickupStarted = new RegExp(`\\] started card=${picked.id.slice(0, 8)} .* attempt=1 by=auto`);
+    const replayStarted = new RegExp(`\\] started card=${waiting.id.slice(0, 8)} .* attempt=2 by=manual`);
+    assert.match(server.output(), pickupStarted, "pickup took the machine's only agent first");
+    assert.match(server.output(), replayStarted, "the replay started the waiting card past the machine limit");
     await run(waiting.id, "finished", 2);
     const output = server.output();
+    const pickupStart = output.search(pickupStarted), replayStart = output.search(replayStarted);
+    const pickupFinish = output.search(new RegExp(`\\] finished card=${picked.id.slice(0, 8)} .* attempt=1\\b`));
+    assert.ok(pickupStart < replayStart && replayStart < pickupFinish, `the replay bypassed pickup's occupied machine slot (runs/I3):\n${output}`);
     await server.stop();
 
     const db = new DatabaseSync(join(f.data, "topiary.sqlite"));
@@ -409,6 +432,11 @@ test("after Done: a local merge reopened, run again to Review and closed publish
     // L71: integrated, so Ready. The merged approval stays, and a newer attempt reaches Review before the card is closed.
     assert.equal(f.board.setStatus(card.id, "ready").status, "ready");
     const { run: newer } = await runToReview(f, card.id, t.signal);
+    const worktree = join(f.data, "worktrees", card.id);
+    appendFileSync(join(worktree, "feature.txt"), "\nunapproved second attempt\n");
+    git(worktree, "add", "feature.txt");
+    git(worktree, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "unapproved attempt 2");
+    assert.notEqual(git(worktree, "rev-parse", "HEAD"), candidate, "attempt 2 changes the work beyond the approved commit");
     assert.equal(newer.attempt, 2);
     assert.equal(f.board.closeReview(card.id).status, "done");
     assert.equal(f.board.getCard(card.id)!.locallyMerged, true);

@@ -460,6 +460,7 @@ const routes = routeTable([
       case "autoPullRequest":
         if (input.autoPullRequestEnabled && repoBoard.integration !== "github-pr") throw new Error("Automatic pull requests need a board that integrates through GitHub pull requests");
         send(res, 200, board.setAutoPullRequest(repoBoard.id, input.autoPullRequestEnabled!)); return;
+      case "autoMerge": send(res, 200, board.setAutoMerge(repoBoard.id, input.autoMergeEnabled!)); return;
       case "diffLimits": send(res, 200, board.setAutoReviewDiffLimits(repoBoard.id, { maxFiles: input.autoReviewMaxFiles, maxPatchChars: input.autoReviewMaxPatchChars })); return;
       case "staleReviewDays": send(res, 200, board.setStaleReviewDays(repoBoard.id, input.staleReviewDays)); return;
       case "limits": send(res, 200, board.setLimitsEnabled(repoBoard.id, input.limitsEnabled!)); return;

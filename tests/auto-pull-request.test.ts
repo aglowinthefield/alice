@@ -24,7 +24,7 @@ function fixture(mode: "github-pr" | "local" = "github-pr") {
   const open = async (card: Card) => {
     opened.push(card.id);
     board.recordPullRequest(card.id, { number: 7, url: "https://github.com/example/repo/pull/7", state: "OPEN" });
-    board.recordPullRequestPush(card.id, board.listRuns(card.id)[0].id);
+    board.recordPullRequestPush(card.id, board.listRuns(card.id)[0].id, null);
     return board.getCard(card.id)!;
   };
   function reviewedCard() {
@@ -181,7 +181,7 @@ test("a card that keeps coming back from a refused push is only tried a few time
   } finally { item.close(); }
 });
 
-test("with auto-review on, a pull request opens as a draft only after the agent reviewer hands the card to a person", async () => {
+test("with auto-review on, automatic opening waits until the agent reviewer hands the card to a person", async () => {
   const item = fixture();
   try {
     item.board.setAutoPullRequest(item.repoBoard.id, true);

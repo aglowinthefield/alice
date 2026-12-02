@@ -651,18 +651,18 @@ test("c4 L65: a PR merge names the latest run as integrated, not the pushed one,
     const { card, run: pushed } = boardOnlyCard(f);
     f.board.recordPullRequestPush(card.id, pushed.id, null);
     const latest = bareRun(f, card.id, join(f.dir, "none", card.id));
-    const merged = f.board.recordPullRequestMerge(card.id, "c".repeat(40), "d".repeat(40));
+    const merged = f.board.recordPullRequestMerge(card.id, "c".repeat(40), "d".repeat(40), false);
     assert.equal(merged.status, "done");
     assert.equal(merged.prState, "MERGED");
     assert.equal((externalRow(f, card.id) as { runId?: string } | undefined)?.runId, latest.id, "m5b (P6) changes this to the pushed run");
-    assert.throws(() => f.board.recordPullRequestMerge(card.id, "c".repeat(40), "d".repeat(40)), /Card changed during pull request reconciliation/);
+    assert.throws(() => f.board.recordPullRequestMerge(card.id, "c".repeat(40), "d".repeat(40), false), /Card changed during pull request reconciliation/);
 
     const failed = boardOnlyCard(f, "Failed");
     f.board.sqlite.prepare("UPDATE cards SET status='failed' WHERE id=?").run(failed.card.id);
-    assert.equal(f.board.recordPullRequestMerge(failed.card.id, "c".repeat(40), "e".repeat(40)).status, "done");
+    assert.equal(f.board.recordPullRequestMerge(failed.card.id, "c".repeat(40), "e".repeat(40), false).status, "done");
 
     const ready = f.board.createCard({ title: "Ready", body: "", repo: f.repo });
-    assert.throws(() => f.board.recordPullRequestMerge(ready.id, "c".repeat(40), "d".repeat(40)), /Card changed/);
+    assert.throws(() => f.board.recordPullRequestMerge(ready.id, "c".repeat(40), "d".repeat(40), false), /Card changed/);
   } finally { f.cleanup(); }
 });
 

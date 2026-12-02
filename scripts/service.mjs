@@ -237,7 +237,7 @@ function launchd(action, paths, { host, env, log }) {
     for (const file of writeFiles(paths.units, agents)) log(`Wrote ${file}.`);
     exec("launchctl", ["bootout", `${domain}/${updateLabel}`], { allowFail: true });
     exec("launchctl", ["bootstrap", domain, plistPath(updateLabel)]);
-    if (loaded(serverLabel)) log("Topiary is already running; the new agent applies at its next restart (topiary service restart waits for active runs).");
+    if (loaded(serverLabel)) log("Topiary is already running. To load the new plist, wait for active runs to finish, then run topiary service stop --yes and topiary service start.");
     else { exec("launchctl", ["bootstrap", domain, plistPath(serverLabel)]); log("Started Topiary."); }
   } else if (action === "uninstall") {
     for (const label of [serverLabel, updateLabel]) { exec("launchctl", ["bootout", `${domain}/${label}`], { allowFail: true }); rmSync(plistPath(label), { force: true }); }
@@ -266,6 +266,6 @@ export function serviceCheck(env = process.env, platform = process.platform) {
   if (!existsSync(file)) return { status: "info", name: "service", detail: "not installed; topiary service install keeps the server running and up to date" };
   const text = readFileSync(file, "utf8");
   const npm = platform === "linux" ? /^ExecStart=(\S+) start$/m.exec(text)?.[1] : /exec "([^"]+)" start/.exec(text)?.[1];
-  if (npm && !existsSync(npm)) return { status: "fail", name: "service", detail: `${file} runs ${npm}, which no longer exists; run topiary service install again` };
+  if (npm && !existsSync(npm)) return { status: "fail", name: "service", detail: `${file} runs ${npm}, which no longer exists; wait for active runs to finish, then run topiary service stop --yes followed by topiary service install` };
   return { status: "pass", name: "service", detail: file };
 }

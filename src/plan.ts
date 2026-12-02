@@ -4,7 +4,7 @@ export type Subtask = { id: string; title: string; body: string; dependsOn: stri
 /**
  * Reads the last fenced `topiary-plan` block in an agent report: a JSON array of
  * `{ id, title, body, dependsOn? }`. Returns the subtasks in an order where every one follows its dependencies,
- * or an error naming what is wrong (bad JSON, duplicate or unknown ids, a cycle, more than 20 subtasks).
+ * or an error naming what is wrong (bad JSON, duplicate or unknown ids, a cycle).
  * A report without the block has no plan.
  */
 export function parsePlan(report: string): { subtasks: Subtask[] } | { error: string } | null {
@@ -13,7 +13,6 @@ export function parsePlan(report: string): { subtasks: Subtask[] } | { error: st
   let data: unknown;
   try { data = JSON.parse(blocks[blocks.length - 1][1]); } catch { return { error: "The plan is not valid JSON." }; }
   if (!Array.isArray(data) || !data.length) return { error: "The plan must be a non-empty list." };
-  if (data.length > 20) return { error: "The plan has more than 20 subtasks." };
   const subtasks: Subtask[] = [];
   for (const raw of data) {
     const item = raw as Record<string, unknown> | null;

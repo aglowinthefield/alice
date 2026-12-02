@@ -1,7 +1,5 @@
 # Topiary
 
-![Clipped box hedges in rows and blocks on a hillside](docs/images/hedges.jpg)
-
 <img src="docs/images/topiary.png" alt="Topiary" width="96" align="right" />
 
 A local kanban board that hands coding tasks to [Pi](https://pi.dev) agents, one Git worktree per card, and merges nothing into your `main` branch until you approve it, apart from a conflict repair the agent reviewer approves. It runs on `127.0.0.1` with one SQLite file and no account. Pi runs with your credentials, so read the [trust model](docs/security.md) first.
@@ -26,29 +24,20 @@ Then start one server. Both of these use port 4317 and the same data directory:
 
 1. **Add a repository** on the setup screen, which runs the `topiary doctor` checks and shows each fix.
 2. **Create a card**: take setup's small first card, or run `topiary add fix the flaky login test` in the repo.
-3. **Start it.** A run uses paid model tokens.
+3. Move the setup card from **Triage** to **Ready** (the CLI card is already Ready), then **Start** it. A run uses paid model tokens.
 4. **Review the diff** when Pi finishes, then **Approve and merge into local main** or **Request changes**.
 
 Docs: [Reference](docs/reference.md) · [CLI](docs/cli.md) · [Troubleshooting](docs/troubleshooting.md) · [Upgrading](docs/upgrading.md) · [Trust model](docs/security.md) · [Contributing](CONTRIBUTING.md) · [Hermes comparison](docs/hermes.md)
 
 ## Why Topiary
 
+![Clipped box hedges in rows and blocks on a hillside](docs/images/hedges.jpg)
+
 - **A workspace per card.** Every card starts in its own worktree and branch (`topiary/CARD_ID`), so parallel runs don't share files. That's a starting point, not a boundary: Pi runs with the server account's files and credentials and can edit your main checkout too. The [trust model](docs/security.md) says what a run can reach.
 - **You approve.** A finished run only reaches **Review**. New boards start with unattended review on: an agent reviewer checks each finished card, and on a GitHub pull-request board its approval pushes the branch and opens a PR. Turn it off per board in its settings. Topiary also pushes CI fixes and conflict repairs to an open PR by itself; the [push table](docs/security.md#what-topiary-pushes) lists every case.
 - **Parallel.** Several cards can run at once, and cards can wait on other cards.
 
-```mermaid
-flowchart LR
-  you([You]) -->|browser| ui[Board UI]
-  you -->|terminal| cli[topiary]
-  ui --> server
-  cli --> server
-  server[Topiary server<br/>127.0.0.1:4317] --> db[(SQLite)]
-  server -->|one per card| wt[Git worktree<br/>branch topiary/CARD_ID]
-  server -->|spawns| pi[pi agent]
-  pi -->|edits| wt
-  wt -->|Approve and merge into local main| main[local main]
-```
+![You reach the Topiary server from the board or the topiary CLI. The server keeps cards in SQLite, gives each card its own Git worktree, and spawns a pi agent that edits it. Only your approval merges a worktree into local main.](docs/images/architecture.svg)
 
 ## Problems it solves
 

@@ -20,6 +20,8 @@ The data directory is the `TOPIARY_DATA_DIR` the server runs with, or `~/.local/
 - `topiary.sqlite`, plus `topiary.sqlite-wal` and `topiary.sqlite-shm` if they exist. The `-wal` file can hold changes that aren't in `topiary.sqlite` yet, so the three files only make sense together.
 - The `attachments/` folder, which holds the files the database lists.
 
+Topiary also [backs up the database](server.md#server-data-and-restarts) before applying migrations. Those copies do not include attachments.
+
 Then start the server again (`topiary service start` for a service) and upgrade. A service's **Update and restart** migrates the database when the new version starts, so take the backup before you click it.
 
 ## A service updates itself
@@ -59,15 +61,15 @@ The restored database doesn't list attachments added after the backup, and the s
 
 ## After you upgrade
 
-Run `topiary doctor`. A version that needs a newer Node or Pi fails the `node` or `pi` check: install Node 24.10 or newer, or run `pi update`. The server also refuses to start on an older Node. If you moved or upgraded Node, npm, Git, Pi, `wt` or `gh` along the way, run `topiary service install` again, because the service records where each one is. [Troubleshooting](troubleshooting.md) covers every failure.
+Run `topiary doctor`. A version that needs a newer Node or Pi fails the `node` or `pi` check: install Node 24.10 or newer, or run `pi update`. The server also refuses to start on an older Node. If you run Topiary as a service and moved Node, npm, Git, Pi, `wt`, or `gh`, reinstall the service to record the new paths. If it is running, wait for active runs to finish and run `topiary service stop --yes` first. Then run `topiary service install`. [Troubleshooting](troubleshooting.md) covers every failure.
 
 The [desktop](desktop.md) and [iOS](../ios/README.md) clients don't update with the server. On a Mac, `scripts/install-desktop.sh` rebuilds the desktop app when it changed; rebuild the iOS app from Xcode.
 
 ## Upgrading from Alice
 
-Topiary was called Alice, and it no longer reads Alice's names: `ALICE_*` settings, `~/.config/alice/alice.env`, `alice.sqlite`, `alice.service`, the `alice` command, `alice/<card>` branches, `/alice` PR comments, and the `dev.alice.*` app ids.
+When migrating from Alice, replace the old names: `ALICE_*` settings, `~/.config/alice/alice.env`, `alice.sqlite`, `alice.service`, the `alice` command, `alice/<card>` branches, `/alice` PR comments, and the `dev.alice.*` app ids.
 
-Alice's data directory is the `ALICE_DATA_DIR` it ran with, or `~/.local/share/alice` when that wasn't set. A service reads it from `~/.config/alice/alice.env`; a server started in a terminal reads it from that shell. The steps below call it the Alice data directory. To move an Alice install across:
+Alice's data directory is the `ALICE_DATA_DIR` it ran with, or `~/.local/share/alice` when that wasn't set. A service reads it from `~/.config/alice/alice.env`; a server started in a terminal reads it from that shell. The steps below call it the Alice data directory. If the service sets `XDG_CONFIG_HOME`, use that directory in place of `~/.config` for the env files below. To move an Alice install across:
 
 1. With Alice still running, finish, merge or close every card that has started but isn't Done, and let active runs end. Topiary doesn't find their `alice/<card>` branches.
 2. From the Alice checkout, before you update it, remove Alice's service and command, and stop every Alice server and anything that would start one again:
@@ -75,12 +77,14 @@ Alice's data directory is the `ALICE_DATA_DIR` it ran with, or `~/.local/share/a
    - If you linked the `alice` command, run `npm rm -g alice` now. Once the checkout is updated, npm no longer knows that command and leaves it behind.
    - Stop servers in terminals and Task Scheduler tasks as [Checking that no server owns the data directory](troubleshooting.md#checking-that-no-server-owns-the-data-directory) describes.
 3. Check that no process holds `server.lock` or `alice.sqlite` in the Alice data directory, with the same commands, putting `alice.sqlite` in place of `topiary.sqlite`.
-4. In the Alice data directory, rename `alice.sqlite` to `topiary.sqlite`. If `alice.sqlite-wal` or `alice.sqlite-shm` exist, rename them to `topiary.sqlite-wal` and `topiary.sqlite-shm` in the same step, since the `-wal` file can hold changes that aren't in `alice.sqlite` yet. Keep the directory where it is, because runs record their worktree paths inside it.
-5. Carry the settings across, with `TOPIARY_DATA_DIR` set to the Alice data directory:
+4. With the servers stopped, copy `alice.sqlite`, `alice.sqlite-wal` and `alice.sqlite-shm` (if present), `attachments/`, and `~/.config/alice/alice.env` (if present) into a new private backup directory. Verify the copies before renaming anything.
+5. Stop here if **any** destination exists: `topiary.sqlite`, `topiary.sqlite-wal`, or `topiary.sqlite-shm` in the Alice data directory, or `~/.config/topiary/topiary.env`. Do not overwrite an existing install or pair its sidecars with the Alice database.
+6. In the Alice data directory, rename `alice.sqlite` to `topiary.sqlite`. If `alice.sqlite-wal` or `alice.sqlite-shm` exist, rename them to `topiary.sqlite-wal` and `topiary.sqlite-shm` in the same step, since the `-wal` file can hold changes that aren't in `alice.sqlite` yet. Keep the directory where it is, because runs record their worktree paths inside it.
+7. Carry the settings across, with `TOPIARY_DATA_DIR` set to the Alice data directory:
    - If `~/.config/alice/alice.env` exists, move it to `~/.config/topiary/topiary.env`, rename each `ALICE_` variable in it to `TOPIARY_`, and add `TOPIARY_DATA_DIR` if it isn't there.
    - If you start the server from a terminal, set the same `TOPIARY_*` variables in your shell profile instead.
    - Set `TOPIARY_DATA_DIR` in the shell you run `topiary` from too, since the CLI reads only its own environment and `topiary doctor` checks that directory.
-6. Update the checkout and put the `topiary` command on your `PATH`:
+8. Update the checkout and put the `topiary` command on your `PATH`:
 
    ```sh
    git pull --ff-only origin main
@@ -88,7 +92,7 @@ Alice's data directory is the `ALICE_DATA_DIR` it ran with, or `~/.local/share/a
    npm link
    ```
 
-7. Build the UI if your server serves it: delete `dist-next` if it exists, then run `npx vite build`. The `dist` left from Alice is an Alice build, and `topiary service install` builds only when `dist` is missing.
-8. Start Topiary: `topiary service install` on Linux and macOS for a service, or the way you started Alice. Then run `topiary doctor`.
+9. Build the UI if your server serves it: delete `dist-next` if it exists, then run `npx vite build`. The `dist` left from Alice is an Alice build, and `topiary service install` builds only when `dist` is missing.
+10. Start Topiary: `topiary service install` on Linux and macOS for a service, or the way you started Alice. Then run `topiary doctor`.
 
 Browser settings such as the theme start fresh, and the desktop and iOS apps install as new apps, so enter the server address in them again.

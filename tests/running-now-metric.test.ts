@@ -171,7 +171,8 @@ async function withDrafting(name: string, slowStop: boolean, body: (drafting: Dr
       board.setAutoReview(id, false); board.setRemoteUrl(id, "https://github.com/acme/widgets"); board.setIntegration(id, "github-pr");
     });
     const startedAfter = Date.now() / 1000;
-    server = await startServer(home, { TOPIARY_METRICS: "1", TOPIARY_PI_BIN: pi });
+    // A slow-stopping drafter must outlast the SIGKILL that follows SIGTERM, however slow the machine.
+    server = await startServer(home, { TOPIARY_METRICS: "1", TOPIARY_PI_BIN: pi, ...(slowStop && { TOPIARY_KILL_AFTER_MS: "60000" }) });
     await body({ server, boardId, cardId, startedAfter, labels: `repo="${repoLabel(repo)}",card="${cardId}",title="Add the feature file",kind="pr_draft"`,
       pids: () => lines(drafters), stops: () => lines(stopped), release: () => writeFileSync(releaseFile, "") });
   } finally {

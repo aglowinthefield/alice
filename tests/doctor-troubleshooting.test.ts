@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 // @ts-expect-error plain .mjs script without types
-import { doctor, report, troubleshootingAnchor } from "../scripts/doctor.mjs";
+import { doctor, report, troubleshootingAnchor, troubleshootingChecks } from "../scripts/doctor.mjs";
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
 const page = "https://github.com/aglowinthefield/topiary/blob/main/docs/troubleshooting.md";
@@ -33,22 +35,8 @@ function anchors(markdown: string): Set<string> {
 }
 const sections = anchors(read("../docs/troubleshooting.md"));
 
-/** The name of every check row in doctor's source whose status can be "fail" or "warn". */
-function namesThatCanFail(): Set<string> {
-  const names = new Set<string>();
-  for (const file of ["../scripts/doctor.mjs", "../scripts/service.mjs", "../server/doctor.ts"]) {
-    for (const [, status, name] of read(file).matchAll(/\{\s*status: ([^,]+?), name(?:: "([^"]+)")?[,\s}]/g)) {
-      // Board rows take their name from a variable, `board <repository>`.
-      if (/"(fail|warn)"/.test(status)) names.add(name ?? "board /repo");
-    }
-  }
-  return names;
-}
-
-test("every doctor check that can fail or warn has a section in docs/troubleshooting.md", () => {
-  const names = namesThatCanFail();
-  assert.ok(names.size >= 12, `the source scan found only ${[...names].join(", ")}`);
-  for (const name of names) assert.ok(sections.has(troubleshootingAnchor(name)), `no section for the "${name}" check`);
+test("every failure or warning doctor can link has a troubleshooting section", () => {
+  for (const name of troubleshootingChecks) assert.ok(sections.has(troubleshootingAnchor(name)), `no section for the "${name}" check`);
 });
 
 test("a heading inside a fenced example makes no anchor", () => {
@@ -101,7 +89,7 @@ test("doctor links each failure and warning to its troubleshooting section, and 
 
 /** Runs `topiary doctor` against an unreachable server with stdout piped, and returns its output. */
 async function pipedDoctor(env: Record<string, string>, ...args: string[]): Promise<string> {
-  const child = spawn(process.execPath, [cli, "doctor", ...args], { env: { ...process.env, TOPIARY_URL: "http://127.0.0.1:1", TOPIARY_PI_BIN: "topiary-no-such-pi", ...env } });
+  const child = spawn(process.execPath, [cli, "doctor", ...args], { env: { ...process.env, TOPIARY_URL: "http://127.0.0.1:1", TOPIARY_PI_BIN: "topiary-no-such-pi", TOPIARY_GH_BIN: "topiary-no-such-gh", TOPIARY_WT_BIN: "topiary-no-such-wt", ...env } });
   let stdout = "";
   for await (const chunk of child.stdout) stdout += chunk;
   await new Promise(resolve => child.once("close", resolve));
@@ -123,8 +111,23 @@ for (const [label, env] of [["plain", {}], ["with FORCE_COLOR=1", { FORCE_COLOR:
   });
 }
 
-test("doctor --json keeps the link as its own help field", async () => {
-  const checks = JSON.parse(await pipedDoctor({}, "--json"));
+test("doctor --json keeps the link as its own help field", async t => {
+  const home = mkdtempSync(join(tmpdir(), "topiary-doctor-home-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const config = join(home, ".config");
+  const mac = process.platform === "darwin";
+  if (mac || process.platform === "linux") {
+    const units = mac ? join(home, "Library", "LaunchAgents") : join(config, "systemd", "user");
+    mkdirSync(units, { recursive: true });
+    writeFileSync(join(units, mac ? "dev.topiary.server.plist" : "topiary.service"), mac ? '<string>exec "/gone/npm" start</string>' : "ExecStart=/gone/npm start\n");
+  }
+  const checks = JSON.parse(await pipedDoctor({ HOME: home, XDG_CONFIG_HOME: config, TOPIARY_DATA_DIR: home }, "--json"));
+  if (mac || process.platform === "linux") {
+    const service = checks.find((check: { name: string }) => check.name === "service");
+    assert.equal(service.status, "fail");
+    assert.equal(service.help, `${page}#service`);
+    assert.ok(sections.has(new URL(service.help).hash.slice(1)), service.help);
+  }
   const server = checks.find((check: { name: string }) => check.name === "server");
   assert.equal(server.status, "fail");
   assert.equal(server.help, `${page}#server`);

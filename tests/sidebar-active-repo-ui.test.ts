@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { chromium } from "playwright";
-import { createServer } from "vite";
+import { createServer } from "./vite.js";
 
 test("clicking the already open repo in the sidebar does nothing", async () => {
   const server = await createServer({ server: { host: "127.0.0.1", port: 0, strictPort: false } });

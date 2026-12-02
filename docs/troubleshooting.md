@@ -43,11 +43,11 @@ The CLI couldn't list the server's boards. The detail says which of two things w
 
 ## `node`
 
-Topiary needs Node 24.10 or newer. Install it, then run `npm install` and `topiary doctor` again. If you run Topiary as a service, run `topiary service install` again too, because the service records where node is.
+Topiary needs Node 24.10 or newer. Install it, then run `npm install` and `topiary doctor` again. If you run Topiary as a service, reload its recorded paths as described under [service](#service).
 
 ## `git`
 
-- **`git not found on PATH`:** the CLI couldn't run `git --version`. Install Git and make sure `git` is on the `PATH` of the shell or service that runs Topiary. A service records where git is, so run `topiary service install` again after moving it.
+- **`git not found on PATH`:** the CLI couldn't run `git --version`. Install Git and make sure `git` is on the `PATH` of the shell or service that runs Topiary. A service records where git is, so [reload the service paths](#service) after moving it.
 - **Any other detail** is the first line of the error `git --version` printed. Run `git --version` yourself to see all of it.
 
 ## `git identity`
@@ -103,7 +103,7 @@ A lock whose PID is no longer running passes, because the next server takes it o
 
 ## `service`
 
-The installed service runs an `npm` that no longer exists, usually after Node moved or was upgraded through a version manager. Run `topiary service install` again so the unit records the current paths. See [Running as a service](server.md#running-as-a-service).
+The installed service runs an `npm` that no longer exists, usually after Node moved or was upgraded through a version manager. Wait for active runs to finish, then run `topiary service stop --yes` followed by `topiary service install`. On macOS, install rewrites the plist but does not replace a loaded server agent. Stopping first makes launchd load the new paths. See [Running as a service](server.md#running-as-a-service).
 
 ## `board`
 

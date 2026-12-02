@@ -59,8 +59,17 @@ function serverInfo(status, settings) {
 // Each warning and failure links its section of docs/troubleshooting.md, whose headings are the check names.
 const TROUBLESHOOTING = "https://github.com/aglowinthefield/topiary/blob/main/docs/troubleshooting.md";
 
+// A new warning or failure must register a section before the CLI can emit its help link.
+export const troubleshootingChecks = Object.freeze([
+  "topiary server", "server", "node", "git", "git identity", "pi", "pi models", "worktrunk", "gh", "data dir", "server lock", "service", "board",
+]);
+
 /** The troubleshooting anchor for a check: its name, with every board check sharing `board`. */
-export const troubleshootingAnchor = name => (name.startsWith("board ") ? "board" : name).replaceAll(" ", "-");
+export function troubleshootingAnchor(name) {
+  const key = name.startsWith("board ") ? "board" : name;
+  if (!troubleshootingChecks.includes(key)) throw new Error(`No troubleshooting section registered for ${key}`);
+  return key.replaceAll(" ", "-");
+}
 
 const withHelp = check => check.status === "fail" || check.status === "warn" ? { ...check, help: `${TROUBLESHOOTING}#${troubleshootingAnchor(check.name)}` } : check;
 

@@ -831,7 +831,9 @@ test("github-pr: an /topiary comment on the PR sends the card back once, and its
     thread([comment("2", later, "/topiary delete everything", "NONE")]);
     await sync.syncBoard(f.repoBoard.id);
     assert.deepEqual(started, []);
-    // A collaborator's request goes to the agent, with the comment in its prompt.
+    // A person's explicit request still runs while automatic repairs are paused for a reviewer handoff.
+    const run = f.board.listRuns(card.id)[0];
+    f.board.sqlite.prepare("INSERT INTO auto_review_jobs(cardId,runId,state,startedAt,handoff) VALUES (?,?,'needs_human',?,'Check the name')").run(card.id, run.id, run.finishedAt);
     thread([comment("2", later, "/topiary delete everything", "NONE"), comment("3", new Date(Date.now() + 120_000).toISOString(), "/topiary rename feature.txt to feature.md")]);
     await sync.syncBoard(f.repoBoard.id);
     assert.deepEqual(started, [card.id]);

@@ -102,7 +102,7 @@ Outside that directory:
 | Pull request board, Approve | `topiary/<card>`, then `gh pr create` or an update to the open PR | You |
 | Unattended review approves (pull request board) | `topiary/<card>` and the PR | The agent reviewer |
 | **Open pull requests automatically** is on | `topiary/<card>` and its first PR, as soon as a run reaches Review | Nobody reviewed it |
-| Both of the above are on | The reviewer goes first. Its approval opens the PR. When it hands the card to a person or runs out of reruns, Topiary still pushes and opens a **draft** PR with its findings. | The agent reviewer, then nobody |
+| Both of the above are on | The reviewer goes first. Its approval opens the PR. When it hands the card to a person or runs out of reruns, Topiary still pushes and opens a PR ready for review with its findings first in the description. The card stays **Needs you**; automatic CI and conflict fixes pause for that attempt. | The agent reviewer, then nobody |
 | CI fix run reaches Review | The fix, to the same PR | Topiary, up to 3 CI fixes per card |
 | Conflict repair run reaches Review (the PR conflicts with `main`) | The merge with `main`, to the same PR | Topiary, up to 3 repairs per card |
 | **Publish as PR** | The approved commit to `topiary/<card>` | You |

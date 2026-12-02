@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
+import { api, pathId, type Endpoint } from "./contract.js";
 
 /**
  * A response with this status and `{ error: message }`. A request that failed a schema also carries Zod's issues,
@@ -17,8 +18,14 @@ export type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 export type BodyWhen = "always" | "ifPresent" | "ifJson";
 /** The `:name` segments of a path pattern. */
 type ParamNames<P extends string> = P extends `${string}:${infer Name}/${infer Rest}` ? Name | ParamNames<`/${Rest}`> : P extends `${string}:${infer Name}` ? Name : never;
-type ParamShape<P extends string> = Partial<Record<ParamNames<P>, z.ZodType<unknown, string>>>;
 type Params<P extends string, S> = { [K in ParamNames<P>]: K extends keyof S ? S[K] extends z.ZodType ? z.output<S[K]> : string : string };
+type Api = typeof api;
+/** The paths the contract declares for one method. */
+type PathOf<M extends Method> = keyof Api extends infer K ? K extends `${M} ${infer P}` ? P : never : never;
+type EndpointOf<M extends Method, P extends string> = Api[`${M} ${P}` & keyof Api];
+type BodyOf<E> = E extends { body: infer B extends z.ZodType } ? z.output<B> : never;
+type ChecksOf<E> = E extends { checks: infer C extends Record<string, z.ZodType> } ? C : {};
+type ParamsOf<E> = E extends { params: infer S } ? S : {};
 
 export interface Context<P, B, C extends Record<string, z.ZodType>> {
   req: IncomingMessage;
@@ -38,7 +45,6 @@ export interface Route {
   /** The request body, when the route reads one. */
   body?: z.ZodType;
   bodyWhen: BodyWhen;
-  /** Schemas a handler applies after its lookups: a GitHub board's pull request fields, say, or a new card's dependencies. */
   checks: Record<string, z.ZodType>;
   /** While this returns a message, the route answers 404 with it and its handler never runs. */
   disabled?: () => string | undefined;
@@ -47,33 +53,38 @@ export interface Route {
   handle(context: Context<Record<string, unknown>, unknown, Record<string, z.ZodType>>): unknown;
 }
 
-/** A path segment named by `:name` is an ID unless the route's params schema says otherwise. */
-const id = z.string().regex(/^[\w-]+$/);
-
 /**
- * Declares one API route: its method, its path (`:name` marks a parameter), the schemas for its parameters, body and
- * deferred checks, and its handler. A parameter that fails its schema means the path does not match, as with a regex route.
+ * Gives one route of the contract (server/contract.ts) its handler: the method and path name the entry, whose schemas
+ * check the request and type the handler's parameters, body and deferred checks. A parameter that fails its schema
+ * means the path does not match, as with a regex route.
  */
-export function route<P extends string, S extends ParamShape<P> = {}, B extends z.ZodType = z.ZodNever, C extends Record<string, z.ZodType> = {}>(
-  method: Method, path: P,
-  schema: { params?: S; body?: B; bodyWhen?: BodyWhen; checks?: C; disabled?: () => string | undefined },
-  handle: (context: Context<Params<P, S>, z.output<B>, C>) => unknown,
+export function route<M extends Method, P extends PathOf<M>>(
+  method: M, path: P, options: { disabled?: () => string | undefined },
+  handle: (context: Context<Params<P, ParamsOf<EndpointOf<M, P>>>, BodyOf<EndpointOf<M, P>>, ChecksOf<EndpointOf<M, P>>>) => unknown,
 ): Route {
+  const endpoint: Endpoint | undefined = (api as Record<string, Endpoint>)[`${method} ${path}`];
+  if (!endpoint) throw new Error(`Route is not in the contract: ${method} ${path}`);
   if (!/^\/[\w/:-]*$/.test(path)) throw new Error(`Route path has characters a pattern cannot hold: ${path}`);
   const names: string[] = [];
   const pattern = new RegExp(`^${path.replace(/:(\w+)/g, (_, name: string) => { names.push(name); return "([^/]+)"; })}$`);
-  const shape = Object.fromEntries(names.map(name => [name, (schema.params as Record<string, z.ZodType> | undefined)?.[name] ?? id]));
-  return { method, path, params: z.object(shape), body: schema.body, bodyWhen: schema.bodyWhen ?? "always", checks: schema.checks ?? {}, disabled: schema.disabled, pattern, names, handle: handle as Route["handle"] };
+  const shape = Object.fromEntries(names.map(name => [name, endpoint.params?.[name] ?? pathId]));
+  return { method, path, params: z.object(shape), body: endpoint.body, bodyWhen: endpoint.bodyWhen ?? "always", checks: endpoint.checks ?? {}, disabled: options.disabled, pattern, names, handle: handle as Route["handle"] };
 }
 
-/** Checks the table once at startup: two routes with one method and path would leave the second unreachable. */
+/**
+ * Checks the table once at startup: two routes with one method and path would leave the second unreachable, and every
+ * route in the contract needs a handler.
+ */
 export function routeTable(routes: Route[]): Route[] {
-  const seen = new Set<string>();
+  const seen = new Set<string>(), declared = new Set<string>();
   for (const item of routes) {
     const key = `${item.method} ${item.path.replace(/:\w+/g, ":")}`;
     if (seen.has(key)) throw new Error(`Route declared twice: ${item.method} ${item.path}`);
     seen.add(key);
+    declared.add(`${item.method} ${item.path}`);
   }
+  const missing = Object.keys(api).filter(key => !declared.has(key));
+  if (missing.length) throw new Error(`Contract routes without a handler: ${missing.join(", ")}`);
   return routes;
 }
 

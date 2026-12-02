@@ -7,6 +7,8 @@ To put `topiary` on your `PATH`, run `npm link` in the Topiary checkout. `npm ru
 ```sh
 topiary add fix the flaky login test [--priority 80]
 topiary doctor
+topiary backup
+topiary restore-backup FILE
 topiary boards
 topiary cards [--all] [--watch]
 topiary running [--watch]
@@ -53,7 +55,7 @@ topiary pr CARD_ID [URL|off]
 - `agents [N|auto]` shows or sets how many agents run at once across all boards.
 - `limits [on|off]` shows the board's spend limits, or turns them on or off.
 - `pickup` shows the last-24h cost and any budget. `--budget` sets the daily cost budget in USD, and `--budget off` clears it.
-- The CLI can't approve a single card. `approve-approved` approves every agent-approved card on a local board at once (see [Unattended review](automation.md#unattended-review)).
+- There is no dedicated single-card approve subcommand. In `topiary tui`, press `a` to approve the selected card. `approve-approved` processes eligible local cards one at a time and stops at the first conflict, failure, or changed diff (see [Unattended review](automation.md#unattended-review)).
 - `board [--integration local|github-pr]` shows the board and switches its integration mode. `pr CARD_ID [URL|off]` shows, attaches, or clears a card's PR link. See [GitHub pull request mode](github.md).
 - To use a different server, set `TOPIARY_URL` or `TOPIARY_PORT`. `topiary help` lists the commands, and `topiary help COMMAND` shows one command's options. On a terminal the output is laid out in coloured columns (`NO_COLOR` turns the colour off); piped, it stays tab-separated.
 

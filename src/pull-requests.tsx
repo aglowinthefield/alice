@@ -1,23 +1,11 @@
 import { useEffect, useState } from "react";
 import { ExternalLink, GitPullRequest } from "lucide-react";
 import { api, date } from "./api.js";
+import type { ListedPullRequest } from "../shared/api.js";
 
-export type PullRequest = {
-  number: number;
-  title: string;
-  url: string;
-  headRefName: string;
-  isDraft: boolean;
-  updatedAt: string;
-  mergeable?: "MERGEABLE" | "CONFLICTING" | "UNKNOWN" | null;
-  checks?: string | null;
-  card?: {
-    id: string;
-    title: string;
-    status: string;
-    prChecks: string | null;
-  } | null;
-};
+/** A row of the pull request list (shared/api.ts); `card` is absent from older servers. */
+export type PullRequest = Omit<ListedPullRequest, "card"> &
+  Partial<Pick<ListedPullRequest, "card">>;
 
 const remembered = new Map<string, PullRequest[]>();
 const chip: Record<string, string> = {

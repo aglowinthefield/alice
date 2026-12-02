@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { chromium, type Browser, type Route } from "playwright";
-import { createServer, type ViteDevServer } from "vite";
+import { createServer, type ViteDevServer } from "./vite.js";
 import { PI_INSTALL_URL, PI_MIN_VERSION, PI_PROVIDERS_URL } from "../shared/pi.js";
 
 const settings = { confirmRunStart: false, cardDetailsLayout: "dialog", theme: "default" };

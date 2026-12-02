@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { chromium } from "playwright";
-import { createServer } from "vite";
+import { createServer } from "./vite.js";
 
 // Playwright only grants clipboard permissions in Chromium.
 process.env.TOPIARY_TEST_BROWSER = "chromium";

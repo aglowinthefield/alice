@@ -23,11 +23,11 @@ npm run dev                        # the board on http://127.0.0.1:5173
 
 ```sh
 npm test               # fake offline pi and temporary Git repositories; no model calls
-npm run build          # format:check, lint, knip (dead code), tsrs, and vite build
+npm run build          # format:check, lint, knip (dead code), tsrs, the OpenAPI check, and vite build
 npm run format         # fixes formatting in the covered frontend files
 ```
 
-CI runs `npm test` and `npm run build` on Linux, macOS and Windows (Windows doesn't block a merge yet), so passing both locally reproduces it. Pull requests that change only Markdown, `docs/` or the issue templates skip the tests in CI. Changing, moving or deleting `docs/troubleshooting.md` is the exception, because a test checks that every doctor check has a section there.
+CI runs the full matrix on `main`. On pull requests, most docs-only changes skip tests. Changing, moving, or deleting `docs/troubleshooting.md` runs the tests because doctor links to its headings. Changing `docs/openapi.json` also runs checks because the build verifies the generated schema.
 
 - Tests never touch repositories you've added to Topiary.
 - The formatter check covers the board, card details, review, attempts, usage, API, and model modules. It doesn't cover server or test files yet.
@@ -37,7 +37,7 @@ CI runs `npm test` and `npm run build` on Linux, macOS and Windows (Windows does
 ## Pull requests
 
 - Keep a change focused on one thing, and add or update a test for behavior you change.
-- A schema change is a new file in `server/migrations`, named by the current UTC time (`20261128T1530-add-priority.ts`), whose default export is a plain synchronous function that changes the database. It imports only `node:` modules and copies any app value it needs, such as a default, so a later app change can't change what it writes. Each runs once, in its own transaction, in filename order, after `00000000T0000-baseline.ts`. Never edit one that has shipped.
+- A schema change is a new file in `server/migrations`, named by the current UTC time (`20261128T1530-add-priority.ts`), whose default export is a plain synchronous function that changes the database. It imports only `node:` modules and copies any app value it needs, such as a default, so a later app change can't change what it writes. Each runs once, in filename order, after `00000000T0000-baseline.ts`. A start runs every pending one in a single transaction, after copying the database to `<data dir>/backups/`, so a failure leaves the database as it was and the server refuses to start, naming the copy. Never edit one that has shipped.
 - Put a new feature's tests in a new file named for the feature (for example `tests/today-capture.test.ts`), so parallel changes don't conflict in one shared file.
 - Add a line under **Unreleased** in [CHANGELOG.md](CHANGELOG.md) for a change users notice.
 - Update the docs that describe what you changed. The [reference](docs/reference.md) indexes them.

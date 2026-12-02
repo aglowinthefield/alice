@@ -11,6 +11,8 @@ const linux = "ubuntu-latest", macos = "macos-latest";
 
 test("docs, Markdown and issue templates alone skip the tests", () => {
   assert.deepEqual(plan(["README.md", "docs/desktop.md", ".github/ISSUE_TEMPLATE/bug.yml"]), { test: false, os: [] });
+  // The generated API contract is checked by the build, which runs with the tests.
+  assert.equal(plan(["docs/openapi.json"]).test, true);
 });
 
 test("the troubleshooting page runs the tests, since one checks it against doctor", () => {

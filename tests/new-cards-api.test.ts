@@ -1,50 +1,22 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawn, execFileSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-
-async function freePort(): Promise<number> {
-  const listener = createServer();
-  await new Promise<void>((resolve) =>
-    listener.listen(0, "127.0.0.1", resolve),
-  );
-  const address = listener.address();
-  if (!address || typeof address === "string") throw new Error("No test port");
-  await new Promise<void>((resolve) => listener.close(() => resolve()));
-  return address.port;
-}
+import { startServer } from "./server.js";
 
 test("cards made outside the board UI count as new until the board is opened", async () => {
   const home = mkdtempSync(join(tmpdir(), "topiary-new-cards-"));
   const repo = join(home, "repo");
   mkdirSync(repo);
   execFileSync("git", ["init", "-q", repo]);
-  const port = await freePort();
-  const child = spawn(
-    process.execPath,
-    ["--import", "tsx", "server/index.ts"],
-    {
-      cwd: process.cwd(),
-      env: {
-        ...process.env,
-        TOPIARY_HOST: "",
-        TOPIARY_ALLOWED_HOSTS: "",
-        HOME: home,
-        TOPIARY_DATA_DIR: join(home, "data"),
-        TOPIARY_PORT: String(port),
-      },
-      stdio: ["ignore", "pipe", "pipe"],
-    },
-  );
-  let output = "";
-  child.stderr?.on("data", (chunk) => {
-    output += chunk.toString();
+  const { child, url: origin } = await startServer({
+    HOME: home,
+    TOPIARY_DATA_DIR: join(home, "data"),
   });
   try {
-    const url = `http://127.0.0.1:${port}/api`;
+    const url = `${origin}/api`;
     const request = async (path: string, method = "GET", input?: unknown) => {
       const response = await fetch(`${url}${path}`, {
         method,
@@ -53,17 +25,6 @@ test("cards made outside the board UI count as new until the board is opened", a
       });
       return { status: response.status, data: await response.json() };
     };
-    const deadline = Date.now() + 5000;
-    while (true) {
-      try {
-        await fetch(`${url}/boards`);
-        break;
-      } catch {
-        if (Date.now() > deadline || child.exitCode !== null)
-          throw new Error(`Server did not start: ${output}`);
-        await new Promise((resolve) => setTimeout(resolve, 25));
-      }
-    }
     const boardId = (await request("/boards", "POST", { repo })).data
       .id as string;
     const newCards = async () =>

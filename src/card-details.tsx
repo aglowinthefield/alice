@@ -58,6 +58,12 @@ import {
   type Status,
 } from "./model.js";
 import { MainReset, type MainRecovery } from "./local-merges.js";
+import type {
+  ApprovalState,
+  DraftProgress,
+  Published,
+  ReviewFingerprint,
+} from "../shared/api.js";
 import {
   asPushProgress,
   PushProgressPanel,
@@ -189,9 +195,7 @@ export function CardDetails({
         const [attempts, approval, annotations, jobs, push, events] =
           await Promise.all([
             api<Run[]>(`/boards/${boardId}/cards/${cardId}/runs`),
-            api<{ pending: boolean }>(
-              `/boards/${boardId}/cards/${cardId}/approval`,
-            ),
+            api<ApprovalState>(`/boards/${boardId}/cards/${cardId}/approval`),
             api<ReviewComment[]>(`/boards/${boardId}/cards/${cardId}/comments`),
             api<AutoReviewJob[]>(
               `/boards/${boardId}/cards/${cardId}/auto-review`,
@@ -266,7 +270,7 @@ export function CardDetails({
     if (!cardId || !loadedFingerprint) return;
     let active = true;
     const timer = setInterval(() => {
-      void api<{ fingerprint: string }>(
+      void api<ReviewFingerprint>(
         `/boards/${boardId}/cards/${cardId}/review?fingerprint`,
       )
         .then((next) => {
@@ -286,7 +290,8 @@ export function CardDetails({
     setDraftStarted(false);
     if (!cardId || !reviewFingerprint || !boardId) return;
     let current = true;
-    api<{ fingerprint: string | null }>(
+    // Older servers name the diff a draft was started for; current ones leave it out, so only the dialog sets it.
+    api<DraftProgress & { fingerprint?: string | null }>(
       `/boards/${boardId}/cards/${cardId}/pr-draft`,
     )
       .then((job) => {
@@ -741,7 +746,7 @@ export function CardDetails({
                   disabled={busy}
                   onClick={() =>
                     action(async () => {
-                      const result = await api<{ main: MainRecovery | null }>(
+                      const result = await api<Published>(
                         `/boards/${boardId}/cards/${card.id}/publish`,
                         { method: "POST" },
                       );

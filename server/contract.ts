@@ -18,45 +18,67 @@ import {
   discussionMessage as discussionInput,
   fingerprint,
   humanCheck,
+  logsAfterPattern,
+  maxSuggestedPath,
   newCard,
   newCardOnly,
+  nonBlank,
+  numberRule,
   pullNumber,
   pullRequestMerge,
   pullRequestDraft as pullRequestFields,
   repoPath,
+  repositoryPath,
   resolveCreate,
+  resolveCreateRequest,
   reviewComment as reviewCommentInput,
   rule,
   settingsPatch,
+  statsDays,
   statusMove,
+  utf16Limit,
 } from "./schemas.js";
 import { pushSubscription } from "./push.js";
-import { card, doctorCheck, logEntry, run, stats } from "../shared/wire.js";
+import { rasterTypes } from "./chat-images.js";
+import { pullRequestUrl } from "./github-url.js";
+import { card, doctorCheck, run, stats } from "../shared/wire.js";
 import {
+  approvalState,
   attachment,
   autoReviewEntry,
   autoReviewJob,
   cardHistoryEntry,
+  cardsSeen,
   chat,
+  chatDetail,
+  chatDiscarded,
   chatEvent,
-  chatLive,
   chatMessage,
+  chatViewed,
   dependencies,
+  discussion,
   discussionMessage,
   draftProgress,
   draftWithHooks,
   listedBoard,
   listedPullRequest,
   localMerges,
-  mainRecovery,
+  logPage,
+  mainState,
   mergeFailure,
+  modelList,
   ok,
   pullRequestMerged,
+  published,
+  pushKey,
   pushProgress,
   readyCheck,
   repoBoard,
+  repositoryRoot,
+  resolvedCreate,
   reviewComment,
   reviewDiff,
+  reviewFingerprint,
   runningItem,
   serverStatus,
   settings,
@@ -66,8 +88,15 @@ import {
 
 /** A path segment named by `:name` is an ID unless the route's params schema says otherwise. */
 export const pathId = z.string().regex(/^[\w-]+$/);
-/** A response that is not JSON: its media type and, for a stream of server-sent events, the schema of each event's JSON data. */
-export type Media = { media: string; events?: z.ZodType };
+/**
+ * A response that is not JSON: the media types it can come as (the Content-Type without its charset), what decides
+ * between them, and for a stream of server-sent events the schema of each event's JSON data.
+ */
+export type Media = {
+  media: string[];
+  description?: string;
+  events?: z.ZodType;
+};
 export interface Endpoint {
   /** Path parameters that are not IDs; any other `:name` must match `[\w-]+`. */
   params?: Record<string, z.ZodType<unknown, string>>;
@@ -90,22 +119,52 @@ export interface Endpoint {
   responses: Record<number, z.ZodType | Media>;
 }
 
-const raw = (media: string): Media => ({ media });
 const fingerprintOnly = (message: string) =>
   z.object({ fingerprint: fingerprint(message) });
 const reviewed = fingerprintOnly("Open the review diff before approving");
 const prDraftReviewed = fingerprintOnly(
   "Work changed since review; refresh the diff before approving",
 );
-const fileName = z.string().min(1).max(255).describe("The file's name.");
+/** For a documented request: a field that may be anything but `true`, or one that must be left out. */
+const notTrue = z
+  .unknown()
+  .optional()
+  .meta({ not: { const: true } });
+const absent = z.never().optional();
+const fileName = z
+  .string()
+  .max(255)
+  .meta({ ...nonBlank, description: `The file's name. ${utf16Limit(255)}` });
+
+// As destructured() reads option bodies: null fails; non-object values and arrays supply no fields.
+const optionsRequest = (object: z.ZodObject) =>
+  z
+    .union([object, z.string(), z.number(), z.boolean(), z.array(z.unknown())])
+    .describe(
+      "A string, number, boolean or array is treated as empty options.",
+    );
+
+const doctorOptions = destructured({
+  checks: z
+    .unknown()
+    .optional()
+    .describe(
+      "Only recognized names among the first 50 array entries are counted. Other entries and non-array values are ignored.",
+    ),
+});
 
 export const api = {
   // Prometheus metrics for the operator's own monitoring; off (404) unless TOPIARY_METRICS=1. See docs/metrics.md.
-  "GET /metrics": { responses: { 200: raw("text/plain") } },
-  "GET /api/status": { responses: { 200: serverStatus } },
-  "GET /api/push/key": {
-    responses: { 200: z.strictObject({ publicKey: z.string() }) },
+  "GET /metrics": {
+    responses: {
+      200: {
+        media: ["text/plain; version=0.0.4"],
+        description: "Prometheus text exposition format 0.0.4, in UTF-8.",
+      },
+    },
   },
+  "GET /api/status": { responses: { 200: serverStatus } },
+  "GET /api/push/key": { responses: { 200: pushKey } },
   "POST /api/push/subscriptions": {
     body: pushSubscription,
     responses: { 201: ok },
@@ -119,63 +178,40 @@ export const api = {
     query: {
       after: z
         .string()
-        .regex(/^\d+$/)
         .optional()
-        .describe("Only entries after this sequence number."),
+        .meta({
+          pattern: logsAfterPattern,
+          description: `Only entries after this sequence number; empty or absent for every entry. ${numberRule} A whole number of 309 or more digits works while Number() reads it as a finite number, up to and including Number.MAX_VALUE (about 1.8e308).`,
+        }),
     },
-    responses: {
-      200: z.strictObject({
-        startedAt: z.string(),
-        entries: z.array(logEntry),
-      }),
-    },
+    responses: { 200: logPage },
   },
   "GET /api/settings": { responses: { 200: settings } },
   "PATCH /api/settings": { body: settingsPatch, responses: { 200: settings } },
   "POST /api/telemetry/doctor": {
-    body: destructured({ checks: z.unknown().optional() }),
-    request: z.object({
-      checks: z
-        .array(z.string())
-        .max(50)
-        .optional()
-        .describe(
-          "The names of the doctor checks that failed; unknown names are ignored.",
-        ),
-    }),
+    body: doctorOptions,
+    request: optionsRequest(doctorOptions.out),
     responses: { 202: ok },
   },
   "GET /api/doctor": { responses: { 200: z.array(doctorCheck) } },
-  "GET /api/models": {
-    responses: {
-      200: z.strictObject({
-        models: z.array(z.string()),
-        error: z.string().optional(),
-      }),
-    },
-  },
+  "GET /api/models": { responses: { 200: modelList } },
   "GET /api/path-suggestions": {
     query: {
       path: z
         .string()
-        .max(1024)
+        .max(maxSuggestedPath)
         .optional()
         .describe(
-          "An absolute path or one starting with ~/; empty or relative suggests nothing.",
+          `An absolute path or one starting with ~/; empty or relative suggests nothing. ${utf16Limit(maxSuggestedPath)}`,
         ),
     },
     responses: { 200: z.array(z.string()) },
   },
   "GET /api/repository-root": {
     query: {
-      path: z
-        .string()
-        .min(1)
-        .describe("An absolute path or one starting with ~/."),
+      path: z.string().meta(repositoryPath),
     },
-    responses: {
-      200: z.strictObject({ root: z.string(), hasCommit: z.boolean() }),
-    },
+    responses: { 200: repositoryRoot },
   },
   "GET /api/boards": { responses: { 200: z.array(listedBoard) } },
   "POST /api/boards": { body: repoPath, responses: { 201: repoBoard } },
@@ -185,9 +221,11 @@ export const api = {
     query: {
       days: z
         .string()
-        .regex(/^(all|\d{1,4})$/)
         .optional()
-        .describe("Whole days from 1 to 3650, or all; 30 when absent."),
+        .meta({
+          pattern: statsDays,
+          description: `Whole days from 1 to 3650, or all; 30 when absent. ${numberRule}`,
+        }),
       repo: z
         .string()
         .optional()
@@ -224,7 +262,7 @@ export const api = {
           rule("Confirm the local main commit to reset (tip)"),
         ),
     }),
-    responses: { 200: z.strictObject({ main: mainRecovery.nullable() }) },
+    responses: { 200: mainState },
   },
   "POST /api/boards/:board/cards-seen": {
     body: z.object({
@@ -233,7 +271,7 @@ export const api = {
         rule("cardIds must list the loaded card ids"),
       ),
     }),
-    responses: { 200: z.strictObject({ cardIds: z.array(z.string()) }) },
+    responses: { 200: cardsSeen },
   },
   "GET /api/boards/:board/conflicts": {
     responses: { 200: z.array(mergeFailure) },
@@ -249,8 +287,8 @@ export const api = {
   },
   "POST /api/boards/:board/resolve-create": {
     body: resolveCreate,
-    request: z.object({ idempotencyKey: z.string().min(1).max(200) }),
-    responses: { 200: z.strictObject({ card: card.nullable() }) },
+    request: resolveCreateRequest,
+    responses: { 200: resolvedCreate },
   },
   "POST /api/boards/:board/uploads": {
     upload: true,
@@ -271,9 +309,14 @@ export const api = {
     },
     responses: { 201: attachment },
   },
-  // Raster images render inline with their own type; any other file downloads as application/octet-stream.
   "GET /api/boards/:board/cards/:card/attachments/:attachment": {
-    responses: { 200: raw("*/*") },
+    responses: {
+      200: {
+        media: [...rasterTypes, "application/octet-stream"],
+        description:
+          "The file's bytes. The stored upload Content-Type selects the response, not the bytes: image/png, image/jpeg, image/gif and image/webp are served inline as stored; all other types download as application/octet-stream.",
+      },
+    },
   },
   "DELETE /api/boards/:board/cards/:card/attachments/:attachment": {
     responses: { 200: ok },
@@ -306,27 +349,28 @@ export const api = {
   },
   "GET /api/boards/:board/chats/:chat/images/:hash": {
     params: { hash: z.string().regex(/^[a-f0-9]{64}$/) },
-    responses: { 200: raw("image/*") },
+    responses: {
+      200: {
+        media: [...rasterTypes],
+        description: "The image's bytes, as the type its contents show.",
+      },
+    },
   },
   "GET /api/boards/:board/chats": {
     responses: { 200: z.array(chat.extend({ pending: z.boolean() })) },
   },
   "POST /api/boards/:board/chats": {
     body: chatModel,
+    request: optionsRequest(chatModel.out),
     responses: { 201: chat },
   },
   "GET /api/boards/:board/chats/:chat": {
-    responses: {
-      200: z.strictObject({
-        chat,
-        messages: z.array(chatMessage),
-        live: chatLive,
-      }),
-    },
+    responses: { 200: chatDetail },
   },
   "DELETE /api/boards/:board/chats/:chat": { responses: { 200: ok } },
   "PATCH /api/boards/:board/chats/:chat": {
     body: chatModel,
+    request: optionsRequest(chatModel.out),
     responses: { 200: chat },
   },
   "POST /api/boards/:board/chats/:chat/messages": {
@@ -334,19 +378,18 @@ export const api = {
       message: z
         .string(chatMessageRule)
         .max(16000, chatMessageRule)
-        .refine((value) => value.trim() !== "", chatMessageRule),
+        .refine((value) => value.trim() !== "", chatMessageRule)
+        .meta(nonBlank),
     }),
     responses: { 202: chatMessage },
   },
   "POST /api/boards/:board/chats/:chat/discard": {
-    responses: { 200: z.strictObject({ discarded: z.boolean() }) },
+    responses: { 200: chatDiscarded },
   },
   "POST /api/boards/:board/chats/:chat/stop": { responses: { 200: ok } },
   "POST /api/boards/:board/chats/:chat/view": {
     body: chatView,
-    responses: {
-      200: z.strictObject({ ok: z.literal(true), known: z.boolean() }),
-    },
+    responses: { 200: chatViewed },
   },
   "GET /api/boards/:board/chats/:chat/events": {
     query: {
@@ -360,7 +403,7 @@ export const api = {
         .optional()
         .describe("1 when the operator is looking at the chat."),
     },
-    responses: { 200: { media: "text/event-stream", events: chatEvent } },
+    responses: { 200: { media: ["text/event-stream"], events: chatEvent } },
   },
   "GET /api/boards/:board/cards": { responses: { 200: z.array(card) } },
   // 200 when the idempotency key already made a card on this board, which comes back unchanged.
@@ -369,7 +412,9 @@ export const api = {
     checks: { created: newCardOnly },
     request: newCard.extend({
       ...newCardOnly.shape,
-      origin: z.enum(["ui", "api"]).optional(),
+      origin: newCard.shape.origin.describe(
+        'Only "ui" selects UI origin; every other value selects API origin.',
+      ),
     }),
     responses: { 200: card, 201: card },
   },
@@ -402,7 +447,7 @@ export const api = {
     responses: { 200: pushProgress.nullable() },
   },
   "GET /api/boards/:board/cards/:card/approval": {
-    responses: { 200: z.strictObject({ pending: z.boolean() }) },
+    responses: { 200: approvalState },
   },
   // With ?fingerprint, only the fingerprint.
   "GET /api/boards/:board/cards/:card/review": {
@@ -413,7 +458,7 @@ export const api = {
         .describe("Present (any value) to get only the fingerprint."),
     },
     responses: {
-      200: z.union([reviewDiff, z.strictObject({ fingerprint: z.string() })]),
+      200: z.union([reviewDiff, reviewFingerprint]),
     },
   },
   "GET /api/boards/:board/cards/:card/ready-check": {
@@ -426,17 +471,15 @@ export const api = {
     body: z.object({
       dependsOn: z
         .string(rule("dependsOn must be a card ID"))
-        .regex(/^[\w-]+$/, rule("dependsOn must be a card ID")),
+        .regex(/^[\w-]+$/, rule("dependsOn must be a card ID"))
+        .describe(
+          "Another card on this board, not this card itself and not one that already depends on it.",
+        ),
     }),
     responses: { 200: card },
   },
   "GET /api/boards/:board/cards/:card/discussion": {
-    responses: {
-      200: z.strictObject({
-        messages: z.array(discussionMessage),
-        pending: z.boolean(),
-      }),
-    },
+    responses: { 200: discussion },
   },
   "POST /api/boards/:board/cards/:card/discussion": {
     body: discussionInput,
@@ -483,22 +526,42 @@ export const api = {
       agentApproved: z.unknown().optional(),
     }),
     checks: { pullRequest: pullRequestFields, review: reviewed },
+    // As approveRequest in server/schemas.ts reads it. A GitHub board refuses agentApproved after its lookups, as its
+    // cards merge through pull requests, so the document offers it on local boards only.
     request: z.union([
-      z.strictObject({ agentApproved: z.literal(true) }).meta({
+      z.looseObject({ agentApproved: z.literal(true) }).meta({
         title: "agent-approved",
         description:
-          "Local boards only: approves the work the agent reviewer approved, without a diff the person opened.",
+          "Local boards only: approves the work the agent reviewer approved, without a diff the person opened. Other fields are ignored.",
       }),
-      z.strictObject(reviewed.shape).meta({
-        title: "reviewed diff",
+      z.looseObject({ ...reviewed.shape, agentApproved: notTrue }).meta({
+        title: "reviewed diff on a local board",
         description:
-          "Either board: approves the diff the person opened, named by its fingerprint. On a GitHub board the pull request uses the draft Topiary prepared.",
+          "Local boards only: approves the diff the person opened, named by its fingerprint. A title or body is ignored.",
       }),
-      z.strictObject({ ...reviewed.shape, ...pullRequestFields.shape }).meta({
-        title: "reviewed diff with pull request text",
-        description:
-          "GitHub boards only: the pull request's own title and body, sent together.",
-      }),
+      z
+        .looseObject({
+          ...reviewed.shape,
+          agentApproved: notTrue,
+          title: absent,
+          body: absent,
+        })
+        .meta({
+          title: "reviewed diff on a GitHub board",
+          description:
+            "GitHub boards only: approves the diff the person opened, named by its fingerprint. The pull request uses the draft Topiary prepared.",
+        }),
+      z
+        .looseObject({
+          ...reviewed.shape,
+          ...pullRequestFields.shape,
+          agentApproved: notTrue,
+        })
+        .meta({
+          title: "reviewed diff with pull request text",
+          description:
+            "GitHub boards only: the pull request's own title and body, sent together.",
+        }),
     ]),
     responses: { 200: card },
   },
@@ -510,15 +573,22 @@ export const api = {
     responses: { 200: card },
   },
   "POST /api/boards/:board/cards/:card/publish": {
-    responses: { 200: z.strictObject({ card, main: mainRecovery.nullable() }) },
+    responses: { 200: published },
   },
   "PUT /api/boards/:board/cards/:card/pull-request": {
     body: z.object({
-      url: z.string(
-        rule(
-          "url must be a pull request link, or empty to use the topiary/<card> branch",
-        ),
-      ),
+      url: z
+        .string(
+          rule(
+            "url must be a pull request link, or empty to use the topiary/<card> branch",
+          ),
+        )
+        .meta({
+          // Empty once trimmed, or a pull request link with the whitespace trim() removes around it.
+          pattern: `^\\s*(?:${pullRequestUrl.source.slice(1, -1)}\\s*)?$`,
+          description:
+            "Empty to use the topiary/<card> branch, or a link like https://github.com/OWNER/REPO/pull/NUMBER to a pull request in this board's GitHub repository. Not for a Done card.",
+        }),
     }),
     responses: { 200: card },
   },
@@ -540,7 +610,11 @@ export const api = {
   // With `withDependencies` (to Ready), every card that moved, this one first.
   "POST /api/boards/:board/cards/:card/status": {
     body: statusMove,
-    request: statusMove.extend({ withDependencies: z.boolean().optional() }),
+    request: statusMove.extend({
+      withDependencies: statusMove.shape.withDependencies.describe(
+        "Only true requests moving dependencies when moving to Ready without from or followUp. Other values are ignored.",
+      ),
+    }),
     responses: { 200: z.union([card, z.array(card)]) },
   },
   "POST /api/boards/:board/cards/:card/stop": { responses: { 202: ok } },

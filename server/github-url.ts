@@ -8,7 +8,8 @@ export function githubRepo(remote: string | null | undefined): string | undefine
 }
 
 /** A pull request link such as https://github.com/OWNER/REPO/pull/12. */
+export const pullRequestUrl = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/(\d{1,9})\/?$/;
 export function parsePullRequestUrl(url: string): { repo: string; number: number } | undefined {
-  const match = url.trim().match(/^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/(\d{1,9})\/?$/);
+  const match = url.trim().match(pullRequestUrl);
   return match ? { repo: `${match[1]}/${match[2]}`, number: Number(match[3]) } : undefined;
 }

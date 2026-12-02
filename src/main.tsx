@@ -2485,14 +2485,13 @@ export function App() {
                 !target ||
                 (settings?.confirmRunStart &&
                   !(await confirmRun(
-                    `Start Pi on "${item.title}" on current main? This run may use paid model tokens.`,
+                    `Start Pi on "${item.title}"? This run may use paid model tokens.`,
                   )))
               )
                 return;
               void action(() =>
                 api(`/boards/${target.id}/cards/${item.id}/start`, {
                   method: "POST",
-                  body: JSON.stringify({ currentMain: true }),
                 }),
               );
             }}
@@ -5018,7 +5017,7 @@ function StaleBadge({ card }: { card: Card }) {
     <Badge
       tone="warning"
       data-testid="stale-badge"
-      title={`In Review for ${days} ${days === 1 ? "day" : "days"}, so main has probably changed. Approve it, run it again on current main, or close it.`}
+      title={`In Review for ${days} ${days === 1 ? "day" : "days"}, so main has probably changed. Approve it, run it again (a run starts on current main), or close it.`}
     >
       Stale {days}d
     </Badge>

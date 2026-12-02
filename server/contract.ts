@@ -478,10 +478,6 @@ export const api = {
   "DELETE /api/boards/:board/cards/:card/conflict": { responses: { 200: ok } },
   // The new run, or `queued` during a restart drain.
   "POST /api/boards/:board/cards/:card/start": {
-    body: destructured({
-      currentMain: z.boolean(rule("currentMain must be a boolean")).optional(),
-    }),
-    bodyWhen: "ifJson",
     responses: {
       202: z.union([
         run,

@@ -77,6 +77,21 @@ export function windowsTree(files) {
   return !files.length || files.some((file) => windowsTreePaths.some((pattern) => pattern.test(file)));
 }
 
+// Bringing an attempt up to date starts Git and fake-Pi processes. Run its integration tests on Windows when this
+// boundary changes; a fast Linux/macOS pass cannot expose child-process startup time or Git's Windows shell paths.
+const windowsBasePaths = [
+  /^server\/(auto-review|catch-up|integration|origin-main|platform|worker)\.ts$/,
+  /^tests\/(fresh-base|github-pr|github-pr-sync)(\.test)?\.ts$/,
+  /^tests\/(github-pr-fixture|setup)\.ts$/,
+  /^\.github\/workflows\/ci\.yml$/,
+  /^scripts\/ci-changes\.mjs$/,
+];
+
+/** Whether these changed paths need the fresh-base integration tests on Windows. An empty diff counts, as in `plan`. */
+export function windowsBase(files) {
+  return !files.length || files.some((file) => windowsBasePaths.some((pattern) => pattern.test(file)));
+}
+
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const given = process.argv.slice(2);
   const files = given.length ? given : changedFiles();
@@ -85,4 +100,5 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   console.log(`test=${result.test}`);
   console.log(`os=${JSON.stringify(result.os)}`);
   console.log(`windows_tree=${windowsTree(files)}`);
+  console.log(`windows_base=${windowsBase(files)}`);
 }

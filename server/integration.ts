@@ -15,7 +15,7 @@ import { githubRepo } from "./github-url.js";
 import { commitIdentityArgs } from "./git-identity.js";
 import { behindOriginMessage, fetchOriginBestEffortAsync, hasOrigin } from "./origin.js";
 import { redact, gitOutputStream, safeGitOutput } from "./secrets.js";
-import { FilesRefused, moveRootMain, rootBranch } from "./root-main.js";
+import { FilesRefused, moveRootMain, pendingRootMove, rootBranch } from "./root-main.js";
 import { applyCatchUp, CatchUpChanged, CatchUpGitError, planCatchUp } from "./catch-up.js";
 
 /** Git printed more than the call's buffer holds. Node then reports no stderr, so the output must not become the message. */
@@ -1095,7 +1095,7 @@ export class Integration {
       if (hasCommit("integration.localMerges.has-commit", repo, candidate) && isAncestor("integration.localMerges.is-ancestor", repo, candidate, "refs/remotes/origin/main")) continue;
       cards.push({ card, candidate, commits: hasCommit("integration.localMerges.has-commit-to-count", repo, candidate) ? Number(git("integration.localMerges.rev-list", repo, "rev-list", "--count", `refs/remotes/origin/main..${candidate}`)) : 0, blocker: publishBlocker(repo, card, candidate) });
     }
-    return { cards, main: this.mainRecovery(repo) };
+    return { cards, main: await this.mainRecovery(repo) };
   }
 
   /**
@@ -1153,7 +1153,7 @@ export class Integration {
       }
       step("Opening the pull request");
       const pr = await this.ensurePullRequest(card, this.board.listRuns(card.id)[0]?.output ?? "", slug, github, state === "on-origin" ? null : { sha: toPush, why: merged ? `work the operator approved in Topiary and merged into local main earlier, merged with ${merged} commit${merged === 1 ? "" : "s"} already on the branch, now published as a pull request` : "work the operator approved in Topiary and merged into local main earlier, now published as a pull request" }, content);
-      return { card: this.board.recordPublishedLocalMerge(card.id, candidate, pr), main: this.mainRecovery(repo) };
+      return { card: this.board.recordPublishedLocalMerge(card.id, candidate, pr), main: await this.mainRecovery(repo) };
     });
   }
 
@@ -1162,7 +1162,8 @@ export class Integration {
    * tracked changes, and every local commit on its first-parent line is a Topiary card merge whose card branch is
    * on origin. Null when local main has no commits that origin/main lacks.
    */
-  mainRecovery(repo: string): MainRecovery | null {
+  private async mainRecovery(repo: string, interrupted?: Awaited<ReturnType<typeof pendingRootMove>>): Promise<MainRecovery | null> {
+    const saved = interrupted === undefined ? await pendingRootMove(repo) : interrupted;
     let head = "";
     try { head = git("integration.mainRecovery.symbolic-ref", repo, "symbolic-ref", "--quiet", "--short", "HEAD"); } catch { /* Detached HEAD. */ }
     if (!hasCommit("integration.mainRecovery.has-origin-main", repo, "refs/remotes/origin/main") || !hasCommit("integration.mainRecovery.has-main", repo, "refs/heads/main")) return null;
@@ -1172,7 +1173,9 @@ export class Integration {
     const recovery = { tip, originMain, recoveryBranch: `topiary-recovery/${tip.slice(0, 12)}`, localCommits: local.length };
     const refuse = (reason: string): MainRecovery => ({ ...recovery, resettable: false, reason });
     if (head !== "main") return refuse(`The repository root is ${head ? `on branch ${head}` : "in detached HEAD"}, not main`);
-    const dirty = git("integration.mainRecovery.status", repo, "status", "--porcelain", "--untracked-files=no");
+    const retry = saved?.kind === "reset" && saved.owner === "reset" && saved.from === tip && saved.to === originMain;
+    if (saved && !retry) return refuse("Another main update was interrupted; inspect the checkout before retrying");
+    const dirty = !retry && await readGit(repo, "status", "--porcelain", "--untracked-files=no");
     if (dirty) return refuse("Local main has uncommitted changes");
     for (const commit of local) {
       const [, ...parents] = git("integration.mainRecovery.parents", repo, "rev-list", "--parents", "-n", "1", commit).split(" ");
@@ -1194,7 +1197,8 @@ export class Integration {
    */
   async resetLocalMain(repo: string, confirmedTip: string): Promise<MainRecovery | null> {
     await fetchOrigin(repo);
-    const recovery = this.mainRecovery(repo);
+    const interrupted = await pendingRootMove(repo);
+    const recovery = await this.mainRecovery(repo, interrupted);
     if (!recovery) throw new Error("Local main has no commits that origin/main lacks; nothing to reset");
     if (recovery.tip !== confirmedTip) throw new Error("Local main moved since you confirmed; review it again before resetting");
     if (!recovery.resettable) throw new Error(recovery.reason);
@@ -1203,7 +1207,7 @@ export class Integration {
       if (git("integration.resetLocalMain.rev-parse", repo, "rev-parse", branch) !== recovery.tip) throw new Error(`${recovery.recoveryBranch} already exists at another commit`);
     } else git("integration.resetLocalMain.branch", repo, "branch", recovery.recoveryBranch, recovery.tip);
     // `reset --keep` as a conditional move of main, so a checkout that changes meanwhile is left alone.
-    await moveRootMain(repo, recovery.tip, recovery.originMain, "reset", () => {});
+    await moveRootMain(repo, recovery.tip, recovery.originMain, "reset", () => {}, "reset", interrupted?.id);
     return this.mainRecovery(repo);
   }
 
@@ -1251,15 +1255,17 @@ export class Integration {
    * main or the board stopped merging locally meanwhile.
    */
   private async catchUpWithOrigin(repo: string, state: { ahead: number; behind: number }, tip: string, origin: string, allowed: () => void): Promise<string | null> {
-    try { if (await readGit(repo, "status", "--porcelain", "--untracked-files=no")) return null; }
+    const interrupted = await pendingRootMove(repo), owner = `catch-up:${origin}`;
+    if (interrupted && (interrupted.owner !== owner || interrupted.from !== tip)) throw new Error("Another main update was interrupted; inspect the checkout before retrying");
+    try { if (!interrupted && await readGit(repo, "status", "--porcelain", "--untracked-files=no")) return null; }
     catch { return null; }
-    const to = !state.ahead ? origin : await this.inScratch(repo, "main", tip, async scratch => {
+    const to = !state.ahead ? origin : interrupted?.to ?? await this.inScratch(repo, "main", tip, async scratch => {
       try { await gitAsync(scratch, [...commitIdentityArgs(scratch), "rebase", "--no-update-refs", origin]); }
       catch { await gitAsync(scratch, ["rebase", "--abort"]).catch(() => {}); return null; }
       return readGit(scratch, "rev-parse", "HEAD");
     });
     if (!to) return null;
-    try { await moveRootMain(repo, tip, to, state.ahead ? "rebase" : "merge", allowed); }
+    try { await moveRootMain(repo, tip, to, state.ahead ? "rebase" : "merge", allowed, owner, interrupted?.id); }
     catch (error) { if (error instanceof FilesRefused) return null; throw error; }
     const commits = (count: number) => `${count} ${state.ahead ? "local " : ""}commit${count === 1 ? "" : "s"}`;
     return state.ahead ? `Rebased ${commits(state.ahead)} on main onto origin/main` : `Fast-forwarded main over ${commits(state.behind)} from origin/main`;
@@ -1369,7 +1375,11 @@ export class Integration {
     const rootStatus = () => gitCommandAsync(repo, ["status", "--porcelain", "-z", "--untracked-files=all"], true);
     const localStatus = await rootStatus();
     const inspected = await this.workState(card);
-    const blocked = this.localConflicts(localStatus, worktree, inspected);
+    const interrupted = await pendingRootMove(repo), owner = `${card.id}:${run.id}:${reviewedFingerprint}`;
+    if (interrupted && (interrupted.owner !== owner || interrupted.kind !== "merge" || !pending?.preparedHead ||
+        interrupted.to !== pending.preparedHead || interrupted.from !== inspected.main))
+      throw new Error("Another main update was interrupted; inspect the checkout before retrying");
+    const blocked = interrupted ? [] : this.localConflicts(localStatus, worktree, inspected);
     if (blocked.length) throw new Error(`Uncommitted changes on main would be overwritten: ${blocked.slice(0, 10).join(", ")}${blocked.length > 10 ? ", …" : ""}. Commit or stash them at ${repo}, then approve again`);
     if (!reviewedFingerprint || inspected.fingerprint !== reviewedFingerprint) throw new Error("Work changed since review; refresh the diff before approving");
 
@@ -1383,14 +1393,21 @@ export class Integration {
       approved = this.board.recordApproval(card.id, run.id, candidate);
     }
 
-    if (approved.preparedHead && isAncestor("integration.approve.approved-merged", repo, approved.preparedHead, "main")) {
-      if (git("integration.approve.main-merged", repo, "rev-parse", "main") !== approved.preparedHead) throw new Error("Main changed after Topiary merged this card; inspect the result before closing it");
-      return this.delivered("merge", await this.completeAndPush(card, run.id, approved.candidate, repo));
-    }
+    if (approved.preparedHead && isAncestor("integration.approve.approved-merged", repo, approved.preparedHead, "main"))
+      return this.finishLocalMerge(card, run.id, approved.candidate, repo, approved.preparedHead);
     if (isAncestor("integration.approve.candidate-merged", repo, approved.candidate, "main")) throw new Error("Card branch was merged outside Topiary; inspect main before closing this card");
     const base = git("integration.approve.main", repo, "rev-parse", "main");
     if (base !== inspected.main) throw new Error("Main changed during approval; approve again");
     const { candidate } = approved;
+    if (interrupted) {
+      const merged = interrupted.to;
+      if (await readGit(repo, "show", "-s", "--format=%P", merged) !== `${base} ${candidate}` ||
+          await readGit(worktree, "rev-parse", `${candidate}^{tree}`) !== inspected.tree) throw new Error("Interrupted merge no longer matches the approved work");
+      const refused = await unattended?.check(await readGit(repo, "rev-parse", `${merged}^{tree}`), base);
+      if (refused) throw new MergeCheckError(refused);
+      await moveRootMain(repo, base, merged, "merge", allowed, owner, interrupted.id);
+      return this.finishLocalMerge(card, run.id, candidate, repo, merged);
+    }
     // `merge` runs the merge and commit hooks in the scratch checkout.
     const outcome = await this.inScratch(repo, card.id, base, async (scratch): Promise<{ merged: string } | { error: unknown; files: string[] }> => {
       try { await gitAsync(scratch, [...commitIdentityArgs(scratch), "merge", "--no-ff", "--no-edit", ...mergeMessage(card, `topiary/${card.id}`), candidate]); }
@@ -1422,9 +1439,13 @@ export class Integration {
     if (git("integration.approve.main-recheck", repo, "rev-parse", "main") !== base || await rootStatus() !== localStatus) throw new Error("Main or its local changes changed during approval; retry before merging");
     this.board.recordPreparedMerge(card.id, run.id, candidate, merged);
     // Rechecked right before each write to the root: an unattended approval stops when its settings no longer allow it.
-    await moveRootMain(repo, base, merged, "merge", allowed);
-    // Git refuses to overwrite local changes; unrelated edits may remain after the fast-forward.
-    return this.delivered("merge", await this.completeAndPush(card, run.id, candidate, repo));
+    await moveRootMain(repo, base, merged, "merge", allowed, owner);
+    return this.finishLocalMerge(card, run.id, candidate, repo, merged);
+  }
+
+  private async finishLocalMerge(card: Card, runId: string, candidate: string, repo: string, merged: string) {
+    if (await readGit(repo, "rev-parse", "refs/heads/main") !== merged) throw new Error("Main changed after Topiary merged this card; inspect the result before closing it");
+    return this.delivered("merge", await this.completeAndPush(card, runId, candidate, repo));
   }
 
   /**

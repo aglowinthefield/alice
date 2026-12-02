@@ -7,7 +7,7 @@ import { githubRepo, parsePullRequestUrl } from "./github-url.js";
 import { githubMarkdown } from "./github-markdown.js";
 import { conflictRepairRefusal, loopGuards } from "./repo-limits.js";
 import { redact } from "./secrets.js";
-import { moveRootMain } from "./root-main.js";
+import { moveRootMain, pendingRootMove } from "./root-main.js";
 
 // GitHub pull request integration. On a `github-pr` board a card is Done once its PR has merged on GitHub
 // and the merge commit is on origin/main. Local main is only ever fast-forwarded to origin/main.
@@ -108,14 +108,16 @@ export async function fastForwardMain(repo: string): Promise<boolean> {
   try { head = await git(repo, "symbolic-ref", "--quiet", "--short", "HEAD"); } catch { /* Detached HEAD. */ }
   if (head !== "main") throw new Error(`The repository root is ${head ? `on branch ${head}` : "in detached HEAD"}, not main. Check out main at ${repo}; Topiary keeps it in step with origin/main`);
   const dirty = (await run("git", ["-C", repo, "status", "--porcelain", "--untracked-files=no"])).stdout.split("\n").filter(Boolean).map(line => line.slice(3));
-  if (dirty.length) throw new Error(`Local main at ${repo} has uncommitted changes (${dirty.slice(0, 5).join(", ")}${dirty.length > 5 ? ", …" : ""}). Topiary fast-forwards main only from a clean checkout; commit them on a branch or discard them`);
   const tip = await git(repo, "rev-parse", "refs/heads/main");
+  const interrupted = await pendingRootMove(repo);
+  if (interrupted && (interrupted.owner !== "pr-sync" || interrupted.to !== origin || interrupted.from !== tip)) throw new Error("Another main update was interrupted; inspect the checkout before retrying");
+  if (!interrupted && dirty.length) throw new Error(`Local main at ${repo} has uncommitted changes (${dirty.slice(0, 5).join(", ")}${dirty.length > 5 ? ", …" : ""}). Topiary fast-forwards main only from a clean checkout; commit them on a branch or discard them`);
   const ahead = Number(await git(repo, "rev-list", "--count", `${origin}..${tip}`));
   const behind = Number(await git(repo, "rev-list", "--count", `${tip}..${origin}`));
   if (ahead) throw new Error(`Local main ${behind ? "has diverged from" : "is ahead of"} origin/main (${ahead} local commit${ahead === 1 ? "" : "s"}${behind ? `, ${behind} behind` : ""}). Topiary only fast-forwards main; move the local commits to a branch and reset main yourself`);
   if (!behind) return false;
   // Not `merge --ff-only`: Git would fast-forward whichever branch the root has checked out by the time it writes.
-  try { await moveRootMain(repo, tip, origin, "merge", () => {}); }
+  try { await moveRootMain(repo, tip, origin, "merge", () => {}, "pr-sync", interrupted?.id); }
   catch (error) { throw new Error(`Fast-forward of main to origin/main failed: ${(error as Error).message}`); }
   return true;
 }

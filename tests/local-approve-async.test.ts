@@ -1,7 +1,7 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -136,6 +136,7 @@ async function serve(t: TestContext, home: string, data: string, registerStop: (
   const url = `http://127.0.0.1:${port}/api`;
   return {
     url,
+    kill: () => { const dead = new Promise(resolve => child.once("exit", resolve)); child.kill("SIGKILL"); return dead; },
     /** GET /api/status, which must answer within a second whatever Approve is waiting on. */
     status: () => fetch(`${url}/status`, { signal: AbortSignal.timeout(1000) }),
     request: async (path: string, method = "GET", input?: unknown) => {
@@ -157,10 +158,49 @@ async function servedCard(t: TestContext, file: string) {
   board.setAutoReview(repoBoard.id, false);
   const card = reviewCard(board, repo, data, "Slow Git", file);
   board.close();
-  const server = await serve(t, home, data, cleanup => { stop = cleanup; });
+  const start = () => serve(t, home, data, cleanup => { stop = cleanup; });
+  const server = await start();
   const base = `/boards/${repoBoard.id}/cards/${card.id}`;
-  return { home, repo, base, settings: `/boards/${repoBoard.id}/settings`, server };
+  return { home, repo, base, start, settings: `/boards/${repoBoard.id}/settings`, server };
 }
+
+test("a restarted Approve finishes only its written merge and never rewrites a later edit", deadline, async t => {
+  const held = await gate(t), f = await servedCard(t, "work.txt");
+  const { fingerprint } = (await f.server.request(`${f.base}/review?fingerprint=1`)).data;
+  const before = git(f.repo, "rev-parse", "HEAD"), path = join(f.repo, "work.txt");
+  // read-tree has installed both files and index when this hook starts. Git still holds
+  // main's prepared ref lock. Kill the HTTP server, not a mock of its Git adapter.
+  const hook = join(f.repo, ".git", "hooks", "post-index-change");
+  writeFileSync(hook, `#!/bin/sh\n[ -f work.txt ] && exec ${held.command("hook", f.repo)}\nexit 0\n`);
+  chmodSync(hook, 0o755);
+  const interrupted = assert.rejects(f.server.request(`${f.base}/approve`, "POST", { fingerprint }));
+  await held.arrived(); await f.server.kill(); held.release(); await interrupted;
+  rmSync(hook);
+  assert.equal(git(f.repo, "rev-parse", "main"), before);
+  const marker = "refs/worktree/topiary-main-move", prepared = git(f.repo, "rev-parse", `${marker}^2`);
+  assert.equal(git(f.repo, "write-tree"), git(f.repo, "rev-parse", `${prepared}^{tree}`));
+  const retry = await f.start();
+  const approve = (key: string) => retry.request(`${f.base}/approve`, "POST", { fingerprint: key });
+  assert.ok((await approve("different-review")).status >= 400);
+  writeFileSync(path, "later edit\n");
+  for (const staged of [false, true]) {
+    if (staged) { git(f.repo, "add", "work.txt"); writeFileSync(path, "Slow Git\n"); }
+    const index = git(f.repo, "write-tree");
+    const refused = await approve(fingerprint);
+    assert.match(refused.data.error, /differ from the interrupted update/);
+    assert.equal(git(f.repo, "write-tree"), index);
+    assert.equal(git(f.repo, "rev-parse", "main"), before);
+    assert.equal(readFileSync(path, "utf8"), staged ? "Slow Git\n" : "later edit\n");
+    assert.equal((await retry.request(`${f.base}/approval`)).data.pending, true);
+  }
+  // The operator saves their edit and restores the prepared checkout; retry moves only the ref.
+  git(f.repo, "restore", `--source=${prepared}`, "--staged", "--worktree", "work.txt");
+  const done = await approve(fingerprint);
+  assert.equal(done.data.status, "done", JSON.stringify(done));
+  assert.equal(git(f.repo, "rev-parse", "HEAD"), prepared);
+  assert.equal(git(f.repo, "for-each-ref", marker), "");
+  assert.equal(git(f.repo, "status", "--porcelain"), "");
+});
 
 test("while Approve waits on a commit hook, the server answers, and refuses a run, a draft comment or a mode change", deadline, async t => {
   const held = await gate(t);

@@ -1,9 +1,10 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fastForwardMain } from "../server/github.js";
 import { moveRootMain } from "../server/root-main.js";
 
 function replacement(t: TestContext) {
@@ -41,5 +42,23 @@ test("an in-progress merge or a commit after the fast-forward decision leaves ma
   const local = f.git("rev-parse", "HEAD");
   await assert.rejects(f.move(), /Main moved/);
   assert.equal(f.git("rev-parse", "HEAD"), local);
+  assert.equal(f.git("status", "--porcelain"), "");
+});
+
+test("PR sync retries the same interrupted fast-forward without undoing a later edit", async t => {
+  const f = replacement(t), path = join(f.repo, "place");
+  f.git("update-ref", "refs/remotes/origin/main", f.to);
+  await assert.rejects(moveRootMain(f.repo, f.from, f.to, "merge", () => {
+    if (statSync(path).isFile()) { writeFileSync(path, "edited after checkout\n"); throw new Error("interrupted"); }
+  }, "pr-sync"), /interrupted/);
+  await assert.rejects(fastForwardMain(f.repo), /differ from the interrupted update/);
+  assert.equal(f.git("rev-parse", "main"), f.from);
+  assert.equal(readFileSync(path, "utf8"), "edited after checkout\n");
+  f.git("restore", "place");
+  f.git("update-ref", "refs/remotes/origin/main", f.from);
+  await assert.rejects(fastForwardMain(f.repo), /Another main update was interrupted/);
+  f.git("update-ref", "refs/remotes/origin/main", f.to);
+  assert.equal(await fastForwardMain(f.repo), true);
+  assert.equal(f.git("rev-parse", "main"), f.to);
   assert.equal(f.git("status", "--porcelain"), "");
 });

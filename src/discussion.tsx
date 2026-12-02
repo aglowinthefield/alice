@@ -4,8 +4,7 @@ import { Button } from "./components/ui/button";
 import { Markdown } from "./markdown-view.js";
 import { AttachmentGrid, FilePicker, uploadAttachment } from "./attachments.js";
 import type { Attachment, DiscussionMessage } from "./model.js";
-
-type Discussion = { messages: DiscussionMessage[]; pending: boolean };
+import type { Discussion } from "../shared/api.js";
 
 /** A chat with the agent about one card. The agent answers from the card, its latest report and the chat so far. */
 export function DiscussionPanel({

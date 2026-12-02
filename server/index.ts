@@ -5,13 +5,13 @@ import { command, finishTreeKills } from "./platform.js";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { z } from "zod";
 import { HttpError, matchRoute, route, routeTable, runRoute } from "./router.js";
-import { boardSettingGroup, cardFields } from "./schemas.js";
+import { approveRequest, boardSettingGroup, cardFields, logsAfter, rootedPath, statsRange, suggestedPath, uploadName, uploadType } from "./schemas.js";
 import { chmodSync, closeSync, createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { blockingStats, execFileSync } from "./blocking.js";
 import { homedir, hostname } from "node:os";
 import { randomUUID } from "node:crypto";
-import { join, extname, isAbsolute, resolve, sep } from "node:path";
+import { join, extname, resolve, sep } from "node:path";
 import { approvalInProgress, Board, CardChangedError, RunLimitError, StaleChecklistError, type Card } from "./board.js";
 import { buildStats } from "./stats.js";
 import { renderMetrics } from "./metrics.js";
@@ -24,7 +24,7 @@ import { AutoPickup } from "./auto-pickup.js";
 import { AutoPullRequest } from "./auto-pull-request.js";
 import { discuss, discussionPrompt } from "./discuss.js";
 import { Chats, writeTopic } from "./chat.js";
-import { chatImagePath, publishChatImages, rasterType } from "./chat-images.js";
+import { chatImagePath, publishChatImages, rasterType, rasterTypes } from "./chat-images.js";
 import { draftPullRequest } from "./pr-draft.js";
 import { runningWork } from "./running.js";
 import { Readiness } from "./readiness.js";
@@ -80,15 +80,19 @@ const port = Number(process.env.TOPIARY_PORT ?? 4317);
 const bindHost = process.env.TOPIARY_HOST || "127.0.0.1";
 // The chat agent drives the board through topiary, so it needs an address this server answers on.
 const cliHost = bindHost === "0.0.0.0" || bindHost === "::" ? "127.0.0.1" : bindHost;
+const agentUrl = (to: number) => `http://${cliHost.includes(":") ? `[${cliHost}]` : cliHost}:${to}`;
+// Agents read these when they start, so with TOPIARY_PORT=0 the bound port replaces 0 once the server listens.
+const chatEnv = { ...process.env, TOPIARY_URL: agentUrl(port), TOPIARY_ALLOW_REMOTE: "1" };
+const workEnv = { TOPIARY_URL: agentUrl(port), TOPIARY_ALLOW_REMOTE: "1" };
 const chats = new Chats(board, {
   piBin, sessionDir: join(dataDir, "chat-sessions"), cli: `node ${join(import.meta.dirname, "..", "scripts", "topiary.mjs")}`,
-  env: { ...process.env, TOPIARY_URL: `http://${cliHost.includes(":") ? `[${cliHost}]` : cliHost}:${port}`, TOPIARY_ALLOW_REMOTE: "1" },
+  env: chatEnv,
   topic: (repoBoard, message) => writeTopic(piBin, repoBoard.repo, piModelArgs(board.agentModelFor(repoBoard.repo, "draft")), message),
 });
 // Work agents save screenshots and other evidence as card attachments through the CLI, which finds this server through its environment.
 const worker = new Worker(board, dataDir, piBin, process.env.TOPIARY_WT_BIN ?? "wt", {
   cli: join(import.meta.dirname, "..", "scripts", "topiary.mjs"),
-  env: { TOPIARY_URL: `http://${cliHost.includes(":") ? `[${cliHost}]` : cliHost}:${port}`, TOPIARY_ALLOW_REMOTE: "1" },
+  env: workEnv,
 });
 const integration = new Integration(board, dataDir);
 // A local card that conflicts with main (at Approve, or after another card merges) goes to Pi unattended, like a PR's conflict.
@@ -245,17 +249,11 @@ function send(res: ServerResponse, status: number, payload: unknown, errorClass?
 }
 /** The file name (?name=) and media type (Content-Type) of a raw upload. */
 function uploadMeta(req: IncomingMessage) {
-  const name = new URL(req.url ?? "/", "http://localhost").searchParams.get("name") ?? "";
-  if (!name.trim() || name.length > 255) throw new Error("Name the file with ?name= (up to 255 characters)");
-  const type = (req.headers["content-type"] ?? "").split(";")[0].trim().toLowerCase() || "application/octet-stream";
-  if (!/^[\w.+-]+\/[\w.+-]+$/.test(type)) throw new Error("Content-Type must be a media type such as image/png");
-  return { name: safeFileName(name), type };
+  const name = uploadName(new URL(req.url ?? "/", "http://localhost").searchParams.get("name"));
+  return { name: safeFileName(name), type: uploadType(req.headers["content-type"]) };
 }
 function repoRoot(value: unknown) {
-  if (typeof value !== "string" || !value.trim()) throw new Error("Repository path is required");
-  const input = value.trim();
-  const path = input === "~" ? homedir() : /^~[\\/]/.test(input) ? join(homedir(), input.slice(2)) : input;
-  if (!isAbsolute(path)) throw new Error("Repository path must be absolute or start with ~/");
+  const { input, path } = rootedPath(value);
   let root: string;
   try {
     root = realpathSync.native(path);
@@ -322,9 +320,7 @@ const routes = routeTable([
     send(res, 202, updates.state);
   }),
   route("GET", "/api/logs", {}, ({ res, query }) => {
-    const after = Number(query.get("after") ?? 0);
-    if (!Number.isInteger(after) || after < 0) throw new Error("after must be a whole number");
-    send(res, 200, { startedAt: logs.startedAt, entries: logs.since(after) });
+    send(res, 200, { startedAt: logs.startedAt, entries: logs.since(logsAfter(query.get("after"))) });
   }),
   // telemetryAvailable is false without an endpoint, and then the UI hides the toggle.
   route("GET", "/api/settings", {}, ({ res }) => send(res, 200, { ...board.getSettings(), telemetryAvailable: telemetry.available, ...agentSlots() })),
@@ -347,8 +343,7 @@ const routes = routeTable([
   route("GET", "/api/doctor", {}, async ({ res }) => send(res, 200, await doctorChecks())),
   route("GET", "/api/models", {}, async ({ res }) => send(res, 200, await listModels())),
   route("GET", "/api/path-suggestions", {}, ({ res, query }) => {
-    const input = query.get("path") ?? "";
-    if (input.length > 1024) throw new Error("Path is too long");
+    const input = suggestedPath(query.get("path"));
     if (!/^(\/|~[\\/]|[A-Za-z]:[\\/])/.test(input)) { send(res, 200, []); return; }
     const slash = Math.max(input.lastIndexOf("/"), process.platform === "win32" ? input.lastIndexOf("\\") : -1);
     const separator = input[slash];
@@ -396,9 +391,7 @@ const routes = routeTable([
     send(res, 200, runningWork(board, { runs: worker.activeRuns(), reviews: autoReview.inProgress, drafts: readiness.drafts(), opening: autoPullRequest.inProgress, pushing }));
   }),
   route("GET", "/api/stats", {}, ({ res, query }) => {
-    const range = query.get("days") ?? "30";
-    const days = range === "all" ? null : Number(range);
-    if (days !== null && (!Number.isInteger(days) || days < 1 || days > 3650)) throw new Error("days must be a whole number from 1 to 3650, or all");
+    const days = statsRange(query.get("days"));
     const repo = query.get("repo");
     const visible = new Set(board.listBoards().map(item => item.repo));
     if (repo && !visible.has(repo)) throw new HttpError(404, "Board not found");
@@ -522,7 +515,7 @@ const routes = routeTable([
     const attachment = attachmentOf(params), file = attachmentPath(dataDir, attachment);
     if (!existsSync(file)) throw new HttpError(404, "The attachment's file is missing from disk");
     // Only raster images render inline; anything else (SVG, HTML) downloads so an upload cannot run script on this origin.
-    const inline = /^image\/(png|jpeg|gif|webp)$/.test(attachment.type);
+    const inline = (rasterTypes as readonly string[]).includes(attachment.type);
     res.writeHead(200, { "Content-Type": inline ? attachment.type : "application/octet-stream", "Content-Length": attachment.size, "Content-Disposition": `${inline ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(attachment.name)}`, "Cache-Control": "private, max-age=3600", "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "sandbox" });
     createReadStream(file).on("error", () => res.destroy()).pipe(res);
   }),
@@ -723,14 +716,14 @@ const routes = routeTable([
     const { repoBoard, item } = cardOf(params), input = await body();
     // Approve all (the UI and `topiary approve-approved`) approves each card on what the agent reviewer saw, not a diff
     // the person opened. The board and card are read again after the body: either can change while it arrives.
-    if (input.agentApproved === true) {
+    const request = approveRequest(repoBoard.integration, input, { review: value => check("review", value), pullRequest: value => check("pullRequest", value) });
+    if ("agentApproved" in request) {
       if (!board.getBoard(repoBoard.id) || board.getCard(item.id)?.repo !== repoBoard.repo) { send(res, 404, { error: "Card not found on this board" }); return; }
       send(res, 200, await integration.approveAgentApproved(item.id)); return;
     }
-    const { fingerprint } = check("review", input), { title, body: prBody } = input;
+    const { fingerprint, draft } = request;
     if (repoBoard.integration === "github-pr") {
       // The Approve dialog sends its draft as both fields; with neither, the PR uses the draft Topiary prepared.
-      const draft = title === undefined && prBody === undefined ? undefined : check("pullRequest", { title, body: prBody });
       const card = await sendBackRefusedPush(item, () => openPullRequest(item, fingerprint, draft));
       void githubSync.syncBoard(repoBoard.id);
       send(res, 200, card); return;
@@ -823,8 +816,8 @@ const server = createServer(async (req, res) => {
   }
 });
 server.on("error", (error) => { board.close(); closeSync(lock); unlinkSync(lockPath); console.error(error); process.exitCode = 1; });
-// TOPIARY_PORT=0 takes any free port; the log line names the one bound.
-server.listen(port, bindHost, () => { console.log(`Topiary listening on http://${bindHost}:${(server.address() as { port: number }).port}`); process.send?.({ type: "listening" }); autoReview.start(); autoPickup.start(); telemetry.start(); push.start();
+// TOPIARY_PORT=0 takes any free port; the log line and the supervisor's message name the one bound.
+server.listen(port, bindHost, () => { const bound = (server.address() as { port: number }).port; chatEnv.TOPIARY_URL = workEnv.TOPIARY_URL = agentUrl(bound); console.log(`Topiary listening on http://${bindHost}:${bound}`); process.send?.({ type: "listening", port: bound }); autoReview.start(); autoPickup.start(); telemetry.start(); push.start();
   autoPullRequest.start(); githubSync.start(); pullFeed.start();
   if (updates) {
     // UI-only updates install on their own. Ones that restart the server do too while no agent, review, draft or

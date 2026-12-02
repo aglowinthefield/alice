@@ -1,3 +1,4 @@
+import type { StagedUpload } from "../shared/api.js";
 import { useEffect, useRef, useState } from "react";
 import {
   ChevronLeft,
@@ -34,7 +35,7 @@ export const stageUpload = (
   boardId: string,
   file: File,
   signal?: AbortSignal,
-): Promise<{ id: string }> =>
+): Promise<Pick<StagedUpload, "id">> =>
   upload(`/api/boards/${boardId}/uploads`, file, signal);
 
 async function upload<T>(url: string, file: File, signal?: AbortSignal) {

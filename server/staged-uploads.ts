@@ -32,7 +32,7 @@ export class StagedUploads {
   /** The uploads one create lists: each named once, unexpired, and uploaded to the same board. */
   take(ids: string[], repo: string): StagedUpload[] {
     this.expire();
-    if (new Set(ids).size !== ids.length) throw new Error("uploads lists the same upload more than once");
+    distinctUploads(ids);
     return ids.map(id => {
       const item = this.items.get(id);
       if (!item || item.repo !== repo) throw new Error(`Upload ${id} is not waiting on this board; attach the file again`);
@@ -76,6 +76,11 @@ export class StagedUploads {
  * Makes a card with these uploads attached in the card's own transaction, so it is made with every file or not at all:
  * a file that can't be moved, or any failure before the commit, leaves no card and puts the files back for a retry.
  */
+/** A new card's uploads, each listed once. */
+export function distinctUploads(ids: string[]): string[] {
+  if (new Set(ids).size !== ids.length) throw new Error("uploads lists the same upload more than once");
+  return ids;
+}
 export function createWithUploads(board: Board, staged: StagedUploads, dataDir: string, input: Omit<Parameters<Board["createCard"]>[0], "inTransaction">, uploads: StagedUpload[]): Card {
   return staged.attach(move => board.createCard({ ...input, inTransaction: made => {
     for (const upload of uploads) {

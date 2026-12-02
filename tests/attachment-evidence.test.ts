@@ -2,24 +2,15 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, execFileSync, type ChildProcess } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Board } from "../server/board.js";
 import { Worker } from "../server/worker.js";
 import { evidencePrompt, quoteArg } from "../server/attachments.js";
+import { startServer } from "./server.js";
 
 // A 1x1 PNG.
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64");
-
-async function freePort(): Promise<number> {
-  const listener = createServer();
-  await new Promise<void>(resolve => listener.listen(0, "127.0.0.1", resolve));
-  const address = listener.address();
-  if (!address || typeof address === "string") throw new Error("No test port");
-  await new Promise<void>(resolve => listener.close(() => resolve()));
-  return address.port;
-}
 
 /** Runs topiary as a person would: without the TOPIARY_RUN_ID a work run sets, unless `env` passes one. */
 function cliWith(env: NodeJS.ProcessEnv, port: number, cwd: string, ...args: string[]): Promise<{ code: number | null; out: string; err: string }> {
@@ -38,23 +29,9 @@ test("topiary attach saves local files on the card; they survive deleting the or
   const repo = join(home, "repo"), data = join(home, "data"), capture = join(home, "capture");
   mkdirSync(repo); mkdirSync(capture);
   execFileSync("git", ["init", "-q", repo]);
-  const port = await freePort();
-  let server: ChildProcess | undefined;
-  const start = async () => {
-    server = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
-      cwd: process.cwd(),
-      env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, TOPIARY_DATA_DIR: data, TOPIARY_PORT: String(port) },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    const deadline = Date.now() + 10_000;
-    while (true) {
-      try { await fetch(`http://127.0.0.1:${port}/api/boards`); return; }
-      catch {
-        if (Date.now() > deadline || server.exitCode !== null) throw new Error("Server did not start");
-        await new Promise(resolve => setTimeout(resolve, 25));
-      }
-    }
-  };
+  let server: ChildProcess | undefined, port = 0;
+  // The restart takes the same port, so the links the first server printed still resolve.
+  const start = async () => { ({ child: server, port } = await startServer({ HOME: home, TOPIARY_DATA_DIR: data, TOPIARY_PORT: String(port) })); };
   const stop = async () => { const child = server!; child.kill("SIGTERM"); await new Promise(resolve => child.once("close", resolve)); };
   try {
     await start();
@@ -163,11 +140,9 @@ test("topiary attach prints each saved file at once and keeps it when a later fi
   const repo = join(home, "repo"), data = join(home, "data");
   mkdirSync(repo);
   execFileSync("git", ["init", "-q", repo]);
-  const port = await freePort();
-  const server = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], { cwd: process.cwd(), env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, TOPIARY_DATA_DIR: data, TOPIARY_PORT: String(port) }, stdio: "ignore" });
+  const { child: server, port, url } = await startServer({ HOME: home, TOPIARY_DATA_DIR: data });
   try {
-    const api = `http://127.0.0.1:${port}/api`;
-    for (let i = 0; i < 400; i++) { try { if ((await fetch(`${api}/boards`)).ok) break; } catch { /* Not up yet. */ } await new Promise(resolve => setTimeout(resolve, 25)); }
+    const api = `${url}/api`;
     await fetch(`${api}/boards`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ repo }) });
     const boardId = ((await (await fetch(`${api}/boards`)).json()) as { id: string }[])[0].id;
     const card = (await (await fetch(`${api}/boards/${boardId}/cards`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ title: "Shots", body: "" }) })).json()) as { id: string };
@@ -196,13 +171,11 @@ test("a file the work agent attaches is recorded as its run's; a person's upload
   execFileSync("git", ["-C", repo, "add", "README.md"]);
   execFileSync("git", ["-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "initial"]);
   writeFileSync(shot, png);
-  const port = await freePort();
-  const server = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], { cwd: process.cwd(), env: { ...process.env, TOPIARY_RUN_ID: undefined, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, TOPIARY_DATA_DIR: data, TOPIARY_PORT: String(port), TOPIARY_PI_BIN: fakePi, TOPIARY_WT_BIN: join(home, "no-wt") }, stdio: "ignore" });
+  const { child: server, port, url } = await startServer({ TOPIARY_RUN_ID: undefined, HOME: home, TOPIARY_DATA_DIR: data, TOPIARY_PI_BIN: fakePi, TOPIARY_WT_BIN: join(home, "no-wt") });
   try {
-    const api = `http://127.0.0.1:${port}/api`;
+    const api = `${url}/api`;
     const json = async (path: string, method = "GET", input?: unknown) =>
       (await fetch(`${api}${path}`, { method, headers: input ? { "Content-Type": "application/json" } : undefined, body: input ? JSON.stringify(input) : undefined })).json();
-    for (let i = 0; i < 400; i++) { try { if ((await fetch(`${api}/boards`)).ok) break; } catch { /* Not up yet. */ } await new Promise(resolve => setTimeout(resolve, 25)); }
     const boardId = (await json("/boards", "POST", { repo })).id as string;
     const card = await json(`/boards/${boardId}/cards`, "POST", { title: "Shots", body: "" }) as { id: string };
     const other = await json(`/boards/${boardId}/cards`, "POST", { title: "Other", body: "" }) as { id: string };

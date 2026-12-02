@@ -5,6 +5,9 @@ import { Input, Select } from "./components/ui/input";
 import { SidebarItem } from "./components/ui/navigation";
 import { api } from "./api.js";
 import type { TopiarySettings } from "./model.js";
+import type { ServerStatus } from "../shared/api.js";
+
+type VersionInfo = Partial<Pick<ServerStatus, "version" | "commit">>;
 import { PageHeader } from "./page-header.js";
 import { settingsSections, type SettingsSection } from "./route.js";
 import { themeFamilies, themeModes, themeParts } from "./themes.js";
@@ -383,15 +386,10 @@ export function SettingsPage({
 
 /** The running version at the bottom of every Settings category, read once from the server's status. */
 function VersionFooter() {
-  const [info, setInfo] = useState<{
-    version?: string;
-    commit?: string | null;
-  } | null>(null);
+  // Older servers answer without a version.
+  const [info, setInfo] = useState<VersionInfo | null>(null);
   useEffect(() => {
-    api<{ version?: string; commit?: string | null }>("/status").then(
-      setInfo,
-      () => setInfo(null),
-    );
+    api<VersionInfo>("/status").then(setInfo, () => setInfo(null));
   }, []);
   if (!info?.version) return null;
   return (

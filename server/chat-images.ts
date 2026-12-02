@@ -3,8 +3,10 @@ import { mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "
 import { dirname, isAbsolute, join, relative } from "node:path";
 import { tmpdir } from "node:os";
 
+/** The image types a chat image or an inline attachment can be. */
+export const rasterTypes = ["image/png", "image/jpeg", "image/gif", "image/webp"] as const;
 /** Only recognized raster bytes are published, never arbitrary local files or SVG. */
-export function rasterType(bytes: Buffer): string | undefined {
+export function rasterType(bytes: Buffer): (typeof rasterTypes)[number] | undefined {
   if (bytes.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10]))) return "image/png";
   if (bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255) return "image/jpeg";
   if (/^GIF8[79]a$/.test(bytes.subarray(0, 6).toString())) return "image/gif";

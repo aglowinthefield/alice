@@ -1,4 +1,5 @@
 import type { Card, MergeConflict } from "./model.js";
+import type { ModelList, ResolvedCreate, StagedUpload } from "../shared/api.js";
 
 /**
  * A key for one card the web app creates. Sending it again after a lost reply returns the card the first request made.
@@ -24,11 +25,12 @@ export async function api<T>(path: string, options?: RequestInit): Promise<T> {
   return data as T;
 }
 // Shared by every model picker; listing spawns Pi, so only ask once a model field is used. A failure is retried next time.
-let modelList: Promise<{ models: string[]; error?: string }> | undefined;
-export function listModels(): Promise<{ models: string[]; error?: string }> {
-  const request = (modelList ??= api<{ models: string[]; error?: string }>(
-    "/models",
-  ).catch((err) => ({ models: [], error: String(err) })));
+let modelList: Promise<ModelList> | undefined;
+export function listModels(): Promise<ModelList> {
+  const request = (modelList ??= api<ModelList>("/models").catch((err) => ({
+    models: [],
+    error: String(err),
+  })));
   void request.then((result) => {
     if (result.error && modelList === request) modelList = undefined;
   });
@@ -92,7 +94,7 @@ export class CardDraft {
       board: string,
       file: File,
       signal?: AbortSignal,
-    ) => Promise<{ id: string }>,
+    ) => Promise<Pick<StagedUpload, "id">>,
   ) {}
 
   async create(
@@ -107,7 +109,7 @@ export class CardDraft {
     ) {
       // Set before the request: if its reply is lost, the server may have closed the key already.
       sent.settling = true;
-      const { card } = await api<{ card: Card | null }>(
+      const { card } = await api<ResolvedCreate>(
         `/boards/${sent.board}/resolve-create`,
         {
           method: "POST",

@@ -1,14 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { spawn } from "node:child_process";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { blockingStats } from "../server/blocking.js";
 import { renderMetrics } from "../server/metrics.js";
 import { compareWithOriginMain } from "../server/origin.js";
 import type { StatsRun } from "../server/stats.js";
+import { startServer } from "./server.js";
 
 const run = (overrides: Partial<StatsRun>): StatsRun => ({
   repo: "/code/app", id: "r1", cardId: "c1", attempt: 1, status: "review", startedBy: "operator", agent: "anthropic/opus", ciFix: 0,
@@ -105,30 +104,17 @@ test("a stall that ends in a scrape is counted in that scrape's window only", as
   assert.ok(next.max < 0.25, `the stall was counted again: max ${next.max}`);
 });
 
-async function freePort() {
-  const listener = createServer();
-  await new Promise<void>(resolve => listener.listen(0, "127.0.0.1", resolve));
-  const port = (listener.address() as { port: number }).port;
-  await new Promise<void>(resolve => listener.close(() => resolve()));
-  return port;
-}
-
 test("the server serves /metrics only with TOPIARY_METRICS=1", async () => {
   const home = mkdtempSync(join(tmpdir(), "topiary-metrics-api-"));
-  const port = await freePort();
-  const start = (metrics: string) => spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
-    cwd: process.cwd(), stdio: ["ignore", "pipe", "pipe"],
-    env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, TOPIARY_DATA_DIR: join(home, "data"), TOPIARY_PORT: String(port), TOPIARY_METRICS: metrics },
-  });
-  const up = async (child: ReturnType<typeof start>) => { const deadline = Date.now() + 8000; while (true) { try { await fetch(`http://127.0.0.1:${port}/api/boards`); return; } catch { if (Date.now() > deadline || child.exitCode !== null) throw new Error("server did not start"); await new Promise(r => setTimeout(r, 25)); } } };
-  const stop = (child: ReturnType<typeof start>) => new Promise<void>(resolve => { child.once("close", () => resolve()); child.kill("SIGTERM"); });
+  const start = (metrics: string) => startServer({ HOME: home, TOPIARY_DATA_DIR: join(home, "data"), TOPIARY_METRICS: metrics });
+  const stop = ({ child }: Awaited<ReturnType<typeof start>>) => new Promise<void>(resolve => { child.once("close", () => resolve()); child.kill("SIGTERM"); });
   try {
-    let child = start(""); await up(child);
-    assert.equal((await fetch(`http://127.0.0.1:${port}/metrics`)).status, 404);
-    await stop(child);
+    let server = await start("");
+    assert.equal((await fetch(`${server.url}/metrics`)).status, 404);
+    await stop(server);
 
-    child = start("1"); await up(child);
-    const response = await fetch(`http://127.0.0.1:${port}/metrics`);
+    server = await start("1");
+    const response = await fetch(`${server.url}/metrics`);
     assert.equal(response.status, 200);
     assert.match(response.headers.get("content-type") ?? "", /^text\/plain; version=0\.0\.4/);
     const text = await response.text();
@@ -137,6 +123,6 @@ test("the server serves /metrics only with TOPIARY_METRICS=1", async () => {
     // Startup reads the commit it runs with a blocking Git call, and the event loop has been sampled since.
     assert.match(text, /^topiary_blocking_call_duration_seconds_count\{site="index\.version\.log"\} 1$/m);
     assert.ok(sample(text, 'topiary_event_loop_delay_seconds{quantile="1"}')! > 0);
-    await stop(child);
+    await stop(server);
   } finally { rmSync(home, { recursive: true, force: true }); }
 });

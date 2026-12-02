@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { chmodSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
+import { once } from "node:events";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -747,7 +748,7 @@ test("a queued attempt for requested changes does not start while the card's pus
   });
 });
 
-test("requesting changes while the pushed PR waits on GitHub keeps the comments and starts nothing, even during a drain", async () => {
+test("requesting changes while waiting on GitHub or an unfinished dependency keeps the comments and starts nothing, even during a drain", async () => {
   const home = mkdtempSync(join(tmpdir(), "topiary-reqwait-"));
   const repo = join(home, "code", "alpha");
   mkdirSync(repo, { recursive: true });
@@ -777,10 +778,14 @@ test("requesting changes while the pushed PR waits on GitHub keeps the comments 
       return { card, base };
     };
     db = new DatabaseSync(join(home, "data", "topiary.sqlite"));
-    const first = await toReview("Waiting"), second = await toReview("Draining");
+    const cards = [];
+    for (const title of ["Open", "Merged", "Open while draining", "Merged while draining"]) cards.push(await toReview(title));
+    const late = await toReview("Late dependency");
     db!.prepare("UPDATE boards SET integration='github-pr' WHERE id=?").run(board.id);
-    const requestWhileWaiting = async ({ card, base }: { card: { id: string }; base: string }) => {
-      db!.prepare("UPDATE cards SET prState='MERGED' WHERE id=?").run(card.id);
+    // GitHub holds a pushed PR whose checks have not failed, and a merged PR until the merge reaches origin/main.
+    const requestWhileWaiting = async ({ card, base }: { card: { id: string }; base: string }, wait: "open" | "merged") => {
+      if (wait === "merged") db!.prepare("UPDATE cards SET prState='MERGED' WHERE id=?").run(card.id);
+      else db!.prepare("UPDATE cards SET prState='OPEN', prChecks='pending', prPushedRunId=(SELECT id FROM runs WHERE cardId=? ORDER BY attempt DESC LIMIT 1) WHERE id=?").run(card.id, card.id);
       const listed = async () => ((await request(`/boards/${board.id}/cards`)).data as { id: string; reviewWait: string; startQueued: boolean }[]).find(item => item.id === card.id)!;
       assert.equal((await listed()).reviewWait, "github");
       const fingerprint = (await request(`${base}/review?fingerprint=1`)).data.fingerprint;
@@ -788,16 +793,38 @@ test("requesting changes while the pushed PR waits on GitHub keeps the comments 
       const result = await request(`${base}/request-changes`, "POST", { fingerprint });
       assert.equal(result.status, 200);
       assert.equal(result.data.filter((item: { state: string }) => item.state === "requested").length, 1, "the comment is kept as requested");
-      await new Promise(resolve => setTimeout(resolve, 300));
+      // The route claims before it replies, so a run it started would already be listed.
       assert.equal((await request(`${base}/runs`)).data.length, 1, "no new attempt starts");
       assert.equal((await listed()).startQueued, false, "nothing is queued for later");
       assert.ok((await request(`${base}/history`)).data.some((entry: { text: string }) => /waiting on GitHub/.test(entry.text)));
     };
-    await requestWhileWaiting(first);
+    await requestWhileWaiting(cards[0], "open");
+    await requestWhileWaiting(cards[1], "merged");
     const drained = new Promise<void>(resolve => child.on("message", message => { if ((message as { type?: string }).type === "drained") resolve(); }));
     child.send({ type: "drain" });
     await drained;
-    await requestWhileWaiting(second);
+    await requestWhileWaiting(cards[2], "open");
+    await requestWhileWaiting(cards[3], "merged");
+
+    // The server has the headers, but cannot decide whether to start until it has the whole request.
+    const fingerprint = (await request(`${late.base}/review?fingerprint=1`)).data.fingerprint;
+    assert.equal((await request(`${late.base}/comments`, "POST", { fingerprint, path: "", line: 0, body: "Keep this feedback" })).status, 201);
+    const pending = httpRequest(`${url}/api${late.base}/request-changes`, { method: "POST", headers: { Expect: "100-continue", "Content-Type": "application/json" } });
+    const continued = once(pending, "continue");
+    pending.flushHeaders();
+    await continued;
+    try {
+      assert.equal((await request(`${late.base}/dependencies`, "POST", { dependsOn: cards[0].card.id })).status, 200);
+      const result = once(pending, "response");
+      pending.end(JSON.stringify({ fingerprint }));
+      const [response] = await result;
+      response.resume();
+      assert.equal(response.statusCode, 200);
+    } finally { pending.destroy(); }
+    assert.equal((await request(`${late.base}/comments`)).data[0].state, "requested");
+    assert.equal((await request(`${late.base}/runs`)).data.length, 1);
+    assert.equal((await request(`/boards/${board.id}/cards`)).data.find((card: { id: string }) => card.id === late.card.id).startQueued, false);
+    assert.ok((await request(`${late.base}/history`)).data.some((entry: { text: string }) => /unfinished cards/.test(entry.text)));
   } finally {
     db?.close(); // An open handle keeps board.sqlite locked on Windows.
     if (child.exitCode === null) {

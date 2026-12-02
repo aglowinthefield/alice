@@ -47,6 +47,14 @@ By contributing, you agree that your work is licensed under the [Functional Sour
 
 ## Releasing
 
-Maintainers release from a clean checkout of `main`. `npm run release -- 0.2.0` sets that version in `package.json`, `package-lock.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml` and `src-tauri/Cargo.lock`. It adds a `CHANGELOG.md` section from the merge commit subjects since the last `v*` tag, commits, and creates the tag `v0.2.0`. It doesn't push.
+Pushing a `v*` tag runs `.github/workflows/release.yml`, which creates a GitHub release. Its notes are the first `CHANGELOG.md` section headed with that version, as `node scripts/release.mjs --notes 0.2.0` prints it.
 
-Review the commit, then run `git push origin main v0.2.0`. Pushing the tag runs `.github/workflows/release.yml`, which creates a GitHub release with that changelog section as its notes.
+v0.2.0 lands through a pull request that sets the version and adds the written `## 0.2.0` section. Only the operator publishes it. To publish once that pull request has merged:
+
+1. Find the commit that landed it on `main`: `gh pr view <number> --json mergeCommit --jq .mergeCommit.oid`.
+2. Run `git fetch origin`, then tag that commit: `git tag -a v0.2.0 -m "topiary v0.2.0" <commit>`.
+3. Run `git grep -c -E '^## 0\.2\.0( |$)' v0.2.0 -- CHANGELOG.md` and confirm it reports exactly one heading. Run `git diff --exit-code v0.2.0 -- CHANGELOG.md scripts/release.mjs` to verify both local files match the tag. Read the full output of `node scripts/release.mjs --notes 0.2.0`, the notes the workflow will publish. If they are correct, push only the tag: `git push origin v0.2.0`.
+
+Don't run `npm run release -- 0.2.0` for this release. It inserts a second `## 0.2.0` section, built from merge commit subjects, above the written one, and the workflow publishes the first match.
+
+For a later release, `npm run release -- <version>` on a clean checkout of `main` sets the version in `package.json`, `package-lock.json`, `docs/openapi.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml` and `src-tauri/Cargo.lock`. It adds a `CHANGELOG.md` section from the merge commit subjects since the last `v*` tag, commits, and creates the tag. It doesn't push.

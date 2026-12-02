@@ -20,6 +20,8 @@ export class AutoPickup {
   tick(): void {
     // A refused push that hit the run limit goes first: the operator already asked for it by approving.
     for (const card of this.board.listWaitingHookFixes()) {
+      // Its hook output stays recorded until the card's dependencies are Done, as a queued start does below.
+      if (card.blocked) continue;
       try {
         this.worker.startHookFix(card);
       } catch (error) {
@@ -37,6 +39,9 @@ export class AutoPickup {
       const repoBoard = this.board.boardForRepo(card.repo);
       // Its board was removed while it waited: nobody is looking at that board, so nothing should start there.
       if (!repoBoard) { this.board.cancelQueuedStart(card.id); continue; }
+      // A dependency hold keeps the entry too (runs/I1, runs/I4): it starts once the dependencies are Done. Nothing is
+      // claimed meanwhile, so it holds no slot and adds no attempt.
+      if (card.blocked) continue;
       if ((repoBoard.autoPickupEnabled && atRunCapacity(repoBoard, this.board.runningCount(card.repo))) || this.board.atMachineCapacity()) continue;
       try {
         this.worker.start(card, "manual", why);

@@ -612,7 +612,7 @@ test("on a pull-request board an agent approval opens the pull request, and the 
     const auto = new AutoReview(item.board, new Integration(item.board, item.data), join(item.dir, "fake-pi"), undefined, async (card, fingerprint) => {
       opened.push({ cardId: card.id, fingerprint });
       item.board.recordPullRequest(card.id, { number: 7, url: "https://github.com/example/repo/pull/7", state: "OPEN" });
-      item.board.recordPullRequestPush(card.id, current.run.id);
+      item.board.recordPullRequestPush(card.id, current.run.id, null);
       return item.board.getCard(card.id)!;
     });
     await auto.tick();
@@ -621,6 +621,7 @@ test("on a pull-request board an agent approval opens the pull request, and the 
     assert.match(opened[0].fingerprint, /^[a-f0-9]{64}$/);
     assert.equal(job?.state, "pull_request");
     assert.equal(job?.details, "Diff is small and correct\n\nOpened https://github.com/example/repo/pull/7");
+    assert.equal(job?.approvedTree, new Integration(item.board, item.data).reviewState(card).work.split(":")[1], "the approval keeps the tree it approved, which automatic merging matches against the PR head");
     assert.equal(card.status, "review");
     assert.equal(card.reviewWait, "github", "the card waits for the pull request to merge, not for a person");
     assert.equal(readFileSync(join(item.repo, "README.md"), "utf8"), "original\n", "local main is untouched");
@@ -1037,7 +1038,7 @@ test("a reviewer's send-back at the run limit waits for a free slot instead of l
   } finally { item.close(); }
 });
 
-test("a card the reviewer hands to a person, or sends back too often, becomes a candidate for a draft pull request with the findings", async () => {
+test("a card the reviewer hands to a person, or sends back too often, becomes a candidate for a pull request with the findings", async () => {
   for (const verdict of ['{"verdict":"needs_human","reason":"Product call"}', requestChanges]) {
     const item = fixture(verdict);
     try {
@@ -1175,17 +1176,17 @@ async function outOfSendBacks(fakePi = (calls: string) => `#!/bin/sh\necho revie
   };
 }
 
-test("out of reviewer send-backs, a card only main moved under keeps its hand-off and draft pull request; a CI fix is still reviewed", async () => {
+test("out of reviewer send-backs, a card only main moved under keeps its hand-off and pull request; a CI fix is still reviewed", async () => {
   const f = await outOfSendBacks(), { item, cardId, current } = f;
   try {
     await f.auto.tick();
     assert.equal(f.reviews(), 1);
     const handedOff = item.board.getAutoReviewJob(current.run.id)!;
     assert.match(handedOff.handoff, /Binary files need a person/);
-    // Topiary opened the draft pull request for the hand-off.
+    // Topiary opened the pull request for the hand-off.
     assert.ok(item.board.claimAutoPullRequest(cardId, current.run.id));
     item.board.recordPullRequest(cardId, { number: 7, url: "https://github.com/example/repo/pull/7", state: "OPEN" });
-    item.board.recordPullRequestPush(cardId, current.run.id);
+    item.board.recordPullRequestPush(cardId, current.run.id, null);
     const reviewsCounted = item.board.statsInput().reviews.length, metricBefore = f.reviewMetric();
     assert.ok(metricBefore.length);
 
@@ -1203,7 +1204,7 @@ test("out of reviewer send-backs, a card only main moved under keeps its hand-of
     assert.match(item.board.listCardEvents(cardId).at(-1)?.reason ?? "", /^Kept the agent reviewer's hand-off without reviewing again/);
     const card = item.board.getCard(cardId)!;
     assert.deepEqual({ wait: card.reviewWait, action: card.reviewAction, pushedRun: card.prPushedRunId }, { wait: null, action: "needs_you", pushedRun: current.run.id }, "the draft stays the person's");
-    assert.deepEqual({ pushed: f.pushed, candidates: item.board.listAutoPullRequestCandidates(), pending: item.board.listPendingHandoffs(item.repo) }, { pushed: [], candidates: [], pending: [] }, "the draft pull request is not touched");
+    assert.deepEqual({ pushed: f.pushed, candidates: item.board.listAutoPullRequestCandidates(), pending: item.board.listPendingHandoffs(item.repo) }, { pushed: [], candidates: [], pending: [] }, "the pull request is not touched");
 
     // A conflict repair that only merges newer main in changes none of the card's own changes either.
     f.commitMain("third.txt", "third\n", "a third card");
@@ -1304,9 +1305,11 @@ test("a binary-file hand-off is reused when only main moved, but a reviewer fail
   } finally { failing.item.close(); }
 });
 
-test("the reviewer prompt asks for one change per kind of problem, and a re-review checks the earlier changes first", () => {
+test("the reviewer can send back any concrete problem on a first review, but only blockers on a re-review", () => {
   const fresh = reviewerPrompt({ title: "t", body: "b" }, "DIFF", { report: "Fixed it" });
   assert.match(fresh, /make them one change: its comment names the kind and the rule every instance must follow/);
+  const firstReviewRule = /Use request_changes for a concrete problem in the code/;
+  assert.match(fresh, firstReviewRule);
   assert.doesNotMatch(fresh, /re-review/);
   const changes = [{ path: "server/log.ts", line: 4, comment: "Every place a secret is written to a log: redact it" }];
   const again = reviewerPrompt({ title: "t", body: "b" }, "DIFF", { report: "Fixed it", previous: { changes, since: "run `git diff aaa111 bbb222`" } });
@@ -1314,9 +1317,10 @@ test("the reviewer prompt asks for one change per kind of problem, and a re-revi
   assert.match(again, /an earlier reviewer's claims, not facts, so verify each one/);
   assert.match(again, /First check each earlier change against the current work: fixed, partly fixed, not fixed, or not a real problem/);
   assert.match(again, /Second, review what changed since that attempt: run `git diff aaa111 bbb222`\. If Git cannot find a tree/);
-  assert.match(again, /Last, review the rest of the diff\. Every real bug still counts/);
+  assert.doesNotMatch(again, firstReviewRule);
+  assert.match(again, /request_changes only for[^.]*unresolved earlier finding[^.]*unmet card requirement[^.]*repository invariant or core safety guarantee/);
+  assert.match(again, /approve\. Record other findings as follow-ups in "reason"/);
   assert.match(again, /Start your reason with the status of each earlier change/);
-  assert.match(again, /Ask again in "changes" only for an earlier change that is not fully fixed and still describes a concrete bug/);
   assert.match(again, /\n\nDIFF$/, "the diff instructions stay last");
   assert.match(reviewerPrompt({ title: "t", body: "b" }, "DIFF", { previous: { changes } }), /start from the paths the earlier changes name/, "without the earlier tree");
 });

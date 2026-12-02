@@ -903,7 +903,8 @@ const startDrain = (onDrained: () => void) => {
   autoPickup.shutdown();
   process.send?.({ type: "draining", activeRuns: drainCount() });
   // New work of each kind is refused from here on, so each settles once.
-  void Promise.all([githubSync.shutdown(), integration.drain(), worker.drain(), autoReview.drain(), autoPullRequest.drain(), chats.drain(), readiness.drain(), Promise.allSettled(inFlight)]).then(onDrained);
+  // GitHub can still read PRs during a drain. Shutdown above waits for worktree removals before releasing the lock.
+  void Promise.all([integration.drain(), worker.drain(), autoReview.drain(), autoPullRequest.drain(), chats.drain(), readiness.drain(), Promise.allSettled(inFlight)]).then(onDrained);
 };
 process.on("message", (message: unknown) => {
   const type = (message as { type?: unknown } | null)?.type;

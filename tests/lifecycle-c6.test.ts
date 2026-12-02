@@ -120,7 +120,7 @@ function startServer(f: Fixture, signal: AbortSignal) {
   return { logged, stop, output: () => output };
 }
 
-test("queued starts: one row per card of either kind, only Triage refused, a claim takes only a slot row, the replay takes only drain rows", () => {
+test("queued starts: one row per card of either kind, drain listing leaves rows in place, a claim consumes either kind", () => {
   const f = localBoard();
   try {
     const triage = f.board.createCard({ title: "Triage", body: "", repo: f.repo, triage: true });
@@ -138,21 +138,21 @@ test("queued starts: one row per card of either kind, only Triage refused, a cla
     f.board.queueStart(slot.id, { why: "second" });
     assert.deepEqual(f.board.listSlotQueuedStarts().map(item => [item.card.id, item.why]), [[slot.id, "first"]]);
 
-    // Only Triage is refused (G5): during a drain the start route queues a Done card, and the replay sorts it out later.
+    // During a drain the start route still queues an unblocked Done card, and the replay sorts it out later.
     const done = f.board.setStatus(f.ready("Done").id, "done");
     f.board.queueStart(done.id);
     assert.equal(f.board.isStartQueued(done.id), true);
 
-    // Any claim takes the card's slot row. A drain row survives a claim; the replay then skips the card while it runs.
+    // Listing drain rows does not consume them. A claim consumes its card’s row of either kind.
+    assert.deepEqual(f.board.listDrainQueuedStarts(), [drain.id, done.id], "only drain rows, oldest first");
     f.board.claim(slot.id);
     assert.equal(f.board.isStartQueued(slot.id), false, "the claim used up the slot row");
     f.board.claim(drain.id);
-    assert.equal(f.board.isStartQueued(drain.id), true, "a drain row is not a claim's to take");
+    assert.equal(f.board.isStartQueued(drain.id), false, "the claim used up the drain row");
 
     const waiting = f.ready("Waits for a slot");
     f.board.queueStart(waiting.id, { why: "after a server restart cut off attempt 1" });
-    assert.deepEqual(f.board.takeQueuedStarts(), [drain.id, done.id], "drain rows, oldest first");
-    assert.deepEqual(f.board.takeQueuedStarts(), [], "taken rows are deleted before any start runs");
+    assert.deepEqual(f.board.listDrainQueuedStarts(), [done.id], "the unclaimed row survives for replay");
     assert.deepEqual(f.board.listSlotQueuedStarts().map(item => item.card.id), [waiting.id], "slot rows stay for AutoPickup");
 
     // Today a row records no intent and no `byPerson`; m8 adds both columns.
@@ -254,7 +254,7 @@ test("drain replay: a person's start queued during the drain claims a run beside
     f.setPrs([{ number: 100, url, state: "OPEN", mergedAt: null, mergeCommit: null, headRefName: `topiary/${waiting.id}`, headRefOid: "",
       statusCheckRollup: [{ status: "IN_PROGRESS", conclusion: "" }], title: "Waits on GitHub", body: "", base: "main", isDraft: false }]);
     assert.equal(f.board.getCard(waiting.id)!.reviewWait, "github");
-    // A Ready card: startup pickup claims it before the replay, so the replay finds it running (runs/I1).
+    // A Ready card: startup pickup claims it before the replay, consuming its queued start (runs/I1).
     const picked = f.board.setStatus(f.board.createCard({ title: "Picked up first", body: "", repo: f.repo }).id, "ready");
     f.board.queueStart(picked.id);
     const skipped = ["Back to Triage", "Closed", "Archived"].map(title => {
@@ -300,7 +300,7 @@ test("drain replay: a person's start queued during the drain claims a run beside
         assert.equal(reasons(id).some(reason => /queued during the last restart/.test(reason)), false, "a skipped status says nothing");
       }
       for (const id of skipped) assert.deepEqual(runs(id), [], "a skipped status starts nothing");
-      assert.deepEqual(db.prepare("SELECT cardId FROM queued_starts").all(), [], "every drain row was taken, skipped or not");
+      assert.deepEqual(db.prepare("SELECT cardId FROM queued_starts").all(), [], "claimed and skipped drain rows were removed");
     } finally { db.close(); } // An open handle keeps the database locked on Windows.
   } finally {
     await server?.stop();

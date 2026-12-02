@@ -1,9 +1,9 @@
 import type { SemanticTitleRules } from "../shared/api.js";
 
 /**
- * The semantic-PR title rules a repository enforces, read from its amannn/action-semantic-pull-request workflow
- * or a Semantic Pull Requests app config. Shared by the server (which refuses a bad title before pushing) and the
- * Approve dialog (which flags it while the operator edits).
+ * The semantic-PR title rules a repository enforces, read from its amannn/action-semantic-pull-request workflow,
+ * a Semantic Pull Requests app config, or the target branch's `config/pr-title-policy.json`. Shared by the server
+ * (which refuses a bad title before pushing) and the Approve dialog (which flags it while the operator edits).
  */
 export type { SemanticTitleRules };
 
@@ -27,8 +27,13 @@ export function semanticTitleProblem(
   title: string,
   rules: SemanticTitleRules,
 ): string {
-  const header = title.trim();
-  const match = header.match(/^([\w-]+)(?:\(([^()]*)\))?(!)?: (\S.*)$/);
+  if (rules.invalid) return rules.invalid;
+  // A pr-title-policy.json checker takes the title as is, a lower-case type, and a scope with some non-space in it.
+  const match = rules.exactScope
+    ? title.match(
+        /^([a-z]+)(?:\(([^()\r\n]*[^()\s][^()\r\n]*)\))?!?: (\S[^\r\n]*)$/,
+      )
+    : title.trim().match(/^([\w-]+)(?:\(([^()]*)\))?(!)?: (\S.*)$/);
   const shape = rules.requireScope
     ? "type(scope): subject"
     : "type(scope): subject or type: subject";
@@ -44,10 +49,10 @@ export function semanticTitleProblem(
         : "Remove the empty parentheses or name a scope";
   }
   if (rules.scopes.length) {
-    const unknown = scope
-      .split(",")
-      .map((item) => item.trim())
-      .find((item) => !rules.scopes.includes(item));
+    // The policy checker compares the scope whole, so "web,api" and " web " are not "web"; the action splits on commas.
+    const unknown = (
+      rules.exactScope ? [scope] : scope.split(",").map((item) => item.trim())
+    ).find((item) => !rules.scopes.includes(item));
     if (unknown !== undefined)
       return `Unknown scope "${unknown}"; use one of ${rules.scopes.join(", ")}`;
   }

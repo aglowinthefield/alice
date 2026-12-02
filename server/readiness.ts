@@ -1,6 +1,6 @@
 import type { Board, Card, Run } from "./board.js";
 import { CommitHookError, PushHookError, type Integration } from "./integration.js";
-import type { PullRequestDraft } from "./pr-draft.js";
+import { withCurrentTitleRules, type PullRequestDraft } from "./pr-draft.js";
 import type { ActiveWork } from "./metrics.js";
 import { loopGuards } from "./repo-limits.js";
 import { redact, redactValue } from "./secrets.js";
@@ -123,8 +123,9 @@ export class Readiness {
   draft(card: Card): Promise<PullRequestDraft> {
     const run = this.board.listRuns(card.id)[0];
     if (!run) return Promise.reject(new Error("The card has no run to open a pull request for"));
+    // Only an agent's draft or a problem-free one is kept, so its problem is recomputed from the rules on main now.
     const stored = this.stored(run.id).draft;
-    if (stored) return Promise.resolve(stored);
+    if (stored) return Promise.resolve(run.worktree ? withCurrentTitleRules(stored, run.worktree) : stored);
     const job = this.job(card, run);
     // Someone needs it now, so a draft waiting for an agent slot starts: like a person's run, it counts but is not refused.
     if (job.draft) this.startWaiting(draftSlotKey(run.id));

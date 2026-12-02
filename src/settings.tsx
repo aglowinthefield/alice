@@ -510,7 +510,7 @@ function PushNotificationsField({
       help={
         supported
           ? "Topiary notifies you when a card is your turn in Review or fails, even with no Topiary tab open. Once a day, it also lists cards that stay in Review too long. Click a notification to open its card, or Today for the daily list. Turn this on in each browser."
-          : "Notifications need Topiary on HTTPS or localhost. See \u201cHTTPS on a tailnet\u201d in docs/reference.md."
+          : "Notifications need Topiary on HTTPS or localhost. See \u201cHTTPS on a tailnet\u201d in docs/server.md."
       }
     >
       <Switch

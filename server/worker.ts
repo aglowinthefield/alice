@@ -14,7 +14,8 @@ import { compareWithOriginMain, fetchOriginBestEffort, hasOrigin } from "./origi
 import { commitIdentityArgs } from "./git-identity.js";
 import { runCostExceeded } from "./repo-limits.js";
 import { STUCK_MESSAGE, StuckDetector, type StuckState } from "./stuck.js";
-import { knownSecrets, redact, redactedTail, redactValue } from "./secrets.js";
+import { knownSecrets, onSecretAdded, redact, redactedTail, redactValue } from "./secrets.js";
+import { connect } from "node:net";
 
 /**
  * What the worktree's uncommitted work looks like now: the changed and untracked paths with a hash of each file's
@@ -183,7 +184,7 @@ type RunSpec = {
   graceMs: number;
 };
 /** The shim's `shim.json`: its own and Pi's pid with start times, and its cgroup (Linux only). */
-type ShimInfo = { shimPid: number; shimStart: string | null; piPid: number; piStart: string | null; cgroup: string | null };
+type ShimInfo = { shimPid: number; shimStart: string | null; piPid: number; piStart: string | null; cgroup: string | null; secretsSocket?: string };
 /** Pi's exit as the shim recorded it in `exit.json`, or `error` when Pi could not start. */
 type ShimExit = { code?: number | null; signal?: NodeJS.Signals | null; error?: string; exitedAt?: number; spoolError?: string };
 /** What decides a run's next transcript lines, saved with each applied offset (`runs.followState`). */
@@ -269,7 +270,22 @@ type Owned = {
   survives?: () => boolean;
   /** Stops following a run that `survives`, leaving it running; resolves once it has let go. */
   detach?: () => Promise<void>;
+  /** Sends the run's shim every secret registered so far; resolves once it has them or can't be reached. */
+  shareSecrets?: () => Promise<void>;
 };
+
+/** Sends `secrets` to a run's shim over its socket; resolves once the shim answers that it hides them too. */
+function sendSecrets(path: string, secrets: string[]): Promise<void> {
+  return new Promise((resolve, reject) => {
+    let reply = "";
+    const socket = connect(path, () => socket.end(JSON.stringify(secrets)));
+    socket.setEncoding("utf8");
+    socket.setTimeout(5_000, () => socket.destroy(new Error("The run's shim did not answer")));
+    socket.on("data", chunk => { reply += chunk; });
+    socket.on("error", reject);
+    socket.on("close", () => reply === "ok" ? resolve() : reject(new Error("The run's shim did not take the secrets")));
+  });
+}
 
 export class Worker {
   private active = new Map<string, Owned>();
@@ -864,6 +880,7 @@ export class Worker {
       // Once: a failure while finishing (the board gone, say) can reach here again.
       if (closed) return;
       closed = true;
+      unsubscribe();
       clearInterval(poll); clearTimeout(timer); clearTimeout(wrapUpTimer); watcher?.close(); closeSync(log);
       this.live.delete(run.id);
       this.release(run.id, owned);
@@ -992,7 +1009,18 @@ export class Worker {
       if (transferRepair) this.board.settleConflictRepair(card.id, run.id, true);
     };
     this.active.set(run.id, owned);
-    const poll = setInterval(() => { livenessDue = true; check(); }, FOLLOW_MS);
+    // A secret registered after the shim started reaches it over its socket, never through a file, so the shim hides it
+    // in what it writes next. One not yet listening, or that missed one, is sent the whole list again at the next poll.
+    let shared = 0, sharing: Promise<void> | undefined;
+    owned.shareSecrets = async () => {
+      while (sharing) await sharing;
+      const secrets = knownSecrets(), socket = this.shimInfo(run.id)?.secretsSocket;
+      if (closed || secrets.length <= shared || typeof socket !== "string") return;
+      sharing = sendSecrets(socket, secrets).then(() => { shared = Math.max(shared, secrets.length); }, () => { /* Retried at the next poll. */ });
+      try { await sharing; } finally { sharing = undefined; }
+    };
+    const unsubscribe = onSecretAdded(() => void owned.shareSecrets?.());
+    const poll = setInterval(() => { livenessDue = true; check(); void owned.shareSecrets?.(); }, FOLLOW_MS);
     // Events apply as Pi writes them; the poll catches what a watcher misses, and a shim's exit.
     let watcher: FSWatcher | undefined;
     try { watcher = watch(join(dir, "events.jsonl"), check); } catch { /* The poll alone. */ }
@@ -1083,6 +1111,8 @@ export class Worker {
     if (!this.blockingCount) return Promise.resolve();
     return new Promise(resolve => this.idleWaiters.push(resolve));
   }
+  /** Resolves once the shim of every run this server follows knows every secret registered so far, or can't be reached. */
+  shareSecrets(): Promise<void> { return Promise.all([...this.active.values()].map(owned => owned.shareSecrets?.())).then(() => {}); }
   /** Refuse new runs without waiting for the active ones, so a shutdown can finish pushes that might start a hook-fix run. */
   stopStarts(): void { this.draining = true; }
   /** Ends every run and waits for each to finish. With `keepRuns`, runs that can outlive the server are left running instead. */

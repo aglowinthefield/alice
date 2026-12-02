@@ -3,7 +3,9 @@
 // command and the secrets to hide on stdin, so neither is ever written to disk. The directory holds:
 // - run.json (from the server): the run's deadline, wrap-up time and messages, cost limit and kill grace.
 // - shim.log (from the server, as this shim's stderr): the shim's own errors, redacted and capped.
-// - shim.json: this shim's and Pi's pids with their start times, and this shim's cgroup.
+// - shim.json: this shim's and Pi's pids with their start times, this shim's cgroup, and its secrets socket.
+// - secrets.sock (in the runtime directory when this path is too long for a socket): where a server sends secrets
+//   registered after the run started, as a JSON array; the shim answers "ok" once it hides them too.
 // - events.jsonl: Pi's events, cut to the fields the server's reducer reads (server/pi-spool.ts) and redacted. Text a
 //   secret may be starting in is held back until the next text shows whether it is one.
 // - stderr.log: the redacted tail of Pi's stderr.
@@ -18,7 +20,9 @@
 // is left of the group when Pi exits is ended the same way. The event log, stderr and the shim's own errors are capped;
 // a run whose log outgrows its cap or can't be written is stopped, and exit.json says why.
 import { spawn } from "node:child_process";
-import { closeSync, existsSync, openSync, readFileSync, renameSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { addSecret, redact, redactValue, settlePending, splitPending } from "./secrets.ts";
 import { messageUsage } from "./agent.ts";
@@ -58,11 +62,32 @@ for (const secret of secrets) addSecret(secret);
 
 const group = process.platform !== "win32";
 const pi = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"], detached: group, windowsHide: true });
+// Secrets the server learns after the run started. Only this user can reach the socket (the run directory is 0700,
+// and the runtime directory is the user's own).
+const SECRETS_MAX = 1024 * 1024;
+const inRunDir = file("secrets.sock");
+const secretsSocket = process.platform === "win32" ? `\\\\.\\pipe\\topiary-${basename(dir)}`
+  : Buffer.byteLength(inRunDir) < 100 ? inRunDir : join(process.env.XDG_RUNTIME_DIR || tmpdir(), `topiary-${basename(dir)}.sock`);
+const secretsServer = createServer({ allowHalfOpen: true }, connection => {
+  let body = "";
+  connection.setEncoding("utf8");
+  connection.on("error", () => { /* The server went away mid-send; it sends again. */ });
+  connection.on("data", chunk => { body += chunk; if (body.length > SECRETS_MAX) connection.destroy(); });
+  connection.on("end", () => {
+    try { for (const secret of JSON.parse(body)) if (typeof secret === "string") addSecret(secret); connection.end("ok"); }
+    catch { connection.destroy(); }
+  });
+});
+secretsServer.on("error", error => process.stderr.write(`Secrets registered after the run started can't reach this shim: ${error.message}\n`));
+secretsServer.listen(secretsSocket);
+secretsServer.unref();
+if (secretsSocket !== inRunDir && process.platform !== "win32") process.on("exit", () => { try { unlinkSync(secretsSocket); } catch { /* Never bound. */ } });
+
 let cgroup = null;
 try { if (process.platform === "linux") cgroup = /^0::(.*)$/m.exec(readFileSync("/proc/self/cgroup", "utf8"))?.[1] ?? null; } catch { /* No cgroup v2. */ }
 // Pi already runs, so a shim.json that can't be written (a full disk, say) is retried while the shim keeps supervising
 // Pi: exiting would leave Pi running with nothing to stop it.
-const shimInfo = pi.pid ? JSON.stringify({ shimPid: process.pid, shimStart: processStartTime(process.pid), piPid: pi.pid, piStart: processStartTime(pi.pid), cgroup }) : null;
+const shimInfo = pi.pid ? JSON.stringify({ shimPid: process.pid, shimStart: processStartTime(process.pid), piPid: pi.pid, piStart: processStartTime(pi.pid), cgroup, secretsSocket }) : null;
 let infoWritten = !shimInfo, infoError = false;
 const writeInfo = () => {
   if (infoWritten) return;

@@ -5,6 +5,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describeToolCall } from "../server/failure-summary.js";
+import { reviewerVerdict } from "../server/auto-review.js";
+import { parseDraftReply } from "../server/pr-draft.js";
 import { fetchOriginBestEffort } from "../server/origin.js";
 import { initialPiStreamState, reducePiEvent } from "../server/pi-events.js";
 import { addSecret, redact } from "../server/secrets.js";
@@ -34,6 +36,26 @@ test("the agent label is made from a redacted provider and model", () => {
 
 test("a tool call's detail for a stuck or timed-out run is redacted before it is cut", () => {
   assertNoPart(describeToolCall({ command: `echo ${"x".repeat(180)} ${token}` }, "/work", redact));
+});
+
+test("structured tool arguments are redacted before JSON escapes a secret's quotes", () => {
+  // JSON writes the quote as \", so redacting the serialized arguments would miss this secret and keep its start.
+  const quoted = 'quoted"secret-91c4e7a2b5';
+  addSecret(quoted);
+  const detail = describeToolCall({ headers: { authorization: quoted }, [quoted]: 1, pad: "p".repeat(150) }, "/work", redact);
+  assert.ok(!detail.includes("quoted"), detail);
+  assert.match(detail, /redacted/);
+});
+
+test("a reply's provider error is redacted before each caller cuts it", () => {
+  const settle = `${JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage: `${"e".repeat(490)}${token}`, content: [] } })}\n${JSON.stringify({ type: "agent_settled", aborted: false })}\n`;
+  for (const parse of [reviewerVerdict, parseDraftReply]) {
+    const error = (() => { try { parse(settle); } catch (caught) { return (caught as Error).message; } return ""; })();
+    assertNoPart(error);
+  }
+  // A reply that is not JSON is quoted, cut at 300 characters, in the agent review's error.
+  const notJson = `${JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: `${"t".repeat(290)}${token}` }] } })}\n${JSON.stringify({ type: "agent_settled", aborted: false })}\n`;
+  assert.throws(() => reviewerVerdict(notJson), (error: Error) => { assertNoPart(error.message); return true; });
 });
 
 test("a failed fetch's warning is redacted before it is cut", () => {

@@ -5,7 +5,7 @@ import { killTree, spawnTree } from "./platform.js";
 import { settledReply } from "./agent.js";
 import { piModelArgs } from "../shared/agent-models.js";
 import { publishChatImages } from "./chat-images.js";
-import { pendingSecretLength, redact, redactedTail, redactValue } from "./secrets.js";
+import { pendingSecretLength, redact, redactedHead, redactedTail, redactValue } from "./secrets.js";
 import type { Board, Card, ChatMessage, ChatPart, RepoBoard } from "./board.js";
 
 /** The reply being written: the parts so far. Null when the chat is idle. */
@@ -105,7 +105,10 @@ export function topicPrompt(message: string): string {
 
 /** The topic from a `--print --mode json` reply: its first line, without quotes or a trailing period, at most 6 words and 48 characters. */
 export function parseTopic(stream: string): string {
-  const line = redact(settledReply(stream)).trim().split("\n")[0].replace(/^(?:topic:\s*)/i, "").replace(/^["'`*\s]+|["'`*.\s]+$/g, "").replace(/\s+/g, " ");
+  let reply: string;
+  try { reply = settledReply(stream); }
+  catch (error) { throw new Error(redactedHead(error instanceof Error ? error.message : String(error), 600)); }
+  const line = redact(reply).trim().split("\n")[0].replace(/^(?:topic:\s*)/i, "").replace(/^["'`*\s]+|["'`*.\s]+$/g, "").replace(/\s+/g, " ");
   const words = line.split(" ").slice(0, 6).join(" ");
   const topic = words.length > 48 ? `${words.slice(0, 47).trimEnd()}…` : words;
   if (!topic) throw new Error("the topic was empty");

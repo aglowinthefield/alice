@@ -8,7 +8,7 @@ import { piModelArgs } from "../shared/agent-models.js";
 import { Integration } from "./integration.js";
 import { attachmentPath } from "./attachments.js";
 import { atReviewCapacity, loopGuards, needsPatchSize, reviewDiffRefusal } from "./repo-limits.js";
-import { redact, redactedTail } from "./secrets.js";
+import { redact, redactedHead, redactedTail } from "./secrets.js";
 import type { ActiveWork } from "./metrics.js";
 
 // The reviewer is a full Pi agent in the card worktree: it can read code, run builds and tests, and use skills and
@@ -183,13 +183,13 @@ function findingsText(verdict: ReviewerVerdict): string {
 export function reviewerVerdict(stream: string): ReviewerVerdict {
   let text: string;
   try { text = settledReply(stream, { toolUse: true }); }
-  catch (error) { throw new Error(`Agent review did not settle with one complete verdict: ${(error as Error).message}`); }
+  catch (error) { throw new Error(`Agent review did not settle with one complete verdict: ${redactedHead((error as Error).message, 600)}`); }
   let answer: unknown;
   try { answer = JSON.parse(text.trim()); }
-  catch { throw new Error(`Agent review reply was not a JSON object: ${JSON.stringify(text.trim().slice(0, 300))}`); }
+  catch { throw new Error(`Agent review reply was not a JSON object: ${JSON.stringify(redactedHead(text.trim(), 300))}`); }
   if (!answer || typeof answer !== "object" || Array.isArray(answer)) throw new Error("Agent review verdict must be a JSON object");
   const fields = answer as Record<string, unknown>;
-  const invalid = () => new Error(`Agent review verdict is invalid or ambiguous: ${JSON.stringify(text.trim().slice(0, 300))}`);
+  const invalid = () => new Error(`Agent review verdict is invalid or ambiguous: ${JSON.stringify(redactedHead(text.trim(), 300))}`);
   const sendsBack = fields.verdict === "request_changes";
   const keys = Object.keys(fields).filter(key => sendsBack || key !== "humanChecks").sort().join(",");
   if (keys !== (sendsBack ? "changes,reason,verdict" : "reason,verdict") ||

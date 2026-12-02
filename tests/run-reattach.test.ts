@@ -658,6 +658,32 @@ for (const [what, breakInfo] of [["missing", (path: string) => rmSync(path)], ["
   });
 }
 
+test("a secret registered after a run started stays out of its event log and its stored Stop error", { skip }, async () => {
+  // Quoted, so it only matches before JSON escapes it.
+  const late = 'lateQ"secret-6d2b91e4a7c3';
+  const f = fixture(`emit({ type: "agent_start" }); emit({ type: "turn_start" });
+  await wait("go");
+  const late = ${JSON.stringify(late)};
+  say("using " + late + "\\n");
+  emit({ type: "tool_execution_start", toolCallId: "t", toolName: "bash", args: { command: "curl -H 'Authorization: " + late + "' https://example.invalid", env: { [late]: late } } });
+  await wait("never");`);
+  try {
+    const worker = f.worker(), run = f.start(worker);
+    await f.shim(run.id);
+    addSecret(late);
+    await worker.shareSecrets();
+    f.gate("go");
+    const log = join(f.runDir(run.id), "events.jsonl");
+    await until(() => readFileSync(log, "utf8").includes("tool_execution_start"), "the tool call");
+    await until(() => f.board.getRun(run.id)!.output.includes("using"), "the server to apply it");
+    const events = readFileSync(log, "utf8");
+    worker.stop(run.id);
+    const finished = await f.finished(run.id);
+    assert.match(finished.error ?? "", /stuck in bash/);
+    for (const text of [events, finished.error ?? "", finished.output]) assert.ok(!text.includes("lateQ"), text.slice(-400));
+  } finally { f.cleanup(); }
+});
+
 test("the worktree listing in a run's transcript keeps no part of a secret in a long file name", { skip }, async () => {
   const token = "listing-secret-93be1c47a2d05f68";
   addSecret(token);

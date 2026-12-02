@@ -5037,8 +5037,54 @@
                 "schema": {
                   "type": "array",
                   "items": {
-                    "$ref": "#/components/schemas/AutoReviewJob"
+                    "$ref": "#/components/schemas/AutoReviewEntry"
                   }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/boards/{board}/cards/{card}/review-again": {
+      "post": {
+        "parameters": [
+          {
+            "name": "board",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[\\w-]+$"
+            }
+          },
+          {
+            "name": "card",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[\\w-]+$"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Card"
                 }
               }
             }
@@ -7548,6 +7594,163 @@
         ],
         "additionalProperties": false
       },
+      "AutoReviewEntry": {
+        "type": "object",
+        "properties": {
+          "cardId": {
+            "type": "string"
+          },
+          "runId": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "running",
+              "needs_human",
+              "approved",
+              "merged",
+              "pull_request"
+            ]
+          },
+          "details": {
+            "type": "string"
+          },
+          "fingerprint": {
+            "type": "string"
+          },
+          "work": {
+            "type": "string"
+          },
+          "startedAt": {
+            "type": "string"
+          },
+          "finishedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "agent": {
+            "type": "string"
+          },
+          "interruptions": {
+            "type": "number"
+          },
+          "requeued": {
+            "type": "number"
+          },
+          "changes": {
+            "type": "string"
+          },
+          "handoff": {
+            "type": "string"
+          },
+          "handoffPending": {
+            "type": "number"
+          },
+          "humanChecks": {
+            "type": "string"
+          },
+          "humanChecksTicked": {
+            "type": "string"
+          },
+          "humanChecksRevision": {
+            "type": "number"
+          },
+          "humanChecksGeneration": {
+            "type": "number"
+          },
+          "reviewedWork": {
+            "type": "string"
+          },
+          "reusedFrom": {
+            "type": "string"
+          },
+          "reviewedBase": {
+            "type": "string"
+          },
+          "approvedTree": {
+            "type": "string"
+          },
+          "reviewedTree": {
+            "type": "string"
+          },
+          "noVerdict": {
+            "type": "number"
+          },
+          "retry": {
+            "type": "string"
+          },
+          "inputTokens": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "outputTokens": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "cacheReadTokens": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "cacheWriteTokens": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "cost": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "reviewAgain": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "cardId",
+          "runId",
+          "state",
+          "details",
+          "fingerprint",
+          "work",
+          "startedAt",
+          "finishedAt",
+          "agent",
+          "interruptions",
+          "requeued",
+          "changes",
+          "handoff",
+          "handoffPending",
+          "humanChecks",
+          "humanChecksTicked",
+          "humanChecksRevision",
+          "humanChecksGeneration",
+          "reviewedWork",
+          "reusedFrom",
+          "reviewedBase",
+          "approvedTree",
+          "reviewedTree",
+          "noVerdict",
+          "retry",
+          "inputTokens",
+          "outputTokens",
+          "cacheReadTokens",
+          "cacheWriteTokens",
+          "cost",
+          "reviewAgain"
+        ],
+        "additionalProperties": false
+      },
       "AutoReviewJob": {
         "type": "object",
         "properties": {
@@ -7630,6 +7833,12 @@
           "reviewedTree": {
             "type": "string"
           },
+          "noVerdict": {
+            "type": "number"
+          },
+          "retry": {
+            "type": "string"
+          },
           "inputTokens": {
             "type": [
               "number",
@@ -7685,6 +7894,8 @@
           "reviewedBase",
           "approvedTree",
           "reviewedTree",
+          "noVerdict",
+          "retry",
           "inputTokens",
           "outputTokens",
           "cacheReadTokens",

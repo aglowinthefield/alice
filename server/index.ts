@@ -606,7 +606,11 @@ const routes = routeTable([
     send(res, 200, board.listFollowUps(repoBoard.repo, runId));
   }),
   route("GET", "/api/boards/:board/cards/:card/runs", {}, ({ res, params }) => send(res, 200, board.listRunsWithKinds(cardOf(params).item.id))),
-  route("GET", "/api/boards/:board/cards/:card/auto-review", {}, ({ res, params }) => send(res, 200, board.listAutoReviewJobs(cardOf(params).item.id))),
+  route("GET", "/api/boards/:board/cards/:card/auto-review", {}, async ({ res, params }) => {
+    const { item } = cardOf(params), again = (await integration.reviewAgainJob(item))?.runId;
+    send(res, 200, board.listAutoReviewJobs(item.id).map(job => ({ ...job, reviewAgain: job.runId === again })));
+  }),
+  route("POST", "/api/boards/:board/cards/:card/review-again", {}, async ({ res, params }) => send(res, 202, await integration.reviewAgain(cardOf(params).item))),
   route("POST", "/api/boards/:board/cards/:card/human-checks", {}, async ({ res, params, body }) => {
     const { item } = cardOf(params), { runId, revision, index, ticked } = await body();
     send(res, 200, board.tickHumanCheck(item.id, runId, revision, index, ticked));
@@ -843,9 +847,9 @@ const shutdown = (signal: "SIGINT" | "SIGTERM" | "SIGBREAK" | "SIGHUP") => {
   if (shuttingDown) return;
   shuttingDown = true;
   // Open keep-alive and event-stream connections would keep the process alive, and their requests would hit a closed database.
-  server.close(); server.closeAllConnections(); clearInterval(updateTimer); push.stop(); autoPickup.shutdown(); githubSync.shutdown(); pullFeed.shutdown(); chats.shutdown();
+  server.close(); server.closeAllConnections(); clearInterval(updateTimer); push.stop(); autoPickup.shutdown(); pullFeed.shutdown(); chats.shutdown();
   // No new runs from here on: a push refused by a hook would otherwise start a fix run after the workers were stopped. The refusal stays recorded for the next start.
-  worker.stopStarts(); void Promise.all([autoReview.shutdown(), autoPullRequest.drain()]).then(() => worker.shutdown(`server received ${signal}`)).then(finishTreeKills).then(() => telemetry.shutdown()).then(() => { board.close(); closeSync(lock); unlinkSync(lockPath); if (process.connected) process.disconnect(); process.exit(); }); };
+  worker.stopStarts(); void Promise.all([githubSync.shutdown(), autoReview.shutdown(), autoPullRequest.drain()]).then(() => worker.shutdown(`server received ${signal}`)).then(finishTreeKills).then(() => telemetry.shutdown()).then(() => { board.close(); closeSync(lock); unlinkSync(lockPath); if (process.connected) process.disconnect(); process.exit(); }); };
 // The dev supervisor (scripts/dev-server.mjs) asks for a drain before reloading code, so
 // integrating one card into this checkout does not kill other cards' Pi runs.
 const startDrain = (onDrained: () => void) => {

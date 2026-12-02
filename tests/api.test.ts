@@ -915,7 +915,8 @@ test("comments and requested changes on a stale snapshot are refused and change 
   const port = await freePort();
   const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
     cwd: process.cwd(),
-    env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, USERPROFILE: home, TOPIARY_DATA_DIR: data, TOPIARY_PORT: String(port), TOPIARY_PI_BIN: join(home, "no-pi"), TOPIARY_WT_BIN: join(home, "no-wt") },
+    // Startup reconciliation's background `git status` must not take this fixture's index while the test writes it.
+    env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, USERPROFILE: home, TOPIARY_DATA_DIR: data, TOPIARY_PORT: String(port), TOPIARY_PI_BIN: join(home, "no-pi"), TOPIARY_WT_BIN: join(home, "no-wt") },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let output = "";

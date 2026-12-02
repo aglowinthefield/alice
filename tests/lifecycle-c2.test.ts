@@ -2,7 +2,10 @@
 // row. An assertion marked with a planned change (P2, P13) states today's behaviour, and the subtask that flips it
 // updates it. The route side of L28 and L29 is pinned in tests/api.test.ts: "requesting changes while the pushed PR
 // waits on GitHub keeps the comments and starts nothing, even during a drain", and "comments and requested changes on a
-// stale snapshot are refused and change nothing, whether the work or its base moved (delivery/I2)".
+// stale snapshot are refused and change nothing, whether the work or its base moved (delivery/I2)". Existing suites own
+// L20 capacity, L21 hand-off reuse and manual retries, L22 send-backs, L24 approval as advice, L25-L26 restart recovery,
+// L27 ordinary and pre-existing busy updates, L29 stale drafts and GitHub no-start, and L30 no-diff acceptance (including
+// `wasIntegrated`) and changed-file refusal; see auto-review, dependent-update, board, integration and api tests.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -11,7 +14,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
-import { Board, RunLimitError, type Card } from "../server/board.js";
+import { Board, type Card } from "../server/board.js";
 import { Integration } from "../server/integration.js";
 import { AutoReview } from "../server/auto-review.js";
 
@@ -106,9 +109,6 @@ function commitBesideMain(repo: string, file: string, content: string): string {
   const tree = execFileSync("git", ["-C", repo, "mktree"], { input: `${git(repo, "ls-tree", "main")}\n100644 blob ${blob}\t${file}\n`, encoding: "utf8" }).trim();
   return git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit-tree", tree, "-p", "main", "-m", `add ${file}`);
 }
-/** Merges newer main into the card's worktree, keeping its uncommitted work, as a dependent update or a repair would. */
-const upToDate = (worktree: string) => git(worktree, "merge", "-q", "--ff-only", "--autostash", "main");
-
 test("L20: a queued agent review begins only for a current candidate, and a review in progress is no longer one", () => {
   const f = fixture();
   try {
@@ -141,119 +141,20 @@ test("L20: a queued agent review begins only for a current candidate, and a revi
   } finally { f.close(); }
 });
 
-test("L20: a tick begins only as many reviews as the board's review slots and the machine's agent slots allow", async () => {
-  const f = fixture();
+test("L20, L25: visible stage is derived separately when a pushed PR's review begins and restart recovery requeues its job", () => {
+  const f = fixture({ pullRequests: true });
   try {
-    const cards = [f.reviewedCard(), f.reviewedCard(), f.reviewedCard()];
-    const begun = () => cards.map(({ card }) => f.board.listAutoReviewJobs(card.id).length);
-    assert.equal(f.board.getBoard(f.repoBoard.id)?.autoReviewConcurrency, 1);
-    await f.reviewer().tick();
-    assert.deepEqual(begun(), [1, 0, 0], "one review slot on the board");
-    assert.equal(f.stage(cards[1].card.id).wait, "agent_review", "the rest stay queued");
-    f.board.setAutoReviewConcurrency(f.repoBoard.id, 2);
-    f.board.updateSettings({ maxActiveAgents: 1 });
-    await f.reviewer().tick();
-    assert.deepEqual(begun(), [1, 1, 0], "one agent slot on the machine");
-    f.board.updateSettings({ maxActiveAgents: 4 });
-    await f.reviewer().tick();
-    assert.deepEqual(begun(), [1, 1, 1]);
-  } finally { f.close(); }
-});
-
-test("L21: out of send-backs, a run only main moved under keeps its hand-off without a review; anything else is reviewed", async () => {
-  const f = fixture();
-  try {
-    const { card, run, worktree } = f.reviewedCard();
-    f.outOfSendBacks(card.id);
-    await f.reviewer().tick();
-    assert.equal(f.reviews(), 1);
-    const handoff = f.board.getAutoReviewJob(run.id)!.handoff;
-    assert.match(handoff, /A product call/);
-
-    // Requeued with main unchanged: nothing says only main moved, so it is reviewed again.
-    assert.equal(f.board.requeueAutoReview(card.id, run.id), true);
-    await f.reviewer().tick();
-    assert.equal(f.reviews(), 2);
-
-    // Main moved and the card was brought up to date: the hand-off is kept for the new fingerprint, with no review.
-    f.commitMain("other.txt");
-    upToDate(worktree);
-    assert.equal(f.board.requeueAutoReview(card.id, run.id), true);
-    assert.equal(f.stage(card.id).wait, "agent_review", "review.agent_review_queued");
-    await f.reviewer().tick();
-    assert.equal(f.reviews(), 2, "no review ran");
-    assert.deepEqual(f.stage(card.id), { status: "review", wait: null, action: "needs_you" }, "review.person");
-    assert.equal(f.board.getAutoReviewJob(run.id)?.fingerprint, f.integration.reviewFingerprint(f.board.getCard(card.id)!));
-    assert.match(f.lastNote(card.id), /^Kept the agent reviewer's hand-off without reviewing again/);
-
-    // The card's text changed: reviewed again, though only main moved.
-    f.board.sqlite.prepare("UPDATE cards SET body='Changed acceptance criteria' WHERE id=?").run(card.id);
-    f.commitMain("third.txt");
-    upToDate(worktree);
-    assert.equal(f.board.requeueAutoReview(card.id, run.id), true);
-    await f.reviewer().tick();
-    assert.equal(f.reviews(), 3);
-
-    // A CI fix that only merged newer main keeps the earlier run's hand-off as a free copy. P13 (m7) widens this.
-    f.commitMain("fourth.txt");
-    const fix = f.attempt(card.id, worktree, { ciFix: true, work: () => upToDate(worktree) });
-    await f.reviewer().tick();
-    assert.equal(f.reviews(), 3, "the CI fix is not reviewed");
-    assert.deepEqual({ reusedFrom: f.board.getAutoReviewJob(fix.id)?.reusedFrom, cost: f.board.getAutoReviewJob(fix.id)?.cost }, { reusedFrom: run.id, cost: 0 });
-    assert.deepEqual(f.stage(card.id), { status: "review", wait: null, action: "needs_you" });
-
-    // An attempt that is not a CI fix or repair is always reviewed, even with the same files.
-    const retry = f.attempt(card.id, worktree);
-    await f.reviewer().tick();
-    assert.equal(f.reviews(), 4);
-
-    // The hand-off kept is the card's latest review job, not the previous run's: an attempt that finished while
-    // auto-review was off has none, and a CI fix after it keeps the hand-off of the attempt before that.
-    f.board.setAutoReview(f.repoBoard.id, false);
-    f.attempt(card.id, worktree);
-    f.commitMain("fifth.txt");
-    const later = f.attempt(card.id, worktree, { ciFix: true, work: () => upToDate(worktree) });
-    f.autoReviewOn();
-    await f.reviewer().tick();
-    assert.equal(f.reviews(), 4, "the CI fix is not reviewed");
-    assert.equal(f.board.getAutoReviewJob(later.id)?.reusedFrom, retry.id);
-  } finally { f.close(); }
-
-  const left = fixture();
-  try {
-    const { card, run, worktree } = left.reviewedCard();
-    await left.reviewer().tick();
-    left.commitMain("other.txt");
-    upToDate(worktree);
-    assert.equal(left.board.requeueAutoReview(card.id, run.id), true);
-    await left.reviewer().tick();
-    assert.equal(left.reviews(), 2, "with send-backs left, only main moving is still reviewed");
-  } finally { left.close(); }
-});
-
-test("L22: a reviewer's request for changes starts the send-back, queues it at the run limit, or hands it to a person", async () => {
-  const f = fixture({ verdict: requestChanges });
-  try {
-    // The send-back starts: Worker.start claims the card (L10).
-    const started = f.reviewedCard();
-    await f.reviewer(card => f.board.claim(card.id)).tick();
-    assert.equal(f.board.getCard(started.card.id)?.status, "running");
-    assert.equal(f.board.getReviewerChanges(started.run.id).length, 1, "the run keeps the requested changes for the next attempt");
-    assert.equal(f.board.reviewerSendBacks(started.card.id), 1);
-
-    // At the run limit the send-back waits for a slot.
-    const queued = f.reviewedCard();
-    await f.reviewer(() => { throw new RunLimitError("at its limit"); }).tick();
-    assert.deepEqual(f.stage(queued.card.id), { status: "review", wait: "rerun_queued", action: null }, "review.rerun_queued");
-    assert.deepEqual(f.board.listSlotQueuedStarts().map(entry => entry.card.id), [queued.card.id]);
-    assert.match(f.lastNote(queued.card.id), /sent this back while the board is at its run limit/);
-
-    // Any other failure to start turns the send-back into a hand-off for a person.
-    const handed = f.reviewedCard();
-    await f.reviewer(() => { throw new Error("worktree is gone"); }).tick();
-    assert.deepEqual(f.stage(handed.card.id), { status: "review", wait: null, action: "needs_you" }, "review.person with a handoff");
-    assert.match(f.board.autoReviewHandoff(handed.run.id) ?? "", /could not start the rerun \(no rerun could be started\)[\s\S]*Missing test/);
-    assert.match(f.lastNote(handed.card.id), /could not start the new attempt: worktree is gone/);
+    const { card, run } = f.reviewedCard();
+    f.board.recordPullRequest(card.id, { number: 7, url: "https://github.com/example/repo/pull/7", state: "OPEN" });
+    f.board.recordPullRequestPush(card.id, run.id, null);
+    assert.deepEqual(f.stage(card.id), { status: "review", wait: "github", action: null });
+    assert.deepEqual(f.board.listAutoReviewCandidates().map(item => item.run.id), [run.id]);
+    f.board.beginAutoReview(card.id, run.id);
+    assert.equal(f.board.getAutoReviewJob(run.id)?.state, "running");
+    assert.equal(f.stage(card.id).wait, "github", "the running job does not rename the pushed PR's stage");
+    f.board.recoverAutoReviews();
+    assert.deepEqual({ state: f.board.getAutoReviewJob(run.id)?.state, requeued: f.board.getAutoReviewJob(run.id)?.requeued }, { state: "needs_human", requeued: 1 });
+    assert.equal(f.stage(card.id).wait, null, "recovery requeues the job without showing review.agent_review_queued");
   } finally { f.close(); }
 });
 
@@ -290,37 +191,28 @@ test("L23: a hand-off, a request for changes with no send-back, or a reviewer fa
   } finally { f.close(); }
 });
 
-test("L24: an agent approval is advice on a local board, on a PR board without a push callback, and when a dependency merged during the review", async () => {
-  const local = fixture({ verdict: approve });
-  try {
-    const { card, run } = local.reviewedCard();
-    await local.reviewer().tick();
-    assert.equal(local.board.getAutoReviewJob(run.id)?.state, "approved");
-    assert.deepEqual(local.stage(card.id), { status: "review", wait: null, action: "agent_approved" }, "review.person (agent_approved)");
-    assert.equal(readFileSync(join(local.repo, "README.md"), "utf8"), "original\n", "main is untouched");
-  } finally { local.close(); }
-
+test("L24: an approval with a dependent update deferred during the review pushes only after a second review", async () => {
   const pr = fixture({ verdict: approve, pullRequests: true });
   try {
-    const noCallback = pr.reviewedCard();
-    await pr.reviewer().tick();
-    assert.equal(pr.board.getAutoReviewJob(noCallback.run.id)?.state, "approved");
-    assert.deepEqual(pr.stage(noCallback.card.id), { status: "review", wait: null, action: "agent_approved" });
-
     // The card's parent merges on GitHub during the review, so only origin/main moves, and the update waits because
     // the review runs. The parent's commit is made beforehand without moving any ref; the fake reviewer points
     // origin/main at it and writes what `Integration.updateDependent` defers with (L27 pins that deferral).
+    // #220 fetches origin before every PR-board review.
+    const origin = join(pr.dir, "origin.git");
+    git(pr.dir, "init", "-q", "--bare", "-b", "main", origin);
+    git(pr.repo, "remote", "add", "origin", origin);
+    git(pr.repo, "push", "-q", "origin", "main");
     const parent = pr.board.createCard({ repo: pr.repo, title: "Parent", body: "" });
     pr.board.setStatus(parent.id, "done");
     const deferred = pr.reviewedCard({ beforeClaim: cardId => pr.board.addDependency(cardId, parent.id) });
     const localMain = git(pr.repo, "rev-parse", "main"), merged = commitBesideMain(pr.repo, "parent.txt", "parent\n");
     const sql = `const { DatabaseSync } = require("node:sqlite"); const db = new DatabaseSync(${JSON.stringify(join(pr.dir, "board.sqlite"))}); db.prepare("INSERT INTO dependent_updates(cardId, parentId, deferredAt) VALUES (?, ?, ?)").run(${JSON.stringify(deferred.card.id)}, ${JSON.stringify(parent.id)}, new Date().toISOString()); db.close()`;
-    pr.reviewerAnswers(approve, `git -C '${pr.repo}' update-ref refs/remotes/origin/main ${merged}\n'${process.execPath}' -e '${sql}'`);
+    pr.reviewerAnswers(approve, `git -C '${pr.repo}' push -q origin ${merged}:refs/heads/main\ngit -C '${pr.repo}' fetch -q origin\n'${process.execPath}' -e '${sql}'`);
     const pushed: { seen: string[]; fingerprint: string; current: string }[] = [];
     const reviewer = pr.reviewer(undefined, async (card, fingerprint) => {
       pushed.push({ seen: pr.seen(card.id), fingerprint, current: pr.integration.reviewFingerprint(card) });
       pr.board.recordPullRequest(card.id, { number: 7, url: "https://github.com/example/repo/pull/7", state: "OPEN" });
-      pr.board.recordPullRequestPush(card.id, deferred.run.id);
+      pr.board.recordPullRequestPush(card.id, deferred.run.id, null);
       return pr.board.getCard(card.id)!;
     });
     await reviewer.tick();
@@ -346,49 +238,38 @@ test("L24: an agent approval is advice on a local board, on a PR board without a
   } finally { pr.close(); }
 });
 
-test("L25, L26: a review cut off by a restart is queued again once, then left for a person", () => {
-  const f = fixture();
-  try {
-    const { card, run } = f.reviewedCard();
-    f.board.beginAutoReview(card.id, run.id);
-    f.board.recoverAutoReviews();
-    assert.deepEqual(f.stage(card.id), { status: "review", wait: "agent_review", action: null }, "review.agent_review_queued");
-    assert.deepEqual(f.board.listAutoReviewCandidates().map(item => item.run.id), [run.id]);
-    f.board.beginAutoReview(card.id, run.id);
-    f.board.recoverAutoReviews();
-    assert.deepEqual(f.stage(card.id), { status: "review", wait: null, action: "needs_you" }, "review.person");
-    assert.match(f.board.getAutoReviewJob(run.id)!.details, /twice; inspect manually/);
-    assert.deepEqual(f.board.listAutoReviewCandidates(), []);
-  } finally { f.close(); }
-});
-
-test("L27: when a parent merges, a Review card is brought up to date and queued for review again, deferred while busy, and left alone with an open PR", async () => {
+test("L27: an override without an open PR and a worktree mid-Git-operation skip the update without writes or a requeued review", async () => {
   const f = fixture();
   try {
     const parent = f.board.createCard({ repo: f.repo, title: "Parent", body: "" });
-    const child = (busy?: (cardId: string, runId: string) => void) => {
+    const child = () => {
       const reviewed = f.reviewedCard();
       f.board.addDependency(reviewed.card.id, parent.id);
       f.board.beginAutoReview(reviewed.card.id, reviewed.run.id);
-      if (busy) busy(reviewed.card.id, reviewed.run.id);
-      else f.board.finishAutoReview(reviewed.run.id, "needs_human", "Handed over");
+      f.board.finishAutoReview(reviewed.run.id, "approved", "Looks right");
       return reviewed;
     };
-    const idle = child(), reviewing = child(() => {});
-    const approving = child((cardId, runId) => { f.board.finishAutoReview(runId, "approved", "Fine"); f.board.recordApproval(cardId, runId, "candidate"); });
-    const linked = child((cardId, runId) => { f.board.finishAutoReview(runId, "needs_human", "Handed over"); f.board.recordPullRequest(cardId, { number: 7, url: "https://github.com/example/repo/pull/7", state: "OPEN" }); });
-    assert.deepEqual(f.stage(idle.card.id), { status: "review", wait: null, action: "needs_you" });
+    const open = child(), override = child(), merging = child();
+    f.board.recordPullRequest(open.card.id, { number: 7, url: "https://github.com/example/repo/pull/7", state: "OPEN" });
+    f.board.setPullRequestOverride(override.card.id, "https://github.com/example/repo/pull/8");
+    assert.equal(f.board.getCard(override.card.id)?.prState, null);
+    writeFileSync(resolve(merging.worktree, git(merging.worktree, "rev-parse", "--git-path", "MERGE_HEAD")), `${git(merging.worktree, "rev-parse", "HEAD")}\n`);
+    const cards = [open, override, merging];
+    const snapshot = () => cards.map(({ card, worktree }) => ({
+      head: git(worktree, "rev-parse", "HEAD"), branch: git(f.repo, "rev-parse", `topiary/${card.id}`),
+      files: readdirSync(worktree).sort(), status: git(worktree, "status", "--porcelain"),
+    }));
+    const before = snapshot();
     f.commitMain("parent.txt");
-    const outcomes = new Map((await f.integration.updateDependents(parent.id)).map(result => [result.cardId, result.outcome]));
-    assert.deepEqual([idle, reviewing, approving, linked].map(item => outcomes.get(item.card.id)), ["updated", "deferred", "deferred", "current"]);
-
-    assert.deepEqual(f.stage(idle.card.id), { status: "review", wait: "agent_review", action: null }, "review.agent_review_queued");
-    assert.match(f.lastNote(idle.card.id), /Agent review is queued again on the result/);
-    assert.match(readFileSync(join(idle.worktree, "parent.txt"), "utf8"), /parent/);
-    for (const busy of [reviewing, approving]) assert.equal(f.board.hasDeferredDependentUpdate(busy.card.id), true);
-    assert.equal(f.board.getAutoReviewJob(reviewing.run.id)?.state, "running", "the review in progress is untouched");
-    assert.equal(existsSync(join(linked.worktree, "parent.txt")), false, "an open PR is updated from GitHub instead");
-    assert.equal(f.board.getAutoReviewJob(linked.run.id)?.requeued, 0);
+    const outcomes = new Map((await f.integration.updateDependents(parent.id)).map(result => [result.cardId, result]));
+    assert.deepEqual(cards.map(({ card }) => outcomes.get(card.id)?.outcome), ["current", "current", "skipped"]);
+    assert.match(outcomes.get(merging.card.id)?.detail ?? "", /middle of a Git operation \(MERGE_HEAD\)/);
+    assert.deepEqual(snapshot(), before, "branches, HEADs, files and worktree contents are unchanged");
+    for (const { card, run, worktree } of cards) {
+      assert.equal(existsSync(join(worktree, "parent.txt")), false);
+      assert.equal(f.board.getAutoReviewJob(run.id)?.requeued, 0);
+      assert.equal(f.board.hasDeferredDependentUpdate(card.id), false);
+    }
   } finally { f.close(); }
 });
 
@@ -407,6 +288,8 @@ test("L27: an approval that lands while the update's Git inspection runs defers 
     const parent = f.board.createCard({ repo: f.repo, title: "Parent", body: "" });
     const { card, run, worktree } = f.reviewedCard();
     f.board.addDependency(card.id, parent.id);
+    f.board.beginAutoReview(card.id, run.id);
+    f.board.finishAutoReview(run.id, "approved", "Looks right");
     f.commitMain("parent.txt");
     const index = resolve(worktree, git(worktree, "rev-parse", "--git-path", "index"));
     const snapshot = () => ({
@@ -424,6 +307,7 @@ test("L27: an approval that lands while the update's Git inspection runs defers 
     process.env.PATH = path;
     assert.equal(result.outcome, "deferred");
     assert.equal(f.board.hasDeferredDependentUpdate(card.id), true);
+    assert.equal(f.board.getAutoReviewJob(run.id)?.requeued, 0);
     assert.deepEqual(snapshot(), before, "the branch, HEAD, index and files are as they were");
   } finally {
     process.env.PATH = path;
@@ -492,10 +376,7 @@ test("L29: requesting changes records the drafts on the current diff as requeste
   try {
     const { card, run, worktree } = f.reviewedCard();
     assert.throws(() => f.board.requestChanges(card.id, run.id, "fp"), /Add comments on the current diff/);
-    const stale = f.board.addReviewComment(card.id, run.id, "old", "", 0, "context", "", "stale");
     f.board.addReviewComment(card.id, run.id, "fp", "", 0, "context", "", "rename it");
-    assert.throws(() => f.board.requestChanges(card.id, run.id, "fp"), /Remove draft comments on older diffs/);
-    f.board.deleteReviewComment(card.id, stale.id);
     f.board.addReviewComment(card.id, run.id, "fp", "", 0, "context", "", "and test it");
     f.board.requestChanges(card.id, run.id, "fp");
     assert.deepEqual(f.board.listReviewComments(card.id).map(item => item.state), ["requested", "requested"]);
@@ -520,44 +401,6 @@ test("L29: requesting changes records the drafts on the current diff as requeste
     f.board.requestChanges(reviewing.card.id, reviewing.run.id, "fp");
     assert.deepEqual(f.board.listReviewComments(reviewing.card.id).map(item => `${item.state}:${item.body}`), ["requested:during the review"]);
     assert.equal(f.board.getAutoReviewJob(reviewing.run.id)?.state, "running");
-  } finally { f.close(); }
-});
-
-test("L29: while the pushed PR waits on GitHub, requested changes are recorded and the card keeps waiting there", () => {
-  const f = fixture({ autoReview: false, pullRequests: true });
-  try {
-    const { card, run } = f.reviewedCard();
-    f.board.recordPullRequest(card.id, { number: 7, url: "https://github.com/example/repo/pull/7", state: "OPEN" });
-    f.board.recordPullRequestPush(card.id, run.id);
-    assert.equal(f.stage(card.id).wait, "github", "review.github");
-    f.board.addReviewComment(card.id, run.id, "fp", "", 0, "context", "", "rename it");
-    f.board.requestChanges(card.id, run.id, "fp");
-    assert.deepEqual(f.board.listReviewComments(card.id).map(item => item.state), ["requested"]);
-    assert.equal(f.stage(card.id).wait, "github", "still review.github; the route starts and queues nothing");
-  } finally { f.close(); }
-});
-
-test("L30: accepting findings closes a run that changed nothing, with no merge recorded", () => {
-  const f = fixture({ autoReview: false });
-  const fingerprint = (cardId: string) => f.integration.reviewFingerprint(f.board.getCard(cardId)!);
-  try {
-    const { card } = f.reviewedCard({ change: false });
-    assert.deepEqual(f.stage(card.id), { status: "review", wait: null, action: "accept_findings" }, "review.person (accept_findings)");
-    assert.throws(() => f.integration.acceptFindings(f.board.getCard(card.id)!, "stale"), /Work changed since review/);
-    f.integration.acceptFindings(f.board.getCard(card.id)!, fingerprint(card.id));
-    assert.equal(f.board.getCard(card.id)?.status, "done", "done.closed");
-    assert.equal(f.lastNote(card.id), "Findings accepted; the run changed no files, so nothing was merged");
-    assert.equal(f.board.getApproval(card.id), undefined);
-    assert.equal(f.board.sqlite.prepare("SELECT COUNT(*) AS n FROM external_integrations WHERE cardId=?").get(card.id)?.n, 0);
-
-    const changed = f.reviewedCard();
-    assert.throws(() => f.integration.acceptFindings(f.board.getCard(changed.card.id)!, fingerprint(changed.card.id)), /This run changed files/);
-    const approving = f.reviewedCard({ change: false });
-    f.board.recordApproval(approving.card.id, approving.run.id, "candidate");
-    assert.throws(() => f.integration.acceptFindings(f.board.getCard(approving.card.id)!, fingerprint(approving.card.id)), /Approval is in progress/);
-    const older = f.reviewedCard({ change: false });
-    f.attempt(older.card.id, older.worktree);
-    assert.throws(() => f.board.acceptFindings(older.card.id, older.run.id), /Card changed since review/);
   } finally { f.close(); }
 });
 

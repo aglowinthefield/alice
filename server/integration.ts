@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { Board, RunLimitError, type Card } from "./board.js";
+import { Board, RunLimitError, type AutoReviewJob, type Card } from "./board.js";
 import { loopGuards } from "./repo-limits.js";
 import { mergesLocally } from "../shared/card-state.js";
 import { boardGithubRepo, fetchOrigin, pushToPullRequest, repairStillConflicts, type GitHub, postPullRequestComment, updatePullRequestStatus } from "./github.js";
@@ -86,6 +86,7 @@ function mergeTreeAsync(repo: string, sides: string[]): Promise<{ tree: string; 
     });
   });
 }
+const reviewKey = (run: string, base: string, tree: string) => createHash("sha256").update(JSON.stringify({ run, base, tree })).digest("hex");
 /** The tree `mergeTreeAsync` writes, synchronously, for checks inside Approve. Conflicted files keep their markers in it. */
 function mergedTree(repo: string, sides: string[]): string {
   try { return execFileSync("integration.mergedTree.merge-tree", "git", ["-C", repo, "merge-tree", "--write-tree", "-z", ...sides], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024 }).split("\0")[0].trim(); }
@@ -434,7 +435,7 @@ export class Integration {
       catch { gitCommand("integration.snapshot.read-tree", worktree, ["read-tree", "HEAD"], index); }
       gitCommand("integration.snapshot.add", worktree, ["add", "-A"], index);
       const tree = gitCommand("integration.snapshot.write-tree", worktree, ["write-tree"], index);
-      const fingerprint = createHash("sha256").update(JSON.stringify({ run: run.id, base, tree })).digest("hex");
+      const fingerprint = reviewKey(run.id, base, tree);
       // The run, the tree and the base the diff is taken from. Main moving on keeps the base; a branch moved onto another
       // base does not, since the same tree on a new base is a different diff (it can delete what the new base added).
       const work = `${run.id}:${tree}:${base}`;
@@ -488,6 +489,34 @@ export class Integration {
 
   // Cheap staleness check: the fingerprint alone, without building any patches.
   reviewFingerprint(card: Card): string { return this.snapshot(card, false).fingerprint; }
+
+  /**
+   * The card's latest agent review when it stopped without a verdict (see `Board.reviewAgainJob`) and the work is
+   * unchanged since, so another review sees exactly what it did. Git runs only for such a card.
+   */
+  async reviewAgainJob(card: Card): Promise<AutoReviewJob | undefined> {
+    const job = this.board.reviewAgainJob(card.id);
+    if (!job) return undefined;
+    try {
+      const { repo, worktree, run } = await this.locationAsync(card);
+      let main = "main";
+      if (this.board.integrationFor(repo) === "github-pr") try { main = await readGit(repo, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"); } catch { /* Never fetched. */ }
+      const tip = await readGit(repo, "rev-parse", main), base = await readGit(worktree, "merge-base", tip, "HEAD");
+      if (base !== tip) return undefined; // Catching up before review would change the work this retry is for.
+      const temp = mkdtempSync(join(tmpdir(), "topiary-review-"));
+      try {
+        const tree = await workTree(worktree, join(temp, "index"));
+        const fingerprint = reviewKey(run.id, base, tree), current = this.board.reviewAgainJob(card.id);
+        return current?.runId === run.id && current.fingerprint === fingerprint ? current : undefined;
+      } finally { rmSync(temp, { recursive: true, force: true }); }
+    }
+    catch { return undefined; } // A missing or moved worktree has nothing to review.
+  }
+  /** Review again: queues `reviewAgainJob`'s run for another agent review and returns the card, or throws when it no longer may. */
+  async reviewAgain(card: Card): Promise<Card> {
+    this.board.reviewAgain(card.id, (await this.reviewAgainJob(card))?.runId ?? "");
+    return this.board.getCard(card.id)!;
+  }
 
   /** The fingerprint and the work it covers (run, tree and diff base), from one snapshot. */
   reviewState(card: Card): { fingerprint: string; work: string } {
@@ -859,7 +888,7 @@ export class Integration {
     if (this.board.getCard(card.id)?.prState === "MERGED" && !this.board.wasIntegrated(card.id)) throw new Error("This pull request has merged; wait for GitHub sync to finish");
     if (card.prOverrideUrl) throw new Error(`This card is linked to ${card.prOverrideUrl}. Topiary only pushes topiary/${card.id}; update that pull request yourself, or clear the link`);
     const slug = boardGithubRepo(repoBoard);
-    return this.trackPush(card.id, async (step, push) => {
+    const open = () => this.trackPush(card.id, async (step, push) => {
       step("Checking GitHub access");
       await github.check();
       let passed: string | null = null;
@@ -924,6 +953,19 @@ export class Integration {
         if (pr.isDraft) await github.ready(slug, pr.number);
         this.board.resolveHandoff(run.id);
       }
+      // An agent approval of a run whose PR is still the draft Topiary opened for an earlier hand-off on it (a review
+      // that stopped without a verdict, then Review again) makes that draft ready, as Approve would. If GitHub refuses,
+      // the error leaves the card in Review for a person, whose Approve marks it ready, instead of waiting on GitHub.
+      // Only a draft whose branch is now exactly the approved commit is marked ready: if origin had commits the reviewer
+      // never saw ("on-origin", which fast-forwarded the worktree to them), the draft stays for a person to review.
+      if (pushedBy === "agent-review" && existing?.state === "OPEN" && existing.isDraft && card.prPushedRunId === run.id) {
+        if (state !== "push") throw new Error(`The agent reviewer approved, but draft pull request #${pr.number} has commits on origin that it did not review, so Topiary left it a draft. Refresh the diff and review the work`);
+        const live = await github.findByBranch(slug, branch);
+        if (live?.state !== "OPEN" || live.number !== card.prNumber || live.number !== existing.number || live.number !== pr.number || live.headRefName !== branch || live.headRefOid !== candidate)
+          throw new Error("The draft pull request or its head changed after review. Refresh the diff and review the work");
+        try { if (live.isDraft) await github.ready(slug, pr.number); }
+        catch (error) { throw new Error(`The agent reviewer approved, but Topiary could not mark draft pull request #${pr.number} ready for review: ${error instanceof Error ? error.message : String(error)}. Approve marks it ready`); }
+      }
       this.board.recordPullRequest(card.id, { number: pr.number, url: pr.url, state: "OPEN" });
       // Only a commit Topiary's push put on origin counts (delivery/I5): when origin was ahead, or already held this exact
       // commit, its head may be someone else's. An up-to-date push keeps a push Topiary made earlier for this same attempt.
@@ -932,6 +974,7 @@ export class Integration {
       this.board.recordPullRequestPush(card.id, run.id, verified ? candidate : null, failedRepair);
       return this.board.getCard(card.id)!;
     });
+    return pushedBy === "operator" ? this.board.withPullRequestApproval(card.id, open) : open();
   }
 
   /**

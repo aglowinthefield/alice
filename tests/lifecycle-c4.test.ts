@@ -147,13 +147,15 @@ test("c4 L51: an agent approval pushes while its review job is still running, an
     const integration = new Integration(f.board, f.data), summary = integration.reviewSummary.bind(integration);
     let deferDuringReview: string | undefined;
     integration.reviewSummary = (...args) => { if (args[0].id === deferDuringReview) f.board.deferDependentUpdate(args[0].id, card.id); return summary(...args); };
-    const auto = new AutoReview(f.board, integration, reviewer, undefined, async latest => {
+    const auto = new AutoReview(f.board, integration, reviewer, undefined, async (latest, fingerprint) => {
       during.push({ job: f.board.getAutoReviewJob(run.id)?.state, status: f.board.getCard(latest.id)?.status });
-      return integration.openPullRequest(latest, integration.review(latest).fingerprint, f.github);
+      return integration.openPullRequest(latest, fingerprint, f.github, undefined, "agent-review");
     });
     await auto.tick();
     assert.deepEqual(during, [{ job: "running", status: "review" }], "the push happens inside the review, before its verdict is recorded");
-    assert.equal(f.board.getAutoReviewJob(run.id)?.state, "pull_request");
+    const job = f.board.getAutoReviewJob(run.id)!;
+    assert.equal(job.state, "pull_request", job.details);
+    assert.equal(job.approvedTree, git(f.origin, "rev-parse", `refs/heads/topiary/${card.id}^{tree}`));
     assert.equal(f.board.getCard(card.id)!.reviewWait, "github");
     assert.equal(git(f.origin, "rev-parse", `refs/heads/topiary/${card.id}`), git(worktreeOf(f, card.id), "rev-parse", "HEAD"), "the approval pushed the real branch to origin");
     assert.equal(f.prs().length, 1);
@@ -651,18 +653,18 @@ test("c4 L65: a PR merge names the latest run as integrated, not the pushed one,
     const { card, run: pushed } = boardOnlyCard(f);
     f.board.recordPullRequestPush(card.id, pushed.id, null);
     const latest = bareRun(f, card.id, join(f.dir, "none", card.id));
-    const merged = f.board.recordPullRequestMerge(card.id, "c".repeat(40), "d".repeat(40));
+    const merged = f.board.recordPullRequestMerge(card.id, "c".repeat(40), "d".repeat(40), false);
     assert.equal(merged.status, "done");
     assert.equal(merged.prState, "MERGED");
     assert.equal((externalRow(f, card.id) as { runId?: string } | undefined)?.runId, latest.id, "m5b (P6) changes this to the pushed run");
-    assert.throws(() => f.board.recordPullRequestMerge(card.id, "c".repeat(40), "d".repeat(40)), /Card changed during pull request reconciliation/);
+    assert.throws(() => f.board.recordPullRequestMerge(card.id, "c".repeat(40), "d".repeat(40), false), /Card changed during pull request reconciliation/);
 
     const failed = boardOnlyCard(f, "Failed");
     f.board.sqlite.prepare("UPDATE cards SET status='failed' WHERE id=?").run(failed.card.id);
-    assert.equal(f.board.recordPullRequestMerge(failed.card.id, "c".repeat(40), "e".repeat(40)).status, "done");
+    assert.equal(f.board.recordPullRequestMerge(failed.card.id, "c".repeat(40), "e".repeat(40), false).status, "done");
 
     const ready = f.board.createCard({ title: "Ready", body: "", repo: f.repo });
-    assert.throws(() => f.board.recordPullRequestMerge(ready.id, "c".repeat(40), "d".repeat(40)), /Card changed/);
+    assert.throws(() => f.board.recordPullRequestMerge(ready.id, "c".repeat(40), "d".repeat(40), false), /Card changed/);
   } finally { f.cleanup(); }
 });
 

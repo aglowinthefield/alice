@@ -17,6 +17,7 @@ import { api, type Endpoint, type Media } from "../server/contract.js";
 import { apiError } from "../shared/api.js";
 import { fakeGh } from "./github-pr-fixture.js";
 import { Board } from "../server/board.js";
+import { Integration } from "../server/integration.js";
 import { killTree, spawnTree } from "../server/platform.js";
 
 // Every route in the contract (server/contract.ts) is called against a test server, and each answer is checked against
@@ -163,7 +164,7 @@ test("every route answers what the contract says", async () => {
       ]),
     );
     const repos = Object.fromEntries(
-      ["local", "renamed", "rename-target", "added", "seeded"].map((name) => [
+      ["local", "renamed", "rename-target", "added", "seeded", "stopped"].map((name) => [
         name,
         join(home, name),
       ]),
@@ -244,6 +245,39 @@ test("every route answers what the contract says", async () => {
     );
     const I = seededCard("Interrupted");
     seeded.attach(seeded.claim(I).id, holder.pid!, home);
+    // On a board of its own with auto-review on: a Review card whose agent review stopped without a verdict, on
+    // unchanged work, so Review again is offered.
+    const SR = seeded.addRepo(repos.stopped, false).id;
+    seeded.setAutoReview(SR, true);
+    seeded.sqlite
+      .prepare("UPDATE boards SET autoReviewEnabledAt=? WHERE id=?")
+      .run("2000-01-01T00:00:00.000Z", SR);
+    const RA = seeded.createCard({
+      title: "Stopped review",
+      body: "Stopped review body",
+      repo: repos.stopped,
+      source: "contract",
+    }).id;
+    const stoppedRun = seeded.claim(RA).id,
+      stoppedTree = join(data, "worktrees", RA);
+    git(repos.stopped, "worktree", "add", "-qb", `topiary/${RA}`, stoppedTree);
+    seeded.attach(stoppedRun, process.pid, stoppedTree);
+    writeFileSync(join(stoppedTree, "stopped.txt"), "work\n");
+    seeded.finish(stoppedRun, "review");
+    seeded.sqlite
+      .prepare(
+        "INSERT INTO auto_review_jobs(cardId, runId, state, startedAt) VALUES (?, ?, 'running', ?)",
+      )
+      .run(RA, stoppedRun, new Date().toISOString());
+    seeded.finishAutoReview(
+      stoppedRun,
+      "needs_human",
+      "The agent reviewer gave no usable verdict",
+      new Integration(seeded, data).reviewFingerprint(seeded.getCard(RA)!),
+      undefined,
+      "The agent review stopped before a verdict",
+      { noVerdict: true },
+    );
     seeded.close();
 
     // The server's own TOPIARY_* settings only: a caller that is itself a Topiary run must not pass its run ID to the fake Pi.
@@ -709,6 +743,24 @@ test("every route answers what the contract says", async () => {
     );
     assert.equal(stale.code, "checklist_stale");
     await hit("POST /api/boards/:board/cards/:card/withdraw", on(S, W.id), 200);
+    // Git cannot finish the snapshot until the same server answers a second request.
+    // A synchronous snapshot would deadlock until the clean filter's failure timeout.
+    writeFileSync(join(repos.stopped, ".git/info/attributes"), "stopped.txt filter=ping\n");
+    git(repos.stopped, "config", "filter.ping.required", "true");
+    git(repos.stopped, "config", "filter.ping.clean", `node -e 'fetch("${base}/api/boards",{signal:AbortSignal.timeout(5000)}).then(r=>{if(!r.ok)process.exit(1);process.stdin.pipe(process.stdout)})'`);
+    const [stopped] = await hit(
+      "GET /api/boards/:board/cards/:card/auto-review",
+      on(SR, RA),
+      200,
+    );
+    assert.equal(stopped.reviewAgain, true);
+    rmSync(join(repos.stopped, ".git/info/attributes"));
+    const again = await hit(
+      "POST /api/boards/:board/cards/:card/review-again",
+      on(SR, RA),
+      202,
+    );
+    assert.equal(again.reviewWait, "agent_review");
     assert.equal(
       (await peek(`/api/boards/${S}/cards`)).find(
         (item: { id: string }) => item.id === I,

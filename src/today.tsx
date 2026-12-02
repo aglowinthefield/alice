@@ -340,11 +340,11 @@ function StaleRow({
           disabled={!!waiting}
           title={
             waiting ||
-            "Start a run that brings the work up to date with main first"
+            "Start a run; Topiary brings the work up to date with main first"
           }
           onClick={() => onRunAgain(card)}
         >
-          Run again on current main
+          Run again
         </Button>
         <Button
           variant="text"

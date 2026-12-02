@@ -7,6 +7,7 @@ import { Integration } from "../server/integration.js";
 import { Worker } from "../server/worker.js";
 import { Readiness } from "../server/readiness.js";
 import { draftPullRequest, readPullRequestRules } from "../server/pr-draft.js";
+import { addSecret } from "../server/secrets.js";
 import type { Run } from "../server/board.js";
 import { semanticTitleProblem, type SemanticTitleRules } from "../src/pr-title.js";
 import { fixture, type Fixture, git, commitArgs } from "./github-pr-fixture.js";
@@ -132,13 +133,15 @@ test("github-pr: a keyed card's title is checked against origin/main's policy at
     const fingerprint = integration.review(f.board.getCard(card.id)!).fingerprint;
     await assert.rejects(integration.openPullRequest(f.board.getCard(card.id)!, fingerprint, f.github), /title "gh-7803\/t1: Add connectable table" would fail config\/pr-title-policy\.json on origin\/main: Title must look like/);
     // Approve fetches first, so a policy that changed on main since the draft is the one checked.
-    landOnOrigin(f, policy(["api"]));
-    await assert.rejects(integration.openPullRequest(f.board.getCard(card.id)!, fingerprint, f.github, { title: "feat(media): add connectable table", body: "Summary" }), /Unknown scope "media"; use one of api/);
+    landOnOrigin(f, " ".repeat(1_100_000) + policy(["api"]));
+    await assert.rejects(integration.openPullRequest(f.board.getCard(card.id)!, fingerprint, f.github), /Could not read the title policy/);
+    landOnOrigin(f, policy(["web  api"]));
+    await assert.rejects(integration.openPullRequest(f.board.getCard(card.id)!, fingerprint, f.github, { title: "feat(media): add connectable table", body: "Summary" }), /Unknown scope "media"; use one of web  api/);
     assert.throws(() => git(f.origin, "rev-parse", "--verify", "-q", `refs/heads/topiary/${card.id}`), "nothing was pushed");
 
-    await integration.openPullRequest(f.board.getCard(card.id)!, fingerprint, f.github, { title: "feat(api): add connectable table", body: "Summary" });
+    await integration.openPullRequest(f.board.getCard(card.id)!, fingerprint, f.github, { title: "feat(web  api): add connectable table", body: "Summary" });
     const [pr] = f.prs();
-    assert.equal(pr.title, "feat(api): add connectable table");
+    assert.equal(pr.title, "feat(web  api): add connectable table");
     assert.match(pr.body, /Opened by Topiary for card `[\w-]+` \(key `gh-7803\/t1`\)/);
   } finally { f.cleanup(); }
 });
@@ -205,13 +208,17 @@ test("github-pr: a kept draft is checked against main's policy as it is now, so 
     const first = await readiness.draft(card);
     assert.deepEqual([first.semantic?.types, first.problem], [["feat"], ""]);
 
-    landOnOrigin(f, JSON.stringify({ types: ["fix"] }));
+    const privateScope = "private-scope-fixture";
+    addSecret(privateScope);
+    landOnOrigin(f, JSON.stringify({ types: ["fix"], scopes: [privateScope] }));
     const fingerprint = integration.review(f.board.getCard(card.id)!).fingerprint;
     await assert.rejects(integration.openPullRequest(f.board.getCard(card.id)!, fingerprint, f.github, first), /Unknown type "feat"; use one of fix/);
     // Reopening the dialog: the kept draft carries the new rules, flags its own title, and accepts a fix title.
     const reopened = await readiness.draft(f.board.getCard(card.id)!);
     assert.equal(drafts, 1, "the kept draft is reused, not redrafted");
     assert.deepEqual(reopened.semantic?.types, ["fix"]);
+    assert.deepEqual(reopened.semantic?.scopes, ["[redacted]"]);
+    await assert.rejects(integration.openPullRequest(f.board.getCard(card.id)!, fingerprint, f.github, { title: `fix(${privateScope}): repair`, body: reopened.body }), (error: Error) => error.message.includes("would fail") && !error.message.includes(privateScope));
     assert.match(reopened.problem, /Unknown type "feat"/);
     assert.equal(semanticTitleProblem("fix: add connectable table", reopened.semantic!), "");
 

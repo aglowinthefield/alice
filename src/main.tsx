@@ -70,6 +70,7 @@ import {
   type Created,
 } from "./api.js";
 import { applyOrder, laneName, moveId } from "./model.js";
+import type { CardsSeen, RepositoryRoot, ServerStatus } from "../shared/api.js";
 import {
   agentPhases,
   emptyAgentModels,
@@ -191,7 +192,7 @@ const unlessSame =
 function ServerHost() {
   const [host, setHost] = useState("");
   useEffect(() => {
-    void api<{ hostname?: string }>("/status")
+    void api<Partial<Pick<ServerStatus, "hostname">>>("/status")
       .then((status) => setHost(status.hostname ?? ""))
       .catch(() => {});
   }, []);
@@ -776,9 +777,11 @@ export function App() {
       return;
     let current = true;
     const timer = setTimeout(() => {
-      void api<{ root: string; hasCommit?: boolean }>(
-        `/repository-root?path=${encodeURIComponent(repoPath)}`,
-      )
+      // Older servers answer without `hasCommit`.
+      void api<
+        Pick<RepositoryRoot, "root"> &
+          Partial<Pick<RepositoryRoot, "hasCommit">>
+      >(`/repository-root?path=${encodeURIComponent(repoPath)}`)
         .then(({ root, hasCommit }) => {
           if (!current) return;
           // Card worktrees start from HEAD, so a repository needs its first commit before it gets a board.
@@ -1428,7 +1431,7 @@ export function App() {
     if (!visit || !boardLoaded || !boardHasNew || ackInFlight.current) return;
     ackInFlight.current = true;
     const target = visit;
-    api<{ cardIds: string[] }>(`/boards/${target}/cards-seen`, {
+    api<CardsSeen>(`/boards/${target}/cards-seen`, {
       method: "POST",
       body: JSON.stringify({ cardIds: loadedCards.current.map((c) => c.id) }),
     })

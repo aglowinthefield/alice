@@ -3,6 +3,8 @@
 // for pull-request mode, say) stay in Board, which also repeats the static checks for its other callers.
 // Zod stays on the server: shared/ and src/ are bundled for the browser, so these live here, not beside the
 // validators in shared/agent-models.ts and shared/shared-caches.ts.
+import { homedir } from "node:os";
+import { isAbsolute, join } from "node:path";
 import { z } from "zod";
 import { agentPhases, modelPattern, thinkingLevels } from "../shared/agent-models.js";
 import { runTimeoutMinutes } from "../shared/run-limits.js";
@@ -15,12 +17,41 @@ import { isWebhookUrl, webhookUrlRule } from "./webhook.js";
 import { maxMachineAgents } from "./repo-limits.js";
 
 export const rule = (error: string) => ({ error });
+/** The description of a length the server measures with `.length`, where JSON Schema's maxLength counts code points. */
+export const utf16Limit = (units: number) => `At most ${units} UTF-16 code units: a character outside the Basic Multilingual Plane, such as most emoji, counts as 2.`;
+/**
+ * docs/openapi.json's pattern for text with something besides whitespace. JavaScript's `\s` is exactly what `trim()`
+ * removes, so it states the `trim() !== ""` refines below, which keep their own issue codes, in a form JSON Schema reads.
+ */
+export const nonBlank = { pattern: "\\S" };
 export const fingerprint = (message: string) => z.string(rule(message)).regex(/^[a-f0-9]{64}$/, rule(message));
 export const cardIds = (message: string) => z.array(z.string(rule(message)), rule(message));
-/** The cards a bulk action (archive, unarchive, purge attachments) applies to. */
-export const cardSelection = z.object({ cardIds: cardIds("cardIds must be an array of card IDs") });
+/** The cards a bulk action (archive, unarchive, purge attachments) applies to. Board checks the count (`selectedCards`). */
+export const cardSelection = z.object({
+  cardIds: cardIds("cardIds must be an array of card IDs").meta({ minItems: 1, description: "1 to 500 card IDs; an ID listed twice counts once." }),
+});
 export const pullNumber = z.string().regex(/^\d{1,9}$/).transform(Number);
-export const repoPath = z.object({ repo: z.string(rule("Repository path is required")).refine(value => value.trim() !== "", rule("Repository path is required")) });
+/**
+ * A repository's root folder. `rootedPath` checks its form; the handler then resolves it and checks it on disk
+ * (`repoRoot` in server/index.ts). The pattern accepts the rooted forms of every platform, trimmed: ~ alone, ~/ or ~\
+ * and a path, a leading / or \, or a drive letter.
+ */
+export const repositoryPath = {
+  pattern: "^\\s*(?:~\\s*|~[\\\\/][\\s\\S]*|[\\\\/][\\s\\S]*|[A-Za-z]:[\\\\/][\\s\\S]*)$",
+  description: "~ for the home folder, a path starting with ~/, or an absolute path; a drive path such as C:\\code or one starting with \\ only on a Windows server. Once trimmed and resolved, it must be the top folder of a Git repository, not a folder inside one.",
+};
+/** A repository path as typed, trimmed and with a leading ~ expanded: the static part of the check, before the disk. */
+export function rootedPath(value: unknown): { input: string; path: string } {
+  if (typeof value !== "string" || !value.trim()) throw new Error("Repository path is required");
+  const input = value.trim();
+  const path = input === "~" ? homedir() : /^~[\\/]/.test(input) ? join(homedir(), input.slice(2)) : input;
+  if (!isAbsolute(path)) throw new Error("Repository path must be absolute or start with ~/");
+  return { input, path };
+}
+export const repoPath = z.object({
+  repo: z.string(rule("Repository path is required")).refine(value => value.trim() !== "", rule("Repository path is required"))
+    .meta(repositoryPath),
+});
 /**
  * A body read by destructuring the fields it names, as these routes always did: any JSON value but null reads as
  * having none of them, so an array or a number is accepted as no options. Other keys pass through unchecked.
@@ -28,10 +59,15 @@ export const repoPath = z.object({ repo: z.string(rule("Repository path is requi
 export const destructured = <S extends z.core.$ZodLooseShape>(shape: S) =>
   z.preprocess(value => value !== null && (typeof value !== "object" || Array.isArray(value)) ? {} : value, z.looseObject(shape));
 
-// One model choice: chats, and each phase of the global and board settings.
+/**
+ * One model choice: chats, and each phase of the global and board settings. The server trims it, then takes it empty
+ * or as a `modelPattern` of at most 200 characters. The document's pattern says the same of the untrimmed text; it
+ * replaces the 200-character limit, which applies after the trim.
+ */
+const paddedModel = "^\\s*(?:[A-Za-z0-9._:/][A-Za-z0-9._:/-]{0,199}\\s*)?$";
 const modelName = (label: string) => {
   const message = rule(`${label}.model must be a Pi model pattern such as anthropic/claude-sonnet-4-5 (maximum 200 characters, no spaces)`);
-  return z.string(message).trim().max(200, message).refine(value => !value || modelPattern.test(value), message);
+  return z.string(message).trim().max(200, message).refine(value => !value || modelPattern.test(value), message).meta({ pattern: paddedModel, maxLength: undefined });
 };
 const thinkingLevel = (label: string) => z.enum(["", ...thinkingLevels], rule(`${label}.thinking must be empty or one of ${thinkingLevels.join(", ")}`));
 const agentModel = (label: string) => z.strictObject({ model: modelName(label).optional(), thinking: thinkingLevel(label).optional() }, rule(`${label} must be an object with model and thinking`));
@@ -44,7 +80,7 @@ const boardAgentModels = z.strictObject({ ...phaseModels, retry: agentModel("age
 export const chatModel = destructured({ model: modelName("chat").optional(), thinking: thinkingLevel("chat").optional() });
 
 const cardText = rule("Title and description are required");
-export const cardFields = z.object({ title: z.string(cardText).max(200, cardText).trim().min(1, cardText), body: z.string(cardText).max(16000, cardText), priority: cardPriority.optional() });
+export const cardFields = z.object({ title: z.string(cardText).max(200, cardText).trim().min(1, cardText).meta(nonBlank), body: z.string(cardText).max(16000, cardText), priority: cardPriority.optional() });
 /** A change sent with `from: "triage"` applies only while the card is still in Triage (a follow-up decided in review). */
 const fromTriage = z.literal("triage", rule("from must be triage")).optional();
 const followUpRule = rule("followUp must hold the follow-up's key and the title you saw");
@@ -57,10 +93,12 @@ const checkedRule = rule("checked must hold the title and body you checked");
 export const cardEdit = cardFields.extend({ from: fromTriage, checked: z.object({ title: z.string(checkedRule), body: z.string(checkedRule) }, checkedRule).optional() });
 const keyRule = rule("Idempotency key must be 1 to 200 characters"), dependsOnRule = rule("dependsOn must be an array of card IDs");
 const uploadsRule = rule("uploads must be an array of upload IDs");
-const idempotencyKey = z.string(keyRule).max(200, keyRule).refine(value => value.trim() !== "", keyRule).nullish();
+const idempotencyKeyValue = z.string(keyRule).max(200, keyRule).refine(value => value.trim() !== "", keyRule).meta(nonBlank);
+const idempotencyKey = idempotencyKeyValue.nullish();
 /** A new card. Its dependencies, Triage choice and uploads are checked only once the idempotency key is known to be new, so a replay still returns the card. */
 export const newCard = cardFields.extend({
-  idempotencyKey,
+  // Board also counts it in UTF-16 code units (`checkIdempotencyKey`).
+  idempotencyKey: idempotencyKey.describe(utf16Limit(200)),
   dependsOn: z.unknown().optional(),
   triage: z.unknown().optional(),
   uploads: z.unknown().optional(),
@@ -69,27 +107,34 @@ export const newCard = cardFields.extend({
 });
 /** Settling a create whose reply was lost: the create's idempotency key, which the handler requires. */
 export const resolveCreate = destructured({ idempotencyKey });
+/** What resolve-create needs to succeed: the key the handler requires. */
+export const resolveCreateRequest = z.object({ idempotencyKey: idempotencyKeyValue });
 export const newCardOnly = z.object({
   triage: z.boolean(rule("triage must be true or false")).optional(),
-  uploads: z.array(z.string(uploadsRule), uploadsRule).max(50, uploadsRule).nullish(),
+  // StagedUploads.take refuses a repeat (`distinctUploads`).
+  uploads: z.array(z.string(uploadsRule), uploadsRule).max(50, uploadsRule)
+    .meta({ uniqueItems: true, description: "Upload IDs from POST /api/boards/{board}/uploads, each once. A create whose idempotency key already made a card returns that card without reading them." }).nullish(),
   dependsOn: z.array(z.string(dependsOnRule).regex(/^[\w-]+$/, dependsOnRule), dependsOnRule).max(50, dependsOnRule).nullish(),
 });
 
 const agentsRule = rule(`Agents at once must be 0 (automatic) or from 1 to ${maxMachineAgents}`);
 const webhookRule = rule(`webhookUrl must be empty or ${webhookUrlRule}`);
-export const settingsPatch = z.object({
+const settingsFields = z.object({
   confirmRunStart: z.boolean(rule("confirmRunStart must be a boolean")).optional(),
   notifyOnReview: z.boolean(rule("notifyOnReview must be a boolean")).optional(),
   cardDetailsLayout: z.enum(["dialog", "side"], rule("cardDetailsLayout must be dialog or side")).optional(),
   theme: z.enum(themeNames, rule(`theme must be one of: ${themeNames.join(", ")}`)).optional(),
   density: z.enum(["compact", "default", "cozy"], rule("density must be compact, default, or cozy")).optional(),
-  webhookUrl: z.string(webhookRule).refine(value => value === "" || isWebhookUrl(value), webhookRule).optional(),
+  webhookUrl: z.string(webhookRule).refine(value => value === "" || isWebhookUrl(value), webhookRule).optional().describe(`Empty, or ${webhookUrlRule}.`),
   webhookFormat: z.enum(["json", "discord"], rule("webhookFormat must be json or discord")).optional(),
   showCardModels: z.boolean(rule("showCardModels must be a boolean")).optional(),
-  telemetryEnabled: z.boolean(rule("telemetryEnabled must be a boolean")).optional(),
+  telemetryEnabled: z.boolean(rule("telemetryEnabled must be a boolean")).optional().describe("true needs TOPIARY_TELEMETRY_ENDPOINT set on the server."),
   maxActiveAgents: z.int(rule("maxActiveAgents must be an integer, 0 for automatic")).min(0, agentsRule).max(maxMachineAgents, agentsRule).optional(),
   agentModels: agentModels.optional(),
-}).refine(input => Object.keys(input).length > 0, rule("Specify a setting to update"));
+});
+/** At least one known setting: unknown keys are dropped before the count, so the document asks for one of the known keys. */
+export const settingsPatch = settingsFields.refine(input => Object.keys(input).length > 0, rule("Specify a setting to update"))
+  .meta({ anyOf: Object.keys(settingsFields.shape).map(key => ({ required: [key] })) });
 
 const pickupRule = rule("Specify any of a boolean autoPickupEnabled, an integer pickupConcurrency, an integer pickupDailyLimit and a pickupCostBudget (USD or null for off)");
 const pickupLimitKeys = ["pickupConcurrency", "pickupDailyLimit", "pickupCostBudget"];
@@ -164,15 +209,19 @@ const boardSettingFields = z.looseObject({
   icon: z.enum(repoIcons, appearanceRule).optional(),
   color: z.enum(Object.keys(repoColors) as [keyof typeof repoColors, ...(keyof typeof repoColors)[]], appearanceRule).optional(),
   agentModels: boardAgentModels.optional(),
-  integration: z.enum(["local", "github-pr"], rule("Integration must be local or github-pr")).optional(),
-  remoteUrl: z.string(alone("remoteUrl", "a string")).optional(),
+  integration: z.enum(["local", "github-pr"], rule("Integration must be local or github-pr")).optional().describe("github-pr needs the board's remote to be a https://github.com/OWNER/REPO link."),
+  // Board checks it (`remoteLink`); the pattern holds its scheme and trimmed length, at most 500 for http: and https:.
+  remoteUrl: z.string(alone("remoteUrl", "a string")).meta({
+    pattern: "^\\s*(?:(?:[Hh][Tt][Tt][Pp]:[\\s\\S]{0,494}|[Hh][Tt][Tt][Pp][Ss]:[\\s\\S]{0,493})\\S\\s*)?$",
+    description: "Empty, or an http:// or https:// URL of at most 500 UTF-16 code units once trimmed, as the WHATWG URL parser reads it. The pattern gives the usual spelling; the server also takes what that parser reads as http: or https:, such as a tab or newline inside the scheme or a control character before it. On a board that integrates through GitHub pull requests it must stay a https://github.com/OWNER/REPO link.",
+  }).optional(),
   autoPickupEnabled: z.boolean(pickupRule).optional(),
   pickupConcurrency: z.int(pickupRule).min(1, concurrencyRule).max(4, concurrencyRule).optional(),
   pickupDailyLimit: z.int(pickupRule).min(0, dailyLimitRule).max(99, dailyLimitRule).optional(),
   pickupCostBudget: z.number(pickupRule).min(0.01, budgetRule).max(10_000, budgetRule).nullable().optional(),
   sharedCaches: z.array(z.enum(cacheNames, { error: issue => `Unknown shared cache ${JSON.stringify(issue.input)}; known caches are ${cacheNames.join(", ")}` }), rule("sharedCaches must be an array of cache names")).optional(),
   pushMainAfterMerge: z.boolean(alone("pushMainAfterMerge", "a boolean")).optional(),
-  autoPullRequestEnabled: z.boolean(alone("autoPullRequestEnabled", "a boolean")).optional(),
+  autoPullRequestEnabled: z.boolean(alone("autoPullRequestEnabled", "a boolean")).optional().describe("true needs a board that integrates through GitHub pull requests."),
   autoMergeEnabled: z.boolean(alone("autoMergeEnabled", "a boolean")).optional(),
   autoReviewMaxFiles: diffLimit("Auto-review file limit", 100_000).optional(),
   autoReviewMaxPatchChars: diffLimit("Auto-review patch size limit", 1_000_000_000).optional(),
@@ -214,15 +263,90 @@ const discussionRule = rule("Write a message of up to 4000 characters, or attach
 export const discussionMessage = z.object({
   attachmentIds: z.array(z.string(attachmentIdsRule).regex(/^[\w-]+$/, attachmentIdsRule), attachmentIdsRule).max(50, attachmentIdsRule).default([]),
   message: z.string(discussionRule).max(4000, discussionRule),
-}).refine(input => input.message.trim() !== "" || input.attachmentIds.length > 0, discussionRule);
+}).refine(input => input.message.trim() !== "" || input.attachmentIds.length > 0, discussionRule)
+  .meta({ anyOf: [{ properties: { message: nonBlank } }, { required: ["attachmentIds"], properties: { attachmentIds: { minItems: 1 } } }] });
 const commentRule = rule("Invalid review comment");
-export const reviewComment = z.object({ fingerprint: fingerprint("Invalid review comment"), path: z.string(commentRule), line: z.int(commentRule), body: z.string(commentRule).max(1000, commentRule).refine(value => value.trim() !== "", commentRule) });
+/** Board checks the path's length and a file comment's line (`reviewCommentInput`); the document carries both. */
+export const reviewComment = z.object({
+  fingerprint: fingerprint("Invalid review comment"),
+  path: z.string(commentRule).meta({ maxLength: 1000, description: `The file's path in the diff, or empty for a comment on the whole card. ${utf16Limit(1000)}` }),
+  line: z.int(commentRule).describe("The line's position in the file's diff, from 1. Ignored for a comment on the whole card."),
+  body: z.string(commentRule).max(1000, commentRule).refine(value => value.trim() !== "", commentRule).meta({ ...nonBlank, description: utf16Limit(1000) }),
+}).meta({ anyOf: [{ properties: { path: { const: "" } } }, { properties: { line: { minimum: 1 } } }] });
 const prRule = rule("Pull request title (up to 250 characters) and body (up to 20,000) are required");
 /** A pull request's title and body, checked on GitHub boards only; a local board's Approve ignores them. */
-export const pullRequestDraft = z.object({ title: z.string(prRule).max(250, prRule).refine(value => value.trim() !== "", prRule), body: z.string(prRule).max(20_000, prRule) });
+export const pullRequestDraft = z.object({ title: z.string(prRule).max(250, prRule).refine(value => value.trim() !== "", prRule).meta(nonBlank), body: z.string(prRule).max(20_000, prRule) });
 const closeRule = rule("note must be text of at most 500 characters");
 export const closeReview = z.object({ reason: z.enum(closeReasons, rule(`reason must be one of ${closeReasons.join(", ")}`)).nullish(), note: z.string(closeRule).max(500, closeRule).nullish(), ...expected }, rule("Expected a JSON object"))
-  .refine(input => !(input.note?.trim() && input.reason == null), rule("A note needs a reason; use reason other for free text"));
+  .refine(input => !(input.note?.trim() && input.reason == null), rule("A note needs a reason; use reason other for free text"))
+  .meta({ anyOf: [{ properties: { note: { anyOf: [{ type: "null" }, { type: "string", pattern: "^\\s*$" }] } } }, { required: ["reason"], properties: { reason: { type: "string" } } }] });
 const humanCheckRule = rule("Send runId, revision, index and ticked");
 /** A tick or untick on the agent review's checklist of checks only a person can do; `revision` is the list the person saw. */
-export const humanCheck = z.object({ runId: z.string(humanCheckRule).regex(/^[\w-]+$/, humanCheckRule), revision: z.int(humanCheckRule), index: z.number(humanCheckRule), ticked: z.boolean(humanCheckRule) });
+export const humanCheck = z.object({
+  runId: z.string(humanCheckRule).regex(/^[\w-]+$/, humanCheckRule),
+  revision: z.int(humanCheckRule),
+  // Board checks it (`checkIndex`), and that the review has that many checks.
+  index: z.number(humanCheckRule).meta({ type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: "The check's position in the review's list, from 0." }),
+  ticked: z.boolean(humanCheckRule),
+});
+
+type ApproveChecks = { review(value: unknown): { fingerprint: string }; pullRequest(value: unknown): { title: string; body: string } };
+/**
+ * What an Approve asks for, read as its handler reads it after the card lookup. `agentApproved: true` approves what
+ * the agent reviewer saw, whatever else is sent. Otherwise it needs the reviewed diff's fingerprint, and on a GitHub
+ * board the pull request's title and body when either is sent; a local board ignores them.
+ */
+export function approveRequest(integration: "local" | "github-pr", input: { agentApproved?: unknown; title?: unknown; body?: unknown }, check: ApproveChecks):
+  { agentApproved: true } | { fingerprint: string; draft?: { title: string; body: string } } {
+  if (input.agentApproved === true) return { agentApproved: true };
+  const { fingerprint } = check.review(input);
+  if (integration !== "github-pr" || (input.title === undefined && input.body === undefined)) return { fingerprint };
+  return { fingerprint, draft: check.pullRequest({ title: input.title, body: input.body }) };
+}
+
+// Query parameters. Handlers read these with the functions below; server/contract.ts documents each one, and
+// tests/openapi.test.ts checks that the two agree on examples.
+// The document's patterns for the decimals Number() reads below: surrounding whitespace, a sign, leading zeros and a
+// fraction of zeros. Each quantifier meets only characters the next one cannot take, so a long refused value fails fast.
+const decimal = (digits: string) => `\\+?${digits}(?:\\.0*)?`;
+/** `?days=` of GET /api/stats: whole days from 1 to 3650, or all. */
+export const statsDays = `^(?:all|\\s*${decimal("0*(?:[1-9]\\d{0,2}|[12]\\d{3}|3[0-5]\\d{2}|36[0-4]\\d|3650)")}\\s*)$`;
+/**
+ * `?after=` of GET /api/logs: empty, any spelling of zero (-0 and .0 included), or a whole number of up to 308
+ * digits, which a finite Number always holds.
+ */
+export const logsAfterPattern = `^\\s*(?:(?:${decimal("(?:0+(?:[1-9]\\d{0,307})?|[1-9]\\d{0,307})")}|[+-]?\\.0+|-0+(?:\\.0*)?)\\s*)?$`;
+/** What the document's patterns leave out of Number(), which the server uses to read both. */
+export const numberRule = "The server reads it with JavaScript's Number(), so it also takes exponent (3e1), hexadecimal (0x1e), binary and octal forms of the same whole numbers, and a decimal Number() rounds to one, such as 30.0000000000000001.";
+/** The stats range: null for all time, 30 days when absent. Any spelling Number() reads as a whole number in range is accepted. */
+export function statsRange(value: string | null): number | null {
+  const range = value ?? "30", days = range === "all" ? null : Number(range);
+  if (days !== null && (!Number.isInteger(days) || days < 1 || days > 3650)) throw new Error("days must be a whole number from 1 to 3650, or all");
+  return days;
+}
+/** `?after=` of GET /api/logs: the last sequence number the caller has, 0 when absent. */
+export function logsAfter(value: string | null): number {
+  const after = Number(value ?? 0);
+  if (!Number.isInteger(after) || after < 0) throw new Error("after must be a whole number");
+  return after;
+}
+/** `?name=` of a raw upload: the file's name, not blank and at most 255 UTF-16 code units. */
+export function uploadName(value: string | null): string {
+  const name = value ?? "";
+  if (!name.trim() || name.length > 255) throw new Error("Name the file with ?name= (up to 255 characters)");
+  return name;
+}
+/** A raw upload's media type: its Content-Type without parameters, lower-cased, or application/octet-stream when there is none. */
+export const mediaType = /^[\w.+-]+\/[\w.+-]+$/;
+export function uploadType(header: string | undefined): string {
+  const type = (header ?? "").split(";")[0].trim().toLowerCase() || "application/octet-stream";
+  if (!mediaType.test(type)) throw new Error("Content-Type must be a media type such as image/png");
+  return type;
+}
+/** `?path=` of GET /api/path-suggestions: at most 1024 UTF-16 code units. */
+export const maxSuggestedPath = 1024;
+export function suggestedPath(value: string | null): string {
+  const input = value ?? "";
+  if (input.length > maxSuggestedPath) throw new Error("Path is too long");
+  return input;
+}

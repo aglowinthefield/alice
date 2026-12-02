@@ -9194,6 +9194,24 @@
               "null"
             ]
           },
+          "pidStart": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "eventsOffset": {
+            "type": "number"
+          },
+          "heldOutput": {
+            "type": "number"
+          },
+          "followState": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "worktree": {
             "type": [
               "string",
@@ -9355,6 +9373,10 @@
           "attempt",
           "status",
           "pid",
+          "pidStart",
+          "eventsOffset",
+          "heldOutput",
+          "followState",
           "worktree",
           "sessionId",
           "output",

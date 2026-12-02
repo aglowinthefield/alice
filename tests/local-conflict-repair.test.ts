@@ -100,7 +100,7 @@ printf '%s\\n' '{"type":"agent_settled","aborted":false}'
     mainChange() { writeFileSync(join(repo, "README.md"), "main change\n"); commit(repo, "main change"); },
     approve: (card: Card) => integration.approve(fresh(card), integration.review(fresh(card)).fingerprint),
     notes: (card: Card) => board.listCardEvents(card.id).map(event => event.reason).filter(Boolean),
-    async close() { await worker.drain(); await integration.dependentUpdatesSettled(); board.close(); rmSync(dir, { recursive: true, force: true }); },
+    async close() { await worker.shutdown(); await integration.dependentUpdatesSettled(); board.close(); rmSync(dir, { recursive: true, force: true }); },
   };
 }
 

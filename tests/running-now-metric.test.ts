@@ -83,7 +83,8 @@ async function reviewCard(home: string, repo: string, pi: string, setUp: (board:
     board.setStatus(card.id, "ready");
     const worker = new Worker(board, data, pi);
     const run = worker.start(board.getCard(card.id)!);
-    await worker.drain();
+    // A card run's shim outlives a drain, so this waits for the run itself.
+    await waitFor(() => worker.activeCount === 0);
     assert.equal(board.getRun(run.id)?.status, "review", board.getRun(run.id)?.error ?? "");
     return { boardId: repoBoard.id, cardId: card.id };
   } finally { board.close(); }
@@ -117,7 +118,7 @@ test("a run going now has one Running now series, gone once the run finishes", a
   } finally {
     // Let Pi exit before its directory goes, even when an assertion failed.
     writeFileSync(gate, "");
-    await worker.drain();
+    await worker.shutdown();
     board.close();
     rmSync(dir, { recursive: true, force: true });
   }

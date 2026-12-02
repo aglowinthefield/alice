@@ -36,13 +36,16 @@ export function addEnvSecrets(env: NodeJS.ProcessEnv = process.env): void {
   for (const [name, value] of Object.entries(env)) if (secretName.test(name)) addSecret(value);
 }
 
+/** Every secret `redact` hides, so a run's shim can hide the same ones in what it writes. */
+export function knownSecrets(): string[] { return [...known]; }
+
 export function redact(text: string): string {
   for (const secret of known) if (text.includes(secret)) text = text.replaceAll(secret, redacted);
   return text;
 }
 
 /**
- * `value` with every string in its arrays, plain objects and errors (message, stack, cause, custom fields) redacted,
+ * `value` with every string in its arrays, plain objects (keys too) and errors (message, stack, cause, custom fields) redacted,
  * copying only what changed. Use it before JSON or console formatting, which escapes quotes and newlines so the
  * formatted text no longer contains the secret. Other objects, and a cycle back to an enclosing value, come back as is.
  */
@@ -66,8 +69,9 @@ function redactObject<T extends object>(value: T, seen: WeakSet<object>): T {
     return copy as T;
   }
   if ([Object.prototype, null].includes(Object.getPrototypeOf(value))) {
-    const entries = Object.entries(value), safe = entries.map(([key, item]) => [key, redactValue(item, seen)] as const);
-    return safe.some(([, item], index) => item !== entries[index][1]) ? Object.fromEntries(safe) as T : value;
+    // Keys too: a tool call's arguments can name a file or header after a secret.
+    const entries = Object.entries(value), safe = entries.map(([key, item]) => [redact(key), redactValue(item, seen)] as const);
+    return safe.some(([key, item], index) => key !== entries[index][0] || item !== entries[index][1]) ? Object.fromEntries(safe) as T : value;
   }
   return value;
 }
@@ -78,6 +82,11 @@ function redactObject<T extends object>(value: T, seen: WeakSet<object>): T {
  */
 export function redactedTail(text: string, max: number): string {
   return redact(text).slice(-max);
+}
+
+/** The first `max` characters of `text`, redacted before the cut so no part of a secret is kept. */
+export function redactedHead(text: string, max: number): string {
+  return redact(text).slice(0, max);
 }
 
 /** How many trailing characters of `text` could be the start of a secret still being written. */

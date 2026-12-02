@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { chromium } from "playwright";
-import { createServer } from "vite";
+import { createServer } from "./vite.js";
 
 test("every repo in the sidebar shows one condensed row of backlog, in progress and review counts", async () => {
   const server = await createServer({

@@ -1,4 +1,4 @@
-// Request schemas for the API routes in server/index.ts. They describe the wire: field types, enums, patterns, ranges and
+// Request schemas for the API routes in server/contract.ts. They describe the wire: field types, enums, patterns, ranges and
 // structure, each with the message the hand-written check before it gave. Rules that read the board (a GitHub remote
 // for pull-request mode, say) stay in Board, which also repeats the static checks for its other callers.
 // Zod stays on the server: shared/ and src/ are bundled for the browser, so these live here, not beside the
@@ -158,8 +158,7 @@ const oneSettingGroup = (input: unknown, ctx: z.RefinementCtx) => {
   const refused = group.check?.(input);
   if (refused) ctx.addIssue({ code: "custom", message: refused.message, path: [refused.field] });
 };
-// Unknown keys stay, so verificationCommand reaches the handler untouched.
-export const boardSettings = z.unknown().superRefine(oneSettingGroup).pipe(z.looseObject({
+const boardSettingFields = z.looseObject({
   runTimeoutMinutes: z.int(timeoutRule).min(runTimeoutMinutes.min, timeoutRule).max(runTimeoutMinutes.max, timeoutRule).optional(),
   runCostLimit: z.number(costLimitRule).min(0.01, costLimitRule).max(10_000, costLimitRule).nullable().optional(),
   icon: z.enum(repoIcons, appearanceRule).optional(),
@@ -181,6 +180,31 @@ export const boardSettings = z.unknown().superRefine(oneSettingGroup).pipe(z.loo
   limitsEnabled: z.boolean(alone("limitsEnabled", "a boolean")).optional(),
   autoReviewConcurrency: z.int(alone("autoReviewConcurrency", "an integer from 1 to 4")).min(1, reviewConcurrencyRule).max(4, reviewConcurrencyRule).optional(),
   autoReviewEnabled: z.boolean(alone("autoReviewEnabled", "a boolean")).optional(),
+});
+// Unknown keys stay, so verificationCommand reaches the handler untouched.
+export const boardSettings = z.unknown().superRefine(oneSettingGroup).pipe(boardSettingFields);
+/**
+ * A board settings request as docs/openapi.json describes it, from the groups `oneSettingGroup` checks: one group per
+ * request, with every key the group requires, a lone key required, and at least one key of a group of optional keys.
+ * Auto-pickup's toggle goes alone, its limits go without it, or both go together marked `autoPickupToggle: true`.
+ */
+const settingsRequest = (title: string, keys: readonly string[], required: readonly string[], extra: z.core.$ZodLooseShape = {}) => {
+  const fields: Record<string, z.ZodType> = boardSettingFields.shape;
+  const shape = Object.fromEntries(keys.map(key => [key, key === "verificationCommand"
+    ? z.unknown().optional().meta({ deprecated: true, description: "Ignored; older clients send it with autoReviewEnabled." })
+    : required.includes(key) ? (fields[key] as z.ZodOptional).unwrap() : fields[key]]));
+  const request = z.strictObject({ ...shape, ...extra }).meta({ title });
+  return required.length || Object.keys(extra).length ? request : request.meta({ title, minProperties: 1 });
+};
+export const boardSettingsRequest = z.union(settingGroups.flatMap(group => {
+  if (group.name === "pickup") return [
+    settingsRequest("pickup toggle", ["autoPickupEnabled"], ["autoPickupEnabled"]),
+    settingsRequest("pickup limits", pickupLimitKeys, []),
+    settingsRequest("pickup toggle with limits", ["autoPickupEnabled", ...pickupLimitKeys], ["autoPickupEnabled"], { autoPickupToggle: z.literal(true) }),
+  ];
+  const named = group.keys.filter(key => key !== "verificationCommand");
+  const required: readonly string[] = "required" in group ? group.required : named.length === 1 ? named : [];
+  return [settingsRequest(group.name, group.keys, required)];
 }));
 
 const viewRule = rule("Send a viewer id, whether it is looking, and the update's revision");

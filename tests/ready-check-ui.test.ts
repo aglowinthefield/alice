@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { chromium, type Page } from "playwright";
-import { createServer } from "vite";
+import { createServer } from "./vite.js";
 
 const plain = "Rename `fooBar` to `fooBaz` in `server/board.ts`.\n\n## Acceptance\n- Tests cover the rename.";
 const card = (id: string, body: string) => ({ id, title: `${id} card`, body, repo: "/tmp/repo", source: "manual", status: "triage",

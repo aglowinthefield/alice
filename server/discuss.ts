@@ -14,7 +14,7 @@ export function discussionPrompt(card: Card, run: Run | undefined, history: Disc
     "Answer questions, explain what was done and why, and suggest next steps. You may read files and run read-only commands to check facts.",
     "Do NOT edit, create or delete files, commit, push, or change the card. If the operator wants changes, tell them to request changes or run the card again.",
     `Card: ${card.title} (status: ${card.status})`,
-    card.body.trim() ? `Card description:\n${card.body.slice(0, 4000)}` : "",
+    card.body.trim() ? `Card description:\n${card.body}` : "",
     run ? `Latest attempt: #${run.attempt}, ${run.status}${run.error ? `, error: ${run.error.slice(0, 500)}` : ""}` : "No attempt has run yet.",
     run?.report ? `Latest attempt's final report:\n${run.report.slice(0, 6000)}` : "",
     files,

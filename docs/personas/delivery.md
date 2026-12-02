@@ -23,6 +23,12 @@ What this domain refuses. Each id is written in full as `delivery/I1` elsewhere.
 ## Proposed invariants
 
 - One card has at most one open pull request. A squash merge on GitHub once led to a duplicate (card bf84a44b); promote once sync refuses to open a second.
+- Discrepancy with I1, shipped in #163: Topiary's automatic repair of a local card's conflict with main can merge into local main without any human Approve.
+  - `Integration.checkReviewConflict` starts the repair run after another card merges, before a person has approved anything.
+  - `Integration.mergeRepairedConflict` merges it once the agent reviewer approves with no checks for a person, if the repair changed only conflicted files.
+  - Proposed exception to I1: allow that merge only under those conditions. A person decides whether to accept it or remove the behaviour; see [the lifecycle plan](../lifecycle.md), row L40.
+- One push to a card's branch at a time: every push path takes one hold per card, which refuses a second push, a run start and a close. Promote once a test runs two pushes on one card at once; see [the lifecycle plan](../lifecycle.md) (rule N3).
+- Topiary removes a card's worktree and branch only when the merge contains their current work (clean worktree, head and branch tip inside the merged PR's head). Promote once a test merges an older PR after a newer run; see [the lifecycle plan](../lifecycle.md) (rule N8).
 
 ## Standing questions
 

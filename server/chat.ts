@@ -6,11 +6,11 @@ import { settledReply } from "./agent.js";
 import { piModelArgs } from "../shared/agent-models.js";
 import { publishChatImages } from "./chat-images.js";
 import { pendingSecretLength, redact, redactedTail, redactValue } from "./secrets.js";
-import type { Board, Card, Chat, ChatMessage, ChatPart, RepoBoard } from "./board.js";
+import type { Board, Card, ChatMessage, ChatPart, RepoBoard } from "./board.js";
 
 /** The reply being written: the parts so far. Null when the chat is idle. */
-export type ChatLive = { startedAt: string; parts: ChatPart[] } | null;
-export type ChatEvent = { type: "live"; live: ChatLive } | { type: "message"; message: ChatMessage } | { type: "chat"; chat: Chat };
+export type { ChatEvent, ChatLive } from "../shared/api.js";
+import type { ChatEvent, ChatLive } from "../shared/api.js";
 
 /**
  * Live parts reach the UI before they are stored, so they are redacted here too. The part still being written also

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { chromium, type Locator, type Page } from "playwright";
 import { createServer as createHttpServer } from "node:http";
-import { createServer } from "vite";
+import { createServer } from "./vite.js";
 
 /**
  * Press Escape once the confirm dialog owns it. React focuses Cancel (autoFocus) before Radix registers the dialog's

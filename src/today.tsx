@@ -3,17 +3,12 @@ import { Eye } from "lucide-react";
 import { Badge } from "./components/ui/badge";
 import { Button } from "./components/ui/button";
 import { ListRow } from "./components/ui/card";
-import {
-  Bubble,
-  Display,
-  EmptyState,
-  Figure,
-  SmallPrint,
-} from "./components/ui/drawn";
+import { Display, EmptyState, SmallPrint } from "./components/ui/drawn";
 import { Checkbox } from "./components/ui/checkbox";
 import { Input, Select } from "./components/ui/input";
-import { Circled } from "./components/ui/pen-mark";
+import { Circled, PenMark } from "./components/ui/pen-mark";
 import { cn } from "./lib/utils";
+import { Grow } from "./grow.js";
 import { CardDraft, date, type Created } from "./api.js";
 import { formatCost } from "./usage.js";
 import { repoName } from "./repo-appearance.js";
@@ -32,7 +27,6 @@ import {
   isStaleReview,
   reviewAgeDays,
 } from "./stale-review.js";
-import topiaryLine from "./topiary-line.png";
 
 /** Review cards past their board's stale threshold, oldest first: what the daily push digest lists. */
 const staleReviewCards = (cards: Card[], boards: Board[], now = Date.now()) =>
@@ -66,10 +60,8 @@ type Props = {
   onCapture: (attempt: () => Promise<Created>) => Promise<Created | null>;
 };
 
-// Topiary and her bubble stand to the right once the page is wide enough that they cover nothing; the column leaves them room.
-export const wide = "@min-[64rem]:block";
-const column =
-  "relative z-10 w-full max-w-[640px] @min-[64rem]:w-[min(640px,calc(100%-300px))]";
+// Capture keeps a form's width; the sections fill their column.
+const column = "w-full max-w-[640px]";
 
 /** A card's short name for Topiary to say: its leading ID (SIL-912, gh-6638/t1) or its quoted title. */
 const shortName = (card: Card) =>
@@ -98,17 +90,10 @@ export function Today({
   const spent = boards.reduce((sum, board) => sum + (board.cost24h ?? 0), 0);
   const today = new Date();
   const oldest = stale[0];
+  // Stale cards are listed with their actions above, so Needs you lists the rest.
+  const waiting = attention.filter((card) => !stale.includes(card));
   return (
-    <div className="@container relative min-h-[calc(100vh_-_var(--titlebar-h))] overflow-hidden px-6 py-10 lg:pl-14">
-      <Figure
-        src={topiaryLine}
-        label="Topiary"
-        fade={["left"]}
-        className={cn(
-          "absolute top-8 -right-24 hidden h-[840px] w-[500px]",
-          wide,
-        )}
-      />
+    <div className="@container min-h-[calc(100vh_-_var(--titlebar-h))] px-6 py-10 lg:pl-14">
       <SmallPrint>
         {today.toLocaleDateString("en", { weekday: "short" })}{" "}
         {today.toLocaleDateString("en-CA")}
@@ -130,74 +115,89 @@ export function Today({
         </span>
       </p>
       {oldest && (
-        <Bubble
-          className={cn("absolute top-10 right-[300px] hidden w-[330px]", wide)}
-        >
+        <p className="mt-3 text-pen">
           {shortName(oldest)} has waited {days(reviewAgeDays(oldest) ?? 0)}.
-          <br />
           Approve it, or close it?
-        </Bubble>
+        </p>
       )}
       <Capture boards={boards} onCapture={onCapture} />
-      {stale.length > 0 && (
-        <Section title="Stale in review" count={stale.length}>
-          <ul className="bg-paper">
-            {stale.map((card, index) => (
-              <StaleRow
-                key={card.id}
-                card={card}
-                oldest={index === 0}
-                threshold={
-                  boards.find((item) => item.repo === card.repo)
-                    ?.staleReviewDays ?? defaultStaleReviewDays
-                }
+      {/* What needs you on the left; what is happening now and what landed on the right, or below on a narrow page. */}
+      <div className="grid max-w-[1240px] gap-x-12 @min-[64rem]:grid-cols-[minmax(0,1fr)_minmax(16rem,22rem)]">
+        <div className="min-w-0">
+          {stale.length > 0 && (
+            <Section title="Stale in review" count={stale.length}>
+              <ul className="bg-paper">
+                {stale.map((card, index) => (
+                  <StaleRow
+                    key={card.id}
+                    card={card}
+                    oldest={index === 0}
+                    threshold={
+                      boards.find((item) => item.repo === card.repo)
+                        ?.staleReviewDays ?? defaultStaleReviewDays
+                    }
+                    onOpen={onOpen}
+                    onApprove={onApprove}
+                    onRunAgain={onRunAgain}
+                    onClose={onClose}
+                  />
+                ))}
+              </ul>
+            </Section>
+          )}
+          <Section title="Needs you" count={waiting.length}>
+            {reviews > 0 && (
+              <Button className="mt-2 mb-1" onClick={onReview}>
+                <Eye aria-hidden /> Review {reviews}{" "}
+                {reviews === 1 ? "card" : "cards"}
+              </Button>
+            )}
+            {/* With no boards, setup stands in for Today, so an empty list here means a quiet day. */}
+            {attention.length === 0 && (
+              <EmptyState mark="tick">Nothing needs you.</EmptyState>
+            )}
+            <CardList
+              cards={waiting}
+              onOpen={onOpen}
+              label={(card) => needsYouLabels[card.status] ?? card.status}
+            />
+          </Section>
+          {approved.length > 0 && (
+            <Section title="Agent approved" count={approved.length}>
+              <CardList
+                cards={approved}
                 onOpen={onOpen}
-                onApprove={onApprove}
-                onRunAgain={onRunAgain}
-                onClose={onClose}
+                label={() => "Approve"}
               />
-            ))}
-          </ul>
-        </Section>
-      )}
-      <Section title="Needs you" count={attention.length}>
-        {reviews > 0 && (
-          <Button className="mt-2 mb-1" onClick={onReview}>
-            <Eye aria-hidden /> Review {reviews}{" "}
-            {reviews === 1 ? "card" : "cards"}
-          </Button>
-        )}
-        {/* With no boards, setup stands in for Today, so an empty list here means a quiet day. */}
-        {attention.length === 0 && (
-          <EmptyState mark="tick">Nothing needs you.</EmptyState>
-        )}
-        <CardList
-          cards={attention}
-          onOpen={onOpen}
-          label={(card) => needsYouLabels[card.status] ?? card.status}
-        />
-      </Section>
-      {approved.length > 0 && (
-        <Section title="Agent approved" count={approved.length}>
-          <CardList cards={approved} onOpen={onOpen} label={() => "Approve"} />
-        </Section>
-      )}
-      {running.length > 0 && (
-        <Section title="In progress" count={running.length}>
-          <CardList
-            cards={running}
-            onOpen={onOpen}
-            label={(card) =>
-              card.reviewWait ? reviewWaitText(card) : "Started"
-            }
-          />
-        </Section>
-      )}
-      {finished.length > 0 && (
-        <Section title="Finished since your last visit" count={finished.length}>
-          <CardList cards={finished} onOpen={onOpen} label={() => "Done"} />
-        </Section>
-      )}
+            </Section>
+          )}
+        </div>
+        <div className="min-w-0">
+          <Section title="In progress" count={running.length}>
+            {running.length === 0 && (
+              <p className="py-2.5 text-sm text-ink-muted">Nothing running.</p>
+            )}
+            <CardList
+              cards={running}
+              onOpen={onOpen}
+              label={(card) =>
+                card.reviewWait ? reviewWaitText(card) : "Started"
+              }
+              mark={(card) =>
+                card.status === "running" && <Grow offset={spread(card.id)} />
+              }
+            />
+          </Section>
+          {finished.length > 0 && (
+            <Section
+              title="Finished since your last visit"
+              count={finished.length}
+            >
+              <CardList cards={finished} onOpen={onOpen} label={() => "Done"} />
+            </Section>
+          )}
+        </div>
+      </div>
     </div>
   );
 }
@@ -214,7 +214,7 @@ export function Section({
 }) {
   const id = `today-${title.toLowerCase().replace(/\W+/g, "-")}`;
   return (
-    <section aria-labelledby={id} className={cn(column, "mt-9")}>
+    <section aria-labelledby={id} className="mt-9">
       <div className="small-print mb-1 flex items-center gap-3">
         <h2 id={id}>{title}</h2>
         <i aria-hidden="true" className="flex-1 border-t border-ink" />
@@ -237,14 +237,21 @@ function OpenTitle({ card, onOpen }: { card: Card; onOpen: Props["onOpen"] }) {
   );
 }
 
+// A card's place in the grow loop, from its ID, so running cards side by side grow out of step.
+const spread = (id: string) =>
+  [...id].reduce((sum, char) => (sum * 31 + char.charCodeAt(0)) % 997, 0) / 997;
+
 function CardList({
   cards,
   onOpen,
   label,
+  mark,
 }: {
   cards: Card[];
   onOpen: Props["onOpen"];
   label: (card: Card) => string;
+  /** Drawn before the title, such as the grow mark on a running card. */
+  mark?: (card: Card) => ReactNode;
 }) {
   if (!cards.length) return null;
   return (
@@ -252,7 +259,12 @@ function CardList({
       {cards.map((card) => (
         <li key={card.id}>
           <ListRow
-            title={<OpenTitle card={card} onOpen={onOpen} />}
+            title={
+              <span className="flex items-start gap-2">
+                {mark?.(card)}
+                <OpenTitle card={card} onOpen={onOpen} />
+              </span>
+            }
             meta={
               <span className="flex flex-wrap items-center gap-x-1.5">
                 {repoName(card.repo)} ·
@@ -290,53 +302,54 @@ function StaleRow({
   // Approve and a new run wait while an agent, CI or GitHub still has the card; Close never does.
   const waiting = card.reviewWait ? reviewWaitText(card) : "";
   return (
-    <li>
-      <ListRow
-        // A pen star marks a card twice past its board's stale threshold.
-        starred={age >= threshold * 2}
-        title={<OpenTitle card={card} onOpen={onOpen} />}
-        meta={
-          <>
-            {repoName(card.repo)} ·{" "}
-            <Circled on={oldest}>
-              <b className="text-ink">{age}d</b>
-            </Circled>{" "}
-            in review{waiting && ` · ${waiting}`}
-          </>
-        }
-        actions={
-          <>
-            <Button
-              variant="row"
-              size="sm"
-              disabled={!!waiting}
-              title={waiting || "Open the review to approve it"}
-              onClick={() => onApprove(card)}
-            >
-              Approve
-            </Button>
-            <Button
-              size="sm"
-              disabled={!!waiting}
-              title={
-                waiting ||
-                "Start a run that brings the work up to date with main first"
-              }
-              onClick={() => onRunAgain(card)}
-            >
-              Run again on current main
-            </Button>
-            <Button
-              variant="text"
-              size="sm"
-              title="Close without merging"
-              onClick={() => onClose(card)}
-            >
-              Close
-            </Button>
-          </>
-        }
-      />
+    // Two lines a card: the title over its age, with the actions at the right (below on a narrow column).
+    <li className="relative flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 border-b border-hairline py-2">
+      {/* A pen star marks a card twice past its board's stale threshold. */}
+      {age >= threshold * 2 && (
+        <PenMark mark="star" className="absolute top-2.5 -left-6 size-4" />
+      )}
+      <div className="min-w-0 flex-[1_1_16rem]">
+        <div className="text-sm leading-snug font-medium">
+          <OpenTitle card={card} onOpen={onOpen} />
+        </div>
+        <div className="small-print mt-1 text-ink-muted">
+          {repoName(card.repo)} ·{" "}
+          <Circled on={oldest}>
+            <b className="text-ink">{age}d</b>
+          </Circled>{" "}
+          in review{waiting && ` · ${waiting}`}
+        </div>
+      </div>
+      <div className="flex shrink-0 items-center gap-2">
+        <Button
+          variant="row"
+          size="sm"
+          disabled={!!waiting}
+          title={waiting || "Open the review to approve it"}
+          onClick={() => onApprove(card)}
+        >
+          Approve
+        </Button>
+        <Button
+          size="sm"
+          disabled={!!waiting}
+          title={
+            waiting ||
+            "Start a run that brings the work up to date with main first"
+          }
+          onClick={() => onRunAgain(card)}
+        >
+          Run again on current main
+        </Button>
+        <Button
+          variant="text"
+          size="sm"
+          title="Close without merging"
+          onClick={() => onClose(card)}
+        >
+          Close
+        </Button>
+      </div>
     </li>
   );
 }

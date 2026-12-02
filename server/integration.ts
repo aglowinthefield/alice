@@ -8,7 +8,7 @@ import { Board, RunLimitError, type Card } from "./board.js";
 import { loopGuards } from "./repo-limits.js";
 import { mergesLocally } from "../shared/card-state.js";
 import { boardGithubRepo, fetchOrigin, type GitHub, postPullRequestComment, updatePullRequestStatus } from "./github.js";
-import { cardTitle, pullRequestBody, readPullRequestRules } from "./pr-draft.js";
+import { cardTitle, pullRequestBody, readPullRequestRules, type DraftDiff } from "./pr-draft.js";
 import { semanticTitleProblem } from "../src/pr-title.js";
 import { githubMarkdown } from "./github-markdown.js";
 import { githubRepo } from "./github-url.js";
@@ -16,11 +16,17 @@ import { commitIdentityArgs } from "./git-identity.js";
 import { behindOriginMessage, compareWithOriginMain, fetchOriginBestEffort, hasOrigin, syncMainWithOrigin } from "./origin.js";
 import { redact, redactedTail } from "./secrets.js";
 
+/** Git printed more than the call's buffer holds. Node then reports no stderr, so the output must not become the message. */
+class GitOutputTooLarge extends Error {}
+const overflowed = (error: unknown) => ["ENOBUFS", "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"].includes((error as { code?: string }).code ?? "");
+const tooLarge = (args: string[], maxBuffer: number) => new GitOutputTooLarge(`git ${args[0]} printed more than ${Math.round(maxBuffer / 1024 / 1024)} MB`);
+const reviewTooLarge = "Review diff exceeds 2 MB; inspect the worktree outside Topiary";
 function gitCommand(site: string, repo: string, args: string[], index?: string, raw = false, maxBuffer = 8 * 1024 * 1024): string {
   try {
     const output = execFileSync(site, "git", ["-C", repo, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: index ? { ...process.env, GIT_INDEX_FILE: index } : process.env, maxBuffer });
     return raw ? output : output.trim();
   } catch (error) {
+    if (overflowed(error)) throw tooLarge(args, maxBuffer);
     const result = error as { stderr?: Buffer; stdout?: Buffer };
     const detail = (result.stderr?.toString() || result.stdout?.toString() || "Git command failed").trim();
     const operation = args[0] === "-c" ? args.find(arg => arg === "merge" || arg === "commit") ?? "git" : args[0];
@@ -36,12 +42,29 @@ function gitCommandAsync(repo: string, args: string[], raw = false, index?: stri
   return new Promise((resolve, reject) => {
     execFile("git", ["-C", repo, ...args], { encoding: "utf8", maxBuffer: 8 * 1024 * 1024, env: index ? { ...process.env, GIT_INDEX_FILE: index } : process.env }, (error, stdout, stderr) => {
       if (!error) return resolve(raw ? stdout : stdout.trim());
+      if (overflowed(error)) return reject(tooLarge(args, 8 * 1024 * 1024));
       const detail = (stderr || stdout || "Git command failed").trim();
       reject(Object.assign(new Error(`${args[0]} failed: ${detail.slice(0, 4000)}`), { status: typeof error.code === "number" ? error.code : undefined }));
     });
   });
 }
 const readGit = (repo: string, ...args: string[]) => gitCommandAsync(repo, args);
+/** The first `chars` characters of a Git command's output. Stops Git once it has them, so a huge diff is never held whole. */
+function gitHeadAsync(repo: string, args: string[], chars: number): Promise<{ text: string; truncated: boolean }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn("git", ["-C", repo, ...args], { stdio: ["ignore", "pipe", "pipe"] });
+    let text = "", stderr = "", truncated = false;
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      if (truncated) return;
+      text += chunk;
+      if (text.length > chars) { truncated = true; text = text.slice(0, chars); child.kill(); }
+    });
+    child.stderr.on("data", chunk => { stderr = (stderr + String(chunk)).slice(-4000); });
+    child.once("error", reject);
+    child.once("close", code => truncated || code === 0 ? resolve({ text, truncated }) : reject(new Error(`${args[0]} failed: ${stderr.trim() || "Git command failed"}`)));
+  });
+}
 async function isAncestorAsync(repo: string, ancestor: string, descendant: string): Promise<boolean> {
   try { await readGit(repo, "merge-base", "--is-ancestor", ancestor, descendant); return true; }
   catch (error) { if ((error as { status?: number }).status === 1) return false; throw error; }
@@ -123,7 +146,8 @@ function worktreeProblem(facts: WorktreeFacts, repo: string, worktree: string, c
  * `base` (see `Integration.ownBase`, empty when Git cannot tell) and `tree` are kept with a hand-off for `onlyMainMoved` later.
  */
 export type ReviewSummary = { fingerprint: string; work: string; paths: string[]; patchChars: number | null; unsupported: boolean; base: string; tree: string };
-export type ReviewDiff = { fingerprint: string; files: { path: string; patch: string }[] };
+export type { ReviewDiff } from "../shared/api.js";
+import type { LocalMerge, MainRecovery, PushProgress, ReviewDiff } from "../shared/api.js";
 /** `approve`'s `checkMerge` refused the prepared merge; main did not move. */
 class MergeCheckError extends Error {}
 export class IntegrationConflictError extends Error {
@@ -137,10 +161,6 @@ function hasCommit(site: string, repo: string, rev: string) {
   try { execFileSync(site, "git", ["-C", repo, "rev-parse", "--verify", "--quiet", `${rev}^{commit}`], { stdio: "ignore" }); return true; }
   catch { return false; }
 }
-/** A Done card Topiary merged into local main, offered as "Publish as PR". `blocker` says why it cannot be published. */
-export type LocalMerge = { card: Card; candidate: string; commits: number; blocker: string };
-/** Local main has commits origin/main lacks. `resettable` means they are only published card merges. */
-export type MainRecovery = { tip: string; originMain: string; recoveryBranch: string; localCommits: number; resettable: boolean; reason: string };
 /** Why a locally merged card's candidate cannot become a PR as it is, or "". */
 function publishBlocker(repo: string, card: Card, candidate: string): string {
   if (card.prOverrideUrl) return `Linked to ${card.prOverrideUrl}; Topiary only pushes topiary/${card.id}`;
@@ -221,11 +241,6 @@ function mergeMessage(card: Pick<Card, "id" | "title">, branch = `topiary/${card
   return ["-m", subject, "-m", `Card: ${card.id}\nBranch: ${branch}`];
 }
 
-/**
- * What Topiary is doing while it pushes a card to GitHub: the current step and the output Git and the repository's
- * pre-push hooks printed so far. Kept per card after it finishes, so the board can show how the last push ended.
- */
-export type PushProgress = { step: string; log: string[]; startedAt: string; finishedAt: string | null; error: string | null };
 const progressLogLines = 400;
 
 /**
@@ -277,12 +292,13 @@ function gitAsync(cwd: string, args: string[], signal: AbortSignal): Promise<str
  * `flags` go before the remote: `--dry-run` to run only the pre-push hook, `--no-verify` to skip it. Aborting
  * `signal` kills Git and the hook it is running (their whole process group).
  */
-function pushBranch(cwd: string, refspec: string, onLine: (line: string, replace: boolean) => void, options: { flags?: string[]; signal?: AbortSignal } = {}): Promise<void> {
+function pushBranch(cwd: string, refspec: string, onLine: (line: string, replace: boolean) => void, options: { flags?: string[]; signal?: AbortSignal } = {}): Promise<boolean> {
   return new Promise((resolve, reject) => {
     if (options.signal?.aborted) { reject(new Error("Cancelled")); return; }
-    const child = spawn("git", ["-C", cwd, "push", "--progress", ...(options.flags ?? []), "origin", refspec], { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, GIT_TERMINAL_PROMPT: "0" }, detached: !!options.signal && process.platform !== "win32" });
+    const child = spawn("git", ["-C", cwd, "push", "--porcelain", "--progress", ...(options.flags ?? []), "origin", refspec], { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, GIT_TERMINAL_PROMPT: "0" }, detached: !!options.signal && process.platform !== "win32" });
     const abort = () => killGroup(child);
     options.signal?.addEventListener("abort", abort, { once: true });
+    let updated = false;
     const output: string[] = [];
     // Per stream: text not yet ended by a newline, and whether the next line redraws the last (after a bare \r).
     const state = { stdout: { pending: "", redraw: false }, stderr: { pending: "", redraw: false } };
@@ -297,6 +313,8 @@ function pushBranch(cwd: string, refspec: string, onLine: (line: string, replace
       const parts = (current.pending + chunk.toString("utf8")).split(/(\r\n|\r|\n)/);
       current.pending = parts.pop() ?? "";
       for (let i = 0; i < parts.length; i += 2) {
+        // Git's final porcelain record names the exact refspec. '=' means the remote already had it.
+        if (stream === "stdout" && parts[i].split("\t")[1] === refspec) updated = [" ", "*"].includes(parts[i][0]);
         emit(parts[i], current.redraw);
         current.redraw = parts[i + 1] === "\r";
       }
@@ -308,12 +326,12 @@ function pushBranch(cwd: string, refspec: string, onLine: (line: string, replace
       options.signal?.removeEventListener("abort", abort);
       for (const stream of ["stdout", "stderr"] as const) if (state[stream].pending) emit(state[stream].pending, state[stream].redraw);
       if (options.signal?.aborted) { reject(new Error("Cancelled")); return; }
-      if (code === 0) { resolve(); return; }
+      if (code === 0) { resolve(updated); return; }
       const detail = output.filter(line => line.trim()).join("\n") || `git push exited with code ${code}`;
       // The end of the output names the failing check; keep it when the output is long.
       // Git prints "! [rejected]" lines when the remote refuses and "fatal:" when it cannot connect. A hook failing
       // prints neither: only the hook's own output, then "error: failed to push some refs".
-      const hookFailed = !output.some(line => /^\s*! \[|^(fatal|remote):/.test(line));
+      const hookFailed = !output.some(line => /^!\t|^\s*! \[|^(fatal|remote):/.test(line));
       const body = (detail.length > 6000 ? "…" + detail.slice(-6000) : detail);
       reject(new PushError(`push failed: ${hookFailed ? "the repository's pre-push hook refused it.\n\n" : ""}${body}`, detail, hookFailed));
     });
@@ -338,7 +356,7 @@ export class Integration {
   pushProgress(cardId: string): PushProgress | null { return this.progress.get(cardId) ?? null; }
 
   /** Runs `work` as a tracked push of `cardId`: steps and push output go to `pushProgress`, and so does the outcome. */
-  private async trackPush<T>(cardId: string, work: (step: (name: string) => void, push: (cwd: string, refspec: string, flags?: string[]) => Promise<void>) => Promise<T>): Promise<T> {
+  private async trackPush<T>(cardId: string, work: (step: (name: string) => void, push: (cwd: string, refspec: string, flags?: string[]) => Promise<boolean>) => Promise<T>): Promise<T> {
     const entry: PushProgress = { step: "Starting", log: [], startedAt: new Date().toISOString(), finishedAt: null, error: null };
     this.progress.set(cardId, entry);
     const step = (name: string) => { entry.step = name; };
@@ -417,7 +435,7 @@ export class Integration {
       // The run, the tree and the base the diff is taken from. Main moving on keeps the base; a branch moved onto another
       // base does not, since the same tree on a new base is a different diff (it can delete what the new base added).
       const work = `${run.id}:${tree}:${base}`;
-      if (!includeFiles && !summary) return { fingerprint, work, tree, main, files: [] as ReviewDiff["files"], paths: [] as string[], patchChars: null as number | null, unsupported: false };
+      if (!includeFiles && !summary) return { fingerprint, work, base, tree, main, files: [] as ReviewDiff["files"], paths: [] as string[], patchChars: null as number | null, unsupported: false };
       const paths = gitCommand("integration.snapshot.diff-names", worktree, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", base, tree], undefined, true).split("\0").filter(Boolean);
       if (summary) {
         let patchChars: number | null = null;
@@ -429,16 +447,19 @@ export class Integration {
         // Binary files, symlinks and submodules need a person; modes and numstat show them without reading patches.
         const raw = paths.length ? gitCommand("integration.snapshot.diff-stat", worktree, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--raw", "--numstat", "--no-color", base, tree], undefined, true, 64 * 1024 * 1024) : "";
         const unsupported = /^:(120000|160000) |^:\d+ (120000|160000) |^-\t-\t/m.test(raw);
-        return { fingerprint, work, tree, main, files: [] as ReviewDiff["files"], paths, patchChars, unsupported };
+        return { fingerprint, work, base, tree, main, files: [] as ReviewDiff["files"], paths, patchChars, unsupported };
       }
       if (paths.length > 200) throw new Error("Review has more than 200 changed files; inspect the worktree outside Topiary");
       // One diff for every file, split at each header, instead of one git process per file. Git lists files
       // and emits patches in the same path order; if the counts ever disagree, fall back to per-file diffs.
       const diffArgs = ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color", base, tree];
-      const patches = gitCommand("integration.snapshot.diff-patches", worktree, diffArgs, undefined, true).split(/^(?=diff --git )/m).filter(Boolean);
+      // Past the viewer's 2 MB there is nothing to show, so a 4 MB buffer is enough to tell.
+      let patches: string[];
+      try { patches = gitCommand("integration.snapshot.diff-patches", worktree, diffArgs, undefined, true, 4 * 1024 * 1024).split(/^(?=diff --git )/m).filter(Boolean); }
+      catch (error) { throw error instanceof GitOutputTooLarge ? new Error(reviewTooLarge) : error; }
       const files = paths.map((path, i) => ({ path, patch: patches.length === paths.length ? patches[i].trim() : gitCommand("integration.snapshot.diff-file", worktree, [...diffArgs, "--", path]) }));
-      if (files.reduce((size, file) => size + file.patch.length, 0) > 2_000_000) throw new Error("Review diff exceeds 2 MB; inspect the worktree outside Topiary");
-      return { fingerprint, work, tree, main, files, paths, patchChars: null as number | null, unsupported: false };
+      if (files.reduce((size, file) => size + file.patch.length, 0) > 2_000_000) throw new Error(reviewTooLarge);
+      return { fingerprint, work, base, tree, main, files, paths, patchChars: null as number | null, unsupported: false };
     } finally { rmSync(temp, { recursive: true, force: true }); }
   }
 
@@ -477,6 +498,23 @@ export class Integration {
     if (run !== nextRun || !from || !to) return [];
     try { return gitCommand("integration.workChanges.diff", this.location(card).worktree, ["diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", from, to], undefined, true).split("\0").filter(Boolean); }
     catch { return []; }
+  }
+
+  /**
+   * What the pull request drafter reads: a `path (+added -removed)` line per changed file and the first `chars`
+   * characters of the patch. Unlike `review` it has no file-count or size cap, since the drafter never shows the diff.
+   */
+  async draftDiff(card: Card, chars: number): Promise<DraftDiff> {
+    const { base, tree } = this.snapshot(card, false), { worktree } = this.reviewedRun(card, false);
+    const diffArgs = ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color", base, tree];
+    const numstat = gitCommand("integration.draftDiff.numstat", worktree, [...diffArgs, "--numstat", "-z"], undefined, true, 64 * 1024 * 1024);
+    // With -z and no renames, each file is `added\tremoved\tpath\0`; a binary file counts `-` for both.
+    const files = numstat.split("\0").filter(Boolean).map(record => {
+      const [added, removed, ...path] = record.split("\t");
+      return added === "-" ? `${path.join("\t")} (binary)` : `${path.join("\t")} (+${added} -${removed})`;
+    });
+    const { text, truncated } = await gitHeadAsync(worktree, diffArgs, chars);
+    return { files, patch: text, truncated };
   }
 
   /** Changed paths, and the patch size when `measureChars`, without the diff viewer's 200-file and 2 MB caps. */
@@ -843,12 +881,12 @@ export class Integration {
    * the agent reviewer's approval on a board with auto-review on. Only "operator" means a person reviewed it.
    * `prechecked` waits for the hook check that started when the run reached Review (see `checkHooks`) and returns
    * the commit whose pre-push hook passed, or null; pushing exactly that commit skips the hook.
-   * `handoff` is the agent reviewer's findings when it left the card for a person: a new PR then opens as a draft and
-   * the findings are posted on it.
+   * `handoff` puts the agent reviewer's findings first in a new PR or in a comment on an existing one.
    */
   async openPullRequest(card: Card, reviewedFingerprint: string, github: GitHub, draft?: { title: string; body: string }, pushedBy: "operator" | "ci-fix" | "agent-review" | "auto-pull-request" = "operator", prechecked?: () => Promise<string | null>, handoff?: string): Promise<Card> {
     const repoBoard = this.board.boardForRepo(card.repo);
     if (repoBoard?.integration !== "github-pr") throw new Error("This board merges locally; use Approve and merge into local main");
+    if (this.board.getCard(card.id)?.prState === "MERGED" && !this.board.wasIntegrated(card.id)) throw new Error("This pull request has merged; wait for GitHub sync to finish");
     if (card.prOverrideUrl) throw new Error(`This card is linked to ${card.prOverrideUrl}. Topiary only pushes topiary/${card.id}; update that pull request yourself, or clear the link`);
     const slug = boardGithubRepo(repoBoard);
     return this.trackPush(card.id, async (step, push) => {
@@ -879,9 +917,7 @@ export class Integration {
       await fetchOrigin(repo);
       if (!git("integration.openPullRequest.rev-list", repo, "rev-list", "refs/remotes/origin/main.." + candidate)) throw new Error("This card has no commits that are not already on origin/main");
       const state = remoteBranchState(repo, branch, candidate, null);
-      // Where origin's branch stood after the fetch: a push that leaves it where it was updated nothing.
-      const remoteRef = `refs/remotes/origin/${branch}`;
-      const before = hasCommit("integration.openPullRequest.remote-exists", repo, remoteRef) ? git("integration.openPullRequest.remote-tip", repo, "rev-parse", remoteRef) : null;
+      let updated = false;
       if (state === "diverged") {
         step(`Merging origin/${branch} into the card worktree`);
         const { merged, head } = mergeRemoteBranch(worktree, branch);
@@ -895,31 +931,31 @@ export class Integration {
         const checked = passed === candidate;
         step(checked ? `Pushing ${branch} (its pre-push hook already passed when the run reached Review)` : `Pushing ${branch} (the repository's pre-push hooks run first)`);
         // A plain push: if the branch on GitHub moved after the fetch, Git still refuses instead of overwriting it.
-        try { await push(worktree, `${candidate}:refs/heads/${branch}`, checked ? ["--no-verify"] : []); }
+        try { updated = await push(worktree, `${candidate}:refs/heads/${branch}`, checked ? ["--no-verify"] : []); }
         catch (error) {
           if (error instanceof PushError && error.hookFailed) throw new PushHookError(error, candidate);
           // Origin's branch moved between the fetch and the push. Git refused rather than overwrite it; do not retry.
-          if (error instanceof PushError && /! \[(remote )?rejected\]|non-fast-forward|fetch first/.test(error.output))
+          if (error instanceof PushError && /\[(remote )?rejected\]|non-fast-forward|fetch first/.test(error.output))
             throw new Error(`${branch} on origin changed while Topiary was pushing, so Git refused the push and nothing was overwritten. Approve again to merge the new commits into the card worktree\n\n${error.message}`);
           throw error;
         }
       }
       step(hasOpenPr ? "Updating the pull request" : "Opening the pull request");
       const why = { "operator": "changes the operator reviewed and approved in Topiary", "ci-fix": "a fix for the failing CI, pushed automatically without human review", "agent-review": "changes Topiary's agent reviewer approved, pushed automatically without human review", "auto-pull-request": "changes pushed automatically when the run reached Review, without human review" }[pushedBy];
-      const pushed = state === "push" ? { sha: candidate, why } : null;
+      const pushed = updated ? { sha: candidate, why } : null;
       const pr = await this.ensurePullRequest(card, run.output, slug, github, pushed, { title, body: draft ? draft.body : card.body }, handoff);
       // A failed findings comment is kept and retried by the GitHub sync rather than lost.
       if (handoff && !pr.handoffPosted) this.board.setHandoffPending(run.id, true);
-      // Explicit approval is the person's decision on a handoff draft: it becomes ready for review.
+      // Earlier versions opened handoffs as drafts. Approve still releases those.
       if (pushedBy === "operator" && this.board.autoReviewHandoff(run.id) !== null) {
-        await github.ready(slug, pr.number);
+        if (pr.isDraft) await github.ready(slug, pr.number);
         this.board.resolveHandoff(run.id);
       }
       this.board.recordPullRequest(card.id, { number: pr.number, url: pr.url, state: "OPEN" });
       // Only a commit Topiary's push put on origin counts (delivery/I5): when origin was ahead, or already held this exact
       // commit, its head may be someone else's. An up-to-date push keeps a push Topiary made earlier for this same attempt.
       const earlier = this.board.getCard(card.id);
-      const verified = state === "push" && (before !== candidate || (earlier?.prPushedRunId === run.id && earlier.prPushedSha === candidate));
+      const verified = this.board.getBoard(repoBoard.id)?.remoteUrl === repoBoard.remoteUrl && state === "push" && (updated || (earlier?.prPushedRunId === run.id && earlier.prPushedSha === candidate));
       this.board.recordPullRequestPush(card.id, run.id, verified ? candidate : null);
       return this.board.getCard(card.id)!;
     });
@@ -963,7 +999,7 @@ export class Integration {
    * The open PR from `topiary/<id>`, or a new one with `content` (default: the card title and body) plus the footer and
    * run summary. `pushed` is what Topiary just pushed, added to an open PR's status comment; null when nothing was pushed.
    */
-  private async ensurePullRequest(card: Card, output: string, slug: string, github: GitHub, pushed: { sha: string; why: string } | null, content?: { title: string; body: string }, handoff?: string): Promise<{ number: number; url: string; handoffPosted: boolean }> {
+  private async ensurePullRequest(card: Card, output: string, slug: string, github: GitHub, pushed: { sha: string; why: string } | null, content?: { title: string; body: string }, handoff?: string): Promise<{ number: number; url: string; isDraft: boolean; handoffPosted: boolean }> {
     const branch = `topiary/${card.id}`;
     const existing = await github.findByBranch(slug, branch);
     let url = existing?.state === "OPEN" ? existing.url : "";
@@ -971,16 +1007,16 @@ export class Integration {
     if (existing && url && pushed) await updatePullRequestStatus(github, this.board, card.id, slug, existing.number, `Topiary pushed ${pushed.sha.slice(0, 12)}: ${pushed.why}.`, summary || undefined);
     let handoffPosted = true;
     if (!url) {
-      // The findings go in the body so they exist the moment the draft does; a separate comment could fail and never be retried.
+      // Put the findings in the body so the first reviewer sees them even if comments fail.
       const body = pullRequestBody(content?.body ?? card.body, card, { output });
-      url = await github.create(slug, branch, content?.title ?? cardTitle(card), handoff ? `${body}\n\n---\n\n${githubMarkdown(handoff)}` : body, !!handoff);
+      url = await github.create(slug, branch, content?.title ?? cardTitle(card), handoff ? `${githubMarkdown(handoff)}\n\n---\n\n${body}` : body);
       this.delivered("pr", undefined);
     } else if (handoff && existing?.state === "OPEN") {
       // An existing pull request gets the findings as a comment; if it fails, the caller records it as pending.
       try { await postPullRequestComment(github, slug, existing.number, handoff); }
       catch (error) { console.error(`Could not post the reviewer's findings on ${slug}#${existing.number}: ${error instanceof Error ? error.message : String(error)}`); handoffPosted = false; }
     }
-    return { number: Number(url.match(/\/pull\/(\d+)/)?.[1]), url, handoffPosted };
+    return { number: Number(url.match(/\/pull\/(\d+)/)?.[1]), url, isDraft: existing?.state === "OPEN" && !!existing.isDraft, handoffPosted };
   }
 
   /**
@@ -1035,7 +1071,7 @@ export class Integration {
           step(`Pushing ${branch} (the repository's pre-push hooks run first)`);
           try { await push(scratch, `${toPush}:refs/heads/${branch}`); }
           catch (error) {
-            if (error instanceof PushError && !error.hookFailed && /! \[(remote )?rejected\]|non-fast-forward|fetch first/.test(error.output))
+            if (error instanceof PushError && !error.hookFailed && /\[(remote )?rejected\]|non-fast-forward|fetch first/.test(error.output))
               throw new Error(`${branch} on origin changed while Topiary was pushing, so Git refused the push and nothing was overwritten. Publish again to merge the new commits`);
             throw error;
           }

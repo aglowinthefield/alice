@@ -14,9 +14,8 @@ import { GitHub, GitHubSync, type PullRequest } from "../server/github.js";
 // A local bare repository plays origin and a fake `gh` on PATH plays GitHub. The fake keeps its pull requests
 // in prs.json, logs each call to calls.log, fails every call but --version while auth-fail exists, and fails the batched
 // `pr list` (no --head) with GitHub's 504 while list-fail exists. `gh api` answers main's rulesets from rules.json
-// (none by default) and its branch protection from protection.json (unprotected by default). `pr merge` and main's
-// combined checks are described where the fake handles them.
-const fakeGh = `#!/usr/bin/env node
+// (none by default) and its branch protection from protection.json (unprotected by default).
+export const fakeGh = `#!/usr/bin/env node
 const fs = require("node:fs"), path = require("node:path");
 const dir = process.env.FAKE_GH_DIR, args = process.argv.slice(2), file = path.join(dir, "prs.json");
 fs.appendFileSync(path.join(dir, "calls.log"), JSON.stringify(args) + "\\n");

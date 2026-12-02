@@ -226,7 +226,7 @@ L20 to L26 describe eligibility and the stored review job, not an assumed visibl
 |---|---|---|---|---|---|
 | L70 | `done.*` | reopen | no approval, latest run `review`, never integrated | re-derived `review.*` | `setStatus('ready')` |
 | L71 | `done.*` | reopen | no approval, otherwise | `ready` | `setStatus('ready')` |
-| L72 | `done.merged_local` | publish as a PR | the same approved candidate is still `merged=1` | `review.github` | `publishLocalMerge`, `recordPublishedLocalMerge` |
+| L72 | `done.merged_local` | publish as a PR | a pull-request board, no override, still Done, and the same approved candidate still `merged=1` | re-derived `review.*` for the pushed approved run, for example `review.github`, or `review.person` when that run keeps a reviewer handoff or a newer attempt is the latest run | `publishLocalMerge`, `recordPublishedLocalMerge` |
 | L73 | `done.*` | archive | none | `archived` | `setArchived` |
 | L74 | `archived` | restore | none | `done.*` | `setArchived` |
 
@@ -254,12 +254,12 @@ The plan makes the intent explicit (m2): `claim(cardId, intent)` takes `{ kind, 
 
 ## Queued starts
 
-Today `queued_starts` has one row per card (`cardId`, `queuedAt`, `untilSlot`, `why`). A second queue request for a card is ignored.
+Today `queued_starts` has one row per card (`cardId`, `queuedAt`, `untilSlot`, `why`). A second queue request for a card is ignored, whatever its kind: the first row and its `why` stay.
 
 | Row | Written by | Consumed today | Waits today | Dropped today |
 |---|---|---|---|---|
-| Drain (`untilSlot=0`) | routes `start` and `request-changes` while draining | at listen, `takeQueuedStarts` deletes every drain row first, then starts each with `byPerson` | `RunLimitError` re-queues it as a slot row, losing `byPerson` | skipped statuses silently; other refusals with a note |
-| Slot (`untilSlot=1`) | `RunLimitError` fallbacks, reviewer send-back, local repair, restart retry | each `AutoPickup` tick; any `claim` deletes the slot row | `reviewWait='github'`, board or machine capacity (for person-origin rows too), `RunLimitError` | wrong status, board removed, other start errors |
+| Drain (`untilSlot=0`) | routes `start` and `request-changes` while draining | at listen, `takeQueuedStarts` deletes every drain row first, then starts each with `byPerson` | `RunLimitError` re-queues it as a slot row, losing `byPerson`. It never waits on `review.github`: the replay claims a run beside a waiting PR (G4) | `triage`, `running`, `done` and `archived` silently; other refusals with a note |
+| Slot (`untilSlot=1`) | `RunLimitError` fallbacks, reviewer send-back, local repair, restart retry | each `AutoPickup` tick; any `claim` deletes the slot row, but leaves a drain row | `reviewWait='github'`, board or machine capacity (for person-origin rows too), `RunLimitError` | wrong status, board removed, other start errors |
 
 The plan (m8, P10) changes three things:
 

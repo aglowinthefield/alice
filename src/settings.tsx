@@ -143,7 +143,9 @@ export function SettingsPage({
                       Card runs and agent reviews on all boards count toward
                       this limit, because each one ends with the
                       repository&apos;s tests. Automatic work waits for a free
-                      slot. A run you start yourself always starts.
+                      slot. A run you start yourself always starts. Automatic
+                      allows a quarter of this machine&apos;s CPU cores, at
+                      least 2.
                       {typeof settings?.activeAgents === "number" &&
                         ` ${settings.activeAgents} running now.`}
                     </>
@@ -230,8 +232,9 @@ export function SettingsPage({
                   </p>
                 </div>
                 <p className="py-3 text-xs text-ink-muted">
-                  Each repository has its own auto pickup setting. To change it,
-                  click the edit button next to the repository.
+                  Auto pickup, which starts Ready cards for you, and the daily
+                  cost budget are set per repository. To change them, open a
+                  board and click the pencil next to its name.
                 </p>
               </Group>
               {settings?.telemetryAvailable && (
@@ -508,7 +511,7 @@ function PushNotificationsField({
       help={
         supported
           ? "Topiary notifies you when a card is your turn in Review or fails, even with no Topiary tab open. Once a day, it also lists cards that stay in Review too long. Click a notification to open its card, or Today for the daily list. Turn this on in each browser."
-          : "Notifications need Topiary on HTTPS or localhost. See \u201cHTTPS on a tailnet\u201d in docs/reference.md."
+          : "Notifications need Topiary on HTTPS or localhost. See \u201cHTTPS on a tailnet\u201d in docs/server.md."
       }
     >
       <Switch

@@ -8,7 +8,7 @@ import { Board } from "../server/board.js";
 import { Worker } from "../server/worker.js";
 import { Integration } from "../server/integration.js";
 import { AutoReview } from "../server/auto-review.js";
-import { checksState, fastForwardMain, linkedPullRequest, type PullRequest } from "../server/github.js";
+import { checksState, fastForwardMain, GitHubSync, linkedPullRequest, type PullRequest } from "../server/github.js";
 import { githubRepo, parsePullRequestUrl } from "../server/github-url.js";
 import { worktrunkVersion } from "../server/platform.js";
 import { fixture, type Fixture, git, commitArgs, waitFor, reviewedCard, approve, externalRow } from "./github-pr-fixture.js";
@@ -69,7 +69,7 @@ test("a card's PR is found by its topiary/<id> branch, and an attached PR link o
   } finally { f.cleanup(); }
 });
 
-test("github-pr: a draft opened for a reviewer handoff carries the findings in its body, and stays the person's turn", async () => {
+test("github-pr: a reviewer handoff opens ready with the findings first and leaves failing CI to the person", async () => {
   const f = fixture();
   try {
     const card = await reviewedCard(f);
@@ -79,17 +79,25 @@ test("github-pr: a draft opened for a reviewer handoff carries the findings in i
     writeFileSync(join(f.ghDir, "comment-error"), "");
     const integration = new Integration(f.board, f.data);
     const opened = await integration.openPullRequest(card, integration.review(card).fingerprint, f.github, undefined, "auto-pull-request", undefined, f.board.autoReviewHandoff(run.id)!);
-    assert.match(f.prs()[0].body, /Product call/, "findings are in the body, so a failed comment cannot lose them");
-    assert.equal((f.prs()[0] as { isDraft?: boolean }).isDraft, true);
+    const pr = f.prs()[0];
+    assert.match(pr.body, /^The agent reviewer left this for a person:\n\nProduct call/);
+    assert.equal(pr.isDraft, false);
+    f.setPrs([{ ...pr, headRefOid: git(run.worktree!, "rev-parse", "HEAD"), statusCheckRollup: [{ name: "tests", conclusion: "FAILURE" }] }]);
+    const fixes: string[] = [];
+    const sync = new GitHubSync(f.board, f.data, f.github, undefined, 60_000, card => { fixes.push(card.id); });
+    await sync.tick(true);
+    assert.deepEqual(fixes, []);
     assert.equal(opened.prState, "OPEN");
     const current = f.board.getCard(card.id)!;
+    assert.equal(current.prChecks, "failing", "checks stay visible");
     assert.equal(current.reviewWait, null, "the card is not waiting on GitHub: a person decides");
     assert.equal(current.reviewAction, "needs_you", "the reviewer handed it to a person");
-    // Approving the draft makes it ready and clears the handoff wait.
+    // An explicit approval releases the hold; it does not mark an already-ready PR ready again.
     await integration.openPullRequest(current, integration.review(current).fingerprint, f.github);
-    assert.equal((f.prs()[0] as { isDraft?: boolean }).isDraft, false, "GitHub shows it ready for review");
+    assert.ok(!f.calls().some(call => call[0] === "pr" && call[1] === "ready"));
     assert.equal(f.board.autoReviewHandoff(run.id), null);
-    assert.equal(f.board.getCard(card.id)!.reviewWait, "github");
+    await sync.tick(true);
+    assert.deepEqual(fixes, [card.id], "the same failed check is actionable after approval");
   } finally { f.cleanup(); }
 });
 
@@ -503,7 +511,7 @@ test("github-pr with Worktrunk: wt removes a squash-merged Done card and rebases
     await approve(f, card.id);
     const [pr] = f.prs().filter(item => item.headRefName === `topiary/${card.id}`);
     const merge = f.squashMerge(`topiary/${card.id}`);
-    f.setPrs([{ ...pr, state: "MERGED", mergedAt: new Date().toISOString(), mergeCommit: { oid: merge } }]);
+    f.setPrs([{ ...pr, state: "MERGED", mergedAt: new Date().toISOString(), mergeCommit: { oid: merge }, headRefOid: git(f.origin, "rev-parse", `topiary/${card.id}`) }]);
     await f.sync.syncBoard(f.repoBoard.id);
     assert.equal(f.board.getCard(card.id)?.status, "done", f.board.getBoard(f.repoBoard.id)?.integrationError);
     assert.equal(existsSync(worktree), false, "wt removed the worktree");

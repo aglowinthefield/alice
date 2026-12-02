@@ -178,6 +178,7 @@ In the repository's settings, **Push main to origin after merging** (local-merge
 - Manual approval doesn't run tests or CI, and doesn't push.
 - Topiary commits and merges as you: your Git `user.name` and `user.email`, signed if your config signs commits (`commit.gpgsign`). Only a repository with no name or email configured gets `Topiary <topiary@localhost>` in its place.
 - Your own uncommitted edits on `main` stay in place. Git refuses a merge that would overwrite them.
+- Approve runs Git's hooks and filters without stopping the rest of Topiary, so you can keep working while they run. While it works on a card, that card can't start a run, take comments or change status, and the board's integration settings can't change. If the main checkout leaves `main` meanwhile, Approve moves no branch and says so; check out `main` and approve again.
 - A conflict at Approve starts an automatic repair run, which can merge without a second Approve. See [Conflict repair on local boards](#conflict-repair-on-local-boards).
 - **Fix conflict with Pi** starts a new attempt in the card's worktree. Pi may merge `main` into the card branch and commit there, but must not touch `main`.
 - After a conflict fix you start yourself, you review the result again before it merges.
@@ -221,7 +222,7 @@ What changes in this mode:
 
 ### Keeping local main current
 
-In this mode the main checkout is never a workspace. Every card works in its own worktree, so local `main` should always be clean and at or behind `origin/main`. On each sync, and right after a card goes Done, Topiary runs `git fetch origin --prune` and then `git merge --ff-only origin/main` in the main checkout.
+In this mode the main checkout is never a workspace. Every card works in its own worktree, so local `main` should always be clean and at or behind `origin/main`. On each sync, and right after a card goes Done, Topiary runs `git fetch origin --prune` and then fast-forwards `main` to `origin/main` in the main checkout. It moves `main` by name, so if you check out another branch while it runs, that branch stays where it was.
 
 Main only ever fast-forwards. If it has uncommitted changes, has local commits, has diverged, or isn't checked out, Topiary doesn't reset, rebase, stash, or force anything. It shows the problem on the board and pauses automatic pickup there until a later sync succeeds. Untracked files don't block the sync unless the fast-forward would overwrite them.
 
@@ -231,7 +232,7 @@ A card approved while the board used local merge is Done, but its work may only 
 
 Publishing is refused when the approved commit sits on top of other local merges that `origin/main` lacks, since they would ride along in the PR. Publish the earlier card first, or rebase the card branch onto `origin/main` yourself. A plain push is used, so an existing `topiary/<card>` on GitHub with other commits is never overwritten.
 
-Publishing doesn't touch local `main`. Once every local commit on `main` is a Topiary card merge whose work is on `origin`, Topiary offers to reset `main` to `origin/main`. It saves the old tip as `topiary-recovery/<sha>` first and resets only after you confirm that tip. It won't offer the reset if `main` isn't checked out, has uncommitted changes, or holds any other commit, and `git reset --keep` refuses rather than overwrite untracked files.
+Publishing doesn't touch local `main`. Once every local commit on `main` is a Topiary card merge whose work is on `origin`, Topiary offers to reset `main` to `origin/main`. It saves the old tip as `topiary-recovery/<sha>` first and resets only after you confirm that tip. It won't offer the reset if `main` isn't checked out, has uncommitted changes, or holds any other commit, and the reset refuses rather than overwrite local changes or untracked files, ignored ones included.
 
 ### Not detected
 

@@ -12,7 +12,7 @@ import { blockingStats, execFileSync } from "./blocking.js";
 import { homedir, hostname } from "node:os";
 import { randomUUID } from "node:crypto";
 import { join, extname, isAbsolute, resolve, sep } from "node:path";
-import { Board, CardChangedError, RunLimitError, StaleChecklistError, type Card } from "./board.js";
+import { approvalInProgress, Board, CardChangedError, RunLimitError, StaleChecklistError, type Card } from "./board.js";
 import { buildStats } from "./stats.js";
 import { renderMetrics } from "./metrics.js";
 import { turboCacheUsage } from "./turbo-summary.js";
@@ -655,6 +655,8 @@ const routes = routeTable([
   route("GET", "/api/boards/:board/cards/:card/comments", {}, ({ res, params }) => send(res, 200, board.listReviewComments(cardOf(params).item.id))),
   route("POST", "/api/boards/:board/cards/:card/comments", {}, async ({ res, params, body }) => {
     const { item } = cardOf(params), id = item.id, input = await body();
+    // Refused before the snapshot: it runs `git add`, and Approve may be running this card's clean filters right now.
+    if (board.approvalPending(id)) throw new Error(approvalInProgress);
     const diff = integration.review(item);
     if (diff.fingerprint !== input.fingerprint) throw new Error("Work changed since review; refresh the diff before commenting");
     if (input.path === "") { send(res, 201, board.addReviewComment(id, board.listRuns(id)[0].id, diff.fingerprint, "", 0, "context", "", input.body)); return; }
@@ -665,6 +667,7 @@ const routes = routeTable([
   }),
   route("POST", "/api/boards/:board/cards/:card/request-changes", {}, async ({ res, params, body }) => {
     const { item } = cardOf(params), id = item.id, { fingerprint } = await body();
+    if (board.approvalPending(id)) throw new Error(approvalInProgress);
     if (integration.reviewFingerprint(item) !== fingerprint) throw new Error("Work changed since review; refresh the diff before requesting changes");
     const comments = board.requestChanges(id, board.listRuns(id)[0].id, fingerprint);
     // Start the next attempt now so the feedback reaches Pi without a separate Run again.
@@ -705,6 +708,7 @@ const routes = routeTable([
     if (repoBoard.integration !== "github-pr") throw new Error("This board merges locally; it opens no pull request");
     // The body is read before the fingerprint is taken, so work that changes while the request arrives is still caught.
     const { fingerprint } = check("github", input);
+    if (board.approvalPending(item.id)) throw new Error(approvalInProgress);
     if (integration.reviewFingerprint(item) !== fingerprint) throw new Error("Work changed since review; refresh the diff before approving");
     const draft = await readiness.draft(item);
     send(res, 200, { ...draft, hooks: readiness.status(item.id).hooks });

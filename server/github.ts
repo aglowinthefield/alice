@@ -7,6 +7,7 @@ import { githubRepo, parsePullRequestUrl } from "./github-url.js";
 import { githubMarkdown } from "./github-markdown.js";
 import { loopGuards } from "./repo-limits.js";
 import { redact } from "./secrets.js";
+import { moveRootMain } from "./root-main.js";
 
 // GitHub pull request integration. On a `github-pr` board a card is Done once its PR has merged on GitHub
 // and the merge commit is on origin/main. Local main is only ever fast-forwarded to origin/main.
@@ -95,7 +96,8 @@ export async function fastForwardMain(repo: string): Promise<boolean> {
   const behind = Number(await git(repo, "rev-list", "--count", "main..origin/main"));
   if (ahead) throw new Error(`Local main ${behind ? "has diverged from" : "is ahead of"} origin/main (${ahead} local commit${ahead === 1 ? "" : "s"}${behind ? `, ${behind} behind` : ""}). Topiary only fast-forwards main; move the local commits to a branch and reset main yourself`);
   if (!behind) return false;
-  try { await git(repo, "merge", "--ff-only", "--quiet", "origin/main"); }
+  // Not `merge --ff-only`: Git would fast-forward whichever branch the root has checked out by the time it writes.
+  try { await moveRootMain(repo, await git(repo, "rev-parse", "refs/heads/main"), await git(repo, "rev-parse", "refs/remotes/origin/main"), "merge", () => {}); }
   catch (error) { throw new Error(`Fast-forward of main to origin/main failed: ${(error as Error).message}`); }
   return true;
 }
@@ -552,6 +554,8 @@ export class GitHubSync {
     }
   }
   private async settle(repoBoard: RepoBoard, card: Card, pr: PullRequest, repo: string): Promise<void> {
+    // A local Approve holds the card (its board was switched from pull requests): the next sync settles it.
+    if (this.board.held(card.id)) return;
     const checks = checksState(pr);
     if (pr.state === "OPEN") {
       // A Failed card's open PR is a person's to finish: record it, but start no fix or conflict-repair runs.

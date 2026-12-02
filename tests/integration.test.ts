@@ -217,6 +217,18 @@ test("ignored files in main cannot be overwritten by an approved card", async ()
   } finally { item.close(); }
 });
 
+test("an approved card that turns a tracked file into a directory merges into the root", async () => {
+  const item = fixture();
+  try {
+    rmSync(join(item.worktree, "README.md"));
+    mkdirSync(join(item.worktree, "README.md"));
+    writeFileSync(join(item.worktree, "README.md", "inner.txt"), "inner\n");
+    assert.equal((await item.approve(item.card)).status, "done");
+    assert.equal(readFileSync(join(item.repo, "README.md", "inner.txt"), "utf8"), "inner\n");
+    assert.equal(git(item.repo, "status", "--porcelain"), "");
+  } finally { item.close(); }
+});
+
 test("approval resumes after main moved but before the Done status was saved", async () => {
   const item = fixture();
   try {

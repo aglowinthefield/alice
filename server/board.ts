@@ -170,6 +170,8 @@ function chatTitle(message: string): string {
 
 /** A run could not start because the repository already has as many runs as its auto-pickup concurrency allows. */
 export class RunLimitError extends Error {}
+/** Why a card refuses runs, comments and review changes while Approve holds it or has recorded its approval. */
+export const approvalInProgress = "Approval is in progress; wait for Approve to finish, or retry or withdraw it";
 /** A checklist save named a revision that is no longer current: another save or a re-review changed the list. */
 export class StaleChecklistError extends Error {}
 /** A conditional change found the card in another status, or with other text, than the caller saw: someone changed it first. */
@@ -252,6 +254,8 @@ export class Board {
     const card = this.getCard(cardId);
     if (!card) throw new Error("Card not found");
     if (card.status === "triage") throw new Error("Move this card to Ready before starting a run");
+    // `claim` would refuse the start later; a queued one must not wait to replay over the approval.
+    if (this.approvalPending(cardId)) throw new Error(approvalInProgress);
     this.db.prepare("INSERT OR IGNORE INTO queued_starts(cardId, queuedAt, untilSlot, why) VALUES (?, ?, ?, ?)").run(cardId, now(), untilSlot ? 1 : 0, untilSlot?.why ?? "");
   }
   /** Starts waiting for a free run slot, oldest first, with the reason each was queued for. */
@@ -328,6 +332,7 @@ export class Board {
   }
   setRemoteUrl(id: string, remoteUrl: string): RepoBoard {
     if (!this.getBoard(id)) throw new Error("Board not found");
+    this.requireNoApproveRunning(id);
     const value = remoteUrl.trim();
     if (value) {
       let url: URL | undefined;
@@ -345,6 +350,7 @@ export class Board {
     const board = this.getBoard(id);
     if (!board) throw new Error("Board not found");
     if (mode !== "local" && mode !== "github-pr") throw new Error("Integration must be local or github-pr");
+    this.requireNoApproveRunning(id);
     if (mode === "github-pr" && !githubRepo(board.remoteUrl)) throw new Error("github-pr integration requires the board's remote to be a GitHub repository link (https://github.com/OWNER/REPO)");
     this.db.prepare("UPDATE boards SET integration=?, integrationError='', integrationWarning='', integrationChosen=1 WHERE id=?").run(mode, id);
     return this.getBoard(id)!;
@@ -352,11 +358,12 @@ export class Board {
   /**
    * Records whether GitHub main for `remoteUrl` only accepts pull requests (null: could not tell, with `note` saying
    * why). With `switchMode`, a protected main switches the board to github-pr unless the operator chose the mode.
-   * Nothing is written when the board's remote has changed since the check started.
+   * Nothing is written when the board's remote has changed since the check started, or while Approve holds a card on
+   * the board: the protection decides whether it may merge locally (the next sync checks again).
    */
   recordGithubProtection(id: string, remoteUrl: string, isProtected: boolean | null, note: string, switchMode: boolean): RepoBoard | undefined {
     const board = this.getBoard(id);
-    if (!board || board.remoteUrl !== remoteUrl) return board;
+    if (!board || board.remoteUrl !== remoteUrl || this.approveRunningOn(board.repo)) return board;
     const switchToPr = switchMode && isProtected === true && !board.integrationChosen && board.integration === "local";
     this.db.prepare("UPDATE boards SET githubMainProtected=?, integrationNote=?, integration=? WHERE id=?")
       .run(isProtected === null ? null : isProtected ? 1 : 0, note.slice(0, 2000), switchToPr ? "github-pr" : board.integration, id);
@@ -539,7 +546,7 @@ export class Board {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const card = this.getCard(cardId), run = this.listRuns(cardId)[0];
-      if ((card?.status !== "review" && card?.status !== "failed") || !run || this.wasIntegrated(cardId)) throw new Error("Card changed during pull request reconciliation");
+      if ((card?.status !== "review" && card?.status !== "failed") || !run || this.wasIntegrated(cardId) || this.holds.has(cardId)) throw new Error("Card changed during pull request reconciliation");
       this.db.prepare("INSERT INTO external_integrations(cardId, runId, candidate, mergeCommit, integratedAt) VALUES (?, ?, ?, ?, ?)")
         .run(cardId, run.id, candidate, mergeCommit, now());
       this.db.prepare("UPDATE cards SET status='done', prState='MERGED', prError=NULL, updatedAt=? WHERE id=?").run(now(), cardId);
@@ -578,6 +585,8 @@ export class Board {
   }
   /** A PR closed without merging needs the operator: the card fails with the reason. */
   closePullRequestUnmerged(cardId: string, text: string): Card {
+    // A local Approve of the card is under way (a board switched from pull requests); the next sync looks again.
+    if (this.holds.has(cardId)) return this.getCard(cardId)!;
     const reason = redact(text);
     const result = this.db.prepare("UPDATE cards SET status='failed', prState='CLOSED', prError=?, updatedAt=? WHERE id=? AND status='review'").run(reason, now(), cardId);
     if (result.changes) this.explain(cardId, `Pull request closed without merging: ${reason}`);
@@ -614,6 +623,7 @@ export class Board {
   /** Local-merge boards only: after Topiary merges a card into local main it pushes main to origin. Off by default. */
   setPushMainAfterMerge(id: string, enabled: boolean): RepoBoard {
     if (!this.getBoard(id)) throw new Error("Board not found");
+    this.requireNoApproveRunning(id);
     this.db.prepare("UPDATE boards SET pushMainAfterMerge=? WHERE id=?").run(enabled ? 1 : 0, id);
     return this.getBoard(id)!;
   }
@@ -1164,7 +1174,7 @@ export class Board {
     const board = this.getBoard(id);
     if (!board) throw new Error("Board not found");
     if (this.db.prepare("SELECT 1 FROM cards WHERE repo=? AND status IN ('running', 'interrupted') LIMIT 1").get(board.repo)) throw new Error("Resolve running or interrupted cards before removing this board");
-    if ([...this.holds].some(cardId => this.getCard(cardId)?.repo === board.repo)) throw new Error("Approval is in progress on this board; remove it once Approve finishes");
+    this.requireNoApproveRunning(id);
     this.db.prepare("UPDATE boards SET archived=1 WHERE id=?").run(id);
   }
   /** Per repo, how many cards created outside the board UI the operator has not seen yet. Archived cards are left out. */
@@ -1658,6 +1668,16 @@ export class Board {
   }
   release(cardId: string): void { this.holds.delete(cardId); }
   held(cardId: string): boolean { return this.holds.has(cardId); }
+  /** Whether Approve holds a card on `repo`'s board. */
+  private approveRunningOn(repo: string): boolean { return [...this.holds].some(cardId => this.getCard(cardId)?.repo === repo); }
+  /**
+   * Refuses while Approve holds a card on the board: its integration mode, remote and push setting decide whether and
+   * how Approve merges and pushes, and Approve reads them before each write.
+   */
+  private requireNoApproveRunning(id: string): void {
+    const board = this.getBoard(id);
+    if (board && this.approveRunningOn(board.repo)) throw new Error("Approve is merging a card on this board; try again once it finishes");
+  }
   /** Approve holds the card or has recorded its approval. Every guard that refuses during an approval reads this. */
   approvalPending(cardId: string): boolean { return this.holds.has(cardId) || !!this.getApproval(cardId); }
   getApproval(cardId: string): Approval | undefined {

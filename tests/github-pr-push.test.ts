@@ -11,7 +11,7 @@ import { GitHub, GitHubSync, detectGithubIntegration } from "../server/github.js
 import { draftPrompt, draftPullRequest, maxDraftSummaryChars, readPullRequestRules, type PullRequestRules } from "../server/pr-draft.js";
 import type { Card, Run } from "../server/board.js";
 import { semanticTitleProblem } from "../src/pr-title.js";
-import { addWebhookSecret } from "../server/secrets.js";
+import { addSecret, addWebhookSecret } from "../server/secrets.js";
 import { fixture, type Fixture, git, commitArgs, waitFor, reviewedCard, approve, externalRow } from "./github-pr-fixture.js";
 
 // Drafting and pushing the PR: drafts from the repository's PR rules, refused pushes and gh errors, pre-push hooks and
@@ -263,6 +263,25 @@ test("github-pr: a pre-push hook that prints the Discord webhook and fails leave
     assert.ok(progress.log.includes("Posting to [redacted]") && progress.log.includes("token [redacted] is set"), progress.log.join("\n"));
     for (const text of [progress.log.join("\n"), progress.error ?? "", error.message, error.output]) assert.ok(!text.includes(token), text);
     assert.match(progress.error ?? "", /Posting to \[redacted\]/);
+  } finally { f.cleanup(); }
+});
+
+test("github-pr: a secret a failing pre-push hook prints across the 8,000-character line cut stays hidden", async () => {
+  const f = fixture(), secret = "cut_secret_value_for_the_push_test";
+  try {
+    addSecret(secret);
+    const card = await reviewedCard(f);
+    // A finished line longer than the cap with the secret across the cut, then an unfinished one the same way.
+    writeFileSync(join(f.repo, ".git", "hooks", "pre-push"), `#!/bin/sh\nprintf '%7990s' '' | tr ' ' x\nprintf '${secret}'\nprintf '%100s\\n' '' | tr ' ' y\nprintf '%7995s' '' | tr ' ' x\nprintf '${secret}'\nexit 1\n`);
+    chmodSync(join(f.repo, ".git", "hooks", "pre-push"), 0o755);
+    const integration = new Integration(f.board, f.data);
+    const error = await integration.openPullRequest(f.board.getCard(card.id)!, integration.review(f.board.getCard(card.id)!).fingerprint, f.github).catch((e: unknown) => e);
+    assert.ok(error instanceof PushHookError);
+    const progress = integration.pushProgress(card.id)!;
+    assert.ok(progress.log.every(line => line.length <= 8000), "a finished line is capped too");
+    assert.ok(progress.log[0].endsWith("[redacted]"), "the secret is replaced before the line is cut");
+    for (const text of [progress.log.join("\n"), progress.error ?? "", error.message, error.output])
+      for (const part of [secret.slice(0, 10), secret.slice(10)]) assert.ok(!text.includes(part), `${part} in ${text.slice(-300)}`);
   } finally { f.cleanup(); }
 });
 

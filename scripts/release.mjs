@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// Cut a release: npm run release -- 0.2.0
+// Cut a release: npm run release -- 0.3.0
 // Bumps versions, prepends a CHANGELOG.md section built from merge commit subjects since the last tag,
-// commits, and tags v0.2.0. It never pushes. `--notes 0.2.0` prints that version's changelog section.
+// commits, and tags v0.3.0. It never pushes. `--notes 0.3.0` prints that version's changelog section.
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";

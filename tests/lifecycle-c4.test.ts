@@ -149,14 +149,14 @@ test("c4 L51: an agent approval pushes while its review job is still running, an
     integration.reviewSummary = (...args) => { if (args[0].id === deferDuringReview) f.board.deferDependentUpdate(args[0].id, card.id); return summary(...args); };
     const auto = new AutoReview(f.board, integration, reviewer, undefined, async latest => {
       during.push({ job: f.board.getAutoReviewJob(run.id)?.state, status: f.board.getCard(latest.id)?.status });
-      f.board.recordPullRequest(latest.id, { number: 100, url: "https://github.com/acme/widgets/pull/100", state: "OPEN" });
-      f.board.recordPullRequestPush(latest.id, run.id);
-      return f.board.getCard(latest.id)!;
+      return integration.openPullRequest(latest, integration.review(latest).fingerprint, f.github);
     });
     await auto.tick();
     assert.deepEqual(during, [{ job: "running", status: "review" }], "the push happens inside the review, before its verdict is recorded");
     assert.equal(f.board.getAutoReviewJob(run.id)?.state, "pull_request");
     assert.equal(f.board.getCard(card.id)!.reviewWait, "github");
+    assert.equal(git(f.origin, "rev-parse", `refs/heads/topiary/${card.id}`), git(worktreeOf(f, card.id), "rev-parse", "HEAD"), "the approval pushed the real branch to origin");
+    assert.equal(f.prs().length, 1);
 
     // A parent merged during the review: the approval is recorded and no push starts.
     const deferred = await reviewed(f, "Deferred");
@@ -176,7 +176,7 @@ test("c4 L52: an automatic PR is claimed for a run that is not a CI fix and has 
     const [plain, found, linked, ciFix, pushed, closed, drafted] = ["Plain", "Found", "Linked", "CI fix", "Pushed", "Closed", "Drafted"].map(title => boardOnlyCard(f, title));
     f.board.setPullRequestOverride(linked.card.id, "https://github.com/acme/widgets/pull/5");
     f.board.startCiFix(ciFix.card.id, ciFix.run.id, "ci");
-    f.board.recordPullRequestPush(pushed.card.id, pushed.run.id);
+    f.board.recordPullRequestPush(pushed.card.id, pushed.run.id, null);
     f.board.sqlite.prepare("UPDATE cards SET prClosedNumber=9 WHERE id=?").run(closed.card.id);
     f.board.addReviewComment(drafted.card.id, drafted.run.id, "f".repeat(64), "", 0, "context", "", "Wait");
     for (const item of [linked, ciFix, pushed, closed, drafted]) assert.equal(f.board.claimAutoPullRequest(item.card.id, item.run.id), false, item.card.title);
@@ -291,8 +291,13 @@ test("c4 L55 and L57: a failed PR create leaves the branch pushed and the card u
     after = await integration.openPullRequest(after, integration.review(after).fingerprint, f.github);
     assert.deepEqual([after.prNumber, after.prState, after.prPushedRunId, after.reviewWait], [100, "OPEN", run.id, "github"]);
     // L50 checks no wait: Approve again while the card waits on GitHub updates the same PR.
+    const previousHead = git(f.origin, "rev-parse", `refs/heads/topiary/${card.id}`);
+    writeFileSync(join(worktreeOf(f, card.id), "repeat.txt"), "changed while waiting on GitHub\n");
     after = await integration.openPullRequest(after, integration.review(after).fingerprint, f.github);
-    assert.deepEqual([after.prNumber, after.prPushedRunId, f.prs().length], [100, run.id, 1]);
+    const repeatedHead = git(worktreeOf(f, card.id), "rev-parse", "HEAD");
+    assert.notEqual(repeatedHead, previousHead);
+    assert.equal(git(f.origin, "rev-parse", `refs/heads/topiary/${card.id}`), repeatedHead, "the repeat Approve pushes the new work");
+    assert.deepEqual([after.prNumber, after.prPushedRunId, f.prs().length], [100, run.id, 1], "it keeps the same PR");
 
     // A CI fix's automatic push that throws is noted on the card, and that pass sends nothing back, not even a stored request.
     const [pr] = f.prs(), head = git(f.origin, "rev-parse", `refs/heads/topiary/${card.id}`);
@@ -316,12 +321,11 @@ test("c4 L58: a stored CI failure is retried from a dirty worktree or one at ano
     const worktree = worktreeOf(f, card.id);
     f.setPrs([{ ...pr, headRefOid: head, statusCheckRollup: [lint()] }]);
 
-    // A linked PR gets no automatic feedback: no comments are read and no failure is sent back.
+    // A linked PR gets no automatic feedback. The batched PR query may read comments, but none is sent back.
     f.board.setPullRequestOverride(card.id, pr.url);
-    const graphql = () => f.calls().filter(call => call[0] === "api" && call[1] === "graphql").length;
+    const graphql = () => f.calls().filter(call => call[0] === "api" && call[1] === "graphql" && call.some(arg => arg.includes("reviews(last:"))).length;
     await sync.syncBoard(f.repoBoard.id);
     assert.deepEqual(state.started, []);
-    assert.equal(graphql(), 0);
     assert.equal(f.board.getCard(card.id)!.ciReworks, 0);
     f.board.setPullRequestOverride(card.id, "");
 
@@ -345,11 +349,11 @@ test("c4 L58: a stored CI failure is retried from a dirty worktree or one at ano
     await sync.syncBoard(f.repoBoard.id);
     assert.deepEqual(state.started, [card.id, card.id]);
 
-    // Nor does the waiting feedback's source: a refused push's output is started through the CI path.
+    // Another waiting feedback source does not use the CI retry: this refused push starts nothing here.
     f.board.clearCiFeedback(card.id);
     f.board.recordPushFailure(card.id, head, "the pre-push hook said no", "push");
     await sync.syncBoard(f.repoBoard.id);
-    assert.deepEqual(state.started, [card.id, card.id, card.id]);
+    assert.deepEqual(state.started, [card.id, card.id]);
     assert.equal(f.board.getCard(card.id)!.ciReworks, 1, "the retries are not new rounds");
   } finally { f.cleanup(); }
 });
@@ -412,6 +416,45 @@ test("c4 L59: conflict repair waits while CI feedback is stored, and its retry w
     await sync.syncBoard(f.repoBoard.id);
     assert.deepEqual(state.started, [card.id]);
     assert.equal(f.board.getCard(card.id)!.conflictRepairs, 1, "the retry is the same round");
+  } finally { f.cleanup(); }
+});
+
+test("c4 L53, L54 and L59: an unresolved reviewer handoff holds a changed or unchanged fix and an otherwise eligible conflict", async () => {
+  const f = fixture();
+  const approved: string[] = [];
+  const { sync, state } = recordingSync(f, async card => { approved.push(card.id); });
+  try {
+    f.board.setAutoReview(f.repoBoard.id, true);
+    const handoff = (cardId: string, runId: string) => {
+      f.board.beginAutoReview(cardId, runId);
+      f.board.finishAutoReview(runId, "needs_human", "A person must decide", "", [{ path: "feature.txt", comment: "Check this" }], "Review findings for a person");
+    };
+    const { card, pr, head } = await pushedCard(f);
+    const originalRun = f.board.listRuns(card.id)[0], worktree = worktreeOf(f, card.id);
+    f.setPrs([{ ...pr, headRefOid: head, statusCheckRollup: [] }]);
+
+    const changed = bareRun(f, card.id);
+    writeFileSync(join(worktree, "fix.txt"), "fix\n");
+    f.board.startCiFix(card.id, changed.id, "ci");
+    handoff(card.id, changed.id);
+    await sync.syncBoard(f.repoBoard.id);
+    assert.deepEqual(approved, [], "a changed fix does not call the push callback");
+    assert.equal(f.board.getCard(card.id)!.prPushedRunId, originalRun.id);
+    assert.equal(git(f.origin, "rev-parse", `refs/heads/topiary/${card.id}`), head);
+
+    git(worktree, "reset", "-q", "--hard", head);
+    const unchanged = bareRun(f, card.id);
+    f.board.startCiFix(card.id, unchanged.id, "ci");
+    handoff(card.id, unchanged.id);
+    await sync.syncBoard(f.repoBoard.id);
+    assert.equal(f.board.getCard(card.id)!.prPushedRunId, originalRun.id, "an unchanged fix is not recorded as pushed");
+
+    const conflict = await pushedCard(f, "Conflict handed to a person");
+    handoff(conflict.card.id, f.board.listRuns(conflict.card.id)[0].id);
+    conflictWithMain(f, conflict.pr, conflict.head);
+    await sync.syncBoard(f.repoBoard.id);
+    assert.equal(f.board.getCard(conflict.card.id)!.conflictRepairs, 0, "no repair round is reserved");
+    assert.deepEqual(state.started, [], "no fix or conflict run starts");
   } finally { f.cleanup(); }
 });
 
@@ -606,7 +649,7 @@ test("c4 L65: a PR merge names the latest run as integrated, not the pushed one,
   const f = fixture();
   try {
     const { card, run: pushed } = boardOnlyCard(f);
-    f.board.recordPullRequestPush(card.id, pushed.id);
+    f.board.recordPullRequestPush(card.id, pushed.id, null);
     const latest = bareRun(f, card.id, join(f.dir, "none", card.id));
     const merged = f.board.recordPullRequestMerge(card.id, "c".repeat(40), "d".repeat(40));
     assert.equal(merged.status, "done");
@@ -638,7 +681,7 @@ test("c4 L66: a PR link is set or cleared on any card but a Done or Archived one
     assert.throws(() => f.board.setPullRequestOverride(card.id, "https://example.com/pr/5"), /must look like/);
     assert.throws(() => f.board.setPullRequestOverride(card.id, "https://github.com/other/repo/pull/5"), /is in other\/repo, but this board's remote is acme\/widgets/);
     f.board.recordPullRequest(card.id, { number: 4, url: "https://github.com/acme/widgets/pull/4", state: "OPEN", checks: "failing", error: "x", ciPending: true });
-    f.board.recordPullRequestPush(card.id, run.id);
+    f.board.recordPullRequestPush(card.id, run.id, null);
     f.board.sqlite.prepare("UPDATE cards SET prClosedNumber=3 WHERE id=?").run(card.id);
     const events = eventCount(f, card.id);
     let after = f.board.setPullRequestOverride(card.id, url);

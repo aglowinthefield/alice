@@ -195,7 +195,7 @@ Each transition writes in one `BEGIN IMMEDIATE` transaction (a savepoint inside 
 |---|---|---|---|---|---|
 | L50 | `review.*`, latest run in Review; no wait is checked, so Approve while the PR waits on GitHub pushes again | Approve (push) | no override, no requested or draft comments, fingerprint matches, all before the awaited PR lookup; after it, the title passes and `commitReviewed` refuses a tree that changed since review | `review.pushing` | route `approve`, `openPullRequest('operator')` |
 | L51 | `review.agent_reviewing` | verdict approve | settings unchanged, no deferred dependent update, card in Review, no override | `review.pushing` with the job still `running` | `AutoReview.process`, `openPullRequest('agent-review')` |
-| L52 | `review.*` with no link, push record (`prPushedRunId`) or closed PR (`prClosedNumber`); the guard reads no stage, so an open PR sync found on the branch, or a merged one still waiting for `origin/main` (`review.github`), does not stop it | automatic PR | `awaitsAutoPullRequest` (not a CI fix, finished after the opt-in, this run untried, under the push cap, no requested or draft comments, no agent review pending), agent slot claimed | `review.pushing` | `claimAutoPullRequest`, `AutoPullRequest` |
+| L52 | `review.*` with no explicit PR override, push record (`prPushedRunId`) or closed PR (`prClosedNumber`); the guard reads no stage, so an open PR sync found on the branch, or a merged one still waiting for `origin/main` (`review.github`), does not stop it | automatic PR | `awaitsAutoPullRequest` (not a CI fix, finished after the opt-in, this run untried, under the push cap, no requested or draft comments, no agent review pending), agent slot claimed | `review.pushing` | `claimAutoPullRequest`, `AutoPullRequest` |
 | L53 | `review.*`, open PR, latest run a CI fix not yet pushed | push the CI fix | see "Automatic PR feedback" | `review.pushing` | `GitHubSync.pushCiFix` |
 | L54 | as L53 | CI fix changed nothing | worktree `HEAD` is the PR head and clean | re-derived; the run counts as pushed | `pushCiFix`, `recordPullRequestPush` |
 | L55 | `review.pushing` | push and PR succeeded | none | re-derived (`review.github`, or `review.person` for a reviewer handoff) | `recordPullRequest`, `recordPullRequestPush` |
@@ -205,11 +205,11 @@ Each transition writes in one `BEGIN IMMEDIATE` transaction (a savepoint inside 
 | L59 | as L58 | PR conflicts with main | see "Automatic PR feedback" | as L58 | `recordConflictRepair` |
 | L60 | as L58 | trusted `/topiary` request | see "Automatic PR feedback" | as L58 | `recordCommentRequests` |
 | L61 | `review.*`, open PR | failures went stale | `source='ci'` only | re-derived | `dropCiFeedback` |
-| L62 | `review.*`, open PR | out of fixes or repairs | none | with `prError`: `review.person` when out of CI fixes; still `review.github` when out of conflict repairs and the checks are not failing | `markCiHandled`, `markConflictHandled` |
+| L62 | `review.*`, open PR | out of fixes or repairs | none | record the exhausted round and re-derive with `prError`: `review.person` when out of CI fixes; after conflict repairs run out, `review.github` only if the latest run is pushed and its checks are not failing | `markCiHandled`, `markConflictHandled` |
 | L63 | any card | PR observed | the writer has none and overwrites the PR fields with whatever it is given; sync calls it only for the cards `listPullRequestCards` selects: attempted Review cards, linked or not (the branch lookup links them), and Failed cards only while linked | re-derived | `recordPullRequest` |
 | L64 | `review.*`, `failed` | PR closed unmerged | sync skips the PR in `prClosedNumber` only while the card is no longer linked to it; otherwise it records the closed PR on the card, and only a card in Review is failed | `failed` (a Failed card stays `failed`, with no event) | `recordPullRequest`, `closePullRequestUnmerged` |
 | L65 | `review.*`, `failed` | PR merged, merge on `origin/main` | not integrated; the latest run is named integrated | `done.merged_external`, then cleanup | `recordPullRequestMerge`, `removeWorktree` |
-| L66 | any but `done.*` and `archived`, `running` included | link or clear a PR | a pull request URL in the board's repository | re-derived, with no `card_events` row; `prNumber` and `prUrl` follow the link, `prState`, `prChecks` and `prError` are cleared, and `prPushedRunId`, `prCiPending` and `prClosedNumber` are kept | `setPullRequestOverride` |
+| L66 | any but `done.*` and `archived`, `running` included | link or clear a PR | an empty value clears the link; a nonempty value must be a pull request URL in the board's repository | re-derived, with no `card_events` row; `prNumber` and `prUrl` follow the link, `prState`, `prChecks` and `prError` are cleared, and `prPushedRunId`, `prCiPending` and `prClosedNumber` are kept | `setPullRequestOverride` |
 
 ### After Done
 
@@ -269,9 +269,9 @@ These guards stop repeated paid work (`runs/I2`) and keep strangers from steerin
 
 | Row | Guard today, in order |
 |---|---|
-| L53 and L54, CI fix result | Card in Review, latest run `review` with `ciFix`, not yet pushed, no override. Then the unchanged check: if the worktree `HEAD` is the PR head and the tree is clean, the run is recorded as pushed with one comment (L54), before any approval or comment gate. Otherwise a push needs the `autoApprove` callback, no requested or draft comments, and no approval (L53). |
+| L53 and L54, CI fix result | Card in Review, latest run `review` with `ciFix`, not yet pushed, no override, no unresolved reviewer handoff. Then the unchanged check: if the worktree `HEAD` is the PR head and the tree is clean, the run is recorded as pushed with one comment (L54), before any approval or comment gate. Otherwise a push needs the `autoApprove` callback, no requested or draft comments, and no approval (L53). |
 | L58, CI failed | Rework on, no override, a head, failures exist (otherwise L61), not a draft PR, head not already sent (`ciReworkSha`), while other checks run it waits until the newest failure finished 10 minutes ago, worktree exists at the PR head and is clean, under `maxCiReworks` (otherwise L62 with one comment). |
-| L59, conflict | Rework on, no override, a head, no `ci` feedback waiting, worktree exists at the PR head and is clean, `origin/main` not already in the head, GitHub reports `CONFLICTING`, head not already tried (`conflictRepairKey`, `!` for declined), under `maxConflictRepairs`. |
+| L59, conflict | Rework on, no override, a head, no `ci` feedback waiting, worktree exists at the PR head and is clean, `origin/main` not already in the head, GitHub reports `CONFLICTING`, head not already tried (`conflictRepairKey`, `!` for declined), under `maxConflictRepairs`, no unresolved reviewer handoff. The handoff is checked before a repair round is reserved. |
 | L60, `/topiary` request | Rework on, no override, a head. The first look only sets the cursor (`prCommentsSeen`). A request counts only after the cursor, from an `OWNER`, `MEMBER` or `COLLABORATOR`, starting with `/topiary`. It is acknowledged once (`firstTime`). The worktree must exist at the PR head and be clean, otherwise one waiting comment is posted. `recordCommentRequests` moves the cursor in the same transaction. |
 
 ### Retry of stored feedback
@@ -280,7 +280,7 @@ When the first start hit the run limit, the feedback stays and a later sync retr
 
 | Source | Retry today | Gap |
 |---|---|---|
-| `ci` | if `ciReworkSha` is the head and any feedback is waiting, `startRework` at once | skips the worktree head and clean checks, and fires for any waiting source |
+| `ci` | if `ciReworkSha` is the head and `ci` feedback is waiting, `startRework` at once | skips the worktree head and clean checks |
 | `comment` | waiting `comment` feedback calls `startRework` at once | skips the head and clean checks |
 | `conflict` | retried after the head and clean checks | none |
 

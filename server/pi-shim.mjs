@@ -3,9 +3,9 @@
 // command and the secrets to hide on stdin, so neither is ever written to disk. The directory holds:
 // - run.json (from the server): the run's deadline, wrap-up time and messages, cost limit and kill grace.
 // - shim.log (from the server, as this shim's stderr): the shim's own errors, redacted and capped.
-// - shim.json: this shim's and Pi's pids with their start times, this shim's cgroup, and its secrets socket.
-// - secrets.sock (in the runtime directory when this path is too long for a socket): where a server sends secrets
-//   registered after the run started, as a JSON array; the shim answers "ok" once it hides them too.
+// - shim.json: signed record of this shim and Pi (pids, start times and cgroup).
+// On Unix the credential socket lives in an owner-only directory. The shim proves its launch identity before
+// receiving newly registered secrets and acknowledges them after adding them to its redactor.
 // - events.jsonl: Pi's events, cut to the fields the server's reducer reads (server/pi-spool.ts) and redacted. Text a
 //   secret may be starting in is held back until the next text shows whether it is one.
 // - stderr.log: the redacted tail of Pi's stderr.
@@ -22,7 +22,7 @@
 import { spawn } from "node:child_process";
 import { closeSync, existsSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { createServer } from "node:net";
-import { tmpdir } from "node:os";
+import { proof, credentialSocket } from "./run-identity.ts";
 import { basename, join } from "node:path";
 import { addSecret, redact, redactValue, settlePending, splitPending } from "./secrets.ts";
 import { messageUsage } from "./agent.ts";
@@ -39,7 +39,6 @@ const DIAGNOSTICS_MAX = 16_000;
 
 const dir = process.argv[2];
 const file = name => join(dir, name);
-const { deadline, wrapUpAt, timeoutLabel, wrapUpMessage, mailbox, graceMs, costLimit } = JSON.parse(readFileSync(file("run.json"), "utf8"));
 // The shim's own diagnostics (its stderr is shim.log) are redacted and capped, uncaught errors included.
 let diagnostics = 0;
 const writeDiagnostics = process.stderr.write.bind(process.stderr);
@@ -57,37 +56,54 @@ const input = await new Promise((resolve, reject) => {
   process.stdin.setEncoding("utf8");
   process.stdin.on("data", chunk => { text += chunk; }).on("end", () => resolve(text)).on("error", reject);
 });
-const { command, args, secrets } = JSON.parse(input);
+const { command, args, secrets, signingKey, spec } = JSON.parse(input);
+const { deadline, wrapUpAt, timeoutLabel, wrapUpMessage, mailbox, graceMs, costLimit } = spec;
 for (const secret of secrets) addSecret(secret);
 
 const group = process.platform !== "win32";
-const pi = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"], detached: group, windowsHide: true });
-// Secrets the server learns after the run started. Only this user can reach the socket (the run directory is 0700,
-// and the runtime directory is the user's own).
+// Secrets the server learns after launch never pass through a file.
 const SECRETS_MAX = 1024 * 1024;
-const inRunDir = file("secrets.sock");
-const secretsSocket = process.platform === "win32" ? `\\\\.\\pipe\\topiary-${basename(dir)}`
-  : Buffer.byteLength(inRunDir) < 100 ? inRunDir : join(process.env.XDG_RUNTIME_DIR || tmpdir(), `topiary-${basename(dir)}.sock`);
-const secretsServer = createServer({ allowHalfOpen: true }, connection => {
-  let body = "";
-  connection.setEncoding("utf8");
-  connection.on("error", () => { /* The server went away mid-send; it sends again. */ });
-  connection.on("data", chunk => { body += chunk; if (body.length > SECRETS_MAX) connection.destroy(); });
-  connection.on("end", () => {
-    try { for (const secret of JSON.parse(body)) if (typeof secret === "string") addSecret(secret); connection.end("ok"); }
-    catch { connection.destroy(); }
+const signed = (purpose, record) => JSON.stringify({ ...record, signature: signingKey && proof(signingKey, purpose, JSON.stringify(record)) });
+if (signingKey && process.platform !== "win32") {
+  const socket = credentialSocket(dir);
+  const server = createServer({ allowHalfOpen: true }, connection => {
+    let body = "", challenged = false;
+    connection.setEncoding("utf8");
+    connection.on("error", () => {});
+    connection.setTimeout(5000, () => connection.destroy());
+    connection.on("data", chunk => {
+      body += chunk;
+      if (!challenged && body.includes("\n")) {
+        if (!/^[a-f0-9]{64}\n$/.test(body)) return connection.destroy();
+        connection.write(proof(signingKey, "credentials", body.trim()) + "\n");
+        body = ""; challenged = true;
+      }
+      if (body.length > SECRETS_MAX) connection.destroy();
+    });
+    connection.on("end", () => {
+      try {
+        const values = JSON.parse(body);
+        if (!challenged || !Array.isArray(values) || !values.every(value => typeof value === "string")) return connection.destroy();
+        for (const value of values) addSecret(value);
+        connection.end("ok");
+      } catch { connection.destroy(); }
+    });
   });
-});
-secretsServer.on("error", error => process.stderr.write(`Secrets registered after the run started can't reach this shim: ${error.message}\n`));
-secretsServer.listen(secretsSocket);
-secretsServer.unref();
-if (process.platform !== "win32") process.on("exit", () => { try { unlinkSync(secretsSocket); } catch { /* Never bound. */ } });
+  server.on("error", () => process.stderr.write("Late credential registration unavailable\n"));
+  const mask = process.umask(0o077);
+  try { server.listen(socket); } finally { process.umask(mask); }
+  server.unref();
+  server.on("listening", () => process.on("exit", () => { try { unlinkSync(socket); } catch { /* Already gone. */ } }));
+}
 
+// Finish IPC setup and open the spool before spawning any process that would need supervision.
+const log = openSync(file("events.jsonl"), "a");
+const pi = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"], detached: group, windowsHide: true });
 let cgroup = null;
 try { if (process.platform === "linux") cgroup = /^0::(.*)$/m.exec(readFileSync("/proc/self/cgroup", "utf8"))?.[1] ?? null; } catch { /* No cgroup v2. */ }
 // Pi already runs, so a shim.json that can't be written (a full disk, say) is retried while the shim keeps supervising
 // Pi: exiting would leave Pi running with nothing to stop it.
-const shimInfo = pi.pid ? JSON.stringify({ shimPid: process.pid, shimStart: processStartTime(process.pid), piPid: pi.pid, piStart: processStartTime(pi.pid), cgroup, secretsSocket }) : null;
+const shimInfo = pi.pid ? signed("identity", { shimPid: process.pid, shimStart: processStartTime(process.pid), piPid: pi.pid, piStart: processStartTime(pi.pid), cgroup }) : null;
 let infoWritten = !shimInfo, infoError = false;
 const writeInfo = () => {
   if (infoWritten) return;
@@ -101,7 +117,7 @@ writeInfo();
 const scopeProcs = cgroup && basename(cgroup) === `topiary-run-${basename(dir)}.scope` ? `/sys/fs/cgroup${cgroup}/cgroup.procs` : null;
 const scopeMembers = () => {
   if (!scopeProcs) return [];
-  try { return readFileSync(scopeProcs, "utf8").split("\n").map(Number).filter(pid => pid && pid !== process.pid); } catch { return []; }
+  try { return readFileSync(scopeProcs, "utf8").split("\n").map(Number).filter(pid => pid && pid !== process.pid); } catch { return null; }
 };
 /**
  * Signals Pi's group (Pi alone on Windows, where the server ends the whole tree) and every other process in the run's
@@ -109,8 +125,10 @@ const scopeMembers = () => {
  */
 const signal = sig => {
   let left = false;
-  try { if (group) process.kill(-pi.pid, sig); else pi.kill(sig); left = true; } catch { /* Group gone. */ }
-  for (const pid of scopeMembers()) try { process.kill(pid, sig); left = true; } catch { /* Exited meanwhile. */ }
+  try { if (group) process.kill(-pi.pid, sig); else pi.kill(sig); left = true; } catch (e) { if (e.code === "EPERM") left = true; }
+  const members = scopeMembers();
+  if (!members) return true; // Unreadable is not empty.
+  for (const pid of members) try { process.kill(pid, sig); left = true; } catch { /* Exited meanwhile. */ }
   return left;
 };
 let killer, killAt = 0;
@@ -138,7 +156,6 @@ const countUsage = event => {
 };
 
 // The event log. A write that fails or would pass the cap stops the run with that reason rather than dropping events.
-const log = openSync(file("events.jsonl"), "a");
 let spooled = 0, spoolError = null;
 const fail = reason => { spoolError ??= reason; noteStop(reason); stop(); };
 const spool = line => {
@@ -197,7 +214,7 @@ pi.stderr.on("data", chunk => {
   errSafe = (errSafe + safe).slice(-STDERR_TAIL);
   errChanged = true;
 });
-const writeStderr = () => { if (errChanged) { errChanged = false; try { writeAtomic("stderr.log", errSafe); } catch { /* Directory gone. */ } } };
+const writeStderr = () => { if (errChanged) { errChanged = false; try { writeAtomic("stderr.log", redact(errSafe)); } catch { /* Directory gone. */ } } };
 const stderrTimer = setInterval(writeStderr, 1000);
 
 let exit, finished = false;
@@ -213,7 +230,7 @@ const finish = () => {
   const done = () => {
     if (group && signal(0)) { if (killAt && Date.now() >= killAt) signal("SIGKILL"); return; }
     clearInterval(waiting);
-    try { writeAtomic("exit.json", JSON.stringify({ ...exit, ...(spoolError && { spoolError }) })); } catch { /* The run directory is gone; nobody is left to read it. */ }
+    try { writeAtomic("exit.json", signed("exit", { ...exit, ...(spoolError && { spoolError }) })); } catch { /* The run directory is gone; nobody is left to read it. */ }
     process.exit(0);
   };
   const waiting = setInterval(done, 200);
@@ -223,7 +240,7 @@ pi.on("error", error => { exit = { error: redact(error.message) }; finish(); });
 pi.on("exit", (code, sig) => {
   exit = { code, signal: sig, exitedAt: Date.now() };
   // Pi is done: from here the run's deadline and wrap-up no longer apply, whatever cleanup takes (pi-exit.json tells the server).
-  try { writeAtomic("pi-exit.json", JSON.stringify(exit)); } catch { /* Directory gone. */ }
+  try { writeAtomic("pi-exit.json", signed("pi-exit", exit)); } catch { /* Directory gone. */ }
   clearInterval(watchdog); clearTimeout(wrapUp); clearTimeout(timeout); clearInterval(stderrTimer);
   // Tools Pi left running end with the run. One that left Pi's group and still holds its pipes can't keep it open.
   clearTimeout(killer); killer = undefined;

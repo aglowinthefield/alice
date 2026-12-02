@@ -845,7 +845,7 @@ for (const [kind, message, failureKind, startedBy] of [
         "error first": `#!/bin/sh\n${report}\nexec sleep 30\n`,
         // A leftover child that ignores SIGTERM keeps the shim waiting until the test has sent Stop, so Pi has exited
         // but the run is still open.
-        "stop after Pi exits": `#!/bin/sh\n${report}\n(trap '' TERM; while [ ! -f '${release}' ]; do sleep 0.05; done) &\n`,
+        "stop after Pi exits": `#!/bin/sh\n${report}\n(trap '' TERM; touch '${ready}'; while [ ! -f '${release}' ]; do sleep 0.05; done) &\nwhile [ ! -f '${ready}' ]; do sleep 0.05; done\n`,
       }[order]);
       if (startedBy === "auto") f.board.setAutoPickup(f.board.addRepo(f.repo).id, true, 1);
       const run = f.worker.start(f.board.getCard(f.card.id)!, startedBy);

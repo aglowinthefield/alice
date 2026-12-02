@@ -19,7 +19,7 @@ function startShim(input: unknown, prepare?: (dir: string) => void) {
   const errors = openSync(join(dir, "shim.log"), "a");
   const child = spawn(process.execPath, [shim, dir], { stdio: ["pipe", "ignore", errors] });
   closeSync(errors);
-  child.stdin?.end(JSON.stringify(input));
+  child.stdin?.end(JSON.stringify({ ...input as object, spec: JSON.parse(readFileSync(join(dir, "run.json"), "utf8")) }));
   const exited = new Promise<number | null>(resolve => child.once("exit", resolve));
   return { root, dir, child, exited, files: () => readdirSync(dir).filter(name => statSync(join(dir, name)).isFile() && readFileSync(join(dir, name)).includes(token)) };
 }

@@ -5,7 +5,6 @@
  */
 /** Longest first, so a webhook URL is replaced whole rather than around its token. */
 const known: string[] = [];
-const listeners = new Set<() => void>();
 /** The names `topiary doctor` hides, less ENDPOINT: an endpoint is usually a plain URL that runs print on purpose. */
 const secretName = /TOKEN|SECRET|KEY|PASSWORD|WEBHOOK/;
 /** Shorter values ("1", "true") are flags, not secrets, and replacing them would garble every line. */
@@ -17,13 +16,6 @@ export function addSecret(value: string | undefined): void {
   if (!value || value.length < minLength || known.includes(value)) return;
   known.push(value);
   known.sort((a, b) => b.length - a.length);
-  for (const listener of listeners) listener();
-}
-
-/** Calls `listener` after each new secret, so a run's shim can be told it; returns the unsubscribe. */
-export function onSecretAdded(listener: () => void): () => void {
-  listeners.add(listener);
-  return () => { listeners.delete(listener); };
 }
 
 /**

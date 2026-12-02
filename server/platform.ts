@@ -158,7 +158,7 @@ export function processStartTime(pid: number, platform: string = process.platfor
  */
 /**
  * How card runs' shims start under systemd: `slice` (with `cgroup`, that slice's cgroup path, under which each run's
- * `topiary-run-<id>.scope` is found) when systemd-run scopes work, else null.
+ * `topiary-run-<id>.scope` is found). The slice cgroup remains available for recovery even when creating new scopes fails.
  */
 export type RunScope = { required: boolean; slice: string | null; cgroup: string | null; flags: string[] };
 
@@ -175,7 +175,7 @@ export function detectRunScope(env: NodeJS.ProcessEnv, cgroup: () => string, pro
   if (!slice.endsWith(".slice") || !parts.some(part => /^user@\d+\.service$/.test(part))) return unscoped;
   const base = ["--user", "--scope", "--quiet", "--collect", `--slice=${slice}`];
   for (const flags of [["--expand-environment=no"], []]) if (probe([...base, ...flags, "--", "true"])) return { required: true, slice, cgroup: parts.slice(0, -1).join("/"), flags };
-  return unscoped;
+  return { ...unscoped, cgroup: parts.slice(0, -1).join("/") };
 }
 
 let scope: RunScope | undefined;

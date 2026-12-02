@@ -339,6 +339,7 @@ const routes = routeTable([
     if (input.telemetryEnabled === true && !telemetry.available) throw new Error("Telemetry needs TOPIARY_TELEMETRY_ENDPOINT to be set");
     // validateAgentModels fills the phases the request left out, as Board stores every phase.
     const { agentModels, ...rest } = input;
+    if (rest.webhookUrl && rest.webhookUrl !== board.getSettings().webhookUrl) await worker.prepareWebhook(rest.webhookUrl);
     send(res, 200, { ...board.updateSettings({ ...rest, agentModels: agentModels && validateAgentModels(agentModels) }), telemetryAvailable: telemetry.available, ...agentSlots() });
   }),
   // `topiary doctor` runs in another process, so it reports its failed check names here. Unknown names are ignored.

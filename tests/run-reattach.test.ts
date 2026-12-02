@@ -1,3 +1,4 @@
+import { generateKeyPairSync } from "node:crypto";
 import { mock, test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync, execFileSync, type ChildProcess } from "node:child_process";
@@ -8,6 +9,7 @@ import { join } from "node:path";
 import { Board } from "../server/board.js";
 import { Worker } from "../server/worker.js";
 import { detectRunScope, processStartTime, type RunScope } from "../server/platform.js";
+import { credentialSocket } from "../server/run-identity.js";
 import { addSecret } from "../server/secrets.js";
 
 // A run's Pi lives in a detached shim, so restarting the server leaves it running and the next server reattaches.
@@ -34,7 +36,6 @@ async function until<T>(read: () => Promise<T | undefined | null | false> | T | 
     await new Promise(resolve => realSetTimeout(resolve, 50));
   }
 }
-const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 const readJson = (path: string) => { try { return JSON.parse(readFileSync(path, "utf8")); } catch { return null; } };
 
@@ -112,6 +113,8 @@ function fixture(body: string, data = "data") {
 async function withServer(check: (f: {
   /** Starts a server; `cwd` is the checkout it serves and updates (this one by default, which isn't on main). */
   launch: (env?: NodeJS.ProcessEnv, cwd?: string) => Promise<ChildProcess>;
+  savedWebhook: () => Promise<string>;
+  settings: (url: string) => Promise<number>;
   stopServer: (child: ChildProcess) => Promise<void>;
   startRun: () => Promise<{ cardId: string; runId: string; run: () => Promise<any>; card: () => Promise<any> }>;
   gate: (name: "go" | "go2" | "crash") => void;
@@ -172,7 +175,7 @@ async function withServer(check: (f: {
       const card = async () => (await request(`/boards/${boardId}/cards`)).data.find((item: { id: string }) => item.id === cardId);
       return { cardId, runId: (await run()).id, run, card };
     };
-    await check({ launch, stopServer, startRun, gate, runDir: runId => join(dataDir, "runs", runId), dataDir });
+    await check({ launch, savedWebhook: async () => (await request("/settings")).data.webhookUrl, settings: async url => (await request("/settings", "PATCH", { webhookUrl: url })).status, stopServer, startRun, gate, runDir: runId => join(dataDir, "runs", runId), dataDir });
   } finally {
     // Let any fake Pi still waiting run to its end, then stop the servers.
     gate("go"); gate("go2");
@@ -298,10 +301,28 @@ test("with no server running, the shim sends the wrap-up and stops the run at it
   setInterval(() => { try { const text = fs.readFileSync(mailbox, "utf8"); fs.rmSync(mailbox); fs.appendFileSync(__dirname + "/${got}", text + "\\n"); } catch {} }, 20);
   process.on("SIGTERM", () => { settle("Report."); process.exit(0); });`);
   try {
-    const first = f.worker({ runTimeoutMs: 3000, wrapUpLeadMs: 1500 }), run = f.start(first);
+    const clock = join(f.dir, "shim-clock.mjs");
+    writeFileSync(clock, `import { mock } from "node:test";
+import { readFileSync, existsSync } from "node:fs";
+if (process.argv[1]?.endsWith("/pi-shim.mjs")) {
+  const { deadline, wrapUpAt } = JSON.parse(readFileSync(process.argv[2] + "/run.json", "utf8"));
+  mock.timers.enable({ apis: ["Date", "setTimeout"], now: deadline - 600000 });
+  setInterval(() => {
+    for (const [gate, time] of [["wrap", wrapUpAt], ["deadline", deadline]])
+      if (time > Date.now() && existsSync(${JSON.stringify(f.dir)} + "/gates/" + gate)) mock.timers.tick(time - Date.now());
+  }, 20).unref();
+}`);
+    const first = f.worker({ runTimeoutMs: 600_000, wrapUpLeadMs: 60_000 });
+    const oldOptions = process.env.NODE_OPTIONS;
+    let run;
+    try { process.env.NODE_OPTIONS = `--import="${clock}"`; run = f.start(first); }
+    finally { if (oldOptions === undefined) delete process.env.NODE_OPTIONS; else process.env.NODE_OPTIONS = oldOptions; }
     await f.shim(run.id);
     await first.shutdown("server received SIGTERM", true);
     const spec = readJson(join(f.runDir(run.id), "run.json"));
+    f.gate("wrap");
+    await until(() => existsSync(join(f.dir, got)), "fake Pi to receive the wrap-up");
+    f.gate("deadline");
     const exit = await until(() => readJson(join(f.runDir(run.id), "exit.json")), "the shim to stop Pi at its deadline");
     assert.ok(exit.exitedAt >= spec.deadline, "Pi ran until its deadline and no longer");
     assert.match(readFileSync(join(f.dir, got), "utf8"), /^Topiary: this run is stopped in/, "the wrap-up reached Pi with no server running");
@@ -309,7 +330,7 @@ test("with no server running, the shim sends the wrap-up and stops the run at it
     f.worker({ runTimeoutMs: 60 * 60_000, wrapUpLeadMs: 10 * 60_000 }).reattach();
     const finished = await f.finished(run.id);
     assert.equal(finished.status, "failed");
-    assert.match(finished.error ?? "", /^Pi exited \(0\); Topiary sent SIGTERM: 0-minute run timeout/);
+    assert.match(finished.error ?? "", /^Pi exited \(0\); Topiary sent SIGTERM: 10-minute run timeout/);
     assert.equal(count(finished.output, "Topiary asked Pi to stop starting new work"), 1, finished.output);
     assert.equal(finished.retryScheduled, 0);
   } finally { f.cleanup(); }
@@ -331,7 +352,6 @@ for (const [kind, message, failureKind] of [
     await until(() => existsSync(join(f.runDir(run.id), "exit.json")), "Pi to exit while no server runs");
     f.worker().reattach();
     const finished = await f.finished(run.id);
-    await pause(500);
     assert.equal(finished.status, "failed");
     assert.equal(finished.failureKind, failureKind);
     assert.equal(f.board.listRuns(f.card.id).length, 1, "no new session");
@@ -373,21 +393,24 @@ test("a held transcript tail that a Topiary notice flushed is not written again 
   const secret = "late-secret-0123456789abcdef", start = secret.slice(0, 9);
   const f = fixture(`emit({ type: "agent_start" }); await wait("go"); say("before " + ${JSON.stringify(start)}); await wait("go2"); say(" after\\n"); settle("Done.");`);
   try {
-    const first = f.worker({ runTimeoutMs: 60_000, wrapUpLeadMs: 60_000 - 2500 }), run = f.start(first);
+    mock.timers.enable({ apis: ["setTimeout"] });
+    const first = f.worker({ runTimeoutMs: 600_000, wrapUpLeadMs: 60_000 }), run = f.start(first);
     await f.shim(run.id);
     addSecret(secret);
     f.gate("go");
     await until(() => f.board.getRun(run.id)!.output.includes("before "), "the text before the held tail");
     assert.ok(!f.board.getRun(run.id)!.output.includes(start), "the tail is held back");
+    mock.timers.tick(541_000);
     await until(() => f.board.getRun(run.id)!.output.includes("Topiary asked Pi to stop"), "the wrap-up notice, which flushes the tail");
     await first.shutdown("server received SIGTERM", true);
-    f.worker({ runTimeoutMs: 60_000, wrapUpLeadMs: 60_000 - 2500 }).reattach();
+    mock.timers.reset();
+    f.worker().reattach();
     f.gate("go2");
     const finished = await f.finished(run.id);
     assert.equal(finished.status, "review", finished.error ?? "");
     assert.equal(count(finished.output, start), 1, finished.output);
     assert.match(finished.output, / after\n/);
-  } finally { f.cleanup(); }
+  } finally { mock.timers.reset(); f.cleanup(); }
 });
 
 test("a run's log and replay keep out a token the restarted server no longer knows", { skip }, async () => {
@@ -431,11 +454,10 @@ test("under a systemd service without working scopes, a run is one a restart wai
   try {
     const worker = f.worker(undefined, { required: true, slice: null, cgroup: null, flags: [] }), run = f.start(worker);
     await f.shim(run.id);
-    await pause(700);
     assert.equal(worker.blockingCount, 1);
     let drained = false;
     const drain = worker.drain().then(() => { drained = true; });
-    await pause(300);
+    await Promise.resolve();
     assert.equal(drained, false);
     f.gate("go");
     await drain;
@@ -452,7 +474,7 @@ test("detectRunScope gives card runs a scope only under a systemd user service w
   assert.deepEqual(detectRunScope({ INVOCATION_ID: "x" }, () => "0::/user.slice/user-1000.slice/user@1000.service/app.slice/run-1.scope\n", probe(() => true), "linux"), { required: false, slice: null, cgroup: null, flags: [] });
   assert.deepEqual(detectRunScope({ INVOCATION_ID: "x" }, userService, probe(() => true), "linux"), { required: true, slice: "agents.slice", cgroup: "/user.slice/user-1000.slice/user@1000.service/agents.slice", flags: ["--expand-environment=no"] });
   assert.deepEqual(detectRunScope({ INVOCATION_ID: "x" }, userService, probe(args => !args.includes("--expand-environment=no")), "linux"), { required: true, slice: "agents.slice", cgroup: "/user.slice/user-1000.slice/user@1000.service/agents.slice", flags: [] });
-  assert.deepEqual(detectRunScope({ INVOCATION_ID: "x" }, userService, probe(() => false), "linux"), { required: true, slice: null, cgroup: null, flags: [] });
+  assert.deepEqual(detectRunScope({ INVOCATION_ID: "x" }, userService, probe(() => false), "linux"), { required: true, slice: null, cgroup: "/user.slice/user-1000.slice/user@1000.service/agents.slice", flags: [] });
   calls.length = 0;
   assert.deepEqual(detectRunScope({ INVOCATION_ID: "x" }, () => "0::/system.slice/topiary.service\n", probe(() => true), "linux"), { required: true, slice: null, cgroup: null, flags: [] });
   assert.deepEqual(calls, [], "a system service gets no user scope");
@@ -485,7 +507,7 @@ test("under systemd a run's shim gets its own scope, with a literal dollar in th
 test("a run whose systemd scope cannot be set up fails visibly and never counts as surviving a restart", { skip: noSystemd }, async () => {
   const f = fixture(`emit({ type: "agent_start" }); settle("Done.");`);
   try {
-    const worker = f.worker(undefined, { required: true, slice: "foo.service", cgroup: null, flags: [] }), run = f.start(worker);
+    const worker = f.worker(undefined, { required: true, slice: "foo.service", cgroup: testScope().cgroup, flags: [] }), run = f.start(worker);
     assert.equal(worker.blockingCount, 1);
     const finished = await f.finished(run.id);
     assert.equal(finished.status, "failed");
@@ -495,7 +517,7 @@ test("a run whose systemd scope cannot be set up fails visibly and never counts 
 
 test("a run stopped just before a restart still fails as stopped when Pi then exits cleanly", { skip }, async () => {
   // Pi answers SIGTERM by settling and exiting 0 a moment later, after the first server is gone.
-  const f = fixture(`process.on("SIGTERM", () => setTimeout(() => { settle("Stopped."); process.exit(0); }, 500));
+  const f = fixture(`process.on("SIGTERM", async () => { await wait("release"); settle("Stopped."); process.exit(0); });
   emit({ type: "agent_start" }); emit({ type: "turn_start" });
   setInterval(() => {}, 1000);`);
   try {
@@ -504,6 +526,7 @@ test("a run stopped just before a restart still fails as stopped when Pi then ex
     first.stop(run.id);
     await first.shutdown("server received SIGTERM", true);
     assert.equal(f.board.getRun(run.id)!.status, "running", "the first server let go of the run");
+    f.gate("release");
     f.worker().reattach();
     const finished = await f.finished(run.id);
     assert.equal(finished.status, "failed");
@@ -517,8 +540,8 @@ test("a Pi that exited on time is not failed as timed out while its shim is stil
   // until the test opens `cleanup`, so the shim is still ending it when the next server's clock is past the deadline.
   const f = fixture(`emit({ type: "agent_start" }); await wait("go");
   const cleanup = require("node:path").join(__dirname, "gates", "cleanup"), gates = require("node:path").join(__dirname, "gates");
-  require("node:child_process").spawn("sh", ["-c", "trap '' TERM; while [ -d \\"$0\\" ] && [ ! -f \\"$1\\" ]; do sleep 0.05; done", gates, cleanup], { stdio: "ignore" });
-  say("done\\n"); settle("Done."); process.exit(0);`);
+  require("node:child_process").spawn("sh", ["-c", "trap '' TERM; touch \\"$0/ready\\"; while [ -d \\"$0\\" ] && [ ! -f \\"$1\\" ]; do sleep 0.05; done", gates, cleanup], { stdio: "ignore" });
+  await wait("ready"); say("done\\n"); settle("Done."); process.exit(0);`);
   const timing = { runTimeoutMs: 10 * 60_000, wrapUpLeadMs: 60_000 };
   try {
     const first = f.worker(timing, undefined, 60_000), run = f.start(first);
@@ -567,7 +590,7 @@ test("a run whose shim died and whose log is gone is marked Interrupted only onc
 
 test("with no server running, the shim stops a run at its first cost over the board's limit", { skip }, async () => {
   const usage = (cost: number) => `emit({ type: "message_end", message: { role: "assistant", stopReason: "toolUse", usage: { input: 1, output: 1, cost: { total: ${cost} } }, content: [] } });`;
-  const f = fixture(`emit({ type: "agent_start" }); await wait("go"); ${usage(2)} await new Promise(resolve => setTimeout(resolve, 1500)); ${usage(10)} settle("Done.");`);
+  const f = fixture(`emit({ type: "agent_start" }); await wait("go"); ${usage(2)} await wait("never"); ${usage(10)} settle("Done.");`);
   try {
     const repoBoard = f.board.addRepo(f.repo);
     f.board.setLimitsEnabled(repoBoard.id, true);
@@ -588,14 +611,15 @@ test("with no server running, the shim stops a run at its first cost over the bo
 
 test("a transcript tail one server held back is restored by a server that doesn't know the secret it might have started", { skip }, async () => {
   const secret = "sample-token-xyz98765";
-  await withServer(async ({ launch, stopServer, startRun, gate }) => {
+  await withServer(async ({ launch, stopServer, startRun, gate, runDir }) => {
     // The run starts under a server without the secret, so its shim doesn't hold anything back for it.
     const first = await launch();
-    const { run } = await startRun();
+    const { run, runId } = await startRun();
     await until(async () => (await run()).output.includes("hello "), "the first text");
     await stopServer(first);
-    const second = await launch({ TOPIARY_TEST_TOKEN: secret });
     gate("go");
+    await until(() => readFileSync(join(runDir(runId), "events.jsonl"), "utf8").includes("sample"), "the shim to spool the partial text before the second server starts");
+    const second = await launch({ TOPIARY_TEST_TOKEN: secret });
     await until(async () => (await run()).heldOutput === 6, "the second server to hold back \"sample\"");
     await stopServer(second);
     await launch();
@@ -663,8 +687,9 @@ const running = (pid: number) => { try { return !/^\d+ \(.*\) Z /.test(readFileS
 test("under systemd a run ends only once a tool that left Pi's process group is gone from the run's scope", { skip: noSystemd }, async () => {
   // The tool starts its own session, so only the scope still holds it, and it ignores SIGTERM to outlast Pi's exit.
   const f = fixture(`emit({ type: "agent_start" });
-  const tool = require("node:child_process").spawn("sh", ["-c", "trap '' TERM; exec sleep 60"], { detached: true, stdio: "ignore" });
+  const tool = require("node:child_process").spawn("sh", ["-c", "trap '' TERM; touch ready; exec sleep 60"], { detached: true, stdio: "ignore" });
   fs.writeFileSync(require("node:path").join(__dirname, "tool.pid"), String(tool.pid)); tool.unref();
+    while (!fs.existsSync("ready")) await new Promise(resolve => setImmediate(resolve));
   say("done\\n"); settle("Done.");`);
   try {
     const toolPidFile = join(f.dir, "tool.pid");
@@ -683,8 +708,9 @@ for (const [what, breakInfo] of [["missing", (path: string) => rmSync(path)], ["
   test(`under systemd a run whose shim died and whose shim.json is ${what} ends only once its scope is empty`, { skip: noSystemd }, async () => {
     // Pi and a tool that left Pi's group and ignores SIGTERM: with shim.json gone, only the run's scope still finds them.
     const f = fixture(`emit({ type: "agent_start" }); say("working\\n");
-    const tool = require("node:child_process").spawn("sh", ["-c", "trap '' TERM; exec sleep 60"], { detached: true, stdio: "ignore" });
+    const tool = require("node:child_process").spawn("sh", ["-c", "trap '' TERM; touch ready; exec sleep 60"], { detached: true, stdio: "ignore" });
     fs.writeFileSync(require("node:path").join(__dirname, "tool.pid"), String(tool.pid)); tool.unref();
+    while (!fs.existsSync("ready")) await new Promise(resolve => setImmediate(resolve));
     await wait("never");`);
     try {
       const scope = testScope(), toolPidFile = join(f.dir, "tool.pid");
@@ -695,7 +721,7 @@ for (const [what, breakInfo] of [["missing", (path: string) => rmSync(path)], ["
       process.kill(shimPid, "SIGKILL");
       await until(() => !alive(shimPid), "the shim to die");
       breakInfo(join(f.runDir(run.id), "shim.json"));
-      f.worker(undefined, scope).reattach();
+      f.worker(undefined, { ...scope, slice: null }).reattach();
       assert.equal(f.board.getRun(run.id)!.status, "running", "not over while its scope holds Pi and the tool");
       const finished = await f.finished(run.id);
       assert.equal(running(piPid), false, "Pi was ended first");
@@ -704,6 +730,69 @@ for (const [what, breakInfo] of [["missing", (path: string) => rmSync(path)], ["
     } finally { f.cleanup(); }
   });
 }
+
+test("a status read that sees a detachable shim releases an already pending drain", { skip }, async () => {
+  const f = fixture(`await wait("go"); settle("Done.");`);
+  try {
+    const worker = f.worker(), run = f.start(worker);
+    const drain = worker.drain();
+    await until(() => worker.blockingCount === 0, "status to see the detachable shim");
+    await drain;
+    assert.equal(f.board.getRun(run.id)?.status, "running");
+    f.gate("go"); await f.finished(run.id);
+  } finally { f.cleanup(); }
+});
+
+for (const metadata of ["missing", "malformed"]) test(`recovery without verified process ownership (${metadata}) leaves the card Interrupted without a retry`, { skip }, async () => {
+  const f = fixture(`await wait("go"); settle("Done.");`);
+  try {
+    const first = f.worker(), run = f.start(first);
+    await f.shim(run.id);
+    await first.shutdown("restart", true);
+    f.gate("go");
+    const dir = f.runDir(run.id);
+    await until(() => existsSync(join(dir, "exit.json")), "fixture to finish");
+    await until(() => !alive(run.pid!), "fixture shim to exit");
+    rmSync(join(dir, "exit.json"));
+    const path = join(dir, "shim.json");
+    if (metadata === "missing") rmSync(path); else writeFileSync(path, JSON.stringify({ ...readJson(path), cgroup: 1 }));
+    f.worker().reattach();
+    assert.equal(f.board.getCard(f.card.id)?.status, "interrupted");
+    assert.equal(f.board.isStartQueued(f.card.id), false);
+  } finally { f.cleanup(); }
+});
+
+test("Settings waits for the shim to hide a new webhook even without its process record", { skip }, async () => {
+  const token = "settings-fixture-token-47183", url = `http://127.0.0.1:1/${token}`;
+  await withServer(async ({ launch, startRun, runDir, settings, savedWebhook, gate, dataDir }) => {
+    await launch();
+    const { runId, run } = await startRun(), dir = runDir(runId);
+    await until(async () => (await run()).output.includes("ready"), "fake Pi waiting");
+    rmSync(join(dir, "shim.json"));
+    const socket = credentialSocket(dir);
+    assert.equal(statSync(join(socket, "..")).mode & 0o077, 0);
+    assert.equal(statSync(socket).mode & 0o077, 0);
+    // A valid socket without the expected launch identity is not enough to register a credential.
+    const board = new Board(join(dataDir, "topiary.sqlite"));
+    try {
+      const { publicKey } = board.sqlite.prepare("SELECT publicKey FROM run_identities WHERE runId=?").get(runId)!;
+      const pin = board.sqlite.prepare("UPDATE run_identities SET publicKey=? WHERE runId=?");
+      pin.run(generateKeyPairSync("ed25519").publicKey.export({ format: "pem", type: "spki" }), runId);
+      assert.notEqual(await settings(url), 200);
+      assert.equal(await savedWebhook(), "");
+      pin.run(publicKey, runId);
+    } finally { board.close(); }
+    assert.equal(await settings(url), 200);
+    gate("go");
+    await until(async () => (await run()).output.includes("[redacted]"), "redacted output");
+    assert.ok(!readFileSync(join(dir, "events.jsonl"), "utf8").includes(token));
+    rmSync(socket);
+    assert.notEqual(await settings(url + "-changed"), 200);
+    assert.equal(await savedWebhook(), url);
+    await settings(""); gate("go2");
+    await until(async () => (await run()).status === "review", "run to finish");
+  }, `say("ready\\n"); await wait("go"); say(${JSON.stringify(token)} + "\\n"); await wait("go2"); settle("Done.");`);
+});
 
 test("a secret registered after a run started stays out of its event log and its stored Stop error", { skip }, async () => {
   // Quoted, so it only matches before JSON escapes it.
@@ -717,8 +806,7 @@ test("a secret registered after a run started stays out of its event log and its
   try {
     const worker = f.worker(), run = f.start(worker);
     await f.shim(run.id);
-    addSecret(late);
-    await worker.shareSecrets();
+    await worker.prepareWebhook(late);
     f.gate("go");
     const log = join(f.runDir(run.id), "events.jsonl");
     await until(() => readFileSync(log, "utf8").includes("tool_execution_start"), "the tool call");

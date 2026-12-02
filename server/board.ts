@@ -223,12 +223,12 @@ export class Board {
       for (const run of runs) this.cutOff(run, runProcessAlive(run.pid, run.worktree));
     });
   }
-  /** Ends one run a restart cut off, once the worker has made sure nothing of it is left running. */
-  interruptRun(id: string): void {
+  /** Ends one run a restart cut off, scheduling a retry only if the worker confirmed its processes are gone. */
+  interruptRun(id: string, uncertain = false): void {
     const run = this.getRun(id);
     if (run?.status !== "running") return;
     this.pendingOutput.delete(id);
-    this.transaction(() => this.cutOff(run, false));
+    this.transaction(() => this.cutOff(run, uncertain));
   }
   /**
    * A run a restart cut off. One whose Pi process is gone (`alive` false) is released to Failed and started again once,

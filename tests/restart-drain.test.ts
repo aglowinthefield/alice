@@ -1,3 +1,4 @@
+import { fakeGh as ghFixture } from "./github-pr-fixture.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
@@ -66,7 +67,6 @@ printf '%s\\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_d
     const refused = await request(`/boards/${board.id}/chats/${other.id}/messages`, "POST", { message: "Another" });
     assert.equal(refused.status, 400);
     assert.match(refused.data.error, /restarting/);
-    await new Promise(resolve => setTimeout(resolve, 500));
     assert.ok(!messages.some(message => message.type === "drained"), "the drain waits for the reply");
 
     writeFileSync(gate, "");
@@ -132,7 +132,6 @@ test("a restart drain waits for a Publish in progress and refuses a new one", { 
     const refused = await publish();
     assert.equal(refused.status, 400);
     assert.match(refused.data.error, /restarting/);
-    await new Promise(resolve => setTimeout(resolve, 500));
     assert.ok(!messages.some(message => message.type === "drained"), "the drain waits for the Publish");
     writeFileSync(gate, "");
     await first;
@@ -152,7 +151,7 @@ test("a restart drain waits for a Publish in progress and refuses a new one", { 
 test("a restart drain waits for a Review PR draft and a CI fix push in progress, and starts neither meanwhile", { skip: process.platform === "win32" && "the fakes are shell scripts" }, async () => {
   const home = mkdtempSync(join(tmpdir(), "topiary-drain-background-"));
   const at = (name: string) => join(home, name);
-  const origin = at("origin.git"), repo = at("repo"), dataDir = at("data"), fakePi = at("pi-fake"), fakeGh = at("gh-fake"), ghLog = at("gh.log");
+  const origin = at("origin.git"), repo = at("repo"), dataDir = at("data"), fakePi = at("pi-fake"), fakeGh = at("gh-fake"), ghLog = at("calls.log");
   const git = (...args: string[]) => execFileSync("git", args, { stdio: "ignore" });
   git("init", "-q", "--bare", "-b", "main", origin);
   git("clone", "-q", origin, repo);
@@ -179,14 +178,10 @@ const reply = text => { emit({ type: "message_end", message: { role: "assistant"
 `);
   writeFileSync(fakePi, `#!/bin/sh\nexec "${process.execPath}" "${at("pi-fake.cjs")}" "$@"\n`);
   // Once armed, a push's PR lookup (pr list --head) waits for push-go.
+  writeFileSync(at("gh.cjs"), ghFixture);
   writeFileSync(fakeGh, `#!/bin/sh
-echo "$*" >> '${ghLog}'
-case "$*" in
-  --version|"auth status"*) exit 0;;
-  *"pr list"*--head*) if [ -f '${at("armed")}' ]; then touch '${at("push-started")}'; while [ ! -f '${at("push-go")}' ]; do sleep 0.05; done; fi; cat '${at("prs.json")}' 2>/dev/null || echo '[]';;
-  *"pr list"*) cat '${at("prs.json")}' 2>/dev/null || echo '[]';;
-  *) echo '[]';;
-esac
+case "$*" in *"pr list"*--head*) if [ -f '${at("armed")}' ]; then touch '${at("push-started")}'; while [ ! -f '${at("push-go")}' ]; do sleep 0.05; done; fi;; esac
+exec '${process.execPath}' '${at("gh.cjs")}' "$@"
 `);
   chmodSync(fakePi, 0o755); chmodSync(fakeGh, 0o755);
   const { Board } = await import("../server/board.js");
@@ -216,7 +211,7 @@ esac
     messages.length = 0;
     child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
       cwd: process.cwd(),
-      env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, TOPIARY_DATA_DIR: dataDir, TOPIARY_PORT: String(port), TOPIARY_PI_BIN: fakePi, TOPIARY_WT_BIN: "", TOPIARY_GH_BIN: fakeGh, TOPIARY_GITHUB_SYNC_MS: "3600000" },
+      env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, TOPIARY_DATA_DIR: dataDir, TOPIARY_PORT: String(port), FAKE_GH_DIR: home, FAKE_GH_ORIGIN: origin, TOPIARY_PI_BIN: fakePi, TOPIARY_WT_BIN: "", TOPIARY_GH_BIN: fakeGh, TOPIARY_GITHUB_SYNC_MS: "3600000" },
       stdio: ["ignore", "ignore", "ignore", "ipc"],
     });
     child.on("message", message => messages.push(message as { type?: string }));
@@ -236,6 +231,7 @@ esac
     await until(() => drafts() === 1, "the first card's Review draft to start");
     await api(`/api/boards/${repoBoard.id}/cards/${second.id}/start`, "POST");
     await until(() => existsSync(join(dataDir, "worktrees", second.id, "feature.txt")), "the second card's run to start");
+    await until(async () => (await api("/api/status")).activeRuns === 1, "the second run to become detachable");
     assert.equal(await drain(), 1, "the draft counts; the detached card run does not");
     writeFileSync(at(`run-${second.id}`), "");
     await until(async () => (await latestRun(second.id))?.status === "review", "the second card to reach Review");
@@ -259,7 +255,7 @@ esac
     await until(drainedYet, "the idle drain to finish");
     await api(`/api/boards/${repoBoard.id}/sync`, "POST");
     const log = () => readFileSync(ghLog, "utf8");
-    assert.match(log(), /pr list .*--state all/, "the sync looked at the PR");
+    assert.match(log(), /pullRequests\(headRefName:/, "the sync looked at the card branch");
     assert.doesNotMatch(log(), /--head/, "no push started during the drain");
     await stop();
 

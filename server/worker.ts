@@ -1,9 +1,9 @@
 import type { ChildProcess } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { execFileSync } from "./blocking.js";
 import { command, killTree, processStartTime, spawnTree, worktrunkVersion, type RunScope } from "./platform.js";
-import { closeSync, existsSync, fstatSync, watch, type FSWatcher, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { constants, closeSync, existsSync, fstatSync, watch, type FSWatcher, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { initialPiStreamState, INVALID_STREAM, reducePiLine, stuckTool, type LiveActivity, type PiEffect } from "./pi-events.js";
 import { piModelArgs, type AgentPhase } from "../shared/agent-models.js";
 import { attachmentsPrompt, evidencePrompt } from "./attachments.js";
@@ -12,7 +12,8 @@ import { classifyProviderFailure, describeProviderFailure, type ProviderFailureK
 import { isRunTimeout } from "./failure-summary.js";
 import { runCostExceeded } from "./repo-limits.js";
 import { STUCK_MESSAGE, StuckDetector, type StuckState } from "./stuck.js";
-import { knownSecrets, onSecretAdded, redact, redactedTail, redactValue } from "./secrets.js";
+import { knownSecrets, addWebhookSecret, redact, redactedTail, redactValue } from "./secrets.js";
+import { credentialSocket, verified } from "./run-identity.js";
 import { connect } from "node:net";
 import { applyCatchUp, CatchUpChanged, CatchUpGitError, operationInProgress, planCatchUp, runProcess, type OnSpawn, type Planned } from "./catch-up.js";
 
@@ -172,6 +173,7 @@ const scopeUnit = (runId: string) => `topiary-run-${runId}.scope`;
  * what a restarted server needs to finish the run as its launcher would. It holds no prompt and no command line.
  */
 type RunSpec = {
+  scope: string | null;
   phase: AgentPhase; handedOff?: HandedOff;
   /** The task prompt carried the narration instruction, so an output-duplication block is the narration's fault. */
   narrated: boolean;
@@ -184,18 +186,32 @@ type RunSpec = {
   graceMs: number;
 };
 /** The shim's `shim.json`: its own and Pi's pid with start times, and its cgroup (Linux only). */
-type ShimInfo = { shimPid: number; shimStart: string | null; piPid: number; piStart: string | null; cgroup: string | null; secretsSocket?: string };
+type ShimInfo = { shimPid: number; shimStart: string | null; piPid: number; piStart: string | null; cgroup: string | null };
 /** Pi's exit as the shim recorded it in `exit.json`, or `error` when Pi could not start. */
 type ShimExit = { code?: number | null; signal?: NodeJS.Signals | null; error?: string; exitedAt?: number; spoolError?: string };
 /** What decides a run's next transcript lines, saved with each applied offset (`runs.followState`). */
 type FollowState = { snapshot: string; fingerprint: string | null; stuck: StuckState; wrapUpNoticed: boolean };
 
-function readJson<T>(path: string): T | null {
-  try { return JSON.parse(readFileSync(path, "utf8")) as T; } catch { return null; }
+/** Metadata is a bounded regular file, never a pipe or a link to another file. */
+function readRecord(path: string, max: number): string | null {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size > max) return null;
+    const data = Buffer.alloc(stat.size);
+    return readSync(fd, data, 0, data.length, 0) === data.length ? data.toString("utf8") : null;
+  } catch { return null; }
+  finally { if (fd !== undefined) closeSync(fd); }
 }
 /** A run's `run.json`, or null when it is missing or lacks what following the run needs. */
-function readSpec(path: string): RunSpec | null {
-  const spec = readJson<Partial<RunSpec> | null>(path);
+function readSpec(path: string, hash: string | undefined): RunSpec | null {
+  let spec: Partial<RunSpec>;
+  try {
+    const raw = readRecord(path, 8 * 1024 * 1024);
+    if (!raw || createHash("sha256").update(raw).digest("hex") !== hash) return null;
+    spec = JSON.parse(raw);
+  } catch { return null; }
   if (!spec || typeof spec !== "object") return null;
   const numbers = [spec.deadline, spec.wrapUpAt, spec.graceMs].every(value => typeof value === "number" && Number.isFinite(value));
   const strings = [spec.phase, spec.timeoutLabel, spec.wrapUpMessage, spec.mailbox].every(value => typeof value === "string");
@@ -219,15 +235,13 @@ function sameProcess(pid: number | null, start: string | null): boolean {
   return processStartTime(pid) === start;
 }
 /**
- * Whether Pi's process group is still there: Pi itself (checked by start time), or members left after Pi exited. A
- * group's id stays reserved while it has members, so a leaderless group with Pi's id is Pi's, unless its id was reused
- * after it emptied, which needs the reusing process to have made its own group and died too.
+ * Only signal a group whose leader still matches the signed launch identity.
  */
 function piGroupAlive(info: ShimInfo | null): boolean {
   if (!info?.piPid || !info.piStart || process.platform === "win32") return false;
   const start = processStartTime(info.piPid);
   if (start !== null) return start === info.piStart;
-  try { process.kill(-info.piPid, 0); return true; } catch { return false; }
+  return false; // No identifiable group leader: do not signal a possibly reused group.
 }
 /** What a run may have left running: Pi's group, from `shim.json`, and the cgroup of the run's own systemd scope. */
 type Remains = { info: ShimInfo | null; scope: string | null };
@@ -270,21 +284,33 @@ type Owned = {
   survives?: () => boolean;
   /** Stops following a run that `survives`, leaving it running; resolves once it has let go. */
   detach?: () => Promise<void>;
-  /** Sends the run's shim every secret registered so far; resolves once it has them or can't be reached. */
+  /** Resolves only when the shim has acknowledged the current secret set. */
   shareSecrets?: () => Promise<void>;
 };
 
 /** Sends `secrets` to a run's shim over its socket; resolves once the shim answers that it hides them too. */
-function sendSecrets(path: string, secrets: string[]): Promise<void> {
+function sendSecrets(dir: string, key: string, secrets: string[]): Promise<void> {
   return new Promise((resolve, reject) => {
-    let reply = "";
-    const socket = connect(path, () => socket.end(JSON.stringify(secrets)));
+    const challenge = randomBytes(32).toString("hex"), socket = connect(credentialSocket(dir), () => socket.write(challenge + "\n"));
+    let reply = "", authenticated = false;
     socket.setEncoding("utf8");
-    socket.setTimeout(5_000, () => socket.destroy(new Error("The run's shim did not answer")));
-    socket.on("data", chunk => { reply += chunk; });
+    socket.setTimeout(5000, () => socket.destroy(new Error("Credential acknowledgement timed out")));
+    socket.on("data", chunk => {
+      reply += chunk;
+      if (reply.length > 256) return socket.destroy();
+      if (!authenticated && reply.endsWith("\n")) {
+        if (!verified(key, "credentials", challenge, reply.trim())) return socket.destroy();
+        authenticated = true; reply = ""; socket.end(JSON.stringify(secrets));
+      }
+    });
     socket.on("error", reject);
-    socket.on("close", () => reply === "ok" ? resolve() : reject(new Error("The run's shim did not take the secrets")));
+    socket.on("close", () => authenticated && reply === "ok" ? resolve() : reject(new Error("Run did not acknowledge the credentials")));
   });
+}
+
+/** Only ESRCH proves that a process or group no longer exists. */
+function gone(pid: number): boolean {
+  try { process.kill(pid, 0); return false; } catch (e) { return (e as NodeJS.ErrnoException).code === "ESRCH"; }
 }
 
 export class Worker {
@@ -607,6 +633,12 @@ export class Worker {
     child.on("close", (code, signal) => { closed = true; settle(code === 0 ? null : `Worktrunk pre-start hooks failed (${signal ?? code ?? "unknown"}); hook output is in the transcript`); });
   }
   private runDir(id: string) { return join(this.dataDir, "runs", id); }
+  private removeRunDir(id: string) {
+    const dir = this.runDir(id);
+    rmSync(dir, { recursive: true, force: true });
+    // SIGKILL leaves the shim's socket name behind outside the data dir.
+    if (process.platform !== "win32") try { rmSync(credentialSocket(dir), { force: true }); } catch { /* IPC unavailable. */ }
+  }
   /**
    * Starts Pi for a run through its shim (server/pi-shim.mjs), detached from this server so a restart leaves it
    * running: in its own session, and under a systemd user service in its own transient scope as well, since a service
@@ -621,6 +653,7 @@ export class Worker {
     const { runTimeoutMs = limits.timeoutMinutes * 60_000, wrapUpLeadMs } = this.timing;
     const deadline = Date.parse(run.startedAt) + runTimeoutMs, minutes = Math.round(runTimeoutMs / 60_000);
     const spec: RunSpec = {
+      scope: this.scope.slice && this.scope.cgroup && `${this.scope.cgroup}/${scopeUnit(run.id)}`,
       phase, handedOff: handedOff && redactValue(handedOff), narrated: taskPrompt.includes(NARRATION), costLimit: limits.costLimit,
       deadline, wrapUpAt: deadline - wrapUpLeadMs, timeoutLabel: `${minutes}-minute run timeout`, wrapUpMessage: wrapUpMessage(minutes), mailbox, graceMs: this.killGraceMs,
     };
@@ -629,12 +662,16 @@ export class Worker {
     const promptFile = `${mailbox}.prompt.md`;
     try {
       mkdirSync(join(this.dataDir, "wrap-up"), { recursive: true });
-      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      mkdirSync(join(this.dataDir, "runs"), { recursive: true, mode: 0o700 });
+      mkdirSync(dir, { mode: 0o700 });
       const models = piModelArgs(this.board.agentModelFor(card.repo, phase, run.attempt));
       if (prompt.length > maxInlinePromptChars) writeFileSync(promptFile, prompt, { mode: 0o600 });
       const promptArg = prompt.length > maxInlinePromptChars ? `@${promptFile}` : prompt;
       const [file, args] = command(this.piBin, ["--mode", "json", "--session-id", run.sessionId, ...models, "-e", wrapUpExtension, "--", promptArg]);
-      writeFileSync(join(dir, "run.json"), JSON.stringify(spec), { mode: 0o600 });
+      const { publicKey, privateKey } = generateKeyPairSync("ed25519", { publicKeyEncoding: { format: "pem", type: "spki" }, privateKeyEncoding: { format: "pem", type: "pkcs8" } });
+      const manifest = JSON.stringify(spec);
+      this.board.sqlite.prepare("INSERT INTO run_identities VALUES (?, ?, ?)").run(run.id, publicKey, createHash("sha256").update(manifest).digest("hex"));
+      writeFileSync(join(dir, "run.json"), manifest, { mode: 0o600 });
       writeFileSync(join(dir, "events.jsonl"), "", { mode: 0o600 });
       const { slice, flags } = this.scope;
       const shim: [string, string[]] = slice
@@ -647,7 +684,7 @@ export class Worker {
       try { child = spawnTree(...shim, { cwd: worktree, stdio: ["pipe", "ignore", errors], env: { ...process.env, ...this.board.sharedCacheEnvFor(card.repo), ...(this.attach && { ...this.attach.env, TOPIARY_RUN_ID: run.id }), IMPRESSION_SESSION: "read", TOPIARY_WRAP_UP_FILE: mailbox, TOPIARY_SESSION_RECORD: `${mailbox}.session` } }); }
       finally { closeSync(errors); }
       child.stdin?.on("error", () => { /* The shim failed to start; its exit says why. */ });
-      child.stdin?.end(JSON.stringify({ command: file, args, secrets: knownSecrets() }));
+      child.stdin?.end(JSON.stringify({ command: file, args, spec, signingKey: privateKey, secrets: knownSecrets() }));
     } catch (error) { this.board.finish(run.id, "failed", String(error)); return this.board.getRun(run.id)!; }
     if (child.pid) this.board.attach(run.id, child.pid, worktree, processStartTime(child.pid));
     this.follow(this.board.getRun(run.id)!, spec, { launched: { child, taskPrompt, handedOff } });
@@ -665,19 +702,21 @@ export class Worker {
   reattach(): void {
     const found: { run: Run; spec: RunSpec; shimDead: boolean }[] = [], unfollowable: { run: Run; spec: RunSpec | null }[] = [];
     for (const run of this.board.listRunningRuns()) {
-      const dir = this.runDir(run.id), spec = readSpec(join(dir, "run.json"));
-      const shimDead = !sameProcess(run.pid, run.pidStart), left = !shimDead || leftovers(this.remains(run.id));
-      if (spec && run.worktree && existsSync(join(dir, "events.jsonl")) && (left || existsSync(join(dir, "exit.json")))) found.push({ run, spec, shimDead });
+      const dir = this.runDir(run.id), identity = this.identity(run.id), spec = readSpec(join(dir, "run.json"), identity?.specHash);
+      const remains = this.remains(run.id, spec);
+      const shimDead = !sameProcess(run.pid, run.pidStart), left = !shimDead || leftovers(remains);
+      if (spec && run.worktree && existsSync(join(dir, "events.jsonl")) && (left || this.record(run.id, "exit"))) found.push({ run, spec, shimDead });
       // Something of a run whose log or run.json is gone or unreadable may still be running: it is ended before the run
       // is marked, with the worker's own kill grace when run.json can't give the run's.
       else if (left) unfollowable.push({ run, spec });
+      else if (identity || run.pidStart || existsSync(dir)) this.board.interruptRun(run.id, !this.confirmedGone(run, spec));
     }
     this.board.recoverInterruptedRuns([...found, ...unfollowable].map(({ run }) => run.id));
     // A finished run's directory is removed when it finishes; what is left belongs to runs that ended some other way.
     // A shim still running in one stops its Pi when the directory goes.
     let dirs: string[] = [];
     try { dirs = readdirSync(join(this.dataDir, "runs")); } catch { /* No runs yet. */ }
-    for (const id of dirs) if (this.board.getRun(id)?.status !== "running") rmSync(this.runDir(id), { recursive: true, force: true });
+    for (const id of dirs) if (this.board.getRun(id)?.status !== "running") this.removeRunDir(id);
     for (const { run, spec, shimDead } of found) {
       try { this.follow(run, spec, { foundDead: shimDead }); }
       catch (error) {
@@ -685,14 +724,15 @@ export class Worker {
         unfollowable.push({ run, spec });
       }
     }
-    for (const { run, spec } of unfollowable) this.endUnfollowable(run, spec?.graceMs ?? this.killGraceMs);
+    for (const { run, spec } of unfollowable) this.endUnfollowable(run, spec);
   }
   /**
    * Ends a run this server cannot follow, then marks it Interrupted and removes its directory, but only once nothing of
    * it can write to the worktree: its shim (SIGTERM, which makes it end Pi's group) and whatever its dead shim left.
    */
-  private endUnfollowable(run: Run, graceMs: number) {
-    const reap = leftoverReaper(() => this.remains(run.id), graceMs);
+  private endUnfollowable(run: Run, spec: RunSpec | null) {
+    const graceMs = spec?.graceMs ?? this.killGraceMs;
+    const reap = leftoverReaper(() => this.remains(run.id, spec), graceMs);
     let ended!: () => void, termAt = 0;
     const finish = () => {
       clearInterval(loop);
@@ -703,38 +743,69 @@ export class Worker {
       stop: () => false, ended: new Promise(resolve => { ended = resolve; }),
       // A restart meanwhile leaves the run to the next server, which ends it the same way.
       survives: () => true, detach: async () => finish(),
+      shareSecrets: async () => { throw new Error("Run cleanup is still in progress"); },
     };
     const step = () => {
       if (sameProcess(run.pid, run.pidStart)) {
-        // The shim ends Pi's group itself; SIGKILL goes to it only once what it runs can be ended without it.
-        const now = Date.now(), { info, scope } = this.remains(run.id);
-        if (!termAt) { termAt = now; process.kill(run.pid!, "SIGTERM"); }
-        else if ((info || scopeAlive(scope)) && now - termAt >= graceMs) process.kill(run.pid!, "SIGKILL");
-        return;
+        // Ask the shim through the run directory; never signal a supervisor just on a pid/time match.
+        if (!termAt) {
+          termAt = Date.now();
+          try { writeFileSync(join(this.runDir(run.id), "stop-reason"), "Could not reattach to this run", { flag: "wx" }); } catch { /* Already stopping, or missing. */ }
+        }
+        if (Date.now() - termAt < graceMs) return;
       }
       if (reap()) return;
       finish();
-      this.board.interruptRun(run.id);
-      rmSync(this.runDir(run.id), { recursive: true, force: true });
+      this.board.interruptRun(run.id, !this.confirmedGone(run, spec));
+      this.removeRunDir(run.id);
     };
     const guarded = () => { try { step(); } catch (error) { console.error(`Could not end run ${run.id}:`, error); } };
     this.active.set(run.id, owned);
     const loop = setInterval(guarded, FOLLOW_MS);
     guarded();
   }
+  private identity(id: string) {
+    return this.board.sqlite.prepare("SELECT publicKey, specHash FROM run_identities WHERE runId=?").get(id) as { publicKey: string; specHash: string } | undefined;
+  }
+  private record<T>(id: string, kind: "identity" | "exit" | "pi-exit"): T | null {
+    const file = kind === "identity" ? "shim" : kind;
+    const raw = readRecord(join(this.runDir(id), `${file}.json`), 64 * 1024);
+    if (!raw) return null;
+    let obj: Record<string, unknown>;
+    try { obj = JSON.parse(raw); } catch { return null; }
+    if (!obj || typeof obj !== "object") return null;
+    const { signature, ...record } = obj, key = this.identity(id)?.publicKey;
+    return key && verified(key, kind, JSON.stringify(record), signature) ? record as T : null;
+  }
+  private confirmedGone(run: Run, spec?: RunSpec | null): boolean {
+    const { info, scope } = this.remains(run.id, spec);
+    if (run.pid && !gone(run.pid)) return false;
+    // A run launched with systemd cannot escape its own scope by changing process group.
+    // Never infer that it used a scope just because this server could start one today.
+    if (scope) {
+      try { if (readFileSync(`/sys/fs/cgroup${scope}/cgroup.procs`, "utf8").trim()) return false; }
+      catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT" || !existsSync(`/sys/fs/cgroup${dirname(scope)}/cgroup.procs`)) return false; }
+      if (scope === spec?.scope || scope === info?.cgroup) return true;
+    }
+    return !spec?.scope && !!info?.piStart && gone(info.shimPid) && gone(-info.piPid) && gone(info.piPid);
+  }
   /** A run's `shim.json`, or null when it is missing or its pids are not real ones (`-0` would signal this server's group). */
   private shimInfo(id: string): ShimInfo | null {
-    const info = readJson<Partial<ShimInfo> | null>(join(this.runDir(id), "shim.json"));
+    const info = this.record<Partial<ShimInfo>>(id, "identity");
     const pid = (value: unknown) => Number.isSafeInteger(value) && (value as number) > 0;
-    return info && typeof info === "object" && pid(info.shimPid) && pid(info.piPid) ? info as ShimInfo : null;
+    return info && typeof info === "object" && pid(info.shimPid) && pid(info.piPid) &&
+      [info.shimStart, info.piStart].every(value => value === null || typeof value === "string" && !!value) &&
+      (info.cgroup === null || typeof info.cgroup === "string") ? info as ShimInfo : null;
   }
   /**
    * What a run may have left running. Its scope is the one `shim.json` names, or else the scope of that name under this
    * server's slice, so a run whose `shim.json` is missing or unreadable still has its scope ended.
    */
-  private remains(id: string): Remains {
+  private remains(id: string, spec?: RunSpec | null): Remains {
     const info = this.shimInfo(id), unit = scopeUnit(id);
-    return { info, scope: info?.cgroup?.endsWith(`/${unit}`) ? info.cgroup : this.scope.cgroup && `${this.scope.cgroup}/${unit}` };
+    const recorded = info?.cgroup;
+    const scope = recorded && recorded.startsWith("/") && !recorded.split("/").some(part => part === "." || part === "..") && recorded.endsWith(`/${unit}`) ? recorded : null;
+    return { info, scope: scope ?? spec?.scope ?? (this.scope.cgroup && `${this.scope.cgroup}/${unit}`) };
   }
   /**
    * Applies a run's Pi events from its log as they arrive and finishes the run once Pi has exited.
@@ -746,7 +817,7 @@ export class Worker {
    */
   private follow(run: Run, spec: RunSpec, { launched, foundDead = false }: { launched?: { child: ChildProcess; taskPrompt: string; handedOff?: HandedOff }; foundDead?: boolean }) {
     const child = launched?.child, handedOff = launched ? launched.handedOff : spec.handedOff;
-    const worktree = run.worktree!, dir = this.runDir(run.id), unit = scopeUnit(run.id);
+    const worktree = run.worktree!, dir = this.runDir(run.id);
     const { mailbox, deadline, timeoutLabel, costLimit } = spec, sessionRecord = `${mailbox}.session`, wrapUpSent = join(dir, "wrap-up-sent");
     let spent = run.cost ?? 0, overCost = false;
     let stream = initialPiStreamState();
@@ -901,7 +972,7 @@ export class Worker {
     // The shim enforces the deadline and sends the wrap-up itself; these do it too, so the transcript says so at once
     // and Windows, where the shim stops only Pi, ends the whole tree.
     // Once Pi has exited (the shim writes pi-exit.json then), neither applies, however long the shim takes to clean up.
-    const piExited = () => existsSync(join(dir, "pi-exit.json"));
+    const piExited = () => !!this.record(run.id, "pi-exit");
     const timer = setTimeout(() => { if (!piExited()) this.terminate(run.id, timeoutLabel); }, Math.max(0, deadline - Date.now()));
     // Steer the run to write its report before the timeout kills it; a SIGTERM loses the report and the next attempt starts blind.
     const wrapUpTimer = setTimeout(() => {
@@ -914,13 +985,12 @@ export class Worker {
       // Once: a failure while finishing (the board gone, say) can reach here again.
       if (closed) return;
       closed = true;
-      unsubscribe();
       clearInterval(poll); clearTimeout(timer); clearTimeout(wrapUpTimer); watcher?.close(); closeSync(log);
       this.live.delete(run.id);
       this.release(run.id, owned);
       ended();
     };
-    const readExit = () => readJson<ShimExit>(join(dir, "exit.json"));
+    const readExit = () => this.record<ShimExit>(run.id, "exit");
     // A run outlives a restart once its shim is somewhere a restart leaves alone: its own session, and under systemd its
     // own scope. Letting go of it finishes it first if Pi already exited.
     let survives = false;
@@ -928,7 +998,7 @@ export class Worker {
       owned.survives = () => {
         if (survives) return true;
         const info = this.shimInfo(run.id);
-        return survives = !!info && (!this.scope.required || !!info.cgroup?.endsWith(`/${unit}`));
+        return survives = !!info?.shimStart && sameProcess(info.shimPid, info.shimStart) && (!this.scope.required || !!spec.scope && info.cgroup === spec.scope);
       };
       owned.detach = () => {
         if (closed) return Promise.resolve();
@@ -939,17 +1009,17 @@ export class Worker {
       };
     }
     /** True while a shim that died left some of Pi's processes behind; ends them. */
-    const reap = leftoverReaper(() => this.remains(run.id), spec.graceMs);
+    const reap = leftoverReaper(() => this.remains(run.id, spec), spec.graceMs);
     /** Reads the log a batch at a time, yielding between batches, then finishes the run if Pi has exited. */
     const tick = () => {
       if (closed) return;
       try {
         // exit.json is written after Pi's last event, so once it exists, reading to the end gets everything.
         const exit = readExit();
+        if (this.idleWaiters.length) this.settleIdle();
         if (step()) { setImmediate(tick); return; }
         reading = false;
         if (exit) return close(exit);
-        if (!survives && owned.survives?.()) this.settleIdle();
         if (!livenessDue) return;
         livenessDue = false;
         if (shimAlive()) return;
@@ -981,7 +1051,7 @@ export class Worker {
       try { reason = readFileSync(join(dir, "stop-reason"), "utf8"); stoppedAt = statSync(join(dir, "stop-reason")).mtimeMs; }
       catch { reason = this.terminationReasons.get(run.id); }
       // A timeout written after Pi had already exited, while the shim was still cleaning up, stopped nothing.
-      const exitedAt = exit?.exitedAt ?? readJson<ShimExit>(join(dir, "pi-exit.json"))?.exitedAt;
+      const exitedAt = exit?.exitedAt ?? this.record<ShimExit>(run.id, "pi-exit")?.exitedAt;
       if (reason === timeoutLabel && exitedAt && exitedAt < stoppedAt) reason = undefined;
       if (!reason && exitedAt && exitedAt > deadline) reason = timeoutLabel;
       // A log the shim could not write ends the run as failed even when it could not record that as the stop.
@@ -989,8 +1059,11 @@ export class Worker {
       this.terminationReasons.delete(run.id);
       // Only once the run's status is saved: a crash before then leaves the log and exit for the next server to finish from.
       // Windows refuses to remove a log a leftover tool still holds open; the next start's reattach sweeps it.
-      const removeDir = () => { try { rmSync(dir, { recursive: true, force: true }); } catch { /* Swept at the next start. */ } };
-      if (!exit && foundDead) { this.board.interruptRun(run.id); removeDir(); return; }
+      const removeDir = () => { try { this.removeRunDir(run.id); } catch { /* Swept at the next start. */ } };
+      if (!exit && process.platform !== "win32") {
+        const uncertain = !this.confirmedGone(run, spec);
+        if (foundDead || !launched || uncertain) { this.board.interruptRun(run.id, uncertain); removeDir(); return; }
+      }
       if (exit?.error !== undefined) { this.board.finish(run.id, "failed", `Pi could not start: ${exit.error}`); removeDir(); return; }
       // On Windows a stopped run's shim goes with Pi's tree, so the shim's exit stands in for Pi's.
       const lost = !exit && process.platform !== "win32";
@@ -1000,7 +1073,7 @@ export class Worker {
       // A run over its cost limit fails on that, whatever Pi did next: even if it settled and exited 0 or had already
       // exited when signalled. Its provider error is dropped, so nothing retries or recovers it.
       const overLimit = overCost ? `Run cost limit of ${dollars(costLimit!)} exceeded: spent ${dollars(this.board.getRun(run.id)?.cost ?? spent)}` : null;
-      const terminalModelError = overLimit ? null : stream.terminalModelError;
+      const terminalModelError = overLimit || lost ? null : stream.terminalModelError;
       // A run Topiary stopped (time or cost limit, the operator's Stop, shutdown) fails even if a clean settlement reached
       // Topiary after the SIGTERM (Pi recovering from a provider error, or answering the signal by settling, say).
       const ok = !lost && !reason && !overLimit && code === 0 && settled && !aborted && !terminalModelError && !protocolError;
@@ -1044,17 +1117,21 @@ export class Worker {
     };
     this.active.set(run.id, owned);
     // A secret registered after the shim started reaches it over its socket, never through a file, so the shim hides it
-    // in what it writes next. One not yet listening, or that missed one, is sent the whole list again at the next poll.
-    let shared = 0, sharing: Promise<void> | undefined;
+    // in what it writes next. Settings does not publish the change until delivery succeeds.
+    let shared = launched ? knownSecrets().length : 0;
     owned.shareSecrets = async () => {
-      while (sharing) await sharing;
-      const secrets = knownSecrets(), socket = this.shimInfo(run.id)?.secretsSocket;
-      if (closed || secrets.length <= shared || typeof socket !== "string") return;
-      sharing = sendSecrets(socket, secrets).then(() => { shared = Math.max(shared, secrets.length); }, () => { /* Retried at the next poll. */ });
-      try { await sharing; } finally { sharing = undefined; }
+      const secrets = knownSecrets();
+      if (closed || secrets.length <= shared || readExit()) return;
+      const key = this.identity(run.id)?.publicKey;
+      if (!key) throw new Error("Unknown run identity");
+      await sendSecrets(dir, key, secrets);
+      shared = Math.max(shared, secrets.length);
     };
-    const unsubscribe = onSecretAdded(() => void owned.shareSecrets?.());
-    const poll = setInterval(() => { livenessDue = true; check(); void owned.shareSecrets?.(); }, FOLLOW_MS);
+    if (!launched) void owned.shareSecrets().catch(() => {
+      // A shim that exited during the handshake has already closed its spool.
+      if (!closed && !readExit()) this.terminate(run.id, "Run could not acknowledge redaction settings");
+    });
+    const poll = setInterval(() => { livenessDue = true; check(); }, FOLLOW_MS);
     // Events apply as Pi writes them; the poll catches what a watcher misses, and a shim's exit.
     let watcher: FSWatcher | undefined;
     try { watcher = watch(join(dir, "events.jsonl"), check); } catch { /* The poll alone. */ }
@@ -1145,8 +1222,12 @@ export class Worker {
     if (!this.blockingCount) return Promise.resolve();
     return new Promise(resolve => this.idleWaiters.push(resolve));
   }
-  /** Resolves once the shim of every run this server follows knows every secret registered so far, or can't be reached. */
-  shareSecrets(): Promise<void> { return Promise.all([...this.active.values()].map(owned => owned.shareSecrets?.())).then(() => {}); }
+  /** Before saving a changed webhook, every active shim must be able to redact it. */
+  async prepareWebhook(url: string): Promise<void> {
+    addWebhookSecret(url); // New runs launched during delivery inherit these on stdin.
+    try { await Promise.all([...this.active.values()].map(owned => owned.shareSecrets?.())); }
+    catch { throw new Error("Webhook not saved: an active run could not acknowledge its redaction settings"); }
+  }
   /** Refuse new runs without waiting for the active ones, so a shutdown can finish pushes that might start a hook-fix run. */
   stopStarts(): void { this.draining = true; }
   /** Ends every run and waits for each to finish. With `keepRuns`, runs that can outlive the server are left running instead. */

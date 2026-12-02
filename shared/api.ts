@@ -9,6 +9,7 @@ import {
   type AgentPhase,
 } from "./agent-models.js";
 import { sharedCaches } from "./shared-caches.js";
+import { mergeMethods } from "./merge-method.js";
 import { card, cardStatus, logEntry, usageFields } from "./wire.js";
 import { repoColors, repoIcons } from "../src/repo-appearance.js";
 import { themeNames } from "../src/themes.js";
@@ -41,6 +42,15 @@ export const apiError = z
   })
   .meta({ id: "Error" });
 export const ok = z.strictObject({ ok: z.literal(true) });
+/**
+ * What the merge button did, as GitHub reported it afterwards: `merged`; `queued` when GitHub put the PR in its own
+ * merge queue; `posted` when GitHub accepted the board's queue command as a comment (whether the queue took the PR is
+ * the queue's to say); `open` when `gh` exited without merging or queuing it.
+ */
+export const pullRequestMerged = z.strictObject({
+  outcome: z.enum(["merged", "queued", "posted", "open"]),
+});
+export type PullRequestMerged = z.infer<typeof pullRequestMerged>;
 /** The Pi models `pi --list-models` offers; `error` says why the list is empty. */
 export const modelList = z.strictObject({
   models: z.array(z.string()),
@@ -133,6 +143,12 @@ export const repoBoard = z
     pushMainAfterMerge: z.boolean(),
     autoMergeEnabled: z.boolean(),
     autoMergePausedSha: z.string(),
+    /**
+     * How PRs merge: what main's config on GitHub says (`.mergify.yml`, Trunk's merge queue), unless `mergeMethodChosen`.
+     * Null when Topiary has not read it yet or could not read it; nothing merges until it can.
+     */
+    mergeMethod: z.enum(mergeMethods).nullable(),
+    mergeMethodChosen: z.boolean(),
     autoPullRequestEnabled: z.boolean(),
     autoPullRequestEnabledAt: z.string().nullable(),
     sharedCaches: z.array(z.enum(cacheNames)),
@@ -523,6 +539,8 @@ const repoPullRequest = z.strictObject({
   title: z.string(),
   url: z.string(),
   headRefName: z.string(),
+  /** The head commit the list shows; the merge button sends it back so a PR that moved since is not merged. */
+  headRefOid: z.string(),
   isDraft: z.boolean(),
   updatedAt: z.string(),
   author: z.looseObject({ login: z.string().optional() }).nullable().optional(),

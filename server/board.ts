@@ -10,6 +10,7 @@ import { defaultChatModel, parseAgentModels, parseBoardAgentModels, resolveAgent
 import { githubRepo, parsePullRequestUrl } from "./github-url.js";
 import { atMachineCapacity, atRunCapacity, autoStartRefusal, freeAgentSlots, freeReviewSlots, machineAgentLimit, maxMachineAgents, budgetReached, dailyStartsReached, loopGuards, nextStartAt, runLimits } from "./repo-limits.js";
 import { validateRunCostLimit, validateRunTimeoutMinutes } from "../shared/run-limits.js";
+import type { MergeMethod, QueueMethod } from "../shared/merge-method.js";
 import { isProviderFailureKind, type ProviderFailureKind } from "./provider-failure.js";
 import { isManualStop, isRunTimeout, summarizeFailure } from "./failure-summary.js";
 import { addWebhookSecret, redact, redactValue, settlePending, splitPending } from "./secrets.js";
@@ -29,7 +30,7 @@ export type { Attachment, AutoReviewJob, Chat, ChatMessage, ChatPart, Discussion
 export { reviewActionLabels } from "../shared/card-state.js";
 /** `local` merges into local main on Approve; `github-pr` opens a PR and waits for it to merge on GitHub. */
 export type IntegrationMode = "local" | "github-pr";
-type BoardRow = { id: string; repo: string; icon: RepoIcon; color: RepoColor; remoteUrl: string; autoReviewEnabled: number; autoReviewEnabledAt: string | null; limitsEnabled: number; autoReviewConcurrency: number; autoReviewMaxFiles: number; autoReviewMaxPatchChars: number; autoPickupEnabled: number; pickupConcurrency: number; pickupDailyLimit: number; autoPickupResetRunRowid: number; autoPickupEnabledAt: string | null; autoPickupError: string; agentModels: string; pickupCostBudget: number | null; runCostLimit: number | null; runTimeoutMinutes: number; integration: IntegrationMode; integrationError: string; integrationWarning: string; integrationSyncedAt: string | null; integrationChosen: number; githubMainProtected: number | null; integrationNote: string; pushMainAfterMerge: number; autoPullRequestEnabled: number; autoPullRequestEnabledAt: string | null; autoMergeEnabled: number; autoMergePausedSha: string; sharedCaches: string; staleReviewDays: number };
+type BoardRow = { id: string; repo: string; icon: RepoIcon; color: RepoColor; remoteUrl: string; autoReviewEnabled: number; autoReviewEnabledAt: string | null; limitsEnabled: number; autoReviewConcurrency: number; autoReviewMaxFiles: number; autoReviewMaxPatchChars: number; autoPickupEnabled: number; pickupConcurrency: number; pickupDailyLimit: number; autoPickupResetRunRowid: number; autoPickupEnabledAt: string | null; autoPickupError: string; agentModels: string; pickupCostBudget: number | null; runCostLimit: number | null; runTimeoutMinutes: number; integration: IntegrationMode; integrationError: string; integrationWarning: string; integrationSyncedAt: string | null; integrationChosen: number; githubMainProtected: number | null; integrationNote: string; pushMainAfterMerge: number; autoPullRequestEnabled: number; autoPullRequestEnabledAt: string | null; autoMergeEnabled: number; autoMergePausedSha: string; mergeMethod: MergeMethod | null; mergeMethodChosen: number; sharedCaches: string; staleReviewDays: number };
 const toRepoBoard = (row: BoardRow, starts: string[], cost24h: number): RepoBoard => ({
   id: row.id, repo: row.repo, icon: row.icon, color: row.color, remoteUrl: row.remoteUrl,
   autoReviewEnabledAt: row.autoReviewEnabledAt, autoReviewConcurrency: row.autoReviewConcurrency, autoReviewMaxFiles: row.autoReviewMaxFiles, autoReviewMaxPatchChars: row.autoReviewMaxPatchChars, pickupConcurrency: row.pickupConcurrency,
@@ -37,6 +38,7 @@ const toRepoBoard = (row: BoardRow, starts: string[], cost24h: number): RepoBoar
   pushMainAfterMerge: row.pushMainAfterMerge !== 0,
   autoPullRequestEnabled: row.autoPullRequestEnabled !== 0, autoPullRequestEnabledAt: row.autoPullRequestEnabledAt,
   autoMergeEnabled: row.autoMergeEnabled !== 0, autoMergePausedSha: row.autoMergePausedSha,
+  mergeMethod: row.mergeMethod, mergeMethodChosen: row.mergeMethodChosen !== 0,
   autoReviewEnabled: row.autoReviewEnabled !== 0, autoPickupEnabled: row.autoPickupEnabled !== 0,
   autoPickupStarts: starts.length, agentModels: parseBoardAgentModels(row.agentModels), sharedCaches: validateSharedCaches(JSON.parse(row.sharedCaches)),
   autoPickupNextAt: nextStartAt(limitSettings(row), starts),
@@ -141,7 +143,7 @@ export type StoppedReview = { fingerprint: string; details: string; startedAt: s
 export { conflictHotspotDays, type ConflictHotspot };
 // Conflict events older than this are pruned; only the hotspot window reads them.
 const conflictEventRetentionDays = 30;
-const boardFields = "id, repo, icon, color, remoteUrl, autoReviewEnabled, autoReviewEnabledAt, limitsEnabled, autoReviewConcurrency, autoReviewMaxFiles, autoReviewMaxPatchChars, autoPickupEnabled, pickupConcurrency, pickupDailyLimit, autoPickupResetRunRowid, autoPickupEnabledAt, autoPickupError, agentModels, pickupCostBudget, runCostLimit, runTimeoutMinutes, integration, integrationError, integrationWarning, integrationSyncedAt, integrationChosen, githubMainProtected, integrationNote, pushMainAfterMerge, autoPullRequestEnabled, autoPullRequestEnabledAt, autoMergeEnabled, autoMergePausedSha, sharedCaches, staleReviewDays";
+const boardFields = "id, repo, icon, color, remoteUrl, autoReviewEnabled, autoReviewEnabledAt, limitsEnabled, autoReviewConcurrency, autoReviewMaxFiles, autoReviewMaxPatchChars, autoPickupEnabled, pickupConcurrency, pickupDailyLimit, autoPickupResetRunRowid, autoPickupEnabledAt, autoPickupError, agentModels, pickupCostBudget, runCostLimit, runTimeoutMinutes, integration, integrationError, integrationWarning, integrationSyncedAt, integrationChosen, githubMainProtected, integrationNote, pushMainAfterMerge, autoPullRequestEnabled, autoPullRequestEnabledAt, autoMergeEnabled, autoMergePausedSha, mergeMethod, mergeMethodChosen, sharedCaches, staleReviewDays";
 /** Where a card was created: the board's own UI, or anywhere else (CLI, chat, agents, GitHub, plans). */
 export type CardOrigin = "ui" | "api";
 const now = () => new Date().toISOString();
@@ -495,6 +497,22 @@ export class Board {
   recordAutoMergeRefusal(cardId: string, head: string, error: string): void {
     this.db.prepare("UPDATE cards SET autoMergeRefusal=? WHERE id=?").run(`${head} ${redact(error).slice(0, 2000)}`, cardId);
   }
+  /** Topiary is putting PR `number` of `repo` (owner/name) in `method`'s merge queue. Other queues it is in stay recorded. */
+  recordQueued(repo: string, number: number, method: QueueMethod, headBranch: string): void {
+    this.db.prepare("INSERT INTO pr_queues(repo, number, method, queuedAt, headBranch) VALUES (?, ?, ?, ?, ?) ON CONFLICT(repo, number, method) DO UPDATE SET queuedAt=excluded.queuedAt, headBranch=excluded.headBranch").run(repo.toLowerCase(), number, method, now(), headBranch);
+  }
+  /** `method`'s own dequeue command reached PR `number`; its other queues stay recorded until theirs do. */
+  clearQueued(repo: string, number: number, method: QueueMethod): void {
+    this.db.prepare("DELETE FROM pr_queues WHERE repo=? AND number=? AND method=?").run(repo.toLowerCase(), number, method);
+  }
+  /** PRs queued from this ref, including fork PRs targeting other repositories and old records without a ref. */
+  trackedQueuePrs(branch: string): { repo: string; number: number }[] {
+    return this.db.prepare("SELECT DISTINCT repo, number FROM pr_queues WHERE headBranch=? OR headBranch IS NULL").all(branch) as { repo: string; number: number }[];
+  }
+  /** Every merge queue Topiary put PR `number` of `repo` in and has not taken it out of, oldest first. */
+  queuesOf(repo: string, number: number): QueueMethod[] {
+    return (this.db.prepare("SELECT method FROM pr_queues WHERE repo=? AND number=? ORDER BY queuedAt, method").all(repo.toLowerCase(), number) as { method: QueueMethod }[]).map(row => row.method);
+  }
   /** Remembers Topiary's status comment on the card's PR (`owner/repo#number:commentId`). */
   setPrStatusComment(cardId: string, value: string): void {
     this.db.prepare("UPDATE cards SET prStatusComment=? WHERE id=?").run(value, cardId);
@@ -754,6 +772,18 @@ export class Board {
     if (!this.getBoard(id)) throw new Error("Board not found");
     this.db.prepare("UPDATE boards SET autoMergeEnabled=? WHERE id=?").run(enabled ? 1 : 0, id);
     return this.getBoard(id)!;
+  }
+  /** The operator chose how the board's PRs merge, or (null) went back to detecting it from main's config. */
+  setMergeMethod(id: string, method: MergeMethod | null): RepoBoard {
+    if (!this.getBoard(id)) throw new Error("Board not found");
+    if (method === null) this.db.prepare("UPDATE boards SET mergeMethod=NULL, mergeMethodChosen=0 WHERE id=?").run(id);
+    else this.db.prepare("UPDATE boards SET mergeMethod=?, mergeMethodChosen=1 WHERE id=?").run(method, id);
+    return this.getBoard(id)!;
+  }
+  /** What main's config says about merging, or null when it could not be read; kept only while the operator has not chosen a method. */
+  recordDetectedMergeMethod(id: string, method: MergeMethod | null): RepoBoard | undefined {
+    this.db.prepare("UPDATE boards SET mergeMethod=? WHERE id=? AND mergeMethodChosen=0").run(method, id);
+    return this.getBoard(id);
   }
   /** Marks the card's pull request as being merged, until `endAutoMerge`, so no run starts on it. False when it already is. */
   beginAutoMerge(cardId: string): boolean {

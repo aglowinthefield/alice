@@ -148,7 +148,7 @@ test("every route answers what the contract says", async () => {
           mergedAt: null,
           mergeCommit: null,
           headRefName: "outside",
-          headRefOid: "",
+          headRefOid: "7".repeat(40),
           isDraft: false,
           updatedAt: "2026-01-02T00:00:00Z",
           createdAt: "2026-01-01T00:00:00Z",
@@ -523,9 +523,18 @@ test("every route answers what the contract says", async () => {
       { params: { board: G } },
       200,
     );
+    // The merge button posts the board's queue command; main has no queue config, so choose Trunk's.
+    await hit(
+      "PATCH /api/boards/:board/settings",
+      { params: { board: G }, json: { mergeMethod: "trunk" } },
+      200,
+    );
     await hit(
       "POST /api/boards/:board/pull-requests/:number/merge",
-      { params: { board: G, number: "7" } },
+      {
+        params: { board: G, number: "7" },
+        json: { url: "https://github.com/example/contract/pull/7", method: "trunk", head: "7".repeat(40) },
+      },
       200,
     );
 

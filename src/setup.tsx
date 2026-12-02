@@ -2,15 +2,13 @@ import { useEffect, useState, type ReactNode } from "react";
 import { Plus, RotateCw } from "lucide-react";
 import { Badge, type Tone } from "./components/ui/badge";
 import { Button } from "./components/ui/button";
-import { Bubble, Display, Figure, SmallPrint } from "./components/ui/drawn";
-import { cn } from "./lib/utils";
+import { Display, SmallPrint } from "./components/ui/drawn";
 import { api } from "./api.js";
 import { trustModel } from "./confirm.js";
 import { repoName } from "./repo-appearance.js";
-import { Section, wide } from "./today.js";
+import { Section } from "./today.js";
 import type { Board } from "./model.js";
 import type { DoctorCheck } from "../shared/wire.js";
-import topiaryLine from "./topiary-line.png";
 
 const labels: Record<string, string> = {
   node: "Node",
@@ -167,26 +165,10 @@ export function Setup({
         ? "Try one small card first."
         : "All set. Which repository first?";
   return (
-    // Clip, not hide: a hidden overflow is still a scroll container, which focus and scrollIntoView can shift sideways.
-    <div className="@container relative min-h-[calc(100vh_-_var(--titlebar-h))] overflow-clip px-6 py-10 lg:pl-14">
-      <Figure
-        src={topiaryLine}
-        label="Topiary"
-        fade={["left"]}
-        className={cn(
-          "absolute top-8 -right-24 hidden h-[840px] w-[500px]",
-          wide,
-        )}
-      />
+    <div className="min-h-[calc(100vh_-_var(--titlebar-h))] px-6 py-10 lg:pl-14">
       <SmallPrint>First run</SmallPrint>
       <Display className="mt-2">Set up</Display>
-      {say && (
-        <Bubble
-          className={cn("absolute top-10 right-[300px] hidden w-[330px]", wide)}
-        >
-          {say}
-        </Bubble>
-      )}
+      {say && <p className="mt-3 text-pen">{say}</p>}
       <Section
         title="Checks"
         count={!checks ? "…" : failed ? `${failed} to fix` : "all pass"}

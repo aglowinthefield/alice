@@ -47,8 +47,6 @@ jobs:
         # Each OS splits the test files into three jobs; npm test is nearly all of a job's time. Three, not more, because
         # an account runs at most five macOS jobs at once across every pull request.
         shard: [1, 2, 3]
-    # Windows still has flaky tests, so its job reports without blocking. Drop this once a run of main passes there.
-    continue-on-error: ${{ matrix.os == 'windows-latest' }}
     steps:
       # Keep LF line endings on Windows so `oxfmt --check` in the build matches Linux.
       - run: git config --global core.autocrlf false
@@ -74,8 +72,8 @@ jobs:
       - if: matrix.shard == 1
         run: npm run build
 
-  # Stop and the run timeout end a run's whole process tree, which Windows does with a job object. Unlike the full
-  # Windows suite above, these focused tests block: they run for changes to that code (scripts/ci-changes.mjs).
+  # Stop and the run timeout end a run's whole process tree, which Windows does with a job object. These focused tests
+  # run on Windows for changes to that code (scripts/ci-changes.mjs), even when the full Windows suite above does not.
   process-tree-windows:
     name: process tree (windows-latest)
     needs: plan

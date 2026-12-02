@@ -1,12 +1,8 @@
 import type { Board, Run } from "./board.js";
 import type { LiveActivity } from "./pi-events.js";
 
-/**
- * One row of `GET /api/running`. `queued` rows have a null `startedAt`. `continues` says Topiary carries on with the card
- * by itself afterwards, so it is not waiting for you; only a PR draft written at Review, for the Approve dialog, has it
- * false.
- */
-export type RunningItem = { kind: "run" | "review" | "draft" | "pr"; cardId: string; boardId: string; repo: string; title: string; startedAt: string | null; tool: string; queued: boolean; continues: boolean };
+export type { RunningItem } from "../shared/api.js";
+import type { RunningItem } from "../shared/api.js";
 
 /** The schedulers' state at one moment; see `runningWork`. */
 export type RunningSources = {

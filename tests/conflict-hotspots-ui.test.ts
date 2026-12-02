@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { chromium } from "playwright";
-import { createServer } from "vite";
+import { createServer } from "./vite.js";
 
 const hotspot = (file: string, cards: number) => ({ file, cards, cardIds: [], lastAt: "2026-01-02T00:00:00.000Z" });
 

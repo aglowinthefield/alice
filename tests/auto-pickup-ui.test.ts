@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { chromium } from "playwright";
-import { createServer } from "vite";
+import { createServer } from "./vite.js";
 
 test("a capped board shows the reason, next slot, and a confirmed reset in the repository settings", async () => {
   const server = await createServer({ server: { port: 0, strictPort: false } });

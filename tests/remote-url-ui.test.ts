@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { chromium } from "playwright";
-import { createServer } from "vite";
+import { createServer } from "./vite.js";
 
 test("remote repository link is saved in repository settings and listed with the board heading", async () => {
   const server = await createServer({ server: { host: "127.0.0.1", port: 0, strictPort: false } });

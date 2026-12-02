@@ -1,14 +1,8 @@
 import { date } from "./api.js";
 import type { Status } from "./model.js";
+import type { CardHistoryEntry } from "../shared/api.js";
 
-/** Mirrors `CardHistoryEntry` in server/card-history.ts. */
-export type CardHistoryEntry = {
-  at: string;
-  from: Status | null;
-  to: Status | null;
-  text: string;
-  detail?: string;
-};
+export type { CardHistoryEntry };
 
 const label = (status: Status) => status[0].toUpperCase() + status.slice(1);
 

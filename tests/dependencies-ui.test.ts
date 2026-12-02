@@ -71,3 +71,46 @@ test("a blocked Ready card shows a waiting badge, and details list, link, add an
     await server.close();
   }
 });
+
+test("a blocked card that ran before offers no Run again or Recover until its dependencies are Done", async () => {
+  const server = await createServer({ server: { host: "127.0.0.1", port: 0, strictPort: false } });
+  await server.listen();
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage();
+    const child = { id: "child", title: "child card", body: "", repo: "/tmp/repo", source: "manual", status: "failed", priority: 0, createdAt: "2026-01-01", updatedAt: "2026-01-01",
+      turns: 0, turnsIncomplete: 0, attempts: 1, reviewRounds: 0, runAgent: "", reviewAgent: "", dependsOn: ["parent"], blocked: true };
+    const run = { id: "run", cardId: "child", attempt: 1, status: "failed", sessionId: "s", output: "", error: "The provider rejected the session", failureKind: "invalid-history",
+      startedAt: "2026-01-01T00:00:00.000Z", finishedAt: "2026-01-01T00:01:00.000Z", turns: 0, turnsIncomplete: 0, startedBy: "manual", agent: "" };
+    const data: Record<string, unknown> = {
+      "/api/boards": [{ id: "board", repo: "/tmp/repo" }],
+      "/api/settings": { confirmRunStart: false, cardDetailsLayout: "dialog", theme: "default" },
+      "/api/boards/board/cards": [child, { ...child, id: "parent", title: "parent card", status: "running", attempts: 0, dependsOn: [], blocked: false }],
+      "/api/boards/board/conflicts": [],
+      "/api/boards/board/cards/child/runs": [run],
+      "/api/boards/board/cards/child/approval": { pending: false },
+      "/api/boards/board/cards/child/push-progress": null,
+      "/api/boards/board/cards/child/history": [],
+      "/api/boards/board/cards/child/comments": [],
+      "/api/boards/board/cards/child/auto-review": [],
+    };
+    await page.route("**/api/**", async route => {
+      const path = new URL(route.request().url()).pathname;
+      if (path === "/api/status") { await route.fulfill({ json: { draining: false, activeRuns: 0 } }); return; }
+      if (path.startsWith("/api/boards/board/cards/child/runs/")) { await route.fulfill({ json: run }); return; }
+      assert.ok(path in data, `Unexpected API request: ${path}`);
+      await route.fulfill({ json: data[path] });
+    });
+    await page.goto(new URL("/board/board", server.resolvedUrls!.local[0]).href);
+    await page.locator('section[data-status="failed"]').getByRole("button", { name: /child card/ }).click();
+    const recover = page.getByRole("button", { name: "Recover in a fresh session" }), again = page.getByRole("button", { name: /Run again/ });
+    await recover.waitFor();
+    for (const button of [again, recover]) {
+      assert.equal(await button.isDisabled(), true);
+      assert.match(await button.getAttribute("title") ?? "", /^Waiting on unfinished cards\./);
+    }
+  } finally {
+    await browser.close();
+    await server.close();
+  }
+});

@@ -216,7 +216,12 @@ struct CardDetailSheet: View {
             Text("Reply to the agent").font(.ui(14, .semibold))
             TextField("What should change?", text: $reply, axis: .vertical).lineLimit(3...6)
                 .padding(10).overlay(RoundedRectangle(cornerRadius: 7.5).stroke(T.border))
-            Button("Send reply and run again") { Task { await sendReply(card) } }
+            // src/card-details.tsx blocked-reply-note: no run starts while a dependency is unfinished (runs/I1).
+            if card.blocked == true {
+                Text("This card waits on unfinished cards, so Topiary saves your reply without starting a run. Run again once they are Done to send it to Pi.")
+                    .font(.ui(12)).foregroundStyle(T.mutedFg)
+            }
+            Button(card.blocked == true ? "Save reply" : "Send reply and run again") { Task { await sendReply(card) } }
                 .buttonStyle(.pill(.outline)).disabled(reply.trimmingCharacters(in: .whitespaces).isEmpty || replying)
         }
     }
@@ -428,7 +433,7 @@ struct CardDetailSheet: View {
     private func postEmpty(_ path: String) async throws { _ = try await store.api!.post(path) }
 
     private func startButton(_ card: Card, _ base: String, outline: Bool = false) -> some View {
-        let blocked = card.blocked == true && card.attemptCount == 0
+        let blocked = card.blocked == true
         let ask = store.settings.confirmRunStart == true
         return button(card.attemptCount > 0 ? "Run again" : "Start Pi run", outline ? .outline : .primary, icon: "sparkle",
                       confirm: ask ? "Start Pi on this card? This run may use paid model tokens. Pi runs with the Topiary server account's files and credentials." : nil, linksTrustModel: true) {

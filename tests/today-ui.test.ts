@@ -414,14 +414,18 @@ test("Review cards past their board's threshold are marked stale and listed in T
     { ...card("old", "/code/alpha", "review", "2026-03-01T10:00:00.000Z"), reviewSince: daysAgo(4) },
     { ...card("fresh", "/code/alpha", "review", "2026-03-01T11:00:00.000Z"), reviewSince: daysAgo(1) },
     { ...card("waiting", "/code/beta", "review", "2026-03-01T12:00:00.000Z"), reviewSince: daysAgo(6), reviewWait: "github" },
+    { ...card("blocked", "/code/beta", "review", "2026-03-01T13:00:00.000Z"), reviewSince: daysAgo(5), blocked: true },
   ] });
   try {
-    await eventually(() => titles(page, "Stale in review"), ["Card waiting", "Card old"]);
+    await eventually(() => titles(page, "Stale in review"), ["Card waiting", "Card blocked", "Card old"]);
     const stale = section(page, "Stale in review");
     const old = stale.getByRole("listitem").filter({ hasText: "Card old" });
     await old.getByText("alpha · 4d in review").waitFor();
     const waiting = stale.getByRole("listitem").filter({ hasText: "Card waiting" });
     assert.equal(await waiting.getByRole("button", { name: "Run again on current main" }).isDisabled(), true, "GitHub still has it");
+    const blocked = stale.getByRole("listitem").filter({ hasText: "Card blocked" }).getByRole("button", { name: "Run again on current main" });
+    assert.equal(await blocked.isDisabled(), true, "a card waiting on an unfinished dependency cannot run again");
+    assert.match(await blocked.getAttribute("title") ?? "", /Waiting on unfinished cards/);
     await old.getByRole("button", { name: "Run again on current main" }).click();
     await old.getByRole("button", { name: "Close" }).click();
     await page.getByRole("button", { name: "Close without merging" }).click();

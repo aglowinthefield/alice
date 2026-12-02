@@ -296,11 +296,11 @@ export class Worker {
   }
   /**
    * Sends a refused push or commit, already recorded with `recordPushFailure`, back to the card's agent. Returns false when the
-   * repository is at its run limit or Topiary is draining for a restart: the hook's output stays recorded and
-   * `AutoPickup` starts the run once it can. Any other failure drops the output, since nothing will retry it, and throws.
+   * repository is at its run limit, Topiary is draining for a restart, or the card waits on an unfinished dependency
+   * (runs/I1): the hook's output stays recorded and `AutoPickup` starts the run once it can. Any other failure drops the output, since nothing will retry it, and throws.
    */
   startHookFix(card: Card): boolean {
-    if (this.draining) return false;
+    if (this.draining || card.blocked) return false;
     const hook = this.board.getCiFeedback(card.id)?.source === "commit" ? "commit hook" : "pre-push hook";
     try { this.start(card, "manual", `to fix the failing ${hook}`); return true; }
     catch (error) {

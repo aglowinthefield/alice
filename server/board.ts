@@ -21,7 +21,6 @@ import { repoColors, repoIcons, type RepoColor, type RepoIcon } from "../src/rep
 import { parseTime, type StatsInput } from "./stats.js";
 import type { ActiveWork } from "./metrics.js";
 import { migrate } from "./migrate.js";
-import { waitsOnDependencies } from "../shared/card-state.js";
 import type { Card, CardPriority, CardSource, CardStatus, ReviewAction, ReviewWait, Run } from "../shared/wire.js";
 export type { Card, CardPriority, CardSource, CardStatus, ReviewAction, ReviewWait, Run };
 import type { Attachment, AutoReviewJob, CardRef, Chat, ChatMessage, ChatPart, DiscussionMessage, MergeFailure, RepoBoard, ReviewComment, TopiarySettings } from "../shared/api.js";
@@ -838,7 +837,7 @@ export class Board {
       const rows = this.db.prepare(`${cardQuery} WHERE cards.repo=? AND cards.status='ready' AND (cards.autoRetryAt IS NULL OR cards.autoRetryAt<=?)
         GROUP BY cards.id ORDER BY cards.priority DESC, cards.createdAt, cards.rowid`).all(repoBoard.repo, now()) as CardRow[];
       // A card waiting on dependencies is skipped, so it takes no concurrency slot or daily start.
-      result.push(...this.toCards(rows).filter(card => !waitsOnDependencies(card)).map(card => ({ card, board: repoBoard })));
+      result.push(...this.toCards(rows).filter(card => !card.blocked).map(card => ({ card, board: repoBoard })));
     }
     return result;
   }
@@ -1772,8 +1771,9 @@ export class Board {
       if (card.status === "done") throw new Error("Reopen this card before starting a run");
       if (card.status === "archived") throw new Error("Restore this archived card before starting a run");
       if (card.status === "triage") throw new Error("Move this card to Ready before starting a run");
-      // Manual and automatic starts both claim here, so neither can skip the dependency gate.
-      if (waitsOnDependencies(card)) throw this.blockedError(cardId);
+      // Every start claims here, so no run (pickup, Start, a retry, a send-back, a CI fix or a repair) skips the
+      // dependency gate (runs/I1), whatever the card's lane or earlier attempts.
+      if (card.blocked) throw this.blockedError(cardId);
       if (this.getApproval(cardId)) throw new Error("Approval is in progress; retry Approve and merge into local main");
       if (this.db.prepare("SELECT 1 FROM auto_review_jobs WHERE cardId=? AND state='running' LIMIT 1").get(cardId))
         throw new Error("Agent review is in progress; wait for its result before running Pi again");

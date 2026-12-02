@@ -30,6 +30,7 @@ What this domain refuses. Each id is written in full as `delivery/I1` elsewhere.
   - Proposed exception to I1: allow that merge only under those conditions. A person decides whether to accept it or remove the behaviour; see [the lifecycle plan](../lifecycle.md), row L40.
 - One push to a card's branch at a time: every push path takes one hold per card, which refuses a second push, a run start and a close. Promote once a test runs two pushes on one card at once; see [the lifecycle plan](../lifecycle.md) (rule N3).
 - Topiary removes a card's worktree and branch only when the merge contains their current work (clean worktree, head and branch tip inside the merged PR's head). Promote once a test merges an older PR after a newer run; see [the lifecycle plan](../lifecycle.md) (rule N8).
+- On a card with acceptance criteria, the reviewer reports which criteria it checked. On re-review, it requests changes only for an unresolved earlier bug, an unmet card requirement or a violated repository invariant. Other findings become follow-ups a person can start or drop. An open-ended card was sent back twice and handed off 4 more times for scope it never asked for (card cf67c9dd, $33); promote once reviews on such cards stop going round. Source: `reviewerPrompt` in `server/auto-review.ts`.
 
 ## Standing questions
 

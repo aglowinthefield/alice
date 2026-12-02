@@ -366,11 +366,20 @@ export const autoReviewJob = z
     humanChecksRevision: z.number(),
     /** Goes up only when a re-review is queued, starts or finishes, so a client knows a list was replaced even when its checks read the same. */
     humanChecksGeneration: z.number(),
+    /**
+     * The context of the last verdict on this run, which a review that fails, or starts again, leaves alone: its
+     * follow-ups (JSON `{ title, body, key }`, work the card did not ask for), the changes a request_changes verdict asked
+     * for (JSON, sent back or handed off; only `changes` counts as a send-back), and how many follow-up key indexes of the
+     * run have been handed out. Empty for a run no verdict has judged.
+     */
+    followUps: z.string(),
+    requests: z.string(),
+    followUpsIssued: z.number(),
     /** JSON `{ base, tree, text }`: the merge base, tree and card text a reviewer hand-off judged (see `AutoReview`); empty for every other outcome. */
     reviewedWork: z.string(),
     /** The run whose hand-off this row repeats for a later attempt, without an agent review; empty for a real review. */
     reusedFrom: z.string(),
-    /** The merge base with main and the Git tree a send-back reviewed, so the next review can diff what changed since; empty otherwise. */
+    /** The merge base with main and the Git tree the last verdict on this run saw, so the next review can diff what changed since; empty otherwise. */
     reviewedBase: z.string(),
     approvedTree: z.string(),
     reviewedTree: z.string(),

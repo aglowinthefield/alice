@@ -17,7 +17,7 @@ const review: Facts = {
   pr: { state: null, checks: null, ciPending: false, pushedRunId: null, overrideUrl: null },
   board: { integration: "local", autoReviewEnabled: false, autoReviewEnabledAt: null },
   run: { id: "run-1", status: "review", finishedAt: "2025-12-31T00:00:00.000Z", changedFiles: 1 },
-  approval: null, externalIntegration: false, mergeFailure: false, feedback: null, requestedChanges: false, draftComments: false, queued: null, hold: null,
+  approval: null, externalIntegration: false, mergeFailure: false, feedback: null, requestedChanges: false, draftComments: false, queued: null, hold: null, approvingPullRequest: false,
 };
 
 test("deriveStage: the top-level stage comes from the card status alone", () => {
@@ -42,8 +42,13 @@ test("deriveStage: the top-level stage comes from the card status alone", () => 
 test("deriveStage: review sub-stages and the refinements of no wait", () => {
   const enabled = { integration: "local" as const, autoReviewEnabled: true, autoReviewEnabledAt: "2025-01-01T00:00:00.000Z" };
   const rows: [Partial<Facts>, string][] = [
-    [{ job: { state: "running", changes: "", handoff: "", requeued: 0 } }, "review.agent_reviewing"],
+    [{ job: { state: "running", changes: "", handoff: "", requeued: 0, retry: "" } }, "review.agent_reviewing"],
     [{ board: enabled }, "review.agent_review_queued"],
+    // A person's PR Approve in progress takes the card out of the review queue.
+    [{ board: enabled, approvingPullRequest: true }, "review.person"],
+    // A person's Review again on the pushed hand-off PR queues the agent review again.
+    [{ board: { ...enabled, integration: "github-pr" }, pr: { ...review.pr, state: "OPEN", pushedRunId: "run-1" }, job: { state: "needs_human", changes: "", handoff: "Check", requeued: 1, retry: "{}" } }, "review.agent_review_queued"],
+    [{ board: { ...enabled, integration: "github-pr" }, pr: { ...review.pr, state: "OPEN", pushedRunId: "run-1" }, job: { state: "needs_human", changes: "", handoff: "Check", requeued: 1, retry: "" } }, "review.person"],
     [{ board: { ...enabled, integration: "github-pr" }, pr: { ...review.pr, state: "MERGED" } }, "review.github"],
     [{ board: { ...enabled, integration: "github-pr", autoReviewEnabled: false }, pr: { ...review.pr, state: "OPEN", pushedRunId: "run-1" }, feedback: "conflict" }, "review.ci_fix"],
     [{ requestedChanges: true, queued: { untilSlot: true } }, "review.rerun_queued"],
@@ -198,6 +203,39 @@ test("slot: only the operation holding the slot ends it, so a stale outcome writ
   assert.deepEqual(written, ["readiness.end", "readiness.end"]);
 }));
 
+test("slot: starts and outcomes never pass through the action paths, and an operation cannot be retargeted (N7)", () => withCard(async (board, cardId) => {
+  const written: string[] = [];
+  const lifecycle = new Lifecycle(board.sqlite, [recording("readiness", written), recording("readiness.end", written)]);
+  for (const type of ["readiness", "readiness.end"]) {
+    // A cast stands in for an untyped caller.
+    assert.throws(() => lifecycle.apply(cardId, { type } as never), /is not an action/, type);
+    await assert.rejects(lifecycle.applyWhenFree(cardId, { type } as never), /is not an action/, type);
+  }
+  // An action or outcome sent as an operation is refused the same way, before it can wait on or abort a holder.
+  for (const kind of ["claim", "readiness.end"]) {
+    assert.throws(() => lifecycle.begin(cardId, kind as never), /is not an operation/, kind);
+    await assert.rejects(lifecycle.beginWhenFree(cardId, kind as never), /is not an operation/, kind);
+  }
+  assert.equal(lifecycle.facts(cardId)!.hold, null);
+  // A start sent as an action is refused at once, not after waiting out a holder its policy row would make it wait for.
+  const update = lifecycle.begin(cardId, "dependent-update");
+  let refused: unknown;
+  void lifecycle.applyWhenFree(cardId, { type: "push" } as never).catch(error => { refused = error; });
+  await settle();
+  assert.match(String(refused), /push is not an action/);
+  lifecycle.end(update);
+  assert.deepEqual(written, []);
+  const first = lifecycle.begin(cardId, "readiness");
+  lifecycle.end(first);
+  const second = lifecycle.begin(cardId, "readiness");
+  assert.throws(() => Object.assign(first, { token: second.token }), TypeError);
+  assert.throws(() => Object.assign(second, { token: 99 }), TypeError);
+  assert.equal(lifecycle.end(first), false);
+  assert.equal(lifecycle.end(second), true);
+  assert.equal(lifecycle.facts(cardId)!.hold, null);
+  assert.deepEqual(written, ["readiness", "readiness.end", "readiness", "readiness.end"]);
+}));
+
 test("apply: an action needs a row, and a guard refuses before anything is written", () => withCard((board, cardId) => {
   const written: string[] = [];
   assert.throws(() => new Lifecycle(board.sqlite).apply(cardId, { type: "claim" }), /No claim from triage/);
@@ -217,13 +255,21 @@ test("apply: every status change a transition writes needs a reason, or the tran
   assert.throws(() => lifecycle(move([dependency], "ready")).apply(cardId, setStatus), /T1 changes a card's status without a reason/);
   // The card leaves its status and comes back, so its final status is unchanged.
   assert.throws(() => lifecycle(db => { move([cardId], "ready")(db); move([cardId], "triage")(db); }).apply(cardId, setStatus), /without a reason/);
-  // A blank reason.
-  assert.throws(() => lifecycle(move([cardId, dependency], "ready"), () => " \n ").apply(cardId, setStatus), /without a reason/);
+  // A blank reason, by JavaScript's whitespace rule: SQLite's trim keeps tabs and newlines.
+  assert.throws(() => lifecycle(move([cardId, dependency], "ready"), () => " \t\n ").apply(cardId, setStatus), /without a reason/);
+  // A blank reason the write set itself, with no transition reason to fall back on.
+  const explain = (id: string, status: string, reason: string) => (db: typeof board.sqlite) => {
+    move([id], status)(db);
+    db.prepare("UPDATE card_events SET reason=? WHERE id=(SELECT MAX(id) FROM card_events WHERE cardId=?)").run(reason, id);
+  };
+  assert.throws(() => lifecycle(explain(cardId, "ready", "\t\n")).apply(cardId, setStatus), /without a reason/);
   assert.deepEqual(statuses(), ["triage", "triage"]);
   assert.deepEqual(moves(), before);
-  assert.equal(lifecycle(move([cardId, dependency], "ready"), () => "Moved with its dependency").apply(cardId, setStatus), "ready");
+  // A reason the write set stays; a blank one, set or not, takes the transition's.
+  const write = (db: typeof board.sqlite) => { explain(cardId, "ready", "The writer's own reason")(db); explain(dependency, "ready", "\t\n")(db); };
+  assert.equal(lifecycle(write, () => "Moved with its dependency").apply(cardId, setStatus), "ready");
   assert.deepEqual(statuses(), ["ready", "ready"]);
-  for (const id of [cardId, dependency]) assert.equal(board.listCardEvents(id).at(-1)!.reason, "Moved with its dependency");
+  assert.deepEqual([cardId, dependency].map(id => board.listCardEvents(id).at(-1)!.reason), ["The writer's own reason", "Moved with its dependency"]);
 }));
 
 // ---- Model check ----
@@ -329,10 +375,12 @@ const start: SlotState = { ops: Object.fromEntries(kinds.map(kind => [kind, { ph
 
 function slotModel(mutation: Mutation = {}): Model<SlotState> {
   const facts = (state: SlotState): Facts => ({ ...review, board: { ...review.board!, integration: "github-pr" }, hold: state.slot?.kind ?? null });
-  // An action, start or outcome with no row changes no fact (the action is refused). A row needs its effect modelled here.
+  // An action, start or outcome with no row changes no fact (the action is refused). A row for the event, from any
+  // stage, needs its effect modelled here first, even a stage this one-card model never reaches.
   const consult = (state: SlotState, type: LifecycleEvent["type"]) => {
     const { stage } = deriveStage(facts(state));
-    if (transitions.some(row => row.event === type && row.from.includes(stage))) throw new Error(`teach the model the effect of ${type} from ${stage}`);
+    const row = transitions.find(item => item.event === type);
+    if (row) throw new Error(`teach the model the effect of ${type} (${row.id}, from ${row.from.join(", ")}) before adding it; the model is at ${stage}`);
     return state;
   };
   // Lifecycle.end's release, with the mutations a test asks for.
@@ -392,6 +440,8 @@ const n3 = (state: SlotState) => {
 const e4: Goal<SlotState>[] = kinds.map(kind => ({ name: `E4 ${kind}`, holds: state => state.slot?.kind !== kind }));
 
 test("model check: on the current table, holds never overlap (N3) and every hold is released (E4)", () => {
+  // The model has learned no row's effect yet, so it checks only an empty table. m1 teaches it each row it adds.
+  assert.deepEqual(transitions, [], "the model check models no transition rows yet; teach it each row's effect before adding one");
   const graph = explore(slotModel());
   assert.deepEqual(graph.keys.filter((_, at) => !n3(graph.states[at])), []);
   assert.deepEqual(liveness(graph, e4), []);

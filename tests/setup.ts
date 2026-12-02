@@ -3,7 +3,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { chromium, webkit } from "playwright";
 import { posixShell } from "../server/platform.js";
 
-// Tests that spawn `server/index.ts` poll http://127.0.0.1:<port>. When the suite runs inside a Topiary agent, the
+// Tests that start `server/index.ts` reach it on http://127.0.0.1:<port>. When the suite runs inside a Topiary agent, the
 // environment carries Topiary's own remote-hosting settings, which would bind the test server to another address.
 delete process.env.TOPIARY_HOST;
 delete process.env.TOPIARY_ALLOWED_HOSTS;
@@ -13,6 +13,9 @@ delete process.env.ALICE_DISCORD_WEBHOOK_URL;
 // A Topiary agent on a board with shared caches inherits them too; the worker tests check that only an enabled board sets them.
 delete process.env.TURBO_CACHE_DIR;
 delete process.env.TURBO_RUN_SUMMARY;
+// Inside a Topiary systemd service, a test server would start card runs in real systemd scopes; tests that want
+// that set the worker's scope themselves.
+delete process.env.INVOCATION_ID;
 
 // Loaded by `npm test` before every test file. Playwright waits 30s by default for a locator that never appears,
 // and a UI test can wait several times, so one missing element stalled the suite for minutes. A wait that takes

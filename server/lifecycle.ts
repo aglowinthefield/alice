@@ -26,7 +26,7 @@ export type Facts = {
   /** The latest run, the one with the highest attempt. */
   run?: Pick<Run, "id" | "status" | "finishedAt" | "changedFiles">;
   /** The agent review of the latest run. */
-  job?: Pick<AutoReviewJob, "state" | "changes" | "handoff" | "requeued">;
+  job?: Pick<AutoReviewJob, "state" | "changes" | "handoff" | "requeued" | "retry">;
   /** The card's `approvals` row: in progress (`merged=0`) or merged. */
   approval: "pending" | "merged" | null;
   externalIntegration: boolean;
@@ -39,13 +39,20 @@ export type Facts = {
   queued: { untilSlot: boolean } | null;
   /** The operation holding the card's slot. Holds live in memory, so `readFacts` leaves this null and `Lifecycle` fills it in. */
   hold: OperationKind | null;
+  /**
+   * A person's PR Approve is between its checks and its push (`Board.withPullRequestApproval`). Board keeps this in
+   * memory until m4a makes it the `push` hold, so `readFacts` leaves it false and Board fills it in.
+   */
+  approvingPullRequest: boolean;
 };
+/** What the agent review queue reads about a card's latest run. */
+export type ReviewFacts = Pick<Facts, "board" | "run" | "job" | "approval" | "mergeFailure" | "requestedChanges" | "draftComments" | "approvingPullRequest">;
 
 type FactsRow = {
   status: CardStatus; autoRetryAt: string | null; prState: Facts["pr"]["state"]; prChecks: string | null; prCiPending: number; prPushedRunId: string | null; prOverrideUrl: string | null;
   integration: IntegrationMode | null; autoReviewEnabled: number | null; autoReviewEnabledAt: string | null;
   runId: string | null; runStatus: Run["status"] | null; finishedAt: string | null; changedFiles: number | null;
-  jobState: AutoReviewJob["state"] | null; changes: string | null; handoff: string | null; requeued: number | null;
+  jobState: AutoReviewJob["state"] | null; changes: string | null; handoff: string | null; requeued: number | null; retry: string | null;
   approval: number | null; externalIntegration: number; mergeFailure: number; feedback: CiFeedbackSource | null; requestedChanges: number; draftComments: number; untilSlot: number | null;
 };
 
@@ -54,7 +61,7 @@ export function readFacts(db: DatabaseSync, cardId: string, now = new Date().toI
   const row = db.prepare(`SELECT c.status, c.autoRetryAt, c.prState, c.prChecks, c.prCiPending, c.prPushedRunId, c.prOverrideUrl,
       b.integration, b.autoReviewEnabled, b.autoReviewEnabledAt,
       r.id AS runId, r.status AS runStatus, r.finishedAt, r.changedFiles,
-      j.state AS jobState, j.changes, j.handoff, j.requeued,
+      j.state AS jobState, j.changes, j.handoff, j.requeued, j.retry,
       (SELECT merged FROM approvals WHERE cardId=c.id) AS approval,
       EXISTS (SELECT 1 FROM external_integrations WHERE cardId=c.id) AS externalIntegration,
       EXISTS (SELECT 1 FROM merge_failures WHERE cardId=c.id) AS mergeFailure,
@@ -73,20 +80,25 @@ export function readFacts(db: DatabaseSync, cardId: string, now = new Date().toI
     pr: { state: row.prState, checks: row.prChecks, ciPending: !!row.prCiPending, pushedRunId: row.prPushedRunId, overrideUrl: row.prOverrideUrl },
     board: row.integration === null ? undefined : { integration: row.integration, autoReviewEnabled: !!row.autoReviewEnabled, autoReviewEnabledAt: row.autoReviewEnabledAt },
     run: row.runId === null ? undefined : { id: row.runId, status: row.runStatus!, finishedAt: row.finishedAt, changedFiles: row.changedFiles },
-    job: row.jobState === null ? undefined : { state: row.jobState, changes: row.changes!, handoff: row.handoff!, requeued: row.requeued! },
+    job: row.jobState === null ? undefined : { state: row.jobState, changes: row.changes!, handoff: row.handoff!, requeued: row.requeued!, retry: row.retry! },
     approval: row.approval === null ? null : row.approval ? "merged" : "pending",
     externalIntegration: !!row.externalIntegration, mergeFailure: !!row.mergeFailure, feedback: row.feedback,
     requestedChanges: !!row.requestedChanges, draftComments: !!row.draftComments,
     queued: row.untilSlot === null ? null : { untilSlot: row.untilSlot === 1 },
-    hold: null,
+    hold: null, approvingPullRequest: false,
   };
 }
 
-/** The latest run finished after agent review was turned on, and nothing (a person, an earlier job) has handled it yet. */
-export function awaitsAutoReview(facts: Pick<Facts, "board" | "run" | "job" | "approval" | "mergeFailure" | "requestedChanges" | "draftComments">): boolean {
+/** Whether an agent review of the latest run may be queued at all: `awaitsAutoReview` before its job is counted. */
+export function reviewable(facts: ReviewFacts): boolean {
   const { board, run } = facts;
   return !!board?.autoReviewEnabled && run?.status === "review" && !!run.finishedAt && !!board.autoReviewEnabledAt && run.finishedAt > board.autoReviewEnabledAt &&
-    facts.job?.requeued !== 0 && facts.approval !== "pending" && !facts.mergeFailure && !facts.requestedChanges && !facts.draftComments;
+    !facts.approvingPullRequest && facts.approval !== "pending" && !facts.mergeFailure && !facts.requestedChanges && !facts.draftComments;
+}
+
+/** The latest run finished after agent review was turned on, and nothing (a person, an earlier job) has handled it yet. */
+export function awaitsAutoReview(facts: ReviewFacts): boolean {
+  return reviewable(facts) && facts.job?.requeued !== 0;
 }
 
 /**
@@ -135,8 +147,10 @@ function reviewWait(facts: Facts): ReviewWait | null {
 function baseWait(facts: Facts, board: NonNullable<Facts["board"]>, run: NonNullable<Facts["run"]>): ReviewWait | null {
   const { pr, feedback } = facts, reviewing = facts.job?.state === "running" || awaitsAutoReview(facts);
   if (board.integration !== "github-pr") return reviewing ? "agent_review" : null;
-  // Before a pull request exists, an agent review in progress or queued is the agent's turn.
-  if (!pr.state && reviewing) return "agent_review";
+  // Before a pull request exists, an agent review in progress or queued is the agent's turn, and so is a person's
+  // Review again on the hand-off PR opened for this run.
+  const retry = pr.state === "OPEN" && pr.pushedRunId === run.id && !!facts.job?.retry;
+  if ((!pr.state || retry) && reviewing) return "agent_review";
   if (pr.state === "MERGED") return "github";
   // A PR opened for a reviewer handoff stays the person's turn until they act on it (a newer run replaces it).
   if (pr.state === "OPEN" && pr.pushedRunId === run.id && handoffText(facts.job) !== null) return null;
@@ -163,7 +177,8 @@ function reviewAction(facts: Facts, wait: ReviewWait | null): ReviewAction | nul
 /** The operations that hold a card's one slot while they await, or write Git state outside a transaction. See "Holds". */
 export type OperationKind = "approve" | "push" | "publish" | "cleanup" | "readiness" | "dependent-update";
 /** The person and agent actions the policy table names. m1 to m9 add each moved writer's events, with their payloads. */
-type Action = "claim" | "close" | "set-status" | "comment" | "request-changes" | "override" | "archive" | "reopen";
+const actions = new Set(["claim", "close", "set-status", "comment", "request-changes", "override", "archive", "reopen"] as const);
+type Action = typeof actions extends Set<infer T> ? T : never;
 /** An operation's outcome, applied only by `end`. m3 to m9 split it into each kind's outcomes, with their payloads. */
 type Outcome = `${OperationKind}.end`;
 /** Every input reaches the owner as one of these: an action, an operation's start (its kind), or its outcome. */
@@ -239,11 +254,14 @@ export class Lifecycle {
    * slot refuses it as the policy table says. Starts and outcomes go through `begin` and `end` only.
    */
   apply(cardId: string, event: { type: Action }): Stage {
+    // Types stop a start or an outcome here at compile time; this stops one that a cast or untyped caller lets through.
+    if (!actions.has(event.type)) throw new LifecycleRefusal(`${event.type} is not an action; operations start with begin and end with end`);
     return transaction(this.db, () => this.applyNow(cardId, event, "action"));
   }
 
   /** `apply`, once the slot lets the action go ahead: it waits out, or aborts, a holder the policy table says to. */
-  applyWhenFree(cardId: string, event: { type: Action }): Promise<Stage> {
+  async applyWhenFree(cardId: string, event: { type: Action }): Promise<Stage> {
+    if (!actions.has(event.type)) throw new LifecycleRefusal(`${event.type} is not an action; operations start with begin and end with end`);
     return this.whenFree(cardId, event.type, () => this.apply(cardId, event));
   }
 
@@ -252,6 +270,7 @@ export class Lifecycle {
    * when the slot is taken or the start is refused, and the slot stays as it was.
    */
   begin(cardId: string, kind: OperationKind): Operation {
+    if (!operations.has(kind)) throw new LifecycleRefusal(`${kind} is not an operation; actions go through apply`);
     const holder = this.held.get(cardId)?.slot, decision = slotDecision(holder, kind);
     if (decision !== "free") throw new LifecycleRefusal(busy(holder!, kind, decision));
     const facts = transaction(this.db, () => {
@@ -261,7 +280,8 @@ export class Lifecycle {
     if (!facts) throw new LifecycleRefusal("No such card");
     // Nothing awaits between the check above and this, so no other operation takes the slot in between.
     const slot = { kind, token: this.nextToken++, aborted: false }, abort = new AbortController();
-    const op: Operation = { cardId, kind, token: slot.token, signal: abort.signal, facts: { ...facts, hold: kind } };
+    // Frozen, so no caller can retarget the token at another holder's slot.
+    const op: Operation = Object.freeze({ cardId, kind, token: slot.token, signal: abort.signal, facts: Object.freeze({ ...facts, hold: kind }) });
     let release = () => {};
     const released = new Promise<void>(resolve => { release = resolve; });
     this.held.set(cardId, { slot, op, abort, released, release });
@@ -269,7 +289,8 @@ export class Lifecycle {
   }
 
   /** `begin`, once the slot lets the operation start: it waits out, or aborts, a holder the policy table says to. */
-  beginWhenFree(cardId: string, kind: OperationKind): Promise<Operation> {
+  async beginWhenFree(cardId: string, kind: OperationKind): Promise<Operation> {
+    if (!operations.has(kind)) throw new LifecycleRefusal(`${kind} is not an operation; actions go through apply`);
     return this.whenFree(cardId, kind, () => this.begin(cardId, kind));
   }
 
@@ -280,7 +301,7 @@ export class Lifecycle {
    */
   end(op: Operation): boolean {
     const held = this.held.get(op.cardId);
-    if (held?.op !== op) return false;
+    if (held?.op !== op || held.slot.token !== op.token) return false;
     try {
       transaction(this.db, () => this.applyNow(op.cardId, { type: `${op.kind}.end` }, "operation"));
     } finally {
@@ -324,8 +345,10 @@ export class Lifecycle {
     if (refusal) throw new LifecycleRefusal(refusal);
     const { last } = this.db.prepare("SELECT COALESCE(MAX(id), 0) AS last FROM card_events").get() as { last: number };
     row.write(this.db, cardId, facts, event);
-    // N6: the card_status_events trigger records every status change the write made, on any card. Each needs a reason.
-    const unexplained = this.db.prepare("SELECT id FROM card_events WHERE id>? AND toStatus IS NOT NULL AND trim(reason)=''").all(last) as { id: number }[];
+    // N6: the card_status_events trigger records every status change the write made, on any card. Each needs a reason
+    // that is not blank by JavaScript's rule (SQLite's trim keeps tabs and newlines), whether the write set it or not.
+    const written = this.db.prepare("SELECT id, reason FROM card_events WHERE id>? AND toStatus IS NOT NULL").all(last) as { id: number; reason: string }[];
+    const unexplained = written.filter(item => item.reason.trim() === "");
     if (unexplained.length) {
       const reason = redact(row.reason?.(facts, event) ?? "").trim().slice(0, 2000);
       if (!reason) throw new Error(`${row.id} changes a card's status without a reason`);

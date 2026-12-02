@@ -3,6 +3,7 @@ import { Input, Select } from "./components/ui/input";
 import { api } from "./api.js";
 import { PageHeader } from "./page-header.js";
 import type { LogEntry } from "../shared/wire.js";
+import type { LogPage } from "../shared/api.js";
 
 const levels = [
   { value: "debug", label: "Debug and up" },
@@ -35,9 +36,7 @@ export function Logs() {
       server = "";
     const poll = async () => {
       try {
-        const data = await api<{ startedAt: string; entries: LogEntry[] }>(
-          `/logs?after=${after}`,
-        );
+        const data = await api<LogPage>(`/logs?after=${after}`);
         if (cancelled) return;
         // A restarted server numbers its lines from 1 again, so start over.
         if (data.startedAt !== server) {

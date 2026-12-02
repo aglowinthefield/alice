@@ -83,10 +83,16 @@ export function summarizeFailure(input: { error: string | null; failureKind: str
  * Drops the worktree prefix agents repeat on every command and redacts values that look like secrets, since the error
  * reaches the webhook.
  */
-export function describeToolCall(args: unknown, worktree?: string): string {
+export function describeToolCall(args: unknown, worktree?: string, redact = (text: string) => text): string {
   const fields = args && typeof args === "object" ? args as Record<string, unknown> : {};
   const main = [fields.command, fields.path, fields.code].find(value => typeof value === "string") as string | undefined;
-  let text = main ?? (args === undefined ? "" : JSON.stringify(args) ?? "");
+  // Known secrets go first, before the call is trimmed or cut, so no part of one is left. Structured arguments are
+  // redacted string by string before JSON escapes the quotes or backslashes a secret may hold.
+  const strings = (value: unknown): unknown => typeof value === "string" ? redact(value)
+    : Array.isArray(value) ? value.map(strings)
+    : value && typeof value === "object" ? Object.fromEntries(Object.entries(value).map(([key, item]) => [redact(key), strings(item)]))
+    : value;
+  let text = main !== undefined ? redact(main) : args === undefined ? "" : JSON.stringify(strings(args)) ?? "";
   if (worktree) text = text.split(`cd ${worktree} && `).join("").split(`${worktree}/`).join("");
   text = text
     .replace(/\b([A-Za-z_][A-Za-z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASS|KEY|URL|DSN|CREDENTIALS?)[A-Za-z0-9_]*)=("[^"]*"|'[^']*'|\S+)/gi, "$1=<redacted>")

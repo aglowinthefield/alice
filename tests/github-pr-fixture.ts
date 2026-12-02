@@ -50,6 +50,7 @@ if (args[0] === "pr" && args[1] === "create") {
   console.log(url); process.exit(0);
 }
 if (args[0] === "pr" && args[1] === "ready") {
+  if (fs.existsSync(path.join(dir, "ready-error"))) { console.error("GraphQL: ready failed"); process.exit(1); }
   const pr = prs.find(item => item.number === Number(args[2]));
   if (pr) pr.isDraft = false;
   fs.writeFileSync(file, JSON.stringify(prs)); process.exit(0);

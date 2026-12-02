@@ -2,6 +2,7 @@ import type { UsageFields } from "./usage.js";
 import type { Card, CardPriority, CardStatus } from "../shared/wire.js";
 import type {
   Attachment,
+  AutoReviewEntry,
   AutoReviewJob as AutoReviewJobWire,
   Chat as ChatWire,
   ChatLive,
@@ -83,7 +84,7 @@ export type { ConflictHotspot };
 /** A file conflicting on this many cards within `conflictHotspotDays` gets a board notice. */
 export const conflictHotspotCards = 3;
 export const conflictHotspotDays = 14;
-/** An agent review (shared/api.ts); the hand-off and human-check fields are optional for reviews from older servers. */
+/** An agent review (shared/api.ts); the hand-off, human-check and follow-up fields are optional for reviews from older servers. */
 export type AutoReviewJob = Pick<
   AutoReviewJobWire,
   | "cardId"
@@ -102,11 +103,15 @@ export type AutoReviewJob = Pick<
     Pick<
       AutoReviewJobWire,
       | "humanChecks"
+      | "followUps"
+      | "requests"
+      | "reviewedTree"
       | "humanChecksTicked"
       | "humanChecksRevision"
       | "humanChecksGeneration"
     >
   > &
+  Partial<Pick<AutoReviewEntry, "reviewAgain">> &
   UsageFields;
 /** Settings as the API serves them (shared/api.ts); fields added after the first release are optional for older servers. */
 export type TopiarySettings = Pick<

@@ -33,7 +33,10 @@ import {
   DialogTitle,
 } from "./dialog.js";
 import {
+  followUpKey,
+  followUpRun,
   followUps,
+  reviewerFollowUps,
   type FollowUp,
   type FollowUpDecision,
 } from "./follow-ups.js";
@@ -58,6 +61,12 @@ import {
   type Status,
 } from "./model.js";
 import { MainReset, type MainRecovery } from "./local-merges.js";
+import type {
+  ApprovalState,
+  DraftProgress,
+  Published,
+  ReviewFingerprint,
+} from "../shared/api.js";
 import {
   asPushProgress,
   PushProgressPanel,
@@ -189,9 +198,7 @@ export function CardDetails({
         const [attempts, approval, annotations, jobs, push, events] =
           await Promise.all([
             api<Run[]>(`/boards/${boardId}/cards/${cardId}/runs`),
-            api<{ pending: boolean }>(
-              `/boards/${boardId}/cards/${cardId}/approval`,
-            ),
+            api<ApprovalState>(`/boards/${boardId}/cards/${cardId}/approval`),
             api<ReviewComment[]>(`/boards/${boardId}/cards/${cardId}/comments`),
             api<AutoReviewJob[]>(
               `/boards/${boardId}/cards/${cardId}/auto-review`,
@@ -266,7 +273,7 @@ export function CardDetails({
     if (!cardId || !loadedFingerprint) return;
     let active = true;
     const timer = setInterval(() => {
-      void api<{ fingerprint: string }>(
+      void api<ReviewFingerprint>(
         `/boards/${boardId}/cards/${cardId}/review?fingerprint`,
       )
         .then((next) => {
@@ -286,7 +293,8 @@ export function CardDetails({
     setDraftStarted(false);
     if (!cardId || !reviewFingerprint || !boardId) return;
     let current = true;
-    api<{ fingerprint: string | null }>(
+    // Older servers name the diff a draft was started for; current ones leave it out, so only the dialog sets it.
+    api<DraftProgress & { fingerprint?: string | null }>(
       `/boards/${boardId}/cards/${cardId}/pr-draft`,
     )
       .then((job) => {
@@ -358,6 +366,15 @@ export function CardDetails({
   const side = settings?.cardDetailsLayout === "side";
   /** The agent review of the latest attempt, whose checks a person ticks before deciding. */
   const latestJob = shownJob(autoJobs.find((job) => job.runId === runs[0]?.id));
+  const latestVerdict = reviewEntries.find(
+    ({ job }) => job?.requests || job?.reviewedTree || job?.followUps,
+  )?.job;
+  const report =
+    card &&
+    ["review", "done", "archived"].includes(card.status) &&
+    runs[0]?.status === "review"
+      ? runs[0].report
+      : null;
   /** Takes a run's job from a save or reload answer, unless the list on screen has a newer revision. */
   const mergeJob = (job: AutoReviewJob) =>
     setAutoJobs((jobs) =>
@@ -741,7 +758,7 @@ export function CardDetails({
                   disabled={busy}
                   onClick={() =>
                     action(async () => {
-                      const result = await api<{ main: MainRecovery | null }>(
+                      const result = await api<Published>(
                         `/boards/${boardId}/cards/${card.id}/publish`,
                         { method: "POST" },
                       );
@@ -868,13 +885,14 @@ export function CardDetails({
                   />
                 )}
                 {card &&
-                  ["review", "done", "archived"].includes(card.status) &&
-                  runs[0]?.status === "review" &&
-                  runs[0].report && (
+                  runs[0] &&
+                  (report ||
+                    reviewerFollowUps(latestVerdict?.followUps).length > 0) && (
                     <RunReport
-                      report={runs[0].report}
+                      report={report ?? ""}
                       runId={runs[0].id}
-                      followUpsPath={`/boards/${boardId}/cards/${card.id}/follow-ups?runId=${encodeURIComponent(runs[0].id)}`}
+                      reviewerFollowUps={latestVerdict?.followUps}
+                      followUpsPath={`/boards/${boardId}/cards/${card.id}/follow-ups`}
                       planCreated={
                         !!card.createdCardIds ||
                         boardCards.some((item) =>
@@ -891,13 +909,12 @@ export function CardDetails({
                           () => false,
                         )
                       }
-                      onFollowUp={(index, item, made, decision, shown) =>
+                      onFollowUp={(key, item, made, decision, shown) =>
                         action(async () => {
                           // Each change applies only while the follow-up is still in Triage under the title its row
                           // showed, so a stale Start or Drop cannot reopen a dropped card, close one that has run, or
                           // act on one renamed meanwhile; the server answers 409.
                           const from = "triage";
-                          const key = `follow-up:${runs[0].id}:${index}`;
                           const expected = (title: string) => ({
                             from,
                             followUp: { key, title },
@@ -1416,6 +1433,31 @@ export function CardDetails({
                 }
               >
                 <Square size={13} /> Stop run
+              </Button>
+            )}
+            {card?.status === "review" && latestJob?.reviewAgain && (
+              <Button
+                variant="secondary"
+                disabled={busy}
+                title="The agent review stopped without a verdict. Queue another agent review of the same work, without a new attempt."
+                onClick={async () => {
+                  if (
+                    settings?.confirmRunStart &&
+                    !(await confirmRun(
+                      "Queue another agent review of this attempt? The review may use paid model tokens.",
+                      "Review again",
+                    ))
+                  )
+                    return;
+                  void action(() =>
+                    api<Card>(
+                      `/boards/${boardId}/cards/${card.id}/review-again`,
+                      { method: "POST" },
+                    ),
+                  );
+                }}
+              >
+                Review again
               </Button>
             )}
             {card?.status === "review" && currentReview?.files.length === 0 && (
@@ -2097,6 +2139,7 @@ function Dependencies({
 function RunReport({
   report,
   runId,
+  reviewerFollowUps: reviewerList,
   onFollowUp,
   onCreatePlan,
   planCreated,
@@ -2108,19 +2151,24 @@ function RunReport({
 }: {
   report: string;
   runId: string;
-  /** Lists the cards made from this run's follow-ups, archived ones included, so a reload shows what was decided. */
+  /** The agent reviewer's follow-ups for this run, as its review job's JSON list, each with its key. */
+  reviewerFollowUps?: string;
+  /**
+   * Lists the cards made from the follow-ups of the runs named in `runId` query parameters, archived ones included, so
+   * a reload shows what was decided.
+   */
   followUpsPath: string;
   /** A card made from this card's plan already exists; a plan is turned into cards once per card. */
   planCreated: boolean;
   /** Creates one Ready card per subtask, dependencies wired, in order; resolves false when any failed (a retry skips cards already made). */
   onCreatePlan: () => Promise<boolean>;
   /**
-   * Makes follow-up `index` a Triage card (reusing `made` when it has one), then for Start moves it to Ready and for
-   * Drop closes it without a run. `shown` is the title the row showed. Resolves false when it could not, for example
-   * because the card left Triage or was renamed.
+   * Makes the follow-up with idempotency key `key` a Triage card (reusing `made` when it has one), then for Start moves
+   * it to Ready and for Drop closes it without a run. `shown` is the title the row showed. Resolves false when it could
+   * not, for example because the card left Triage or was renamed.
    */
   onFollowUp: (
-    index: number,
+    key: string,
     item: FollowUp,
     made: Card | undefined,
     decision: FollowUpDecision,
@@ -2139,14 +2187,25 @@ function RunReport({
   const [lookup, setLookup] = useState<
     Record<string, Card> | "loading" | "failed"
   >("loading");
-  const [deciding, setDeciding] = useState<number | null>(null);
+  const [deciding, setDeciding] = useState<string | null>(null);
   const [planMade, setPlanMade] = useState(false);
   const [planFailed, setPlanFailed] = useState(false);
   useEffect(() => {
     setPlanMade(false);
     setPlanFailed(false);
   }, [runId]);
-  const followUpKey = (index: number) => `follow-up:${runId}:${index}`;
+  // The report's follow-ups take keys by position. The reviewer's carry the key Topiary gave them, which stays theirs
+  // when a re-review reorders or replaces suggestions, and may name an earlier run when one was carried over.
+  const reported = followUps(report).map((item, index) => ({
+    ...item,
+    key: followUpKey(runId, index),
+  }));
+  const items = [...reported, ...reviewerFollowUps(reviewerList)];
+  const lookupPath = `${followUpsPath}?${[
+    ...new Set([runId, ...items.map((item) => followUpRun(item.key))]),
+  ]
+    .map((id) => `runId=${encodeURIComponent(id)}`)
+    .join("&")}`;
   // Each read is numbered, so an older answer or failure that arrives late never replaces a newer one.
   const reads = useRef(0);
   const polling = useRef(false);
@@ -2158,7 +2217,7 @@ function RunReport({
     const read = ++reads.current;
     try {
       const cards: Record<string, Card> = Object.fromEntries(
-        (await api<Card[]>(followUpsPath)).map((card) => [
+        (await api<Card[]>(lookupPath)).map((card) => [
           card.idempotencyKey,
           card,
         ]),
@@ -2177,9 +2236,9 @@ function RunReport({
   useEffect(() => {
     setLookup("loading");
     void loadFollowUps().catch(() => {});
-    // loadFollowUps reads only followUpsPath.
+    // loadFollowUps reads only lookupPath.
     // oxlint-disable-next-line react-hooks/exhaustive-deps
-  }, [followUpsPath]);
+  }, [lookupPath]);
   const scopeText = (item: { title: string; body: string }) =>
     `Operator-approved scope addition: the operator added this item to this card, which is their explicit authorization for exactly the action described, including pushing to this card's branch or PR and attaching artifacts to its PR. It never authorizes merging, deploying or enabling auto-merge. Do it in this card: ${item.title}\n\n${item.body}`.slice(
       0,
@@ -2188,19 +2247,18 @@ function RunReport({
   const isInScope = (item: { title: string; body: string }) =>
     scopeComments.some((comment) => comment.body === scopeText(item));
   const decide = async (
-    index: number,
-    item: FollowUp,
+    item: FollowUp & { key: string },
     decision: FollowUpDecision,
     shown: string,
   ) => {
-    setDeciding(index);
+    setDeciding(item.key);
     try {
       // Read the follow-up as it is now, so the Ready check and any plan rewrite start from its current text.
-      const made = (await loadFollowUps())[followUpKey(index)];
+      const made = (await loadFollowUps())[item.key];
       // Decided or renamed elsewhere since the row was drawn; it now shows where it went or its new title, and a new
       // click decides on that.
       if (made && (made.status !== "triage" || made.title !== shown)) return;
-      await onFollowUp(index, item, made, decision, shown);
+      await onFollowUp(item.key, item, made, decision, shown);
       // Reload either way: a refused change means the follow-up moved elsewhere, and the row should show where.
       await loadFollowUps();
     } catch {
@@ -2210,7 +2268,8 @@ function RunReport({
     }
   };
   const plan = parsePlan(report);
-  const items = followUps(report);
+  // With no report, the panel holds only the agent reviewer's follow-ups.
+  const hasReport = report.trim() !== "";
   // Someone else can decide a follow-up while this report is open, or archive a dropped one, and Today's card list never
   // shows archived cards, so keep reading the lookup while the report is open. The rows show only the lookup, never an
   // older board poll. One poll at a time, and a failed poll keeps what the rows show.
@@ -2225,9 +2284,9 @@ function RunReport({
         .finally(() => (polling.current = false));
     }, 4000);
     return () => window.clearInterval(timer);
-    // loadFollowUps reads only followUpsPath.
+    // loadFollowUps reads only lookupPath.
     // oxlint-disable-next-line react-hooks/exhaustive-deps
-  }, [polls, followUpsPath]);
+  }, [polls, lookupPath]);
   useEffect(() => {
     if (!copied) return;
     const timer = window.setTimeout(() => setCopied(false), 2000);
@@ -2237,118 +2296,143 @@ function RunReport({
     <HouseCard
       role="region"
       aria-label={
-        plan ? "Plan report" : findingsOnly ? "Findings" : "Agent report"
+        !hasReport
+          ? "Reviewer follow-ups"
+          : plan
+            ? "Plan report"
+            : findingsOnly
+              ? "Findings"
+              : "Agent report"
       }
       className="mt-6 p-4"
     >
-      <div className="flex items-center justify-between gap-2">
-        <h3 className="text-sm font-semibold">
-          {plan
-            ? "Plan (no code changes)"
-            : findingsOnly
-              ? "Findings"
-              : "Agent report"}
-        </h3>
-        <Button
-          size="sm"
-          variant="text"
-          aria-label="Copy report as markdown"
-          onClick={() => {
-            void navigator.clipboard
-              .writeText(report)
-              .then(() => setCopied(true))
-              .catch(onCopyError);
-          }}
-        >
-          {copied ? (
-            <>
-              <Check size={13} /> Copied
-            </>
-          ) : (
-            <>
-              <Copy size={13} /> Copy markdown
-            </>
-          )}
-        </Button>
-      </div>
-      {findingsOnly && (
-        <p className="mt-1 text-xs text-muted-foreground">
-          This run changed no files. Its final message is the result.
-        </p>
-      )}
-      <Markdown
-        source={report}
-        className="mt-3 text-sm leading-6 text-foreground/80"
-      />
-      {plan && (
-        <div className="mt-4 border-t border-border pt-3">
-          <h4 className="text-sm font-semibold text-muted-foreground">Plan</h4>
-          {"error" in plan ? (
-            <p className="mt-2 text-sm text-destructive">{plan.error}</p>
-          ) : (
-            <>
-              <ol className="mt-2 list-decimal space-y-1 pl-5 text-sm">
-                {plan.subtasks.map((task) => (
-                  <li key={task.id}>
-                    {task.title}
-                    {task.dependsOn.length > 0 && (
-                      <span className="text-muted-foreground">
-                        {" "}
-                        (after {task.dependsOn.join(", ")})
-                      </span>
-                    )}
-                  </li>
-                ))}
-              </ol>
-              <Button
-                className="mt-3"
-                size="sm"
-                variant="secondary"
-                disabled={planMade || planCreated}
-                onClick={() =>
-                  void onCreatePlan().then((ok) => {
-                    setPlanMade(ok);
-                    setPlanFailed(!ok);
-                  })
-                }
-              >
-                {planMade || planCreated
-                  ? "Cards already created from this card"
-                  : `Create ${plan.subtasks.length} Ready cards`}
-              </Button>
-              {planFailed && (
-                <p className="mt-2 text-xs text-destructive">
-                  Topiary could not create every card. Try again to create the
-                  rest.
-                </p>
+      {hasReport && (
+        <>
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold">
+              {plan
+                ? "Plan (no code changes)"
+                : findingsOnly
+                  ? "Findings"
+                  : "Agent report"}
+            </h3>
+            <Button
+              size="sm"
+              variant="text"
+              aria-label="Copy report as markdown"
+              onClick={() => {
+                void navigator.clipboard
+                  .writeText(report)
+                  .then(() => setCopied(true))
+                  .catch(onCopyError);
+              }}
+            >
+              {copied ? (
+                <>
+                  <Check size={13} /> Copied
+                </>
+              ) : (
+                <>
+                  <Copy size={13} /> Copy markdown
+                </>
               )}
-            </>
+            </Button>
+          </div>
+          {findingsOnly && (
+            <p className="mt-1 text-xs text-muted-foreground">
+              This run changed no files. Its final message is the result.
+            </p>
           )}
-        </div>
+          <Markdown
+            source={report}
+            className="mt-3 text-sm leading-6 text-foreground/80"
+          />
+          {plan && (
+            <div className="mt-4 border-t border-border pt-3">
+              <h4 className="text-sm font-semibold text-muted-foreground">
+                Plan
+              </h4>
+              {"error" in plan ? (
+                <p className="mt-2 text-sm text-destructive">{plan.error}</p>
+              ) : (
+                <>
+                  <ol className="mt-2 list-decimal space-y-1 pl-5 text-sm">
+                    {plan.subtasks.map((task) => (
+                      <li key={task.id}>
+                        {task.title}
+                        {task.dependsOn.length > 0 && (
+                          <span className="text-muted-foreground">
+                            {" "}
+                            (after {task.dependsOn.join(", ")})
+                          </span>
+                        )}
+                      </li>
+                    ))}
+                  </ol>
+                  <Button
+                    className="mt-3"
+                    size="sm"
+                    variant="secondary"
+                    disabled={planMade || planCreated}
+                    onClick={() =>
+                      void onCreatePlan().then((ok) => {
+                        setPlanMade(ok);
+                        setPlanFailed(!ok);
+                      })
+                    }
+                  >
+                    {planMade || planCreated
+                      ? "Cards already created from this card"
+                      : `Create ${plan.subtasks.length} Ready cards`}
+                  </Button>
+                  {planFailed && (
+                    <p className="mt-2 text-xs text-destructive">
+                      Topiary could not create every card. Try again to create
+                      the rest.
+                    </p>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+        </>
       )}
       {items.length > 0 && (
-        <div className="mt-4 border-t border-border pt-3">
+        <div className={hasReport ? "mt-4 border-t border-border pt-3" : ""}>
           <h4 className="text-sm font-semibold text-muted-foreground">
             Follow-ups
           </h4>
           <ul className="mt-2 space-y-2">
             {items.map((item, index) => {
               const loaded = typeof lookup === "object";
-              const card = loaded ? lookup[followUpKey(index)] : undefined;
+              const card = loaded ? lookup[item.key] : undefined;
+              const fromReviewer = index >= reported.length;
               const title = card?.title ?? item.title;
               const state = followUpState(card, isInScope(item));
               const fresh = loaded && state === "new";
               const undecided = fresh || state === "triage";
               return (
                 <li
-                  key={index}
+                  key={item.key}
                   // The actions wrap under the title, then onto more lines, when the panel is narrow.
                   className="flex flex-wrap items-start justify-between gap-x-3 gap-y-2 text-sm"
                   data-testid="follow-up"
                 >
-                  <span className="min-w-0 flex-[1_1_14rem] break-words">
+                  <div className="min-w-0 flex-[1_1_14rem] break-words">
                     {title}
-                  </span>
+                    {fromReviewer && (
+                      <>
+                        <span className="ml-2 text-xs text-muted-foreground">
+                          From the reviewer
+                        </span>
+                        {/* No report text holds a reviewer suggestion's details, so they show before any decision. */}
+                        <Markdown
+                          source={item.body}
+                          className="mt-1 text-xs leading-5 text-muted-foreground"
+                        />
+                      </>
+                    )}
+                  </div>
                   <span className="ml-auto flex flex-wrap items-center justify-end gap-2">
                     {state !== "new" && (
                       <span className="text-xs text-muted-foreground">
@@ -2370,9 +2454,7 @@ function RunReport({
                         size="sm"
                         variant="secondary"
                         disabled={deciding !== null}
-                        onClick={() =>
-                          void decide(index, item, "triage", title)
-                        }
+                        onClick={() => void decide(item, "triage", title)}
                       >
                         Add to Triage
                       </Button>
@@ -2383,9 +2465,7 @@ function RunReport({
                           size="sm"
                           variant="secondary"
                           disabled={deciding !== null}
-                          onClick={() =>
-                            void decide(index, item, "start", title)
-                          }
+                          onClick={() => void decide(item, "start", title)}
                         >
                           Start
                         </Button>
@@ -2393,9 +2473,7 @@ function RunReport({
                           size="sm"
                           variant="text"
                           disabled={deciding !== null}
-                          onClick={() =>
-                            void decide(index, item, "drop", title)
-                          }
+                          onClick={() => void decide(item, "drop", title)}
                         >
                           Drop
                         </Button>

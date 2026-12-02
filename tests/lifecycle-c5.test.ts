@@ -19,7 +19,10 @@ type Facts = {
   latestFailed?: boolean;
   /** Moves the card here last: "ready" through `setStatus`, "review" by hand, a state no writer makes after a failed attempt. */
   status?: "ready" | "review";
-  job?: { state: "running" | "needs_human" | "approved"; changes?: string; handoff?: string; requeued?: boolean };
+  /** `retry`: a person's Review again is queued on this review. */
+  job?: { state: "running" | "needs_human" | "approved"; changes?: string; handoff?: string; requeued?: boolean; retry?: boolean };
+  /** A person's PR Approve is between its checks and its push. */
+  approvingPullRequest?: boolean;
   pr?: { state: "OPEN" | "CLOSED" | "MERGED"; checks?: "passing" | "pending" | "failing" | null; ciPending?: boolean };
   /** Which run `prPushedRunId` names. */
   pushed?: "latest" | "older";
@@ -40,7 +43,7 @@ type Row = { name: string; facts: Facts; wait: string | null; action: string | n
 const url = "https://github.com/example/c5/pull/1";
 
 /** Builds one row's card on its own board with Board's writers, and reads what the rule derives. */
-function derive(board: Board, index: number, facts: Facts): { wait: string | null; action: string | null } {
+async function derive(board: Board, index: number, facts: Facts): Promise<{ wait: string | null; action: string | null }> {
   const repo = `/c5/${index}`, repoBoard = board.addRepo(repo, false);
   if (facts.board !== "local") {
     board.setRemoteUrl(repoBoard.id, "https://github.com/example/c5");
@@ -53,8 +56,8 @@ function derive(board: Board, index: number, facts: Facts): { wait: string | nul
   }
   // Agent review jobs are written straight to the table: their writer, AutoReview, runs a real reviewer.
   const insertJob = (cardId: string, runId: string, job: NonNullable<Facts["job"]>) => board.sqlite
-    .prepare("INSERT INTO auto_review_jobs(cardId, runId, state, startedAt, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, cost, changes, handoff, requeued) VALUES (?, ?, ?, ?, 0, 0, 0, 0, 0, ?, ?, ?)")
-    .run(cardId, runId, job.state, new Date().toISOString(), job.changes ?? "", job.handoff ?? "", job.requeued ? 1 : 0);
+    .prepare("INSERT INTO auto_review_jobs(cardId, runId, state, startedAt, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, cost, changes, handoff, requeued, retry) VALUES (?, ?, ?, ?, 0, 0, 0, 0, 0, ?, ?, ?, ?)")
+    .run(cardId, runId, job.state, new Date().toISOString(), job.changes ?? "", job.handoff ?? "", job.requeued ? 1 : 0, job.retry ? "{}" : "");
   const card = board.createCard({ repo, title: "c5", body: "" });
   board.setStatus(card.id, "ready");
   // Person starts, so running reviews from earlier rows never hit the machine agent limit (runs/I3).
@@ -96,7 +99,12 @@ function derive(board: Board, index: number, facts: Facts): { wait: string | nul
   if (facts.status === "ready") board.setStatus(card.id, "ready");
   if (facts.status === "review") board.sqlite.prepare("UPDATE cards SET status='review' WHERE id=?").run(card.id);
   if (facts.board === "archived") board.archiveBoard(repoBoard.id);
+  // The approval holds the card from its first synchronous step until `approve` settles, so it is held for the read below.
+  let approved = () => {};
+  const approving = facts.approvingPullRequest && board.withPullRequestApproval(card.id, () => new Promise<void>(resolve => { approved = resolve; }));
   const current = board.getCard(card.id)!;
+  approved();
+  if (approving) await approving;
   // Every card read lists the live boards, so retire this row's board to keep later rows from slowing down.
   if (facts.board !== "archived") board.archiveBoard(repoBoard.id);
   return { wait: current.reviewWait, action: current.reviewAction };
@@ -131,6 +139,10 @@ const rows: Row[] = [
   { name: "pr step 1: requested changes take the card out of the review queue", facts: { autoReview: "before", comments: "requested" }, wait: null, action: "pr_ready" },
   { name: "pr step 1: an approval takes the card out of the review queue", facts: { autoReview: "before", approval: true }, wait: null, action: null },
   { name: "pr step 1: a merge failure takes the card out of the review queue", facts: { autoReview: "before", mergeFailure: true }, wait: null, action: null },
+  { name: "pr step 1: a PR approval in progress takes the card out of the review queue", facts: { autoReview: "before", approvingPullRequest: true }, wait: null, action: "pr_ready" },
+  { name: "pr step 1: a Review again on the pushed hand-off PR is queued", facts: { autoReview: "before", ...pushedOpen, job: { ...handoff, requeued: true, retry: true } }, wait: "agent_review", action: null },
+  { name: "pr step 1: a requeued hand-off without Review again stays the person's", facts: { autoReview: "before", ...pushedOpen, job: { ...handoff, requeued: true } }, wait: null, action: "needs_you" },
+  { name: "pr step 1: Review again needs the latest run pushed", facts: { autoReview: "before", pr: open, pushed: "older", job: { ...handoff, requeued: true, retry: true } }, wait: null, action: "needs_you" },
   { name: "pr step 1: needs a missing prState, so a running review behind a pushed PR falls through", facts: { ...pushedOpen, job: { state: "running" } }, wait: "github", action: null },
   // Step 2.
   { name: "pr step 2: merged", facts: { pr: { state: "MERGED" } }, wait: "github", action: null },
@@ -222,18 +234,19 @@ const rows: Row[] = [
 ];
 
 // One test, so every mismatch is reported by row name in one assertion, even when the suite force-exits.
-test("c5: every branch of the review sub-stage rule", t => {
+test("c5: every branch of the review sub-stage rule", async t => {
   t.mock.method(console, "log", () => {});
   const dir = mkdtempSync(join(tmpdir(), "topiary-lifecycle-c5-")), board = new Board(join(dir, "board.sqlite"));
   try {
     // Each row makes a few dozen small commits; skipping fsync keeps the table near two seconds.
     board.sqlite.exec("PRAGMA synchronous=OFF");
-    const mismatches = rows.flatMap((row, index) => {
+    const mismatches: string[] = [];
+    for (const [index, row] of rows.entries()) {
       let got: { wait: string | null; action: string | null } | string;
-      try { got = derive(board, index, row.facts); } catch (error) { got = `threw ${error instanceof Error ? error.message : String(error)}`; }
+      try { got = await derive(board, index, row.facts); } catch (error) { got = `threw ${error instanceof Error ? error.message : String(error)}`; }
       const want = { wait: row.wait, action: row.action };
-      return JSON.stringify(got) === JSON.stringify(want) ? [] : [`${row.name}: want ${JSON.stringify(want)}, got ${JSON.stringify(got)}`];
-    });
+      if (JSON.stringify(got) !== JSON.stringify(want)) mismatches.push(`${row.name}: want ${JSON.stringify(want)}, got ${JSON.stringify(got)}`);
+    }
     assert.deepEqual(mismatches, []);
   } finally {
     board.close();

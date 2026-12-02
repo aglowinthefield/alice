@@ -398,7 +398,7 @@ test("a killed run's error names the tool call it was stuck in", async () => {
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("an agent run is terminated after 60 minutes, not earlier", async (t) => {
+test("an agent run is given 60 minutes from its start, wrap-up 10 minutes before, and keeps that limit in its run record", async () => {
   const dir = mkdtempSync(join(tmpdir(), "topiary-worker-"));
   const repo = join(dir, "repo"), fakePi = join(dir, "pi-fake");
   try {
@@ -411,19 +411,15 @@ test("an agent run is terminated after 60 minutes, not earlier", async (t) => {
     const board = new Board(join(dir, "board.sqlite")), worker = new Worker(board, join(dir, "data"), fakePi);
     const card = board.createCard({ title: "Timeout", body: "", repo });
     board.setStatus(card.id, "ready");
-    t.mock.timers.enable({ apis: ["setTimeout"] });
     const run = worker.start(board.getCard(card.id)!);
-    t.mock.timers.tick(60 * 60 * 1000 - 1);
-    t.mock.timers.reset();
+    // The shim enforces the limit from the run record even with no server running (tests/run-reattach.test.ts).
+    const spec = JSON.parse(readFileSync(join(dir, "data", "runs", run.id, "run.json"), "utf8"));
+    const startedAt = Date.parse(board.getRun(run.id)!.startedAt);
+    assert.equal(spec.deadline - startedAt, 60 * 60 * 1000);
+    assert.equal(spec.deadline - spec.wrapUpAt, 10 * 60 * 1000);
+    assert.equal(spec.timeoutLabel, "60-minute run timeout");
+    await new Promise(resolve => setTimeout(resolve, 300));
     assert.equal(board.getRun(run.id)?.status, "running");
-    const other = board.createCard({ title: "Timeout 2", body: "", repo });
-    board.setStatus(other.id, "ready");
-    t.mock.timers.enable({ apis: ["setTimeout"] });
-    const second = worker.start(board.getCard(other.id)!);
-    t.mock.timers.tick(60 * 60 * 1000);
-    t.mock.timers.reset();
-    await waitFor(() => board.getRun(second.id)?.status === "failed");
-    assert.match(board.getRun(second.id)!.error!, /Topiary sent SIGTERM: 60-minute run timeout/);
     worker.stop(run.id);
     await waitFor(() => board.getRun(run.id)?.status === "failed");
     board.close();
@@ -438,7 +434,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 5000) {
   }
 }
 
-test("draining refuses new runs and resolves only after active Pi runs finish on their own", async () => {
+test("draining refuses new runs and waits only for runs a restart would end: on Windows every run, elsewhere none", async () => {
   const dir = mkdtempSync(join(tmpdir(), "topiary-worker-"));
   const repo = join(dir, "repo"), data = join(dir, "data"), fakePi = join(dir, "pi-fake");
   try {
@@ -446,7 +442,7 @@ test("draining refuses new runs and resolves only after active Pi runs finish on
     writeFileSync(join(repo, "README.md"), "fixture\n");
     execFileSync("git", ["-C", repo, "add", "README.md"]);
     execFileSync("git", ["-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "initial"]);
-    writeFileSync(fakePi, `#!/bin/sh\nsleep 0.5\nprintf '%s\\n' '{"type":"agent_settled","aborted":false}'\n`);
+    writeFileSync(fakePi, `#!/bin/sh\nsleep 2\nprintf '%s\\n' '{"type":"agent_settled","aborted":false}'\n`);
     chmodSync(fakePi, 0o755);
     const board = new Board(join(dir, "board.sqlite")), worker = new Worker(board, data, fakePi);
     const card = board.createCard({ title: "Long run", body: "", repo });
@@ -457,10 +453,18 @@ test("draining refuses new runs and resolves only after active Pi runs finish on
     const drain = worker.drain().then(() => { drained = true; });
     assert.throws(() => worker.start(board.getCard(other.id)!), /waiting for active runs to finish before restarting/);
     assert.equal(board.listRuns(other.id).length, 0);
-    await new Promise(resolve => setTimeout(resolve, 100));
-    assert.equal(drained, false);
-    await drain;
-    assert.equal(board.getRun(run.id)?.status, "review");
+    if (process.platform === "win32") {
+      await new Promise(resolve => setTimeout(resolve, 300));
+      assert.equal(drained, false);
+      await drain;
+      assert.equal(board.getRun(run.id)?.status, "review");
+    } else {
+      // Once the run's shim is up in its own session, it outlives a restart, so the drain is over while it still runs.
+      await waitFor(() => drained);
+      assert.equal(board.getRun(run.id)?.status, "running");
+      assert.equal(worker.blockingCount, 0);
+      await waitFor(() => board.getRun(run.id)?.status === "review");
+    }
     assert.equal(worker.activeCount, 0);
     board.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -842,12 +846,17 @@ for (const [kind, message, failureKind, startedBy] of [
         // Pi reports the error only as it shuts down on SIGTERM, then exits cleanly.
         "stop first": `#!/bin/sh\ntrap '${report.replace(/'/g, "'\\''")}; kill $!; exit 0' TERM\nsleep 30 >/dev/null 2>&1 &\ntouch '${ready}'\nwait\n`,
         "error first": `#!/bin/sh\n${report}\nexec sleep 30\n`,
-        // A leftover child holds stdout open until the test has sent Stop, so Pi has exited but its close event waits.
-        "stop after Pi exits": `#!/bin/sh\n${report}\n(while [ ! -f '${release}' ]; do sleep 0.05; done) &\n`,
+        // A leftover child that ignores SIGTERM keeps the shim waiting until the test has sent Stop, so Pi has exited
+        // but the run is still open.
+        "stop after Pi exits": `#!/bin/sh\n${report}\n(trap '' TERM; touch '${ready}'; while [ ! -f '${release}' ]; do sleep 0.05; done) &\nwhile [ ! -f '${ready}' ]; do sleep 0.05; done\n`,
       }[order]);
       if (startedBy === "auto") f.board.setAutoPickup(f.board.addRepo(f.repo).id, true, 1);
       const run = f.worker.start(f.board.getCard(f.card.id)!, startedBy);
-      const pid = f.board.getRun(run.id)!.pid!, exited = () => { try { process.kill(pid, 0); return false; } catch { return true; } };
+      // Pi itself has exited; its leftover child keeps the shim from recording the exit.
+      const exited = () => {
+        try { process.kill(JSON.parse(readFileSync(join(f.dir, "data", "runs", run.id, "shim.json"), "utf8")).piPid, 0); return false; }
+        catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
+      };
       if (order === "stop first") {
         await waitFor(() => existsSync(ready));
         assert.equal(sawProviderError(f.board, run.id), false, "Stop goes out before the error");

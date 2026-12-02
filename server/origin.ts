@@ -1,4 +1,5 @@
 import { execFileSync } from "./blocking.js";
+import { redact } from "./secrets.js";
 
 // Local-mode boards never push, but their `main` should still track the shared repository when there is one.
 // These helpers fetch `origin` best-effort: being offline is a warning, never a block.
@@ -17,7 +18,7 @@ export function fetchOriginBestEffort(repo: string, timeoutMs = 30_000): string 
   catch (error) {
     const failure = error as { stderr?: Buffer | string; code?: string; signal?: string };
     const detail = failure.code === "ETIMEDOUT" || failure.signal === "SIGTERM" ? `timed out after ${Math.round(timeoutMs / 1000)}s`
-      : (failure.stderr?.toString() || String(error)).trim().slice(0, 500);
+      : redact((failure.stderr?.toString() || String(error)).trim()).slice(0, 500);
     return `git fetch origin failed (${detail}); continuing with the last fetched origin/main`;
   }
 }

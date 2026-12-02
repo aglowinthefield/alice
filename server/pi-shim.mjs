@@ -81,7 +81,7 @@ const secretsServer = createServer({ allowHalfOpen: true }, connection => {
 secretsServer.on("error", error => process.stderr.write(`Secrets registered after the run started can't reach this shim: ${error.message}\n`));
 secretsServer.listen(secretsSocket);
 secretsServer.unref();
-if (secretsSocket !== inRunDir && process.platform !== "win32") process.on("exit", () => { try { unlinkSync(secretsSocket); } catch { /* Never bound. */ } });
+if (process.platform !== "win32") process.on("exit", () => { try { unlinkSync(secretsSocket); } catch { /* Never bound. */ } });
 
 let cgroup = null;
 try { if (process.platform === "linux") cgroup = /^0::(.*)$/m.exec(readFileSync("/proc/self/cgroup", "utf8"))?.[1] ?? null; } catch { /* No cgroup v2. */ }

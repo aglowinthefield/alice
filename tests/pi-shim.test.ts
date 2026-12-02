@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, openSync, closeSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, openSync, closeSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -21,7 +21,7 @@ function startShim(input: unknown, prepare?: (dir: string) => void) {
   closeSync(errors);
   child.stdin?.end(JSON.stringify(input));
   const exited = new Promise<number | null>(resolve => child.once("exit", resolve));
-  return { root, dir, child, exited, files: () => readdirSync(dir).filter(name => readFileSync(join(dir, name)).includes(token)) };
+  return { root, dir, child, exited, files: () => readdirSync(dir).filter(name => statSync(join(dir, name)).isFile() && readFileSync(join(dir, name)).includes(token)) };
 }
 /** Runs the shim (see `startShim`) and resolves once it exits. */
 async function runShim(input: unknown, prepare?: (dir: string) => void) {

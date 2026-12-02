@@ -19,7 +19,7 @@ The server starts Ready cards for you, highest priority first, then oldest first
 
 ## Unattended review
 
-A separate Pi agent reviews finished cards without you. On a local board an approved card waits for your **Approve**, and on a [GitHub pull request](github.md) board Topiary opens the PR and GitHub decides the merge. The one exception is an automatic [conflict repair on a local board](#conflict-repair-on-local-boards), which merges into local `main` once the reviewer approves it.
+A separate Pi agent reviews finished cards without you. On a local board an approved card waits for your **Approve**, and on a [GitHub pull request](github.md) board Topiary opens the PR and can merge it under the board's **Merge automatically** [rules](github.md). The one exception is an automatic [conflict repair on a local board](#conflict-repair-on-local-boards), which merges into local `main` once the reviewer approves it.
 
 ```mermaid
 flowchart LR
@@ -27,6 +27,7 @@ flowchart LR
   C -- request_changes --> S[Sent back to the implementer<br/>at most twice]
   C -- approve, local board --> H[Waits for your Approve]
   C -- approve, pull-request board --> P[Pushes and opens the PR]
+  P -. Merge automatically, checks pass .-> M[Merges the PR]
   C -. needs a person or unclear verdict .-> H
 ```
 
@@ -38,6 +39,7 @@ flowchart LR
 - When it hands a card to you, or approves work a person should still try, the reviewer can list up to 8 checks only a person can do. They show as checkboxes under **Checks for you** on the card's Overview and Reviews tabs. Ticks are saved on that attempt, so a new attempt starts with a fresh list. A re-review of the same attempt, such as one after a restart, replaces the list and clears its ticks. A tick made on a list that has changed since you opened it, by another tick or a re-review, is refused and the card reloads the current list. `topiary show` prints them with `[x]` for ticked.
 - Turning the setting off stops a review in progress from opening a PR.
 - **Approve N** in the Review lane header of a local board (or `topiary approve-approved`, then `topiary approve-approved --yes`) approves every agent-approved card, oldest first. It asks first, naming the count; the CLI's `--yes` approves exactly the cards its preview listed, and if they changed it shows the difference and merges nothing. It then approves the cards one at a time with the normal Approve, which also checks each card's work is what the agent reviewed. It stops at the first card that conflicts, fails or changed since the agent reviewed it, and lists the cards that merged and those that did not. Nothing about the run is kept on the server: if it is interrupted, the cards it approved are ordinary approvals and the rest wait in Review. Cards that aren't agent-approved are left alone, and it isn't offered on boards where Approve can't merge locally.
+- The review judges the work on current main: on a pull-request board the `origin/main` it fetches first, and local `main` otherwise. The diff, its size limits, the personas the reviewer reads and the review's recorded base all use that commit, so a local `main` that lags or holds your own edits doesn't change what counts as the card's work. Before the reviewer starts, Topiary brings the card's worktree up to date with it, as at the start of an attempt, so the reviewer's build and tests run on the merged tree. Work that doesn't merge cleanly is sent back without a reviewer run, with one requested change per conflicting file, and counts toward the 2 send-backs; that's decided before the diff's own checks, such as the one for binary files. If the fetch fails, or `origin/main` doesn't exist, the review stops and leaves the card for you. A card that leaves Review while the review prepares is left alone.
 - The reviewer is a full Pi agent in the card's worktree, with the same tools, extensions, skills, and context files as a card run. It can read code and run builds or tests, and runs locally with your permissions. It's told not to change anything; if the work changes during review, the card is left for you.
 
 ### Conflict repair on local boards

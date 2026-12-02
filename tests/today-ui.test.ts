@@ -422,15 +422,15 @@ test("Review cards past their board's threshold are marked stale and listed in T
     const old = stale.getByRole("listitem").filter({ hasText: "Card old" });
     await old.getByText("alpha · 4d in review").waitFor();
     const waiting = stale.getByRole("listitem").filter({ hasText: "Card waiting" });
-    assert.equal(await waiting.getByRole("button", { name: "Run again on current main" }).isDisabled(), true, "GitHub still has it");
-    const blocked = stale.getByRole("listitem").filter({ hasText: "Card blocked" }).getByRole("button", { name: "Run again on current main" });
+    assert.equal(await waiting.getByRole("button", { name: "Run again" }).isDisabled(), true, "GitHub still has it");
+    const blocked = stale.getByRole("listitem").filter({ hasText: "Card blocked" }).getByRole("button", { name: "Run again" });
     assert.equal(await blocked.isDisabled(), true, "a card waiting on an unfinished dependency cannot run again");
     assert.match(await blocked.getAttribute("title") ?? "", /Waiting on unfinished cards/);
-    await old.getByRole("button", { name: "Run again on current main" }).click();
+    await old.getByRole("button", { name: "Run again" }).click();
     await old.getByRole("button", { name: "Close" }).click();
     await page.getByRole("button", { name: "Close without merging" }).click();
     await eventually(() => Promise.resolve(requests.filter(item => item.method === "POST").map(item => [item.path, item.input])), [
-      ["/api/boards/board-a/cards/old/start", { currentMain: true }],
+      ["/api/boards/board-a/cards/old/start", null],
       ["/api/boards/board-a/cards/old/close", {}],
     ]);
     await old.getByRole("button", { name: "Approve" }).click();
@@ -477,7 +477,7 @@ test("With no repositories, setup replaces Today and links the trust model besid
   } finally { await page.close(); }
 });
 
-test("Run again on current main asks first when run starts need confirming; cancelling sends nothing", async () => {
+test("Run again from Today asks first when run starts need confirming; cancelling sends nothing", async () => {
   const reviewSince = new Date(Date.now() - 5 * 24 * 60 * 60_000).toISOString();
   const { page, requests } = await open({
     cards: [{ ...card("old", "/code/alpha", "review", "2026-03-01T10:00:00.000Z"), reviewSince }],
@@ -486,14 +486,14 @@ test("Run again on current main asks first when run starts need confirming; canc
   });
   try {
     await page.locator("html[data-density=cozy]").waitFor({ state: "attached" });
-    const rerun = section(page, "Stale in review").getByRole("button", { name: "Run again on current main" });
+    const rerun = section(page, "Stale in review").getByRole("button", { name: "Run again" });
     // The question opens in the page, since it links the trust model and the browser's own box can't.
     const dialog = page.getByRole("dialog");
     const asked = dialog.waitFor().then(() => dialog.innerText());
     // A start that skips the question fails here at once, instead of waiting for a dialog that never opens.
     const skipped = page.waitForRequest(request => request.method() === "POST" && request.url().endsWith("/start")).then(() => "started without asking", () => "");
     await rerun.click();
-    assert.match(await Promise.race([asked, skipped]), /Start Pi on "Card old" on current main\? This run may use paid model tokens\. Pi runs with the Topiary server account's files and credentials\./);
+    assert.match(await Promise.race([asked, skipped]), /Start Pi on "Card old"\? This run may use paid model tokens\. Pi runs with the Topiary server account's files and credentials\./);
     assert.match(await dialog.getByRole("link", { name: "What a run can do on this machine" }).getAttribute("href") ?? "", /docs\/security\.md$/);
     await dialog.getByRole("button", { name: "Cancel" }).click();
     await dialog.waitFor({ state: "hidden" });
@@ -501,6 +501,6 @@ test("Run again on current main asks first when run starts need confirming; canc
     await dialog.getByRole("button", { name: "Start run" }).click();
     const starts = () => Promise.resolve(requests.filter(item => item.method === "POST").map(item => [item.path, item.input]));
     // Only the confirmed click reached the server; the cancelled one would have come first.
-    await eventually(starts, [["/api/boards/board-a/cards/old/start", { currentMain: true }]]);
+    await eventually(starts, [["/api/boards/board-a/cards/old/start", null]]);
   } finally { await page.close(); }
 });

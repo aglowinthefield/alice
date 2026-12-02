@@ -40,7 +40,7 @@ CI runs the full matrix on `main`. On pull requests, most docs-only changes skip
 - A schema change is a new file in `server/migrations`, named by the current UTC time (`20261128T1530-add-priority.ts`), whose default export is a plain synchronous function that changes the database. It imports only `node:` modules and copies any app value it needs, such as a default, so a later app change can't change what it writes. Each runs once, in filename order, after `00000000T0000-baseline.ts`. A start runs every pending one in a single transaction, after copying the database to `<data dir>/backups/`, so a failure leaves the database as it was and the server refuses to start, naming the copy. Never edit one that has shipped.
 - Put a new feature's tests in a new file named for the feature (for example `tests/today-capture.test.ts`), so parallel changes don't conflict in one shared file.
 - Add a line under **Unreleased** in [CHANGELOG.md](CHANGELOG.md) for a change users notice.
-- Update the docs that describe what you changed. The [reference](docs/reference.md) indexes them.
+- Use the [reference index](docs/reference.md#contents) to find the guide for your change. If a section moved while your PR was open, apply your edits to that section in its new guide. Keep the rest of the guide as it is on `main`.
 - `docs/personas/` holds the rules each domain (runs, delivery, server) must not break. Cite them by id, such as `runs/I1`. A change that relies on a new rule proposes it under Proposed invariants in its domain's persona.
 
 By contributing, you agree that your work is licensed under the [Functional Source License, Version 1.1, ALv2 Future License](LICENSE) (FSL-1.1-ALv2).

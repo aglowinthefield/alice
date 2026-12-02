@@ -859,9 +859,9 @@ const shutdown = (signal: "SIGINT" | "SIGTERM" | "SIGBREAK" | "SIGHUP") => {
   if (shuttingDown) return;
   shuttingDown = true;
   // Open keep-alive and event-stream connections would keep the process alive, and their requests would hit a closed database.
-  server.close(); server.closeAllConnections(); clearInterval(updateTimer); push.stop(); autoPickup.shutdown(); githubSync.shutdown(); pullFeed.shutdown(); chats.shutdown();
+  server.close(); server.closeAllConnections(); clearInterval(updateTimer); push.stop(); autoPickup.shutdown(); pullFeed.shutdown(); chats.shutdown();
   // No new runs from here on: a push refused by a hook would otherwise start a fix run after the workers were stopped. The refusal stays recorded for the next start.
-  worker.stopStarts(); void Promise.all([autoReview.shutdown(), autoPullRequest.drain(), integration.drain()]).then(() => worker.shutdown(`server received ${signal}`)).then(finishTreeKills).then(() => telemetry.shutdown()).then(() => { board.close(); closeSync(lock); unlinkSync(lockPath); if (process.connected) process.disconnect(); process.exit(); }); };
+  worker.stopStarts(); void Promise.all([githubSync.shutdown(), autoReview.shutdown(), autoPullRequest.drain(), integration.drain()]).then(() => worker.shutdown(`server received ${signal}`)).then(finishTreeKills).then(() => telemetry.shutdown()).then(() => { board.close(); closeSync(lock); unlinkSync(lockPath); if (process.connected) process.disconnect(); process.exit(); }); };
 // The dev supervisor (scripts/dev-server.mjs) asks for a drain before reloading code, so
 // integrating one card into this checkout does not kill other cards' Pi runs.
 const startDrain = (onDrained: () => void) => {
@@ -870,7 +870,7 @@ const startDrain = (onDrained: () => void) => {
   autoPickup.shutdown();
   // Agent reviews and approves count too: a restart would kill the reviewer mid-review, or cut a merge or push short.
   process.send?.({ type: "draining", activeRuns: worker.activeCount + autoReview.activeCount + autoPullRequest.activeCount + integration.activeApproves });
-  void Promise.all([worker.drain(), autoReview.drain(), autoPullRequest.drain(), integration.drain()]).then(onDrained);
+  void Promise.all([githubSync.shutdown(), worker.drain(), autoReview.drain(), autoPullRequest.drain(), integration.drain()]).then(onDrained);
 };
 process.on("message", (message: unknown) => {
   const type = (message as { type?: unknown } | null)?.type;

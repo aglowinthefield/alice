@@ -23,7 +23,7 @@ TOPIARY_SERVE_UI=1 \
   npm start
 ```
 
-Use your existing service manager for a persistent server. Binding to a Tailnet address avoids exposing the listener on every network interface. HTTPS requires an HTTPS endpoint in front of Topiary, such as Tailscale Serve.
+On Windows, set the variables with `setx` and start the server as [Windows](server.md#windows) describes. Use your existing service manager for a persistent server. Binding to a Tailnet address avoids exposing the listener on every network interface. HTTPS requires an HTTPS endpoint in front of Topiary, such as Tailscale Serve.
 
 Topiary has no application authentication. The desktop client does not add any. Keep the server behind Tailnet access controls or another trusted boundary, not on the public internet. The first version supports direct connections, not interactive proxy login redirects, client certificates, self-signed certificates, or subpath deployments. The native health check does not share browser cookies.
 

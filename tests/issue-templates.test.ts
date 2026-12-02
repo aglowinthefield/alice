@@ -34,6 +34,6 @@ test("bug form asks for the diagnostics and warns about secrets", () => {
   assert.match(form.body[0].attributes.value, /secrets/);
 });
 
-test("README links the bug template", () => {
-  assert.match(readFileSync(new URL("../README.md", import.meta.url), "utf8"), /ISSUE_TEMPLATE\/bug\.yml/);
+test("CONTRIBUTING links the bug template", () => {
+  assert.match(readFileSync(new URL("../CONTRIBUTING.md", import.meta.url), "utf8"), /ISSUE_TEMPLATE\/bug\.yml/);
 });

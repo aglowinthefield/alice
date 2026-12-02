@@ -61,7 +61,7 @@ First a base wait, tested in order. On a pull-request board:
 
 1. No `prState`, and the job is `running` or `awaitsAutoReview` holds: `agent_review` (sub-stage `review.agent_reviewing` or `review.agent_review_queued`).
 2. `prState='MERGED'`: `github` (`review.github`, waiting for the merge to reach `origin/main`).
-3. The PR is open, `prPushedRunId` is the latest run, and `autoReviewHandoff` is not null: no wait (`review.person`, the handoff draft). This beats step 6 even when checks are pending or green.
+3. The PR is open, `prPushedRunId` is the latest run, and `autoReviewHandoff` is not null: no wait (`review.person`, the reviewer handoff). This beats step 6 even when checks are pending or green.
 4. The PR is not open, or there is no override and `prPushedRunId` is not the latest run: no wait (`review.person`, work not pushed).
 5. `conflict` or `comment` feedback: `ci_fix` (`review.ci_fix`).
 6. Checks not failing: `github` (`review.github`).
@@ -80,9 +80,9 @@ Then the rerun override: if the base wait is not `github`, a `queued_starts` row
 - the person requested changes on the latest run;
 - a local board holds `conflict` feedback.
 
-The override beats `agent_review`, `ci_fix` and the handoff draft.
+The override beats `agent_review`, `ci_fix` and the reviewer handoff.
 
-`reviewAction` is set only with no wait. It is null when `changedFiles` is null, an approval is pending, or a `merge_failures` row exists. It is `accept_findings` for zero changed files, even with a closed PR or failing checks. Otherwise it is null for `prState='CLOSED'` or failing checks. Otherwise it is `agent_approved` (job `approved`), `needs_you` (job `needs_human`), or `pr_ready`.
+`reviewAction` is set only with no wait. It is null when `changedFiles` is null, an approval is pending, or a `merge_failures` row exists. It is `accept_findings` for zero changed files, even with a closed PR or failing checks. For an open, pushed reviewer handoff it is `needs_you` even with failing checks. Otherwise it is null for `prState='CLOSED'` or failing checks. Otherwise it is `agent_approved` (job `approved`), `needs_you` (job `needs_human`), or `pr_ready`.
 
 ### Refinements
 
@@ -205,7 +205,7 @@ Each transition writes in one `BEGIN IMMEDIATE` transaction (a savepoint inside 
 | L52 | `review.person`, no PR | automatic PR | `awaitsAutoPullRequest`, agent slot claimed | `review.pushing` | `claimAutoPullRequest`, `AutoPullRequest` |
 | L53 | `review.person`, latest run a CI fix | push the CI fix | see "Automatic PR feedback" | `review.pushing` | `GitHubSync.pushCiFix` |
 | L54 | as L53 | CI fix changed nothing | worktree `HEAD` is the PR head and clean | re-derived; the run counts as pushed | `pushCiFix`, `recordPullRequestPush` |
-| L55 | `review.pushing` | push and PR succeeded | none | re-derived (`review.github`, or `review.person` for a handoff draft) | `recordPullRequest`, `recordPullRequestPush` |
+| L55 | `review.pushing` | push and PR succeeded | none | re-derived (`review.github`, or `review.person` for a reviewer handoff) | `recordPullRequest`, `recordPullRequestPush` |
 | L56 | `review.pushing`, or Review readiness | hook refused | readiness stops after 2 send-backs in a row; the push path has no cap; the claim refuses during an agent-review push, so that output is cleared | L10 (hook fix), or `review.hook_fix_queued` at the run limit or while draining | `sendBackRefusedPush`, `Readiness`, `sendBackHookFailure`, `recordPushFailure` |
 | L57 | `review.pushing` | push failed otherwise | none | re-derived, with the error | `trackPush`, `recordPullRequestError` |
 | L58 | `review.github` | CI failed | see "Automatic PR feedback" | `review.ci_fix`, then L10 (rework) | `recordCiFailure`, `startRework` |
@@ -234,7 +234,7 @@ Every intent ends in `claim`, which runs the shared checks: the card is not `run
 
 | Intent | Started by | `byPerson` today | Its own eligibility today |
 |---|---|---|---|
-| Person start | route `POST start` | yes | refused while `reviewWait='github'`; "on current main" needs Review; may claim during `ready.backoff` |
+| Person start | route `POST start` | yes | refused while `reviewWait='github'`; may claim during `ready.backoff` |
 | Person's requested changes | route `request-changes` | yes | skipped with a note while `reviewWait='github'` |
 | Person recovery | route `recover` | yes | latest run failed with `invalid-history`, not draining |
 | Pickup | `AutoPickup` | no | `status='ready'`, pickup on, no blocker, refusal or integration error, backoff elapsed |
@@ -270,7 +270,7 @@ c6 pins today's queue behaviour, including a drain start that hits a GitHub wait
 
 ## Automatic PR feedback
 
-These guards stop repeated paid work (`runs/I2`) and keep strangers from steering the agent. `GitHubSync.settle` runs in this order for an open PR on a Review card: the CI-fix push first, then comments, then conflict, then CI. It sends nothing back for a Failed card.
+These guards stop repeated paid work (`runs/I2`) and keep strangers from steering the agent. `GitHubSync.settle` runs in this order for an open PR on a Review card: the CI-fix push first, then comments, then conflict, then CI. It sends nothing back for a Failed card. While the latest review has an unresolved handoff, sync records the PR and its checks and handles explicit `/topiary` requests, but does not push a CI fix or start a CI or conflict repair.
 
 ### First admission
 

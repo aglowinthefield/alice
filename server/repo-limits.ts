@@ -22,13 +22,31 @@ export const loopGuards = {
   hookSendBacks: 2,
   /** Runs Topiary starts to fix a card's failing CI. */
   ciFixRuns: 3,
-  /** Runs Topiary starts to repair a card's pull request conflicting with main. */
-  conflictRepairs: 3,
+  /**
+   * Conflict repairs that did not resolve their conflict: the run failed, or the head it left, changed or not, still
+   * conflicts with the main tip the run was told to merge. A repair that resolved it does not count, since while
+   * approved pull requests merge one at a time, main moves under the rest and conflicts again within minutes.
+   */
+  failedConflictRepairs: 3,
+  /** Conflict repairs of a card's pull request in all, so a file every merge touches can't be repaired forever. */
+  conflictRepairs: 10,
+  /**
+   * Conflict repairs of a card on a local board in all, counted with its pull-request repairs. Nothing judges a local
+   * repair's outcome, so every one counts.
+   */
+  localConflictRepairs: 3,
   /** Runs of one card Topiary pushes to open its pull request without Approve. */
   autoPullRequestPushes: 3,
   /** Minutes before each automatic retry of a temporary provider failure; one entry per retry. */
   autoRetryDelaysMinutes: [1, 5, 15],
 } as const;
+
+/** Why Topiary stops repairing a card's pull request conflicts, or null while it may try again. */
+export function conflictRepairRefusal(repairs: { failed: number; total: number }): string | null {
+  if (repairs.failed >= loopGuards.failedConflictRepairs) return `${loopGuards.failedConflictRepairs} automatic repairs did not resolve its conflicts`;
+  if (repairs.total >= loopGuards.conflictRepairs) return `it has already been repaired automatically ${loopGuards.conflictRepairs} times`;
+  return null;
+}
 
 /** A board's stored limit settings. Spend limits use 0 or null for "none". */
 export type LimitSettings = {

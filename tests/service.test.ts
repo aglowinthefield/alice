@@ -110,7 +110,7 @@ test("launchd agents load the env file through a shell and keep the server alive
   assert.match(agents["dev.topiary.update.plist"], /<key>StartInterval<\/key><integer>120<\/integer>/);
 });
 
-test("doctor's service check fails when the unit's npm is gone", { skip: process.platform !== "linux" }, () => {
+test("doctor's service check fails when the unit's npm is gone", () => {
   const dir = mkdtempSync(join(tmpdir(), "topiary-service-"));
   try {
     const env = { HOME: dir, XDG_CONFIG_HOME: join(dir, "config") };
@@ -118,6 +118,8 @@ test("doctor's service check fails when the unit's npm is gone", { skip: process
     const units = join(dir, "config", "systemd", "user");
     mkdirSync(units, { recursive: true });
     writeFileSync(join(units, "topiary.service"), "[Service]\nExecStart=/gone/npm start\n");
-    assert.match(service.serviceCheck(env, "linux").detail, /\/gone\/npm, which no longer exists; run topiary service install again/);
+    const failure = service.serviceCheck(env, "linux");
+    assert.equal(failure.status, "fail");
+    assert.match(failure.detail, /topiary service stop --yes.*topiary service install/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

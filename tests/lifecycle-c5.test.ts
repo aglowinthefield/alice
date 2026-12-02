@@ -12,7 +12,7 @@ type Facts = {
   /** The card's board. Default "pr", a github-pr board. */
   board?: "local" | "pr" | "archived";
   /** Agent review was turned on before the latest run finished, or after it. */
-  autoReview?: "before" | "after";
+  autoReview?: "before" | "equal" | "after";
   /** An earlier attempt that finished in review with 3 changed files and an agent approval, and changes the person requested on it. */
   older?: "reviewed" | "requested";
   /** The latest attempt failed, which moves the card to Failed. */
@@ -72,7 +72,11 @@ function derive(board: Board, index: number, facts: Facts): { wait: string | nul
   }
   const run = start();
   board.finish(run.id, facts.latestFailed ? "failed" : "review");
-  if (facts.autoReview === "after") board.setAutoReview(repoBoard.id, true);
+  if (facts.autoReview === "after" || facts.autoReview === "equal") {
+    board.setAutoReview(repoBoard.id, true);
+    const cutoff = facts.autoReview === "equal" ? board.getRun(run.id)!.finishedAt : "2099-01-01T00:00:00.000Z";
+    board.sqlite.prepare("UPDATE boards SET autoReviewEnabledAt=? WHERE id=?").run(cutoff, repoBoard.id);
+  }
   if (facts.changedFiles !== null) board.recordChangedFiles(run.id, facts.changedFiles ?? 1);
   if (facts.job) insertJob(card.id, run.id, facts.job);
   if (facts.comments) {
@@ -81,7 +85,7 @@ function derive(board: Board, index: number, facts: Facts): { wait: string | nul
   }
   if (facts.override) board.setPullRequestOverride(card.id, url);
   if (facts.pr) board.recordPullRequest(card.id, { number: 1, url, ...facts.pr });
-  if (facts.pushed) board.recordPullRequestPush(card.id, facts.pushed === "latest" ? run.id : "an-older-run");
+  if (facts.pushed) board.recordPullRequestPush(card.id, facts.pushed === "latest" ? run.id : "an-older-run", "pushed-commit");
   if (facts.feedback === "ci") board.recordCiFailure(card.id, "sha", "test failed");
   if (facts.feedback === "push" || facts.feedback === "commit") board.recordPushFailure(card.id, "sha", "hook refused", facts.feedback);
   if (facts.feedback === "conflict") board.recordConflictRepair(card.id, "key", "sha", ["README.md"], "conflict");
@@ -114,6 +118,11 @@ const rows: Row[] = [
 
   // Pull-request board, step 1: no prState and the agent review is running or queued.
   { name: "pr step 1: agent review running", facts: { job: { state: "running" } }, wait: "agent_review", action: null },
+  { name: "manual PR link without synced state or a queued review", facts: { override: true }, wait: null, action: "pr_ready" },
+  { name: "manual PR link alone does not cancel a queued review", facts: { autoReview: "before", override: true }, wait: "agent_review", action: null },
+  { name: "open pushed PR wins over eligible review on a PR board", facts: { autoReview: "before", ...pushedOpen }, wait: "github", action: null },
+  { name: "eligible review wins on a local board", facts: { board: "local", autoReview: "before", ...pushedOpen }, wait: "agent_review", action: null },
+  { name: "a run finishing exactly at the review cutoff is not queued", facts: { autoReview: "equal" }, wait: null, action: "pr_ready" },
   { name: "pr step 1: agent review queued", facts: { autoReview: "before" }, wait: "agent_review", action: null },
   { name: "pr step 1: agent review turned on after the run finished", facts: { autoReview: "after" }, wait: null, action: "pr_ready" },
   { name: "pr step 1: a requeued review is queued again", facts: { autoReview: "before", job: { state: "approved", requeued: true } }, wait: "agent_review", action: null },
@@ -132,7 +141,7 @@ const rows: Row[] = [
   { name: "pr step 3: a needs_human verdict with no changes is a handoff", facts: { ...pushedOpen, job: { state: "needs_human" } }, wait: null, action: "needs_you" },
   { name: "pr step 3: a send-back handed off when its rerun could not start is a handoff", facts: { ...pushedOpen, job: { state: "needs_human", changes, handoff: "Check the copy" } }, wait: null, action: "needs_you" },
   { name: "pr step 3: a handoff beats comment feedback", facts: { ...pushedOpen, job: handoff, feedback: "comment" }, wait: null, action: "needs_you" },
-  { name: "pr step 3: a handoff beats failing checks with CI pending", facts: { ...pushedOpen, pr: { state: "OPEN", checks: "failing", ciPending: true }, job: handoff }, wait: null, action: null },
+  { name: "pr step 3: a handoff beats failing checks with CI pending", facts: { ...pushedOpen, pr: { state: "OPEN", checks: "failing", ciPending: true }, job: handoff }, wait: null, action: "needs_you" },
   { name: "pr step 3: a send-back is not a handoff", facts: { ...pushedOpen, job: sentBack }, wait: "github", action: null },
   { name: "pr step 3: needs the latest run pushed, even behind a PR link override", facts: { override: true, pr: open, pushed: "older", job: handoff }, wait: "github", action: null },
   // Step 4: not open, or work not pushed.

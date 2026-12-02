@@ -175,7 +175,7 @@ In the repository's settings, **Push main to origin after merging** (local-merge
 - Manual approval doesn't run tests or CI, and doesn't push.
 - Topiary commits and merges as you: your Git `user.name` and `user.email`, signed if your config signs commits (`commit.gpgsign`). Only a repository with no name or email configured gets `Topiary <topiary@localhost>` in its place.
 - Your own uncommitted edits on `main` stay in place. Git refuses a merge that would overwrite them.
-- Approve runs Git hooks and filters without blocking the server. While it works, the card cannot start a run, take comments or change status.
+- Approve runs Git hooks and filters without blocking the server. While it works, the card cannot start a run, take comments or change status, and its board cannot change integration mode.
 - A conflict at Approve starts an automatic repair run, which can merge without a second Approve. See [Conflict repair on local boards](automation.md#conflict-repair-on-local-boards).
 - **Fix conflict with Pi** starts a new attempt in the card's worktree. Pi may merge `main` into the card branch and commit there, but must not touch `main`.
 - After a conflict fix you start yourself, you review the result again before it merges.

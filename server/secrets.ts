@@ -116,3 +116,26 @@ export function redactingStream() {
     end(): string { const rest = settlePending(pending); pending = ""; return rest; },
   };
 }
+
+/** Redact both the original stream and the text after removing terminal color sequences. */
+export function gitOutputStream() {
+  const raw = redactingStream(), rendered = redactingStream();
+  let state: "text" | "escape" | "csi" = "text";
+  const strip = (chunk: string) => {
+    let text = "";
+    for (const char of chunk) {
+      if (char === "\x1b") { state = "escape"; continue; }
+      if (state === "escape" && char === "[") { state = "csi"; continue; }
+      if (state === "csi") { if (char >= "@" && char <= "~") state = "text"; continue; }
+      state = "text";
+      text += char;
+    }
+    return rendered.write(text);
+  };
+  return { write: (chunk: string) => strip(raw.write(chunk)), end: () => strip(raw.end()) + rendered.end() };
+}
+
+export function safeGitOutput(text: string): string {
+  const stream = gitOutputStream();
+  return stream.write(text) + stream.end();
+}

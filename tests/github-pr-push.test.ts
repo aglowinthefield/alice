@@ -272,7 +272,7 @@ test("github-pr: a secret a failing pre-push hook prints across the 8,000-charac
     addSecret(secret);
     const card = await reviewedCard(f);
     // A finished line longer than the cap with the secret across the cut, then an unfinished one the same way.
-    writeFileSync(join(f.repo, ".git", "hooks", "pre-push"), `#!/bin/sh\nprintf '%7990s' '' | tr ' ' x\nprintf '${secret}'\nprintf '%100s\\n' '' | tr ' ' y\nprintf '%7995s' '' | tr ' ' x\nprintf '${secret}'\nexit 1\n`);
+    writeFileSync(join(f.repo, ".git", "hooks", "pre-push"), `#!/bin/sh\nprintf '%7990s' '' | tr ' ' x\nprintf '${secret.slice(0, 8)}\\033[32m${secret.slice(8)}'\nprintf '%100s\\n' '' | tr ' ' y\nprintf '%7995s' '' | tr ' ' x\nprintf '${secret}'\nexit 1\n`);
     chmodSync(join(f.repo, ".git", "hooks", "pre-push"), 0o755);
     const integration = new Integration(f.board, f.data);
     const error = await integration.openPullRequest(f.board.getCard(card.id)!, integration.review(f.board.getCard(card.id)!).fingerprint, f.github).catch((e: unknown) => e);

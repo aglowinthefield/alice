@@ -627,6 +627,7 @@ const routes = routeTable([
   route("GET", "/api/boards/:board/cards/:card/approval", {}, ({ res, params }) => send(res, 200, { pending: board.approvalPending(cardOf(params).item.id) })),
   route("GET", "/api/boards/:board/cards/:card/review", {}, ({ res, params, query }) => {
     const { item } = cardOf(params);
+    if (board.held(item.id)) throw new Error(approvalInProgress);
     if (query.has("fingerprint")) { send(res, 200, { fingerprint: integration.reviewFingerprint(item) }); return; }
     const reviewed = integration.review(item);
     const reviewedRun = board.listRuns(item.id)[0];

@@ -1,3 +1,4 @@
+import { safeGitOutput } from "./secrets.js";
 import { execFile } from "node:child_process";
 import { execFileSync } from "./blocking.js";
 
@@ -21,15 +22,11 @@ const fetchArgs = ["fetch", "origin", "--prune", "--quiet"];
 function fetchWarning(error: unknown, timeoutMs: number): string {
   const failure = error as { stderr?: Buffer | string; code?: string; signal?: string };
   const detail = failure.code === "ETIMEDOUT" || failure.signal === "SIGTERM" ? `timed out after ${Math.round(timeoutMs / 1000)}s`
-    : (failure.stderr?.toString() || String(error)).trim().slice(0, 500);
+    : failure.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" ? "Git output exceeded its buffer"
+    : safeGitOutput(failure.stderr?.toString() || String(error)).trim().slice(0, 500);
   return `git fetch origin failed (${detail}); continuing with the last fetched origin/main`;
 }
 /** `git fetch origin` with a bounded timeout. Returns a warning instead of throwing when the fetch fails. */
-export function fetchOriginBestEffort(repo: string, timeoutMs = 30_000): string | null {
-  try { git("origin.fetchOriginBestEffort.fetch", repo, fetchArgs, timeoutMs); return null; }
-  catch (error) { return fetchWarning(error, timeoutMs); }
-}
-/** `fetchOriginBestEffort` without blocking the server. */
 export async function fetchOriginBestEffortAsync(repo: string, timeoutMs = 30_000): Promise<string | null> {
   try { await gitAsync(repo, fetchArgs, timeoutMs); return null; }
   catch (error) { return fetchWarning(error, timeoutMs); }

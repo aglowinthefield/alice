@@ -1744,8 +1744,16 @@ export class Board {
    * server owns the data directory). The approval row is written only after the reviewed work is committed, so until
    * then the hold is what stops a run, a close, comments or an agent review from changing the card under it.
    */
+  private settlingPullRequests = new Set<string>();
+  /** Do not let local Approve start between a PR sync's GitHub lookup and its settlement writes. */
+  async settlingPullRequest(cardId: string, settle: () => Promise<void>): Promise<void> {
+    if (this.held(cardId) || this.settlingPullRequests.has(cardId)) return;
+    this.settlingPullRequests.add(cardId);
+    try { await settle(); } finally { this.settlingPullRequests.delete(cardId); }
+  }
   private holds = new Set<string>();
   hold(cardId: string): void {
+    if (this.settlingPullRequests.has(cardId)) throw new Error("Topiary is checking the card's pull request; wait for it to finish");
     if (this.holds.has(cardId)) throw new Error("Approval is already in progress");
     this.holds.add(cardId);
   }

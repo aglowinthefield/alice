@@ -1,7 +1,7 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -113,7 +113,7 @@ function reviewCard(board: Board, repo: string, data: string, title: string, fil
 }
 
 /** A server on `data`, once it listens. Its port comes from its log line, so no fixed port and no polling. */
-async function serve(t: TestContext, home: string, data: string) {
+async function serve(t: TestContext, home: string, data: string, registerStop: (stop: () => Promise<void>) => void) {
   // No agent runs in these tests; a stand-in Pi fails at once if anything tries.
   const pi = join(home, "no-pi");
   writeFileSync(pi, "#!/bin/sh\nexit 1\n");
@@ -124,7 +124,7 @@ async function serve(t: TestContext, home: string, data: string) {
     stdio: ["ignore", "pipe", "pipe"],
   });
   const stop = async () => { if (child.exitCode === null && child.signalCode === null) { const closed = new Promise(resolve => child.once("close", resolve)); child.kill("SIGTERM"); await closed; } };
-  t.after(stop);
+  registerStop(stop);
   let output = "";
   child.stderr.on("data", chunk => { output += chunk.toString(); });
   const port = await new Promise<string>((resolve, reject) => {
@@ -147,7 +147,8 @@ async function serve(t: TestContext, home: string, data: string) {
 /** A Review card served over HTTP, for Approve. Make the test's gate first, so it is let go before the server stops. */
 async function servedCard(t: TestContext, file: string) {
   const home = mkdtempSync(join(tmpdir(), "topiary-approve-async-")), data = join(home, "data");
-  t.after(() => rmSync(home, { recursive: true, force: true }));
+  let stop: (() => Promise<void>) | undefined;
+  t.after(async () => { await stop?.(); rmSync(home, { recursive: true, force: true }); });
   const repo = repoWithMain(home);
   mkdirSync(join(data, "worktrees"), { recursive: true });
   const board = new Board(join(data, "topiary.sqlite"));
@@ -156,7 +157,7 @@ async function servedCard(t: TestContext, file: string) {
   board.setAutoReview(repoBoard.id, false);
   const card = reviewCard(board, repo, data, "Slow Git", file);
   board.close();
-  const server = await serve(t, home, data);
+  const server = await serve(t, home, data, cleanup => { stop = cleanup; });
   const base = `/boards/${repoBoard.id}/cards/${card.id}`;
   return { home, repo, base, settings: `/boards/${repoBoard.id}/settings`, server };
 }
@@ -202,6 +203,7 @@ test("while Approve waits on a clean filter reading the work, the server answers
   const approved = f.server.request(`${f.base}/approve`, "POST", { fingerprint });
   await held.arrived();
   assert.equal((await f.server.status()).status, 200, "the server answers while the clean filter runs");
+  assert.notEqual((await f.server.request(`${f.base}/review?fingerprint=1`)).status, 200);
   // Each is refused before its snapshot: a second `git add` would start another filter on the server's own thread.
   for (const [path, input] of [["comments", { fingerprint, path: "", line: 0, body: "wait" }], ["request-changes", { fingerprint }], ["accept-findings", { fingerprint }]] as const) {
     const refused = await f.server.request(`${f.base}/${path}`, "POST", input);
@@ -275,7 +277,7 @@ test("Approve merges nothing when the repository root leaves main during the mer
   assert.equal(git(f.repo, "rev-parse", "side"), tip);
 });
 
-test("Approve moves no branch when the root's HEAD changes while Git is already writing main's files", deadline, async t => {
+test("The root ref transaction refuses switching HEAD while Git writes main's files", deadline, async t => {
   const held = await gate(t);
   const f = local(t, "Root work", "work.held");
   const tip = git(f.repo, "rev-parse", "main");
@@ -287,19 +289,11 @@ test("Approve moves no branch when the root's HEAD changes while Git is already 
   git(f.repo, "config", "filter.hold.smudge", held.command("filter", f.repo));
   const approved = f.approve();
   await held.arrived();
-  // Git holds the root's index lock meanwhile, so the switch goes through HEAD alone, as any program could.
   quietGit(f.dir, f.repo, "branch", "side");
-  quietGit(f.dir, f.repo, "symbolic-ref", "HEAD", "refs/heads/side");
+  assert.throws(() => quietGit(f.dir, f.repo, "symbolic-ref", "HEAD", "refs/heads/side"), /lock/);
   held.release();
-  await assert.rejects(approved, /repository root left main while Topiary was updating it \(it is on side\)/);
-  assert.equal(git(f.repo, "rev-parse", "main"), tip, "main is unchanged");
-  assert.equal(git(f.repo, "rev-parse", "side"), tip, "Git did not move the branch the root switched to");
-  assert.equal(existsSync(join(f.repo, "work.held")), false, "the root's files are back as they were");
+  assert.equal((await approved).status, "done");
   assert.equal(quietGit(f.dir, f.repo, "status", "--porcelain"), "");
-  assert.equal(f.board.getCard(f.card.id)!.status, "review");
-
-  quietGit(f.dir, f.repo, "symbolic-ref", "HEAD", "refs/heads/main");
-  assert.equal((await f.approve()).status, "done");
   assert.equal(git(f.repo, "show", "main:work.held"), "Root work");
   assert.equal(git(f.repo, "rev-parse", "side"), tip);
 });
@@ -346,6 +340,7 @@ test("a diverged main is rebased in a scratch checkout, and not moved when the r
   git(f.repo, "add", "mine.txt");
   git(f.repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "mine");
   const tip = git(f.repo, "rev-parse", "main");
+  git(f.repo, "config", "rebase.updateRefs", "true");
   // The scratch checkout the rebase runs in starts with post-checkout; the operator switches branches meanwhile.
   held.hook(f.repo, "post-checkout");
   const approved = f.approve();
@@ -364,13 +359,34 @@ test("a diverged main is rebased in a scratch checkout, and not moved when the r
   assert.equal((await f.approve()).status, "done");
 });
 
+function gatePreparingMain(repo: string, held: Awaited<ReturnType<typeof gate>>) {
+  const hook = join(repo, ".git", "hooks", "reference-transaction");
+  writeFileSync(hook, `#!/bin/sh\n[ "$1" = prepared ] && grep -q ' refs/heads/main$' && exec ${held.command()}\nexit 0\n`);
+  chmodSync(hook, 0o755);
+}
+
+test("unattended repair cannot fast-forward main during catch-up after authorization is withdrawn", deadline, async t => {
+  const held = await gate(t), f = local(t, "Repaired", "work.txt", repo => git(repo, "rev-parse", "main"));
+  behindOrigin(f);
+  gatePreparingMain(f.repo, held);
+  const tip = git(f.repo, "rev-parse", "HEAD"), card = f.board.getCard(f.card.id)!;
+  let blocker = "";
+  const merging = f.integration.mergeRepairedConflict(card, f.integration.review(card).fingerprint, [], () => blocker);
+  await held.arrived(); blocker = "unattended review is off"; held.release();
+  assert.equal(await merging, null);
+  assert.equal(git(f.repo, "rev-parse", "HEAD"), tip);
+  assert.equal(git(f.repo, "status", "--porcelain"), "");
+  assert.equal(f.board.getCard(card.id)!.status, "review");
+  assert.equal(f.board.approvalPending(card.id), false);
+});
+
 test("an automatic conflict repair waits for a person when its settings stop allowing it while the merge runs", deadline, async t => {
   const held = await gate(t);
   // The repair's original candidate is main itself, so the repair changed only the file that conflicted.
   const f = local(t, "Repaired", "work.txt", repo => git(repo, "rev-parse", "main"));
   const tip = git(f.repo, "rev-parse", "main");
   let blocker = "";
-  held.hook(f.repo, "post-checkout");
+  gatePreparingMain(f.repo, held);
   const card = f.board.getCard(f.card.id)!;
   const merging = f.integration.mergeRepairedConflict(card, f.integration.review(card).fingerprint, [], () => blocker);
   await held.arrived();

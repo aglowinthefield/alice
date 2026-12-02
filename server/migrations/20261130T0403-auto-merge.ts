@@ -1,5 +1,4 @@
 import type { DatabaseSync } from "node:sqlite";
-import { githubRepo } from "../github-url.js";
 
 // Identify existing boards by GitHub remote, not the name someone gave a local checkout.
 export default function autoMerge(db: DatabaseSync): void {
@@ -13,7 +12,8 @@ export default function autoMerge(db: DatabaseSync): void {
     ALTER TABLE auto_review_jobs ADD COLUMN approvedTree TEXT NOT NULL DEFAULT '';`);
   const hold = db.prepare("UPDATE boards SET autoMergeEnabled=0 WHERE id=?");
   for (const board of db.prepare("SELECT id, remoteUrl FROM boards").all()) {
-    const repo = githubRepo(String(board.remoteUrl))?.toLowerCase();
+    const remote = String(board.remoteUrl).trim();
+    const repo = /^(?:https?:\/\/(?:www\.)?github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/i.exec(remote)?.[1].toLowerCase();
     if (!repo || repo === "silkcx/silk-remix") hold.run(board.id);
   }
 }

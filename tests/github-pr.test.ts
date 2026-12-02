@@ -11,7 +11,7 @@ import { AutoReview } from "../server/auto-review.js";
 import { checksState, fastForwardMain, findCardPullRequests, GitHubSync, type PullRequest } from "../server/github.js";
 import { githubRepo, parsePullRequestUrl } from "../server/github-url.js";
 import { worktrunkVersion } from "../server/platform.js";
-import { fixture, type Fixture, git, commitArgs, waitFor, reviewedCard, approve, externalRow } from "./github-pr-fixture.js";
+import { fixture, type Fixture, git, commitArgs, waitFor, waitForRun, reviewedCard, approve, externalRow } from "./github-pr-fixture.js";
 
 // github-pr boards: Approve pushes topiary/<id> and opens the PR, the card is Done once the merge reaches origin/main,
 // and work on a diverged PR branch or a stale base is brought up to date. Fixtures are in github-pr-fixture.ts.
@@ -422,7 +422,7 @@ test("github-pr: a retry of an unpushed card whose base is behind is rebased ont
     const tip = f.landUpstream("moved.txt");
     f.board.setStatus(card.id, "ready");
     const run = new Worker(f.board, f.data, f.fakePi).start(f.board.getCard(card.id)!);
-    await waitFor(() => f.board.getRun(run.id)?.status !== "running");
+    await waitForRun(f.board, run.id);
     assert.equal(f.board.getRun(run.id)?.status, "review");
     assert.match(f.board.getRun(run.id)!.output, /Rebasing the card branch onto origin\/main/);
     assert.equal(git(worktree, "rev-parse", "HEAD~1"), tip);
@@ -438,7 +438,7 @@ test("github-pr: a retry of an unpushed card whose base is behind is rebased ont
     chmodSync(argsPi, 0o755);
     f.board.setStatus(card.id, "ready");
     const conflicted = new Worker(f.board, f.data, argsPi).start(f.board.getCard(card.id)!);
-    await waitFor(() => f.board.getRun(conflicted.id)?.status !== "running");
+    await waitForRun(f.board, conflicted.id);
     assert.equal(f.board.getRun(conflicted.id)?.status, "review", f.board.getRun(conflicted.id)?.error ?? "");
     assert.equal(git(worktree, "rev-parse", "HEAD"), before, "the branch is unchanged");
     const behind = readFileSync(argsFile, "utf8");
@@ -451,7 +451,7 @@ test("github-pr: a retry of an unpushed card whose base is behind is rebased ont
     // A refused push is still waiting: the hook-fix run failed on the conflict before Pi saw it, so the repair gets it.
     f.board.recordPushFailure(card.id, before, "Unused files (1)\nscripts/unused.ts");
     const repair = new Worker(f.board, f.data, argsPi).start(f.board.getCard(card.id)!);
-    await waitFor(() => f.board.getRun(repair.id)?.status !== "running");
+    await waitForRun(f.board, repair.id);
     assert.equal(f.board.getRun(repair.id)?.status, "review", f.board.getRun(repair.id)?.error ?? "");
     const prompt = readFileSync(argsFile, "utf8");
     assert.match(prompt, /merge-conflict repair attempt/);
@@ -476,7 +476,7 @@ test("github-pr: a retry after a merge-based conflict repair merges the newer or
     writeFileSync(join(f.upstream, "feature.txt"), "conflicting\n"); git(f.upstream, "add", "feature.txt"); git(f.upstream, ...commitArgs, "conflict"); git(f.upstream, "push", "-q", "origin", "main");
     f.board.setStatus(card.id, "ready");
     const conflicted = new Worker(f.board, f.data, f.fakePi).start(f.board.getCard(card.id)!);
-    await waitFor(() => f.board.getRun(conflicted.id)?.status !== "running");
+    await waitForRun(f.board, conflicted.id);
     assert.equal(f.board.getRun(conflicted.id)?.status, "review", "the attempt starts and is told to merge origin/main");
 
     // The repair resolves it the way the repair prompt allows: merge origin/main into the card branch and commit.
@@ -490,7 +490,7 @@ test("github-pr: a retry after a merge-based conflict repair merges the newer or
     const tip = f.landUpstream("later.txt");
     f.board.setStatus(card.id, "ready");
     const retry = new Worker(f.board, f.data, f.fakePi).start(f.board.getCard(card.id)!);
-    await waitFor(() => f.board.getRun(retry.id)?.status !== "running");
+    await waitForRun(f.board, retry.id);
     assert.equal(f.board.getRun(retry.id)?.status, "review", f.board.getRun(retry.id)?.error ?? "");
     assert.match(f.board.getRun(retry.id)!.output, /Merged origin\/main into the card branch/);
     assert.equal(git(worktree, "rev-parse", "HEAD^1"), repaired, "the repair merge is kept");
@@ -509,7 +509,7 @@ test("github-pr with Worktrunk: wt removes a squash-merged Done card and rebases
     const tip = f.landUpstream("moved.txt");
     f.board.setStatus(retried.id, "ready");
     const run = new Worker(f.board, f.data, f.fakePi, "wt").start(f.board.getCard(retried.id)!);
-    await waitFor(() => f.board.getRun(run.id)?.status !== "running");
+    await waitForRun(f.board, run.id);
     assert.equal(f.board.getRun(run.id)?.status, "review", f.board.getRun(run.id)?.error ?? "");
     assert.equal(git(retryTree, "rev-parse", "HEAD~1"), tip, "wt step rebase put the attempt on origin/main");
 

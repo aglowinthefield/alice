@@ -91,7 +91,7 @@ test("a merge with a newer unpushed attempt keeps the worktree and branch, with 
     // A second attempt, as a conflict repair would start, commits in the worktree and is never pushed.
     const tip = await unpushedAttempt(f, card.id);
     const [pr] = f.prs();
-    f.setPrs([{ ...pr, ...merged(f.squashMerge(`topiary/${card.id}`)) }]);
+    f.setPrs([{ ...pr, headRefOid: git(f.origin, "rev-parse", `topiary/${card.id}`), ...merged(f.squashMerge(`topiary/${card.id}`)) }]);
     await f.sync.syncBoard(f.repoBoard.id);
     assert.equal(f.board.getCard(card.id)?.status, "done");
     assert.ok(existsSync(join(f.data, "worktrees", card.id)), "the worktree is kept");
@@ -107,7 +107,7 @@ test("a merge of the latest pushed run removes the worktree and branch, and the 
     const card = await reviewedCard(f);
     await approve(f, card.id);
     const [pr] = f.prs();
-    f.setPrs([{ ...pr, ...merged(f.squashMerge(`topiary/${card.id}`)) }]);
+    f.setPrs([{ ...pr, headRefOid: git(f.origin, "rev-parse", `topiary/${card.id}`), ...merged(f.squashMerge(`topiary/${card.id}`)) }]);
     await f.sync.syncBoard(f.repoBoard.id);
     assert.equal(f.board.getCard(card.id)?.status, "done");
     assert.equal(existsSync(join(f.data, "worktrees", card.id)), false, "the worktree is removed");
@@ -124,7 +124,7 @@ test("a merge with untracked files in the worktree keeps the worktree and branch
     await approve(f, card.id);
     writeFileSync(join(f.data, "worktrees", card.id, "scratch.txt"), "wip\n");
     const [pr] = f.prs();
-    f.setPrs([{ ...pr, ...merged(f.squashMerge(`topiary/${card.id}`)) }]);
+    f.setPrs([{ ...pr, headRefOid: git(f.origin, "rev-parse", `topiary/${card.id}`), ...merged(f.squashMerge(`topiary/${card.id}`)) }]);
     await f.sync.syncBoard(f.repoBoard.id);
     assert.equal(f.board.getCard(card.id)?.status, "done");
     assert.ok(existsSync(join(f.data, "worktrees", card.id, "scratch.txt")), "the worktree is kept");
@@ -154,10 +154,10 @@ test("a card linked by override with no pushed run is cleaned up as before", asy
   const f = fixture();
   try {
     const card = await reviewedCard(f);
-    pushByHand(f, card.id);
+    const tip = pushByHand(f, card.id);
     f.board.setPullRequestOverride(card.id, "https://github.com/acme/widgets/pull/9");
     const merge = f.squashMerge(`topiary/${card.id}`);
-    f.setPrs([{ ...pr9, headRefOid: merge, ...merged(merge) }]);
+    f.setPrs([{ ...pr9, headRefOid: tip, ...merged(merge) }]);
     await f.sync.syncBoard(f.repoBoard.id);
     assert.equal(f.board.getCard(card.id)?.status, "done");
     assert.equal(f.board.getCard(card.id)?.prPushedRunId, null);
@@ -167,18 +167,33 @@ test("a card linked by override with no pushed run is cleaned up as before", asy
   } finally { f.cleanup(); }
 });
 
+test("a recorded push missing from the merged head keeps even a clean worktree at that head", async () => {
+  const f = fixture();
+  try {
+    const card = await reviewedCard(f);
+    await approve(f, card.id);
+    const worktree = join(f.data, "worktrees", card.id), head = git(worktree, "rev-parse", "HEAD^");
+    git(worktree, "reset", "--hard", head);
+    const [pr] = f.prs();
+    f.setPrs([{ ...pr, headRefOid: head, ...merged(f.landUpstream("other.txt")) }]);
+    await f.sync.syncBoard(f.repoBoard.id);
+    assert.equal(branchTip(f, card.id), head);
+    assert.match(notes(f, card.id)[0], /merged head lacks the recorded push/);
+  } finally { f.cleanup(); }
+});
+
 // The rest hold a real Git, gh or Worktrunk call open to change the card while the sync awaits it.
 const posix = process.platform === "win32" ? "holds a call through a shell-script wrapper" : false;
 
-test("an attempt started and committed while the worktree is checked is not deleted by that merge", { skip: posix }, async () => {
+test("an attempt started and committed while GitHub is queried is not deleted by that merge", { skip: posix }, async () => {
   const f = fixture();
   try {
     const card = await reviewedCard(f);
     await approve(f, card.id);
     const [pr] = f.prs();
-    f.setPrs([{ ...pr, ...merged(f.squashMerge(`topiary/${card.id}`)) }]);
+    f.setPrs([{ ...pr, headRefOid: git(f.origin, "rev-parse", `topiary/${card.id}`), ...merged(f.squashMerge(`topiary/${card.id}`)) }]);
     let tip = "";
-    await whileHeld(f, "git", "status --porcelain --untracked-files=all", () => f.sync.syncBoard(f.repoBoard.id), async () => { tip = await unpushedAttempt(f, card.id); });
+    await whileHeld(f, "gh", "pr list", () => f.sync.syncBoard(f.repoBoard.id), async () => { tip = await unpushedAttempt(f, card.id); });
     assert.notEqual(f.board.getCard(card.id)?.status, "done", "the stale check settles nothing");
     assert.equal(branchTip(f, card.id), tip, "the new commit is still on the branch");
     await f.sync.syncBoard(f.repoBoard.id);
@@ -189,13 +204,13 @@ test("an attempt started and committed while the worktree is checked is not dele
   } finally { f.cleanup(); }
 });
 
-test("an override set while the merge is found on origin/main stops an old branch-linked PR from settling the card", { skip: posix }, async () => {
+test("an override set before GitHub reports the merge stops an old branch-linked PR from settling the card", { skip: posix }, async () => {
   const f = fixture();
   try {
     const card = await reviewedCard(f);
     const tip = pushByHand(f, card.id);
     f.setPrs([{ ...branchPr(card.id, tip), ...merged(f.squashMerge(`topiary/${card.id}`)) }, pr9]);
-    await whileHeld(f, "git", "merge-base --is-ancestor", () => f.sync.syncBoard(f.repoBoard.id), () => f.board.setPullRequestOverride(card.id, pr9.url));
+    await whileHeld(f, "gh", "pr list", () => f.sync.syncBoard(f.repoBoard.id), () => f.board.setPullRequestOverride(card.id, pr9.url));
     assert.equal(f.board.getCard(card.id)?.status, "review", "PR #200 no longer speaks for the card");
     assert.equal(branchTip(f, card.id), tip, "the branch is kept");
     await f.sync.syncBoard(f.repoBoard.id);
@@ -207,19 +222,19 @@ test("an override set while the merge is found on origin/main stops an old branc
   } finally { f.cleanup(); }
 });
 
-test("an override set while an unfetched merge is checked keeps the old PR's waiting note off the card", { skip: posix }, async () => {
+test("a confirmed merge waiting for origin/main blocks a new attempt and a relink during the ancestry check", { skip: posix }, async () => {
   const f = fixture();
   try {
     const card = await reviewedCard(f);
     const tip = pushByHand(f, card.id);
-    // GitHub names a merge commit that origin/main does not have yet, so the ancestry check returns false.
     f.setPrs([{ ...branchPr(card.id, tip), ...merged("f".repeat(40)) }, pr9]);
-    await whileHeld(f, "git", "merge-base --is-ancestor", () => f.sync.syncBoard(f.repoBoard.id), () => f.board.setPullRequestOverride(card.id, pr9.url));
+    await whileHeld(f, "git", "merge-base --is-ancestor", () => f.sync.syncBoard(f.repoBoard.id), () => {
+      assert.throws(() => f.board.setPullRequestOverride(card.id, pr9.url), /merge to finish/);
+      assert.throws(() => f.board.claim(card.id), /has merged/);
+    });
     const current = f.board.getCard(card.id)!;
-    assert.equal(current.status, "review");
-    assert.equal(current.prNumber, 9, "PR #200 did not overwrite the override's link");
-    assert.equal(current.prState, null);
-    assert.equal(current.prError, null);
+    assert.equal(current.prNumber, 200);
+    assert.match(current.prError ?? "", /waiting for .* to reach origin\/main/);
   } finally { f.cleanup(); }
 });
 
@@ -241,7 +256,7 @@ async function reopenDuringRemoval(f: Fixture, tool: string, args: string) {
   const card = await reviewedCard(f);
   await approve(f, card.id);
   const [pr] = f.prs();
-  f.setPrs([{ ...pr, ...merged(f.squashMerge(`topiary/${card.id}`)) }]);
+  f.setPrs([{ ...pr, headRefOid: git(f.origin, "rev-parse", `topiary/${card.id}`), ...merged(f.squashMerge(`topiary/${card.id}`)) }]);
   await whileHeld(f, tool, args, () => f.sync.syncBoard(f.repoBoard.id), () => {
     assert.equal(f.board.getCard(card.id)?.status, "done");
     assert.throws(() => f.board.setStatus(card.id, "ready"), /removing this merged card's worktree and branch/);

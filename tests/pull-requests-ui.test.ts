@@ -48,7 +48,7 @@ test("Pull requests appears only for GitHub remotes and links PRs to their cards
     assert.equal(await page.locator("[data-pr='7']").getByRole("button", { name: "Queue merge" }).getAttribute("title"), "Comments @mergifyio queue on the pull request");
     await page.locator("[data-pr='7']").getByRole("button", { name: "Queue merge" }).click();
     await page.locator("[data-pr='7']").getByText("Queue command posted").waitFor();
-    assert.deepEqual(merged, [["POST", { method: "mergify", head: "7".repeat(40) }]], "the button sends the method and head it showed");
+    assert.deepEqual(merged, [["POST", { url: pulls[0].url, method: "mergify", head: "7".repeat(40) }]], "the button sends the method and head it showed");
     await page.locator("[data-pr='7']").getByRole("button", { name: /Card · review/ }).click();
     await page.locator("h1").filter({ hasText: "gh" }).waitFor();
     assert.equal(await page.getByRole("list", { name: "Pull requests" }).count(), 0);

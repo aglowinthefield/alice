@@ -21,9 +21,9 @@ export const cardIds = (message: string) => z.array(z.string(rule(message)), rul
 /** The cards a bulk action (archive, unarchive, purge attachments) applies to. */
 export const cardSelection = z.object({ cardIds: cardIds("cardIds must be an array of card IDs") });
 export const pullNumber = z.string().regex(/^\d{1,9}$/).transform(Number);
-const mergeShownRule = rule("Send the merge method and the head commit the merge button showed");
+const mergeShownRule = rule("Send the pull request URL, merge method, and head commit the merge button showed");
 /** The merge button's request: what it showed, so a PR or setting that changed since is refused, not merged. */
-export const pullRequestMerge = z.object({ method: z.enum(mergeMethods, mergeShownRule), head: z.string(mergeShownRule).regex(/^[0-9a-f]{40}$/, mergeShownRule) });
+export const pullRequestMerge = z.object({ url: z.string(mergeShownRule), method: z.enum(mergeMethods, mergeShownRule), head: z.string(mergeShownRule).regex(/^[0-9a-f]{40}$/, mergeShownRule) });
 export const repoPath = z.object({ repo: z.string(rule("Repository path is required")).refine(value => value.trim() !== "", rule("Repository path is required")) });
 /**
  * A body read by destructuring the fields it names, as these routes always did: any JSON value but null reads as

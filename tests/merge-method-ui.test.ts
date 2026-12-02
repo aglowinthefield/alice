@@ -96,7 +96,7 @@ test("merge method UI: a click after main's config changed is refused, and the r
     await row.getByRole("button", { name: "Merge", exact: true }).waitFor();
     assert.equal(await row.getByText("Queued").count(), 0, "a refused click is not shown as queued");
     assert.equal(await row.getByRole("button", { name: "Merge", exact: true }).getAttribute("title"), `Squash-merges the pull request at ${head.slice(0, 12)}`);
-    assert.deepEqual(mergeBodies, [{ method: "mergify", head }]);
+    assert.deepEqual(mergeBodies, [{ url: "https://github.com/acme/widgets/pull/7", method: "mergify", head }]);
   } finally { await page.close(); }
 });
 

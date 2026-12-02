@@ -35,7 +35,7 @@ const resultKey = (pr: PullRequest) => `${pr.url}@${pr.headRefOid}`;
 
 /**
  * Open pull requests of one repository: CI state and a button that merges the green ones, or queues them, as the
- * board's merge method says. The button sends the method and head it shows; when either changed, the server refuses,
+ * board's merge method says. The button sends the PR URL, method, and head it shows; when any changed, the server refuses,
  * and the list and the board reload so the row shows what a press would do now.
  */
 export function PullRequests({
@@ -108,7 +108,7 @@ export function PullRequests({
         `/boards/${boardId}/pull-requests/${pr.number}/merge`,
         {
           method: "POST",
-          body: JSON.stringify({ method, head: pr.headRefOid }),
+          body: JSON.stringify({ url: pr.url, method, head: pr.headRefOid }),
         },
       );
       setOutcomes((previous) => new Map(previous).set(resultKey(pr), outcome));

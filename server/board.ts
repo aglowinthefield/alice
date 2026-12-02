@@ -440,12 +440,16 @@ export class Board {
     this.db.prepare("UPDATE cards SET autoMergeRefusal=? WHERE id=?").run(`${head} ${redact(error).slice(0, 2000)}`, cardId);
   }
   /** Topiary is putting PR `number` of `repo` (owner/name) in `method`'s merge queue. Other queues it is in stay recorded. */
-  recordQueued(repo: string, number: number, method: QueueMethod): void {
-    this.db.prepare("INSERT INTO pr_queues(repo, number, method, queuedAt) VALUES (?, ?, ?, ?) ON CONFLICT(repo, number, method) DO UPDATE SET queuedAt=excluded.queuedAt").run(repo.toLowerCase(), number, method, now());
+  recordQueued(repo: string, number: number, method: QueueMethod, headBranch: string): void {
+    this.db.prepare("INSERT INTO pr_queues(repo, number, method, queuedAt, headBranch) VALUES (?, ?, ?, ?, ?) ON CONFLICT(repo, number, method) DO UPDATE SET queuedAt=excluded.queuedAt, headBranch=excluded.headBranch").run(repo.toLowerCase(), number, method, now(), headBranch);
   }
   /** `method`'s own dequeue command reached PR `number`; its other queues stay recorded until theirs do. */
   clearQueued(repo: string, number: number, method: QueueMethod): void {
     this.db.prepare("DELETE FROM pr_queues WHERE repo=? AND number=? AND method=?").run(repo.toLowerCase(), number, method);
+  }
+  /** PRs queued from this ref, including fork PRs targeting other repositories and old records without a ref. */
+  trackedQueuePrs(branch: string): { repo: string; number: number }[] {
+    return this.db.prepare("SELECT DISTINCT repo, number FROM pr_queues WHERE headBranch=? OR headBranch IS NULL").all(branch) as { repo: string; number: number }[];
   }
   /** Every merge queue Topiary put PR `number` of `repo` in and has not taken it out of, oldest first. */
   queuesOf(repo: string, number: number): QueueMethod[] {

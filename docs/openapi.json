@@ -1757,6 +1757,9 @@
               "schema": {
                 "type": "object",
                 "properties": {
+                  "url": {
+                    "type": "string"
+                  },
                   "method": {
                     "type": "string",
                     "enum": [
@@ -1771,6 +1774,7 @@
                   }
                 },
                 "required": [
+                  "url",
                   "method",
                   "head"
                 ]
@@ -6174,22 +6178,6 @@
             }
           }
         ],
-        "requestBody": {
-          "required": false,
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "properties": {
-                  "currentMain": {
-                    "type": "boolean"
-                  }
-                },
-                "additionalProperties": {}
-              }
-            }
-          }
-        },
         "responses": {
           "202": {
             "description": "Accepted",

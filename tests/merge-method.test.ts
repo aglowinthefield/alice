@@ -64,7 +64,7 @@ test("merge method: an unreadable main is recorded as unknown, not as merging di
     writeFileSync(join(f.ghDir, "config-fail"), "");
     await assert.rejects(mergeMethodOf(f.board, f.github, board(f)), /could not read how acme\/widgets merges pull requests .*so it merges nothing until it can: .*502/);
     assert.deepEqual(methodOf(f), { mergeMethod: null, mergeMethodChosen: false });
-    await assert.rejects(mergePullRequest(f.board, f.github, board(f), 100, { method: "direct", head: "a".repeat(40) }), /merges nothing until it can/);
+    await assert.rejects(mergePullRequest(f.board, f.github, board(f), 100, { url: "https://github.com/acme/widgets/pull/100", method: "direct", head: "a".repeat(40) }), /merges nothing until it can/);
     assert.deepEqual(merges(f), []);
     assert.deepEqual(f.comments(), []);
   } finally { f.cleanup(); }
@@ -78,7 +78,7 @@ test("merge method: a Trunk config GitHub has but cannot return whole is unknown
       await assert.rejects(detectMergeMethod(f.github, "acme/widgets"), /did not return the whole of \.trunk\/trunk\.yaml/, name);
       await assert.rejects(mergeMethodOf(f.board, f.github, board(f)), /merges nothing until it can/, name);
       assert.deepEqual(methodOf(f), { mergeMethod: null, mergeMethodChosen: false }, name);
-      await assert.rejects(mergePullRequest(f.board, f.github, board(f), 100, { method: "direct", head: "a".repeat(40) }), /merges nothing until it can/, name);
+      await assert.rejects(mergePullRequest(f.board, f.github, board(f), 100, { url: "https://github.com/acme/widgets/pull/100", method: "direct", head: "a".repeat(40) }), /merges nothing until it can/, name);
       assert.deepEqual(merges(f), [], name);
     } finally { f.cleanup(); }
   }
@@ -120,7 +120,7 @@ test("merge button: posts the board's queue command at the head it showed and re
       await approve(f, card.id);
       const head = headOf(f, card.id);
       f.board.setMergeMethod(f.repoBoard.id, method);
-      assert.deepEqual(await mergePullRequest(f.board, f.github, board(f), 100, { method, head }), { outcome: "posted" }, "GitHub confirmed the comment, not the queue");
+      assert.deepEqual(await mergePullRequest(f.board, f.github, board(f), 100, { url: "https://github.com/acme/widgets/pull/100", method, head }), { outcome: "posted" }, "GitHub confirmed the comment, not the queue");
       assert.deepEqual(f.comments(), [{ number: 100, body: command }], method);
       assert.deepEqual(f.board.queuesOf("ACME/Widgets", 100), [method], "recorded by repository and number, whatever the case");
       assert.deepEqual(merges(f), []);
@@ -132,9 +132,9 @@ test("merge button: posts the board's queue command at the head it showed and re
     await approve(f, card.id);
     const head = headOf(f, card.id);
     writeFileSync(join(f.ghDir, "merge-outcome"), "noop");
-    assert.deepEqual(await mergePullRequest(f.board, f.github, board(f), 100, { method: "direct", head }), { outcome: "open" }, "gh exiting 0 is not a merge");
+    assert.deepEqual(await mergePullRequest(f.board, f.github, board(f), 100, { url: "https://github.com/acme/widgets/pull/100", method: "direct", head }), { outcome: "open" }, "gh exiting 0 is not a merge");
     writeFileSync(join(f.ghDir, "merge-outcome"), "");
-    assert.deepEqual(await mergePullRequest(f.board, f.github, board(f), 100, { method: "direct", head }), { outcome: "merged" });
+    assert.deepEqual(await mergePullRequest(f.board, f.github, board(f), 100, { url: "https://github.com/acme/widgets/pull/100", method: "direct", head }), { outcome: "merged" });
     assert.deepEqual(merges(f).at(-1), ["pr", "merge", "100", "--repo", "acme/widgets", "--squash", "--match-head-commit", head]);
     assert.deepEqual(f.comments(), []);
     assert.deepEqual(f.board.queuesOf("acme/widgets", 100), []);
@@ -148,16 +148,16 @@ test("merge button: a method override made while Topiary reads the PR is refused
     await approve(f, card.id);
     const head = headOf(f, card.id);
     f.board.setMergeMethod(f.repoBoard.id, "mergify");
-    const view = f.github.view.bind(f.github);
+    const view = f.github.mergeState.bind(f.github);
     let views = 0;
-    f.github.view = async (repo, number) => {
+    f.github.mergeState = async (repo, number) => {
       const pr = await view(repo, number);
       // The second read is the one made holding the branch, just before the comment.
       if (++views === 2) f.board.setMergeMethod(f.repoBoard.id, "trunk");
       return pr;
     };
-    await assert.rejects(mergePullRequest(f.board, f.github, board(f), 100, { method: "mergify", head }),
-      (error: unknown) => error instanceof StaleMergeError && /now merge with \/trunk merge, not @mergifyio queue, so nothing was queued/.test(error.message));
+    await assert.rejects(mergePullRequest(f.board, f.github, board(f), 100, { url: "https://github.com/acme/widgets/pull/100", method: "mergify", head }),
+      (error: unknown) => error instanceof StaleMergeError && /now merge with \/trunk merge, not @mergifyio queue, so nothing was merged or queued/.test(error.message));
     assert.equal(views, 2);
     assert.deepEqual(f.comments(), []);
     assert.deepEqual(f.board.queuesOf("acme/widgets", 100), []);
@@ -172,14 +172,14 @@ test("merge button: a config change or a new head between showing and clicking i
     const head = headOf(f, card.id);
     // The page showed Merge; main gained a Mergify config before the click.
     mainEdits(f, ".mergify.yml", "queue_rules: []\n");
-    await assert.rejects(mergePullRequest(f.board, f.github, board(f), 100, { method: "direct", head }),
+    await assert.rejects(mergePullRequest(f.board, f.github, board(f), 100, { url: "https://github.com/acme/widgets/pull/100", method: "direct", head }),
       (error: unknown) => error instanceof StaleMergeError && /now merge with @mergifyio queue, not a direct squash merge, so nothing was merged/.test(error.message));
     // The page showed Queue merge at an older head.
-    await assert.rejects(mergePullRequest(f.board, f.github, board(f), 100, { method: "mergify", head: "b".repeat(40) }),
+    await assert.rejects(mergePullRequest(f.board, f.github, board(f), 100, { url: "https://github.com/acme/widgets/pull/100", method: "mergify", head: "b".repeat(40) }),
       (error: unknown) => error instanceof StaleMergeError && /changed since the page loaded .*nothing was queued/.test(error.message));
     // A direct board whose head moved: GitHub refuses the merge at the head the page showed.
     f.board.setMergeMethod(f.repoBoard.id, "direct");
-    await assert.rejects(mergePullRequest(f.board, f.github, board(f), 100, { method: "direct", head: "b".repeat(40) }), /Head branch was modified/);
+    await assert.rejects(mergePullRequest(f.board, f.github, board(f), 100, { url: "https://github.com/acme/widgets/pull/100", method: "direct", head: "b".repeat(40) }), /Head branch was modified/);
     assert.deepEqual(f.comments(), []);
     assert.deepEqual(f.board.queuesOf("acme/widgets", 100), []);
     assert.equal(f.prs()[0].state, "OPEN");
@@ -192,7 +192,7 @@ async function queuedWithNewAttempt(f: Fixture, { queue = true } = {}) {
   await approve(f, card.id);
   const pushed = headOf(f, card.id);
   f.board.setMergeMethod(f.repoBoard.id, "mergify");
-  if (queue) await mergePullRequest(f.board, f.github, board(f), 100, { method: "mergify", head: pushed });
+  if (queue) await mergePullRequest(f.board, f.github, board(f), 100, { url: "https://github.com/acme/widgets/pull/100", method: "mergify", head: pushed });
   const morePi = join(f.dir, "pi-more");
   writeFileSync(morePi, `#!/bin/sh\necho more >> feature.txt\nprintf '%s\\n' '{"type":"agent_settled","aborted":false}'\n`);
   chmodSync(morePi, 0o755);
@@ -218,7 +218,7 @@ test("dequeue: a PR queued with Mergify and then Trunk is taken out of both befo
     try {
       const { card, pushed } = await queuedWithNewAttempt(f);
       f.board.setMergeMethod(f.repoBoard.id, "trunk");
-      assert.deepEqual(await mergePullRequest(f.board, f.github, board(f), 100, { method: "trunk", head: pushed }), { outcome: "posted" });
+      assert.deepEqual(await mergePullRequest(f.board, f.github, board(f), 100, { url: "https://github.com/acme/widgets/pull/100", method: "trunk", head: pushed }), { outcome: "posted" });
       assert.deepEqual(f.board.queuesOf("acme/widgets", 100), ["mergify", "trunk"], "switching provider keeps the first queue on record");
       const post = f.github.comment.bind(f.github);
       f.github.comment = async (repo, number, body) => { if (body === failing) throw new Error("comment failed"); return post(repo, number, body); };
@@ -242,8 +242,8 @@ test("dequeue: an older queued PR from the branch, hidden behind a newer PR from
     const { card, pushed } = await queuedWithNewAttempt(f);
     // Someone opened another PR from the card's branch; GitHub now lists it first.
     const [older] = f.prs();
-    f.setPrs([older, { ...older, number: 101, url: "https://github.com/acme/widgets/pull/101", title: "Newer" }]);
-    assert.equal((await f.github.findByBranch("acme/widgets", `topiary/${card.id}`))?.number, 101);
+    f.setPrs([older, ...Array.from({ length: 101 }, (_, i) => ({ ...older, number: 101 + i, url: `https://github.com/acme/widgets/pull/${101 + i}`, title: "Newer" }))]);
+    assert.equal((await f.github.findByBranch("acme/widgets", `topiary/${card.id}`))?.number, 201);
     await approve(f, card.id);
     assert.deepEqual(f.comments(), [{ number: 100, body: "@mergifyio queue" }, { number: 100, body: "@mergifyio dequeue" }]);
     assert.notEqual(git(f.origin, "rev-parse", `topiary/${card.id}`), pushed);
@@ -262,7 +262,7 @@ test("dequeue: when the dequeue comment fails, nothing is pushed and the PR stay
   } finally { f.cleanup(); }
 });
 
-test("dequeue: a push that starts while a queue comment is slow waits for it, then takes the PR out before pushing", async () => {
+test("dequeue: a fork push waits for an upstream queue comment, then takes the PR out before pushing", async () => {
   const f = fixture();
   try {
     const { card, pushed } = await queuedWithNewAttempt(f, { queue: false });
@@ -274,7 +274,12 @@ test("dequeue: a push that starts while a queue comment is slow waits for it, th
       if (body === "@mergifyio queue") await slow;
       return post(repo, number, body);
     };
-    const queued = mergePullRequest(f.board, f.github, board(f), 100, { method: "mergify", head: pushed });
+    const target = f.board.addRepo(f.upstream), repo = "upstream/widgets", url = `https://github.com/${repo}/pull/20`;
+    f.board.setRemoteUrl(target.id, `https://github.com/${repo}`);
+    f.board.setMergeMethod(target.id, "mergify");
+    const original = f.prs()[0];
+    f.setPrs([original, { ...original, repo, number: 20, url, headRepo: "acme/widgets" }]);
+    const queued = mergePullRequest(f.board, f.github, f.board.getBoard(target.id)!, 20, { url, method: "mergify", head: pushed });
     await waitFor(() => seen.length === 1);
     const integration = new Integration(f.board, f.data), fresh = f.board.getCard(card.id)!;
     const pushing = integration.openPullRequest(fresh, integration.review(fresh).fingerprint, f.github);
@@ -284,7 +289,7 @@ test("dequeue: a push that starts while a queue comment is slow waits for it, th
     await Promise.all([queued, pushing]);
     assert.deepEqual(seen, [{ body: "@mergifyio queue", branch: pushed }, { body: "@mergifyio dequeue", branch: pushed }], "dequeued before the push");
     assert.notEqual(git(f.origin, "rev-parse", `topiary/${card.id}`), pushed);
-    assert.deepEqual(f.board.queuesOf("acme/widgets", 100), []);
+    assert.deepEqual(f.board.queuesOf(repo, 20), []);
   } finally { f.cleanup(); }
 });
 
@@ -309,7 +314,7 @@ async function queuedLocalMerge(f: Fixture, { diverged = false } = {}) {
   }
   f.setPrs([{ number: 100, url: "https://github.com/acme/widgets/pull/100", state: "OPEN", mergedAt: null, mergeCommit: null, headRefName: branch, headRefOid: head, statusCheckRollup: [], title: "Earlier", body: "", isDraft: false }]);
   f.board.setMergeMethod(f.repoBoard.id, "trunk");
-  await mergePullRequest(f.board, f.github, board(f), 100, { method: "trunk", head });
+  await mergePullRequest(f.board, f.github, board(f), 100, { url: "https://github.com/acme/widgets/pull/100", method: "trunk", head });
   assert.equal(f.board.getCard(card.id)!.prNumber, null, "no card links the PR");
   return { card, integration, branch, head };
 }
@@ -340,4 +345,91 @@ test("dequeue: publishing pushes nothing when the queued PR cannot be taken out"
       assert.equal(f.board.getCard(card.id)!.status, "done", "the card stays merged locally");
     } finally { f.cleanup(); }
   }
+});
+
+
+test("merge button: an old repository's row cannot authorize a matching PR in the new repository", async () => {
+  const f = fixture();
+  try {
+    const card = await reviewedCard(f);
+    await approve(f, card.id);
+    const head = headOf(f, card.id), url = f.prs()[0].url;
+    f.board.setRemoteUrl(f.repoBoard.id, "https://github.com/acme/new");
+    for (const method of ["direct", "mergify"] as const) {
+      f.board.setMergeMethod(f.repoBoard.id, method);
+      await assert.rejects(mergePullRequest(f.board, f.github, board(f), 100, { url, method, head }), StaleMergeError);
+    }
+    assert.deepEqual(merges(f), []);
+    assert.deepEqual(f.comments(), []);
+  } finally { f.cleanup(); }
+});
+
+test("dequeue: pushing the fork removes its queued upstream PR but leaves a different fork alone", async () => {
+  const f = fixture();
+  try {
+    const { card, pushed } = await queuedWithNewAttempt(f, { queue: false });
+    const target = "upstream/widgets", upstream = f.board.addRepo(f.upstream);
+    f.board.setRemoteUrl(upstream.id, `https://github.com/${target}`);
+    f.board.setMergeMethod(upstream.id, "trunk");
+    const original = f.prs()[0];
+    const upstreamPrs = ["acme/widgets", "different/widgets"].map((headRepo, i) => ({ ...original, repo: target, headRepo, number: 300 + i, url: `https://github.com/${target}/pull/${300 + i}` }));
+    f.setPrs([...upstreamPrs, original]);
+    for (const pr of upstreamPrs) await mergePullRequest(f.board, f.github, f.board.getBoard(upstream.id)!, pr.number, { url: pr.url, method: "trunk", head: pushed });
+    await approve(f, card.id);
+    assert.notEqual(git(f.origin, "rev-parse", `topiary/${card.id}`), pushed);
+    assert.deepEqual(f.calls().filter(call => call.includes("/trunk cancel")), [["pr", "comment", "300", "--repo", target, "--body", "/trunk cancel"]]);
+    assert.deepEqual(f.board.queuesOf(target, 301), ["trunk"]);
+  } finally { f.cleanup(); }
+});
+
+test("dequeue: a fetched no-op that becomes a fast-forward during push still dequeues", async () => {
+  const f = fixture();
+  try {
+    const card = await reviewedCard(f);
+    await approve(f, card.id);
+    const head = headOf(f, card.id), ref = `refs/heads/topiary/${card.id}`;
+    f.board.setMergeMethod(f.repoBoard.id, "mergify");
+    await mergePullRequest(f.board, f.github, board(f), 100, { url: f.prs()[0].url, method: "mergify", head });
+    git(f.repo, "config", "remote.origin.receivepack", `git -C '${f.origin}' update-ref '${ref}' main && git-receive-pack`);
+    await approve(f, card.id);
+    assert.deepEqual(f.comments().map(item => item.body), ["@mergifyio queue", "@mergifyio dequeue"]);
+    assert.equal(git(f.origin, "rev-parse", ref), head);
+  } finally { f.cleanup(); }
+});
+
+test("queue destination: refuse a different, ambiguous, or unidentifiable explicit push URL before posting or pushing", async () => {
+  const f = fixture();
+  try {
+    const { card, pushed } = await queuedWithNewAttempt(f, { queue: false });
+    const queue = () => mergePullRequest(f.board, f.github, board(f), 100, { url: f.prs()[0].url, method: "mergify", head: pushed });
+    for (const urls of [["https://github.com/other/widgets"], ["https://github.com/acme/widgets", "https://github.com/other/widgets"], [f.origin]]) {
+      for (const url of urls) git(f.repo, "config", "--add", "remote.origin.pushurl", url);
+      await assert.rejects(queue(), /set remote.origin.pushurl to a single GitHub URL for acme\/widgets/);
+      assert.deepEqual(f.comments(), []);
+      assert.deepEqual(f.board.queuesOf("acme/widgets", 100), []);
+      git(f.repo, "config", "--unset-all", "remote.origin.pushurl");
+    }
+    git(f.repo, "config", "remote.origin.pushurl", "git@github.com:ACME/widgets.git");
+    await queue(); // Matching explicit destination; only the fake GitHub receives the comment.
+    git(f.repo, "config", "remote.origin.pushurl", f.upstream);
+    f.board.setMergeMethod(f.repoBoard.id, "direct"); // The earlier queue remains even after the method changes.
+    await assert.rejects(approve(f, card.id), /set remote.origin.pushurl to a single GitHub URL/);
+    assert.deepEqual(f.comments().map(item => item.body), ["@mergifyio queue"]);
+    assert.deepEqual(f.board.queuesOf("acme/widgets", 100), ["mergify"]);
+    assert.equal(git(f.origin, "rev-parse", `topiary/${card.id}`), pushed);
+    assert.equal(git(f.upstream, "branch", "--list", `topiary/${card.id}`), "");
+  } finally { f.cleanup(); }
+});
+
+
+test("dequeue: a queue recorded before head refs were stored still blocks a push if its PR is unreadable", async () => {
+  const f = fixture();
+  try {
+    const { card, pushed } = await queuedWithNewAttempt(f, { queue: false });
+    f.board.sqlite.prepare("INSERT INTO pr_queues(repo, number, method, queuedAt) VALUES (?, ?, ?, ?)").run("upstream/widgets", 404, "trunk", "2026-12-02");
+    await assert.rejects(approve(f, card.id), /GitHub did not return pull request #404/);
+    assert.equal(git(f.origin, "rev-parse", `topiary/${card.id}`), pushed);
+    assert.deepEqual(f.board.queuesOf("upstream/widgets", 404), ["trunk"]);
+    assert.deepEqual(f.comments(), []);
+  } finally { f.cleanup(); }
 });

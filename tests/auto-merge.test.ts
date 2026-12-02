@@ -282,7 +282,7 @@ test("auto-merge: on a board whose main has .mergify.yml, the PR is queued with 
     assert.deepEqual(merges(f), []);
     assert.deepEqual(f.comments().map(item => item.body), ["@mergifyio queue"]);
     assert.deepEqual(f.board.queuesOf("acme/widgets", 100), ["mergify"]);
-    assert.match(f.board.listCardEvents(card.id).at(-1)?.reason ?? "", /queued pull request #100 automatically with @mergifyio queue: the agent reviewer approved attempt 1/);
+    assert.match(f.board.listCardEvents(card.id).at(-1)?.reason ?? "", /posted @mergifyio queue on pull request #100 automatically: the agent reviewer approved attempt 1/);
   } finally { f.cleanup(); }
 });
 
@@ -312,6 +312,26 @@ test("auto-merge: GitHub's own merge queue stops it whatever the board's method,
       if (name.includes("native")) assert.match(f.board.getCard(f.board.listCards(f.repo)[0].id)!.prError ?? "", /main requires a merge queue/, name);
     } finally { f.cleanup(); }
   }
+});
+
+test("auto-merge: a head changed during the last locked Git check receives no queue command", async () => {
+  const f = fixture();
+  try {
+    await pushedCard(f);
+    f.board.setMergeMethod(f.repoBoard.id, "mergify");
+    const inner = f.sync as unknown as { localBlocker: (...args: unknown[]) => Promise<string | undefined> };
+    const check = inner.localBlocker.bind(f.sync);
+    let calls = 0;
+    inner.localBlocker = async (...args) => {
+      const result = await check(...args);
+      if (++calls === 3) setPr(f, { headRefOid: "e".repeat(40) });
+      return result;
+    };
+    await sync(f);
+    assert.equal(calls, 3);
+    assert.deepEqual(f.comments(), []);
+    assert.deepEqual(f.board.queuesOf("acme/widgets", 100), []);
+  } finally { f.cleanup(); }
 });
 
 test("auto-merge: a PR head GitHub reports changed after Topiary waited for the branch is not queued", async () => {
@@ -345,7 +365,7 @@ test("auto-merge: no run starts on a card while its queue comment is in flight, 
     let pushed = false;
     f.github.mergeState = async (repo, number) => {
       const state = await lookup(repo, number);
-      if (!pushed) { pushed = true; await pushToPullRequest(f.board, f.github, repo, `topiary/${card.id}`, () => {}, async () => {}); }
+      if (!pushed) { pushed = true; await pushToPullRequest(f.board, f.github, f.board.getBoard(f.repoBoard.id)!, f.repo, `topiary/${card.id}`, () => {}, async () => {}); }
       return state;
     };
     await sync(f);
@@ -572,10 +592,11 @@ test("auto-merge: an unreadable or waiting GitHub request holds a green PR", asy
   try {
     const { card } = await pushedCard(f);
     f.board.markCommentsSeen(card.id, "2026-01-01");
-    f.github.prComments = async () => { throw new Error("GitHub unavailable"); };
+    setPr(f, { reviewsError: true });
     await sync(f);
     assert.deepEqual(merges(f), []);
-    f.github.prComments = async () => [{ id: "change", at: "2026-01-02", author: "sam", association: "OWNER", body: "/topiary change this" }];
+    setPr(f, { reviewsError: false });
+    writeFileSync(join(f.ghDir, "pr-comments.json"), JSON.stringify({ data: { repository: { pullRequest: { comments: { nodes: [{ id: "change", createdAt: "2026-01-02", author: { login: "sam" }, authorAssociation: "OWNER", body: "/topiary change this" }] }, reviews: { nodes: [] } } } } }));
     rmSync(join(f.data, "worktrees", card.id), { recursive: true });
     let starts = 0;
     const poll = new GitHubSync(f.board, f.data, f.github, undefined, 60_000, () => { starts++; });
@@ -623,5 +644,32 @@ test("auto-merge: a ready handoff stays Needs you with passing checks and the ex
     await sync(f);
     assert.deepEqual(merges(f), []);
     assert.equal(f.board.getCard(card.id)!.reviewAction, "needs_you");
+  } finally { f.cleanup(); }
+});
+
+test("auto-merge: an explicit push URL outside the board stops automatic queuing", async () => {
+  const f = fixture();
+  try {
+    const { card } = await pushedCard(f);
+    f.board.setMergeMethod(f.repoBoard.id, "mergify");
+    git(f.repo, "config", "remote.origin.pushurl", "https://github.com/other/widgets");
+    await sync(f);
+    assert.match(f.board.getCard(card.id)!.prError ?? "", /set remote.origin.pushurl to a single GitHub URL/);
+    assert.deepEqual(f.comments(), []);
+  } finally { f.cleanup(); }
+});
+
+
+test("auto-merge: a config error in an otherwise healthy PR batch leaves the method unknown and posts nothing", async () => {
+  const f = fixture();
+  try {
+    const { card } = await pushedCard(f);
+    mainEdits(f, ".mergify.yml", "queue_rules: []\n");
+    writeFileSync(join(f.ghDir, "config-fail"), "");
+    await sync(f);
+    assert.equal(f.board.getBoard(f.repoBoard.id)!.mergeMethod, null);
+    assert.equal(f.board.getCard(card.id)!.prChecks, "passing");
+    assert.deepEqual(merges(f), []);
+    assert.deepEqual(f.comments(), []);
   } finally { f.cleanup(); }
 });

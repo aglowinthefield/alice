@@ -488,7 +488,7 @@ test("every route answers what the contract says", async () => {
       "POST /api/boards/:board/pull-requests/:number/merge",
       {
         params: { board: G, number: "7" },
-        json: { method: "trunk", head: "7".repeat(40) },
+        json: { url: "https://github.com/example/contract/pull/7", method: "trunk", head: "7".repeat(40) },
       },
       200,
     );

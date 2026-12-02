@@ -1,7 +1,7 @@
 // The board as a terminal sees it: the web board's lanes and card badges, as text. The badge rules come from
 // shared/card-state.ts, which the web app uses too (Node 24 strips its types), so the terminal and the browser
 // cannot disagree on "Your turn".
-import { cardActivity, needsYouStatuses, needsYourReview, reviewActionText, reviewWaitText, waitingOn, waitsOnDependencies } from "../shared/card-state.ts";
+import { cardActivity, needsYouStatuses, needsYourReview, reviewActionText, reviewWaitText, waitingOn } from "../shared/card-state.ts";
 import { repoName } from "../src/repo-appearance.ts";
 import { c, clip, paint, plain, width } from "./cli-style.mjs";
 
@@ -88,7 +88,7 @@ const plural = (count, word) => count ? `${count} ${word}${count === 1 ? "" : "s
  * as Today lists them, leaving out cards Topiary carries on with (`continues`: all of `work` but a PR draft written at
  * Review for the Approve dialog) and cards whose start is queued; and how many will start without you: those queued
  * items, Ready cards pickup will choose (on boards with pickup on and no integration error, not waiting on a
- * dependency before a first attempt), queued starts and agent reviews in line. A card counts once per kind, so a
+ * dependency), queued starts and agent reviews in line. A card counts once per kind, so a
  * draft still running from an earlier attempt does not hide its queued run or review.
  */
 export function runningView(work, cards, boards) {
@@ -99,7 +99,7 @@ export function runningView(work, cards, boards) {
   const waiting = cards.filter(card => needsYouStatuses.includes(card.status) && !handled.has(card.id) && !card.startQueued && (card.status !== "review" || needsYourReview(card)))
     .sort((a, b) => needsYouStatuses.indexOf(a.status) - needsYouStatuses.indexOf(b.status) || (a.updatedAt ?? "").localeCompare(b.updatedAt ?? ""));
   const queued = kind => work.filter(item => item.queued && item.kind === kind).length;
-  const runs = cards.filter(card => !running.has(card.id) && (card.startQueued || (card.status === "ready" && !waitsOnDependencies(card) && pickup.has(card.repo)))).length + queued("run");
+  const runs = cards.filter(card => !running.has(card.id) && (card.startQueued || (card.status === "ready" && !card.blocked && pickup.has(card.repo)))).length + queued("run");
   const reviews = cards.filter(card => !reviewing.has(card.id) && card.reviewWait === "agent_review" && card.reviewQueue).length;
   const drafts = queued("draft"), prs = queued("pr");
   return {

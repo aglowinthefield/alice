@@ -55,6 +55,75 @@ test("auto-pickup skips a blocked card without spending a slot, and picks it up 
   } finally { await item.close(); }
 });
 
+test("no lane or earlier attempt lets a card with an unfinished dependency start a run", async () => {
+  const item = fixture();
+  try {
+    const child = item.card("Child");
+    item.board.finish(item.board.claim(child.id).id, "failed", "manual stop");
+    const parent = item.card("Parent");
+    item.board.addDependency(child.id, parent.id);
+    // Failed: Run again, and Recover, which starts through the same claim.
+    assert.throws(() => item.worker.start(item.board.getCard(child.id)!, "manual", "", undefined, true), /Waiting on 1 unfinished card: Parent/);
+    // Ready again after a stopped attempt: the case pickup used to start.
+    item.board.setStatus(child.id, "ready");
+    item.board.setAutoPickup(item.repoBoard.id, true, 2, 10);
+    assert.ok(!item.board.listAutoPickupCandidates().some(candidate => candidate.card.id === child.id), "pickup does not offer it");
+    item.pickup.tick();
+    assert.throws(() => item.board.claim(child.id, "auto"), /Waiting on 1 unfinished card/);
+    // Review: a reviewer send-back, a CI fix or a conflict repair claims as a manual start with a reason.
+    item.board.removeDependency(child.id, parent.id);
+    item.board.finish(item.board.claim(child.id).id, "review");
+    item.board.addDependency(child.id, parent.id);
+    assert.throws(() => item.board.claim(child.id, "manual", "to apply the agent reviewer's requested changes"), /Waiting on 1 unfinished card/);
+    assert.equal(item.board.listRuns(child.id).length, 2, "every refusal consumed no attempt");
+    assert.equal(item.board.listRuns(parent.id)[0]?.startedBy, "auto", "the free parent took the pickup slot instead");
+    item.release();
+    await waitFor(() => item.board.getCard(parent.id)?.status === "review");
+  } finally { await item.close(); }
+});
+
+test("a run cut off by a restart stays queued while a dependency is unfinished, then retries exactly once (runs/I4)", async () => {
+  const item = fixture();
+  try {
+    const child = item.card("Child"), parent = item.board.createCard({ title: "Parent", body: "", repo: item.repo, triage: true });
+    item.board.claim(child.id);
+    item.board.addDependency(child.id, parent.id);
+    item.board.recoverInterruptedRuns(); // no PID was recorded, so its Pi is gone and the retry is queued
+    const queued = () => ({ status: item.board.getCard(child.id)!.status, queued: item.board.isStartQueued(child.id), attempts: item.board.listRuns(child.id).length });
+    assert.deepEqual(queued(), { status: "failed", queued: true, attempts: 1 });
+    item.pickup.tick();
+    item.pickup.tick();
+    assert.deepEqual(queued(), { status: "failed", queued: true, attempts: 1 }, "the hold keeps the entry and adds no attempt");
+    assert.equal(item.board.runningCount(item.repo), 0, "and holds no run slot");
+    item.board.setStatus(parent.id, "done");
+    item.pickup.tick();
+    assert.deepEqual(queued(), { status: "running", queued: false, attempts: 2 }, "the retry starts once the dependency is Done");
+    assert.ok(item.board.listCardEvents(child.id).some(event => event.reason === "Attempt 2 started after a server restart cut off attempt 1"));
+    item.release();
+    await waitFor(() => item.board.getCard(child.id)?.status === "review");
+    item.pickup.tick();
+    assert.equal(item.board.listRuns(child.id).length, 2, "exactly one retry");
+  } finally { await item.close(); }
+});
+
+test("a refused push waits with its hook output while a dependency is unfinished, then goes to the agent", async () => {
+  const item = fixture();
+  try {
+    const child = item.card("Child"), parent = item.board.createCard({ title: "Parent", body: "", repo: item.repo, triage: true });
+    item.board.finish(item.board.claim(child.id).id, "review");
+    item.board.addDependency(child.id, parent.id);
+    assert.equal(item.worker.sendBackHookFailure(item.board.getCard(child.id)!, "push", "abc123", "lint failed"), false, "no run starts while blocked");
+    item.pickup.tick();
+    assert.equal(item.board.getCiFeedback(child.id)?.failures, "lint failed", "the hook output stays recorded");
+    assert.equal(item.board.listRuns(child.id).length, 1);
+    item.board.setStatus(parent.id, "done");
+    item.pickup.tick();
+    assert.equal(item.board.listRuns(child.id).length, 2, "the hook fix starts once the dependency is Done");
+    item.release();
+    await waitFor(() => item.board.getCard(child.id)?.status === "review");
+  } finally { await item.close(); }
+});
+
 test("plan tasks start in Ready, run in dependency order, and auto pickup keeps to its concurrency limit", async () => {
   const item = fixture();
   try {
@@ -100,13 +169,12 @@ test("manual start of a blocked card is refused naming the unfinished cards; arc
     assert.equal(item.board.listRuns(child.id)[0]?.status, "running");
     item.release();
     await waitFor(() => item.board.getCard(child.id)?.status === "review");
-    // A retry is not gated: the card already has its worktree.
+    // A card that already ran waits too, once a dependency is unfinished again (runs/I1).
     item.board.setArchived(item.repo, [open.id], false);
     item.board.setStatus(open.id, "ready");
     assert.equal(item.board.getCard(child.id)!.blocked, true);
-    const retry = item.board.claim(child.id);
-    assert.equal(retry.attempt, 2);
-    item.board.finish(retry.id, "review");
+    assert.throws(() => item.board.claim(child.id), /Waiting on 1 unfinished card/);
+    assert.equal(item.board.listRuns(child.id).length, 1);
   } finally { await item.close(); }
 });
 
@@ -209,6 +277,119 @@ test("the HTTP API creates cards with dependencies, adds and removes them, and r
     await new Promise(resolve => child.once("close", resolve));
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+/** A data directory with git repositories, and the real server on it, restartable, with offline Pi. */
+function realServer(names: string[]) {
+  const home = mkdtempSync(join(tmpdir(), "topiary-deps-server-")), data = join(home, "data");
+  mkdirSync(data);
+  const repos = names.map(name => {
+    const repo = join(home, name);
+    mkdirSync(repo); execFileSync("git", ["init", "-q", "-b", "main", repo]);
+    writeFileSync(join(repo, "README.md"), "fixture\n");
+    execFileSync("git", ["-C", repo, "add", "."]);
+    execFileSync("git", ["-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "initial"]);
+    return repo;
+  });
+  let server: ReturnType<typeof spawn> | undefined, url = "";
+  const stop = async () => {
+    if (!server || server.exitCode !== null) return;
+    const closed = new Promise(resolve => server!.once("close", resolve));
+    server.kill("SIGTERM");
+    await closed;
+  };
+  return {
+    repos,
+    /** The database to seed before the first boot; close it before booting. */
+    seed: () => new Board(join(data, "topiary.sqlite")),
+    // Pickup's first tick runs in the listen callback, before the server answers anything, so once this returns,
+    // pickup has looked at every queued start and Ready card once. Restarting is how a test waits for a tick.
+    async boot() {
+      await stop();
+      const port = await freePort();
+      url = `http://127.0.0.1:${port}`;
+      server = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
+        cwd: process.cwd(),
+        env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, TOPIARY_DATA_DIR: data, TOPIARY_PORT: String(port), TOPIARY_PI_BIN: "/bin/false", TOPIARY_WT_BIN: "" },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      const deadline = Date.now() + 5000;
+      while (true) {
+        try { await fetch(`${url}/api/boards`); return; } catch { if (Date.now() > deadline) throw new Error("Server did not start"); await new Promise(resolve => setTimeout(resolve, 50)); }
+      }
+    },
+    async card(boardId: string, cardId: string) {
+      const cards = await (await fetch(`${url}/api/boards/${boardId}/cards`)).json() as { id: string; status: string; attempts: number; startQueued?: boolean; startQueuedForSlot?: boolean }[];
+      return cards.find(item => item.id === cardId)!;
+    },
+    async post(path: string, input: unknown) {
+      const response = await fetch(`${url}/api${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input) });
+      assert.equal(response.status, 200, await response.clone().text());
+    },
+    async cli(...args: string[]) {
+      const child = spawn(process.execPath, ["scripts/topiary.mjs", ...args], { cwd: process.cwd(), env: { ...process.env, HOME: home, TOPIARY_URL: url, NO_COLOR: "1" } });
+      let stdout = "", stderr = "";
+      child.stdout!.on("data", chunk => { stdout += chunk; });
+      child.stderr!.on("data", chunk => { stderr += chunk; });
+      const code = await new Promise(resolve => child.once("close", resolve));
+      assert.equal(code, 0, stderr);
+      return stdout;
+    },
+    async close() { await stop(); rmSync(home, { recursive: true, force: true }); },
+  };
+}
+
+// The command a person runs, against the real server, so a start added anywhere on the way (the CLI, the status route,
+// Board.setStatus or pickup) shows. The failed attempt is seeded before the server starts, so no Pi runs for it.
+test("`topiary ready --yes` moves a card to Ready and starts nothing, with pickup off or with an unfinished dependency after a failed attempt", async () => {
+  const server = realServer(["quiet", "busy"]), [quiet, busy] = server.repos;
+  const seed = server.seed();
+  const quietBoard = seed.addRepo(quiet), busyBoard = seed.addRepo(busy);
+  const card = (repo: string, title: string) => seed.createCard({ title, body: "Change the README. Done when the test passes.", repo, triage: true });
+  const idle = card(quiet, "Pickup off");
+  const child = seed.setStatus(card(busy, "Child").id, "ready");
+  seed.finish(seed.claim(child.id).id, "failed", "manual stop");
+  const parent = card(busy, "Parent"), free = card(busy, "Free");
+  seed.addDependency(child.id, parent.id);
+  seed.setAutoPickup(busyBoard.id, true, 2, 10);
+  seed.close();
+  const state = async (boardId: string, cardId: string) => { const { status, attempts } = await server.card(boardId, cardId); return { status, attempts }; };
+  try {
+    await server.boot();
+    assert.equal(await server.cli("ready", idle.id, "--yes", "--board", quietBoard.id), `${idle.id}\tready\tPickup off\n`);
+    assert.equal(await server.cli("ready", child.id, "--yes", "--board", busyBoard.id), `${child.id}\tready\tChild\tblocked\n`, "the CLI says the card will wait");
+    await server.cli("ready", free.id, "--yes", "--board", busyBoard.id);
+    assert.deepEqual(await state(quietBoard.id, idle.id), { status: "ready", attempts: 0 }, "ready with pickup off started nothing");
+    assert.deepEqual(await state(busyBoard.id, child.id), { status: "ready", attempts: 1 }, "ready with an unfinished dependency started nothing");
+    // A restart guarantees a pickup tick has seen both cards in Ready, without waiting on pickup's timer.
+    await server.boot();
+    assert.ok((await state(busyBoard.id, free.id)).attempts >= 1, "pickup ran on the busy board: it started the free card");
+    assert.deepEqual(await state(busyBoard.id, child.id), { status: "ready", attempts: 1 }, "pickup left the blocked card waiting");
+    assert.deepEqual(await state(quietBoard.id, idle.id), { status: "ready", attempts: 0 }, "pickup off left the card alone");
+  } finally { await server.close(); }
+});
+
+test("a start queued during a restart drain survives the replay while a dependency is unfinished, then runs once it is Done", async () => {
+  const server = realServer(["repo"]), [repo] = server.repos;
+  const seed = server.seed();
+  const repoBoard = seed.addRepo(repo);
+  const child = seed.setStatus(seed.createCard({ title: "Child", body: "", repo, triage: true }).id, "ready");
+  seed.finish(seed.claim(child.id).id, "failed", "manual stop");
+  const parent = seed.createCard({ title: "Parent", body: "", repo, triage: true });
+  seed.queueStart(child.id);
+  seed.addDependency(child.id, parent.id);
+  // Simulate a boot interrupted after reading the queue but before processing this card.
+  assert.deepEqual(seed.listDrainQueuedStarts(), [child.id]);
+  seed.close();
+  try {
+    await server.boot();
+    const held = await server.card(repoBoard.id, child.id);
+    assert.deepEqual([held.status, held.attempts, held.startQueued, held.startQueuedForSlot], ["failed", 1, true, true], "the replay kept the start, now waiting like a slot-queued one");
+    await server.post(`/boards/${repoBoard.id}/cards/${parent.id}/status`, { status: "done" });
+    await server.boot();
+    const started = await server.card(repoBoard.id, child.id);
+    assert.deepEqual([started.attempts, started.startQueued], [2, false], "pickup started it once the dependency was Done");
+  } finally { await server.close(); }
 });
 
 test("moving a Triage card to Ready brings its Triage dependencies, transitively, and leaves finished and unrelated cards", async () => {

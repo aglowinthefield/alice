@@ -117,7 +117,7 @@ Each input that `deriveStage` or a guard reads has one owner group and moves in 
 | `external_integrations`; `cards.status` on a merge; `cards.prMergeUnproven` (new column) | `recordPullRequestMerge`, `recordExternalIntegration` | m5b |
 | `ci`, `conflict` and `comment` feedback; `merge_failures`; `runs.ciFix`; `repair_merges` records; the owned cursors `ciReworkSha`, `ciReworks`, `conflictRepairKey`, `conflictRepairs`, `prCommentsSeen` | `recordCiFailure`, `recordConflictRepair`, `recordCommentRequests`, `dropCiFeedback`, `startCiFix`, `restoreCiFeedback`, `clearCiFeedback`, `recordMergeFailure`, `clearMergeFailure`, `recordRepairMerge`, `takeRepairMerge`, `markCiHandled`, `markConflictHandled`, `markCommentsSeen` | m6 |
 | `auto_review_jobs.state`, `requeued`, `changes`, `handoff`, `work`, `reusedFrom` | `beginAutoReview`, `finishAutoReview`, `keepAutoReview`, `requeueAutoReview`, `recoverAutoReviews`, `handOffSendBack`, `resolveHandoff`, `markAutoReviewMerged` | m7 |
-| `queued_starts`, plus new `intent` and `byPerson` columns | `queueStart`, `cancelQueuedStart`, `takeQueuedStarts` | m8 |
+| `queued_starts`, plus new `intent` and `byPerson` columns | `queueStart`, `cancelQueuedStart`, `deferDrainStart`, `claim` | m8 |
 
 The cursors are owned because they gate paid work (`runs/I2`). The `merge_failures` clears inside `finish`, `recordApproval`, `completeApproval`, `recordPullRequestMerge`, `recordExternalIntegration` and `recordPublishedLocalMerge` move with their parent method.
 
@@ -146,7 +146,7 @@ Each transition writes in one `BEGIN IMMEDIATE` transaction (a savepoint inside 
 | L4 | `triage`, `ready`, `failed`, `review.*` | close | no approval | `done.closed` | `closeReview` |
 | L5 | `failed`, `review.*` | move to Ready | no approval | `ready` | `setStatus('ready')` |
 | L6 | `interrupted` | resolve | the process is gone | `failed` | `resolveInterrupted` |
-| L7 | any but `triage` | queue start | `queueStart` refuses only `triage` and ignores a second row. Route `start` refuses a card waiting on GitHub before anything else. During a drain it queues any other eligible card, `done` and `running` included. The replay at listen skips missing cards and `triage`, `running`, `done` and `archived` rows. The other callers queue only after a refused claim or from `failed` or `review.*`. | re-derived | `queueStart` |
+| L7 | any but `triage` | queue start | `queueStart` refuses `triage`. A drain start also requires finished dependencies. An existing row is never overwritten. Route `start` refuses a card waiting on GitHub before anything else. During a drain it queues any other eligible card, `done` and `running` included. The replay at listen skips missing cards and `triage`, `running`, `done` and `archived` rows. The other callers queue only after a refused claim or from `failed` or `review.*`. | re-derived | `queueStart` |
 | L8 | any | cancel queued start | none; drops an unbound repair merge too | re-derived | `cancelQueuedStart` |
 
 ### Runs
@@ -177,7 +177,7 @@ L20 to L26 describe eligibility and the stored review job, not an assumed visibl
 | L26 | stored review job `running` | restart | second interruption | stored job `needs_human` without a requeue; visible stage re-derived | `recoverAutoReviews` |
 | L27 | `review.*` without an open PR or override | parent merged, work updated from main | latest run in Review; no approval and no agent review running, otherwise deferred; skipped while the worktree is mid-merge or mid-rebase. Conflict reporting can happen before the final check. The clean Git write section does not await and rechecks the card, run and busy state, so a late approval or review still defers the write | re-derived; a conflict records `merge_failures` (`review.merge_conflict`) | `Integration.updateDependent`, `requeueAutoReview` |
 | L28 | adding: any `review.*` that meets the guards; deleting: any stage | add or delete a draft comment | adding: card in Review on its latest run, no approval, no requested changes, the route's fingerprint matches; no cap on drafts. Deleting: only that it is a draft of this card, on any run, in any card status, with no approval in progress | re-derived (see Overlaps) | `addReviewComment`, `deleteReviewComment` |
-| L29 | any `review.*` that meets the guards | request changes | the route's fingerprint matches; card in Review on its latest run, no approval, not already requested, at least one draft and only on the current fingerprint | The drafts become requested. Then the route starts L10 (person) or L7, or notes a failed start; while `reviewWait='github'` it starts and queues nothing, notes that, and the card stays `review.github` | `requestChanges`, route `request-changes` |
+| L29 | any `review.*` that meets the guards | request changes | the route's fingerprint matches; card in Review on its latest run, no approval, not already requested, at least one draft and only on the current fingerprint | The drafts become requested. Then the route starts L10 (person) or L7, or notes why the start was refused; an unfinished dependency leaves the changes saved without a start. While `reviewWait='github'` it starts and queues nothing, notes that, and the card stays `review.github` | `requestChanges`, route `request-changes` |
 | L30 | any `review.*` that meets the guards (offered as `accept_findings`) | accept findings | Integration: no agent review running, fingerprint matches, no changed files. Board: card in Review on its latest run, no approval | `done.closed` | `Integration.acceptFindings`, `Board.acceptFindings` |
 
 ### Review on a local board
@@ -208,7 +208,7 @@ L20 to L26 describe eligibility and the stored review job, not an assumed visibl
 | L53 | `review.*`, open PR, latest run a CI fix not yet pushed | push the CI fix | see "Automatic PR feedback" | `review.pushing` | `GitHubSync.pushCiFix` |
 | L54 | as L53 | CI fix changed nothing | worktree `HEAD` is the PR head and clean | re-derived; the run counts as pushed | `pushCiFix`, `recordPullRequestPush` |
 | L55 | `review.pushing` | push and PR succeeded | none | re-derived (`review.github`, or `review.person` for a reviewer handoff) | `recordPullRequest`, `recordPullRequestPush` |
-| L56 | `review.pushing`, or Review readiness | hook refused | readiness stops after 2 send-backs in a row; the push path has no cap; the claim refuses during an agent-review push, so that output is cleared | L10 (hook fix), or `review.hook_fix_queued` at the run limit or while draining | `sendBackRefusedPush`, `Readiness`, `sendBackHookFailure`, `recordPushFailure` |
+| L56 | `review.pushing`, or Review readiness | hook refused | readiness stops after 2 send-backs in a row; the push path has no cap; the claim refuses during an agent-review push, so that output is cleared | L10 (hook fix), or `review.hook_fix_queued` at the run limit, while draining or while dependencies are unfinished | `sendBackRefusedPush`, `Readiness`, `sendBackHookFailure`, `recordPushFailure` |
 | L57 | `review.pushing` | push failed otherwise | none; the branch may already be on origin, with no PR linked | re-derived; the operator's Approve reports the error in its reply and push progress only, a CI fix or automatic PR writes `prError`, and the agent reviewer writes it to the job | `trackPush`, `recordPullRequestError` |
 | L58 | `review.*`, open PR, whatever the wait | CI failed | see "Automatic PR feedback" | `review.ci_fix` when the PR holds Topiary's push of the latest run, otherwise still `review.person`; then L10 (rework) | `recordCiFailure`, `startRework` |
 | L59 | as L58 | PR conflicts with main | see "Automatic PR feedback" | as L58 | `recordConflictRepair` |
@@ -232,15 +232,15 @@ L20 to L26 describe eligibility and the stored review job, not an assumed visibl
 
 ## Start intents
 
-Every intent ends in `claim`, which runs the shared checks: the card is not `running`, `interrupted`, `done`, `archived` or `triage`; an unstarted card's dependencies are Done or archived (a card with an attempt may retry beside an unfinished dependency, so `runs/I1`'s "waiting on dependencies" means an unstarted card); no approval is pending; no agent review runs; the board's run limit holds when pickup is on; and the machine limit holds unless `byPerson` (`runs/I3`). Each intent adds its own eligibility, which the plan keeps (`runs/I1` to `runs/I4`).
+Every intent ends in `claim`, which runs the shared checks: the card is not `running`, `interrupted`, `done`, `archived` or `triage`; all dependencies are Done or archived, including on retries; no approval is pending; no agent review runs; the board's run limit holds when pickup is on; and the machine limit holds unless `byPerson` (`runs/I3`). Each intent adds its own eligibility, which the plan keeps (`runs/I1` to `runs/I4`).
 
 | Intent | Started by | `byPerson` today | Its own eligibility today | Pinned by |
 |---|---|---|---|---|
 | Person start | route `POST start` | yes | refused while `reviewWait='github'`; may claim during `ready.backoff` | GitHub wait: `github-pr-sync` "a manual start is refused while the card waits on GitHub CI", and during a drain `drain-start`; backoff: c1 |
-| Person's requested changes | route `request-changes` | yes | skipped with a note while `reviewWait='github'` | `api` "requesting changes while the pushed PR waits on GitHub ...", for an open PR with pending checks and a merged PR, with and without a drain |
+| Person's requested changes | route `request-changes` | yes | feedback stays requested without a start while `reviewWait='github'` or dependencies are unfinished | `api` "requesting changes while the pushed PR waits on GitHub ...", for an open PR with pending checks and a merged PR, with and without a drain |
 | Person recovery | none today: the UI and CLI post to `recover`, which has had no route since the route table (404) | yes, through `Worker.recover` | card and latest run failed with `invalid-history`, not draining | c1; the 404: `route-parity` |
 | Pickup | `AutoPickup` | no | `status='ready'`, pickup on, no blocker, refusal or integration error, backoff elapsed | c1 |
-| Hook fix | `startHookFix`, called by `sendBackHookFailure` and `AutoPickup` | no | `startHookFix` adds no status or feedback check of its own: it returns false while draining, then calls `Worker.start`, whose guards and `claim`'s apply. `AutoPickup` passes only Review cards with `push` or `commit` feedback (`listWaitingHookFixes`). | c1 |
+| Hook fix | `startHookFix`, called by `sendBackHookFailure` and `AutoPickup` | no | `startHookFix` adds no status or feedback check of its own: it returns false while draining or blocked on dependencies, otherwise calls `Worker.start`, whose guards and `claim`'s apply. `AutoPickup` passes only Review cards with `push` or `commit` feedback (`listWaitingHookFixes`). | c1 |
 | Restart retry | queued by `recoverInterruptedRuns` | no | the first cut-off attempt in a row | c1 (L15, L16) |
 | Reviewer send-back | `AutoReview` | no | send-backs left, not a local repair run | `auto-review` "... or sends back too often ..."; `local-conflict-repair` "an agent reviewer asking for changes to an automatic repair ..." |
 | PR rework | `GitHubSync.startRework` | no | the card is still in Review when the callback runs | c1 |
@@ -258,13 +258,13 @@ Today `queued_starts` has one row per card (`cardId`, `queuedAt`, `untilSlot`, `
 
 | Row | Written by | Consumed today | Waits today | Dropped today |
 |---|---|---|---|---|
-| Drain (`untilSlot=0`) | routes `start` and `request-changes` while draining | at listen, `takeQueuedStarts` deletes every drain row first, then starts each with `byPerson` | `RunLimitError` re-queues it as a slot row, losing `byPerson`. It never waits on `review.github`: the replay claims a run beside a waiting PR (G4) | `triage`, `running`, `done` and `archived` silently; other refusals with a note |
-| Slot (`untilSlot=1`) | `RunLimitError` fallbacks, reviewer send-back, local repair, restart retry | each `AutoPickup` tick; any `claim` deletes the slot row, but leaves a drain row | `reviewWait='github'`, board or machine capacity (for person-origin rows too), `RunLimitError` | wrong status, board removed, other start errors |
+| Drain (`untilSlot=0`) | routes `start` and `request-changes` while draining | at listen, replay lists drain rows and starts each with `byPerson`; `claim` consumes the row | an unfinished dependency or `RunLimitError` moves the row to the slot queue in place, losing `byPerson`. The drain replay still does not wait on `review.github` (G4) | missing, `triage`, `running`, `done` and `archived` silently; other refusals with a note |
+| Slot (`untilSlot=1`) | `RunLimitError` fallbacks, reviewer send-back, local repair, restart retry | each `AutoPickup` tick; any `claim` deletes the slot row | unfinished dependencies, `reviewWait='github'`, board or machine capacity (for person-origin rows too), `RunLimitError` | wrong status, board removed, other start errors |
 
 The plan (m8, P10) changes three things:
 
 - A migration adds `intent` and `byPerson`. Each consumer re-applies that intent's eligibility, and a `byPerson` row skips the machine limit (`runs/I3`). A restart retry is claimed only while the card is still Failed on the same cut-off attempt, so it stays one-shot (`runs/I4`).
-- A row is deleted only by the `claim` that consumes it, or by a cancel. `takeQueuedStarts` becomes a read. When a drain start must wait, the same transaction turns it into a slot row with its `intent` and `byPerson` kept, so `AutoPickup` consumes it later.
+- When a drain start moves to the slot queue, keep its `intent` and `byPerson` so `AutoPickup` can apply them later.
 - A wait lasts only while its reason holds:
   - Capacity ends when a run ends (E1).
   - Draining ends at the restart.

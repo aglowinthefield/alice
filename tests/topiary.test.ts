@@ -72,7 +72,7 @@ const allCards = [
   { id: "card-slot", title: "Held for a slot", repo: boardTwo.repo, status: "ready", startQueued: true, updatedAt: "2026-01-01" },
   { id: "card-line", title: "In line", repo: boardTwo.repo, status: "review", reviewWait: "agent_review", reviewQueue: { position: 1, of: 1 }, updatedAt: "2026-01-01" },
   { id: "card-idle", title: "Ready, pickup off", repo: boardTwo.repo, status: "ready", updatedAt: "2026-01-01" },
-  // Pickup's dependency rule: an unfinished dependency holds a first attempt, but not a retry, which has its worktree.
+  // Pickup's dependency rule: an unfinished dependency holds a Ready card, whether or not it ran before.
   { id: "card-blocked", title: "Blocked", repo: board.repo, status: "ready", blocked: true, attempts: 0, updatedAt: "2026-01-01" },
   { id: "card-retry-blocked", title: "Retry, dependency open", repo: board.repo, status: "ready", blocked: true, attempts: 1, updatedAt: "2026-01-01" },
   { id: "card-sync-broken", title: "Ready, sync failing", repo: boardThree.repo, status: "ready", attempts: 0, updatedAt: "2026-01-01" },
@@ -114,7 +114,7 @@ async function fixture(boards: object[] = [board]) {
     }
     else if (path === `/api/boards/${board.id}/cards/purge-attachments` && req.method === "POST") data = (input as { cardIds: string[] }).cardIds.map(cardId => ({ cardId, files: 2, bytes: 10 }));
     else if (path === `/api/boards/${board.id}/cards` && req.method === "POST") data = { id: "new-card", ...(input as object), status: (input as { triage?: boolean }).triage ? "triage" : "ready" };
-    else if (/^\/api\/boards\/board-one\/cards\/card-(one|flagged)\/status$/.test(path) && req.method === "POST") data = { id: path.split("/")[5], status: (input as { status: string }).status };
+    else if (/^\/api\/boards\/board-one\/cards\/card-(one|flagged)\/status$/.test(path) && req.method === "POST") data = { id: path.split("/")[5], status: (input as { status: string }).status, blocked: path.includes("card-one") };
     else if (path === `/api/boards/${board.id}/cards/card-one/close` && req.method === "POST") data = { ...cards[0], status: "done" };
     // card-one stands in for an older server without the check, which answers 404.
     else if (path === `/api/boards/${board.id}/cards/card-flagged/ready-check`) data = { flags: [
@@ -205,6 +205,7 @@ test("card creation and status changes go through the API; Ready needs consent w
     assert.equal(f.requests.filter(r => r.method === "POST").length, 0);
     const ready = await f.run("ready", "card-one", "--yes");
     assert.equal(ready.code, 0, ready.stderr);
+    assert.equal(ready.stdout, "card-one\tready\t\tblocked\n", "a card waiting on dependencies says so, since Ready will not start it");
     const created = await f.run("create", "--title", "New task", "--body", "Do it safely", "--json");
     assert.equal(created.code, 0, created.stderr);
     assert.equal(JSON.parse(created.stdout).id, "new-card");
@@ -898,18 +899,18 @@ test("running lists work on every board, then what waits for you, then the queue
       "waiting\tcard-draft\t/tmp/other-project\tPR ready\tDraft me",
       "waiting\tcard-pr-failed\t/tmp/other-project\tPR ready\tOpen failed",
       `waiting\tcard-broken\t${board.repo}\tfailed\tBroken build`,
-      "queued\t8\truns:5\treviews:1\tdrafts:1\tprs:1",
+      "queued\t7\truns:4\treviews:1\tdrafts:1\tprs:1",
     ]);
     assert.ok(lines.every(line => line.split("\t").length === { running: 7, waiting: 5, queued: 6 }[line.split("\t")[0]]), "every record keeps its column count");
     assert.doesNotMatch(result.stdout, /\x1b/, "no colour or escape sequences in a pipe");
     assert.ok(!f.requests.some(item => item.path.includes("/api/boards/")), "one request per source covers every board");
     const json = JSON.parse((await f.run("running", "--json")).stdout);
-    assert.deepEqual([json.active.length, json.waiting.length, json.queued], [6, 4, { total: 8, runs: 5, reviews: 1, drafts: 1, prs: 1 }]);
+    assert.deepEqual([json.active.length, json.waiting.length, json.queued], [6, 4, { total: 7, runs: 4, reviews: 1, drafts: 1, prs: 1 }]);
     // Each queue rule on its own, so one mistake cannot hide behind another in the totals.
     const { runningView } = await import(new URL("../scripts/cli-board.mjs", import.meta.url).href);
     const runs = (...ids: string[]) => runningView([], allCards.filter(card => ids.includes(card.id)), [board, boardTwo, boardThree]).queued.runs;
-    assert.equal(runs("card-retry-blocked"), 1, "pickup retries a card whose dependency is unfinished");
-    assert.equal(runs("card-blocked"), 0, "but holds its first attempt");
+    assert.equal(runs("card-retry-blocked"), 0, "pickup holds a Ready card that ran before while its dependency is unfinished");
+    assert.equal(runs("card-blocked"), 0, "and one that never ran");
     assert.equal(runs("card-sync-broken"), 0, "and starts nothing on a board whose integration fails");
     assert.equal(runningView(activeWork.filter(item => item.cardId === "card-line"), allCards.filter(card => card.id === "card-line"), [boardTwo]).queued.reviews, 1, "an old draft does not hide a queued review");
     assert.match((await f.run("running", "--board", "board-one")).stderr, /--board is not valid with running/);
@@ -961,7 +962,7 @@ test("watch lays out its last data again when the pane shrinks during a server o
     const shrunk = screens()[2];
     assert.equal(shrunk.length, 10, "fills the shorter pane");
     assert.deepEqual(shrunk.filter(line => width(line) > 40), [], "no row wraps at 40 columns");
-    assert.equal(shrunk[0], "Running 6 · Waiting 4 · Queued 8", "the counts stay pinned at the top");
+    assert.equal(shrunk[0], "Running 6 · Waiting 4 · Queued 7", "the counts stay pinned at the top");
     assert.match(shrunk.at(-1)!, /^Cannot reach Topiary at .*…$/, "and the footer still says why it is stale");
   } finally { if (before === undefined) delete process.env.FORCE_COLOR; else process.env.FORCE_COLOR = before; }
 });

@@ -114,6 +114,7 @@ struct Card: Codable, Identifiable, Hashable {
     /// GitHub), so it gets no second badge.
     var startQueuedLabel: String? {
         guard startQueued == true else { return nil }
+        if blocked == true { return "Queued, starts once the cards it waits on are Done" }
         if startQueuedForSlot != true { return "Queued, starts after restart" }
         return reviewWaitLabel == nil ? "Queued, starts when a run finishes" : nil
     }
@@ -132,11 +133,12 @@ struct Card: Codable, Identifiable, Hashable {
     /// src/model.ts dropTargets: where a card may move from its current lane.
     var moveTargets: [CardStatus] {
         let unrun = attemptCount == 0
+        // The server refuses any run while a dependency is unfinished (runs/I1).
+        let start: [CardStatus] = blocked == true ? [] : [.running]
         switch status {
-        case .ready where unrun && blocked == true: return [.triage, .done]
         case .triage: return unrun ? [.ready, .done] : [.ready]
-        case .ready: return unrun ? [.triage, .running, .done] : [.running]
-        case .failed: return [.ready, .running]
+        case .ready: return unrun ? [.triage] + start + [.done] : start
+        case .failed: return [.ready] + start
         case .done: return [.archived]
         case .archived: return [.done]
         default: return []

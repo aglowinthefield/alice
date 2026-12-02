@@ -675,7 +675,7 @@ test("a send-back waiting for a slot outlives a restart replay and is dropped on
   try {
     const card = item.card("Approved meanwhile");
     item.board.queueStart(card.id, { why: sendBackReason });
-    assert.deepEqual(item.board.takeQueuedStarts(), [], "the restart replay never takes a start that waits for a slot");
+    assert.deepEqual(item.board.listDrainQueuedStarts(), [], "the restart replay never takes a start that waits for a slot");
     assert.equal(item.board.isStartQueued(card.id), true);
     item.board.setStatus(card.id, "done");
     item.pickup.tick();

@@ -29,7 +29,7 @@ export function cardActions(card, board) {
   const out = [], { status } = card;
   if (status === "triage") out.push({ key: "r", label: "ready", act: "ready" });
   if (status === "ready" && !card.attempts) out.push({ key: "t", label: "triage", act: "triage" });
-  if (["ready", "failed", "review"].includes(status) && !card.startQueued && !(card.blocked && !card.attempts) && !(status === "review" && card.reviewWait))
+  if (["ready", "failed", "review"].includes(status) && !card.startQueued && !card.blocked && !(status === "review" && card.reviewWait))
     out.push({ key: "s", label: card.attempts ? "run again" : "start", act: "start" });
   if (status === "running") out.push({ key: "x", label: "stop", act: "stop" });
   if (needsYourReview(card)) {
@@ -39,7 +39,7 @@ export function cardActions(card, board) {
       label: card.reviewAction === "accept_findings" ? "accept findings" : pr && card.prState === "OPEN" ? `approve, update PR #${card.prNumber}` : pr ? "open PR" : "approve and merge",
     });
   }
-  if (status === "failed") out.push({ key: "R", label: "recover", act: "recover" });
+  if (status === "failed" && !card.blocked) out.push({ key: "R", label: "recover", act: "recover" });
   return out;
 }
 

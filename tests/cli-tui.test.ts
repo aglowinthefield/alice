@@ -47,6 +47,8 @@ test("a card offers the web card's actions for its state", () => {
   assert.deepEqual(keys(card("r", "ready", { attempts: 0 })), ["t:triage", "s:start"]);
   assert.deepEqual(keys(card("w", "ready", { attempts: 0, blocked: true })), ["t:triage"], "a waiting card cannot start");
   assert.deepEqual(keys(card("f", "failed")), ["s:run again", "R:recover"]);
+  assert.deepEqual(keys(card("fw", "failed", { blocked: true })), [], "a waiting card cannot run again or recover, whatever its lane");
+  assert.deepEqual(keys(card("mw", "review", { blocked: true })), ["a:approve and merge"]);
   assert.deepEqual(keys(card("run", "running")), ["x:stop"]);
   assert.deepEqual(keys(card("mine", "review")), ["s:run again", "a:approve and merge"]);
   assert.deepEqual(keys(card("agent", "review", { reviewWait: "agent_review" })), [], "nothing while an agent has the card");

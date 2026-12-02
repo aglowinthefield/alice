@@ -82,6 +82,8 @@ function facts(f: Fixture, id: string) {
 function commitWork(worktree: string) { commit(worktree, "Card work"); return git(worktree, "rev-parse", "HEAD"); }
 
 // L31: every guard before `commitReviewed` refuses with nothing committed on the card branch and no approval recorded.
+// tests/integration.test.ts owns behind-origin main, overlapping dirty main files, stale-fingerprint and no-unmerged-
+// commit refusals; this table keeps the guards that suite does not reach.
 const refusals: { name: string; autoReview?: boolean; setup: (f: Fixture, card: ReturnType<Fixture["reviewed"]>) => void; fingerprint?: string; error: RegExp }[] = [
   { name: "the board merges through pull requests", error: /integrates through GitHub pull requests/,
     setup: f => { f.board.setRemoteUrl(f.repoBoard.id, "https://github.com/example/repo"); f.board.setIntegration(f.repoBoard.id, "github-pr"); } },
@@ -99,21 +101,6 @@ const refusals: { name: string; autoReview?: boolean; setup: (f: Fixture, card: 
     setup: (f, card) => { f.board.addReviewComment(card.id, card.run.id, f.fingerprint(card.id), "README.md", 1, "add", "card change", "Say more"); } },
   { name: "main is not checked out at the repository root", error: /Check out main at the repository root/,
     setup: f => git(f.repo, "checkout", "-qb", "elsewhere") },
-  { name: "local main is behind origin/main", error: /from origin\/main\. Refresh the diff and approve again/,
-    setup: f => {
-      const remote = join(f.dir, "origin.git"), other = join(f.dir, "other");
-      git(f.dir, "init", "-q", "--bare", "-b", "main", remote);
-      git(f.repo, "remote", "add", "origin", remote);
-      git(f.repo, "push", "-q", "origin", "main");
-      git(f.dir, "clone", "-q", remote, other);
-      writeFileSync(join(other, "upstream.txt"), "upstream\n");
-      commit(other, "upstream");
-      git(other, "push", "-q", "origin", "main");
-    } },
-  { name: "uncommitted changes on main would be overwritten", error: /Uncommitted changes on main would be overwritten: README\.md/,
-    setup: f => writeFileSync(join(f.repo, "README.md"), "local edit on main\n") },
-  { name: "the work changed since the person reviewed it", fingerprint: "0".repeat(64), error: /Work changed since review/,
-    setup: () => {} },
 ];
 for (const refusal of refusals) {
   test(`L31: local Approve refuses before committing anything when ${refusal.name}`, async t => {
@@ -141,16 +128,6 @@ test("L31: protected GitHub main stops refusing once someone chose Local merge f
     f.board.setIntegration(f.repoBoard.id, "local");
     assert.equal(f.board.getBoard(f.repoBoard.id)!.githubMainProtected, true, "main is still protected");
     assert.equal(f.approve(card.id).status, "done");
-  } finally { await f.close(); }
-});
-
-test("L31: a run whose work main already has is refused after commitReviewed, which committed nothing", async t => {
-  const f = fixture(t);
-  try {
-    const card = f.reviewed(null), head = git(card.worktree, "rev-parse", "HEAD");
-    assert.throws(() => f.approve(card.id), /no unmerged commits to approve/);
-    assert.equal(git(card.worktree, "rev-parse", "HEAD"), head);
-    assert.equal(f.board.getApproval(card.id), undefined);
   } finally { await f.close(); }
 });
 
@@ -321,7 +298,7 @@ test("L35 and L36: a retry of a prepared approval keeps it (review.approving) wh
   } finally { await f.close(); }
 });
 
-test("L35: a conflict on a prepared retry counts a repair round whose run the claim refuses, since the approval stays", async t => {
+test("L35: a conflict on a prepared retry counts a repair round whose run the claim refuses, leaving an unbound record", async t => {
   const f = fixture(t);
   try {
     const starts: string[] = [];
@@ -333,6 +310,8 @@ test("L35: a conflict on a prepared retry counts a repair round whose run the cl
     assert.equal(f.fresh(card.id).status, "review");
     assert.equal(f.fresh(card.id).conflictRepairs, 1);
     assert.equal(facts(f, card.id).approval, "prepared");
+    assert.equal(f.board.repairMergeRun(card.id), null);
+    assert.equal(f.board.takeRepairMerge(card.id)?.runId, null, "the record was written before the refused start");
     assert.ok(f.notes(card.id).some(note => note.startsWith("Topiary could not start the automatic conflict repair: Approval is in progress")));
   } finally { await f.close(); }
 });
@@ -385,13 +364,13 @@ test("L37: with repairs left, a conflict starts a counted repair run (L10) bound
     const card = f.reviewed();
     f.mainChange();
     assert.throws(() => f.approve(card.id), IntegrationConflictError);
-    assert.deepEqual(starts, [`to repair its conflict with main automatically (repair 1 of ${loopGuards.conflictRepairs})`]);
+    assert.deepEqual(starts, [`to repair its conflict with main automatically (repair 1 of ${loopGuards.localConflictRepairs})`]);
     const run = f.latest(card.id);
     assert.equal(f.fresh(card.id).status, "running");
     assert.equal(f.fresh(card.id).conflictRepairs, 1);
     assert.equal(run.ciFix, 2);
     assert.equal(f.board.repairMergeRun(card.id), run.id);
-    assert.equal(f.board.getCiFeedback(card.id), undefined, "the run took the conflict feedback");
+    assert.equal(f.board.getCiFeedback(card.id)?.source, "conflict", "feedback stays durable until the outcome or dismissal");
   } finally { await f.close(); }
 });
 
@@ -407,10 +386,12 @@ test("L37: a repair the run limit refuses is queued (review.rerun_queued), and t
     assert.deepEqual(facts(f, card.id), { status: "review", approval: null, mergeFailure: ["README.md"], integrated: false, reviewWait: "rerun_queued", reviewAction: null });
     assert.equal(f.board.getCiFeedback(card.id)?.source, "conflict");
     assert.ok(f.notes(card.id).some(note => note.includes("Its automatic repair starts when an agent slot is free (at the limit)")));
-    // The same work conflicts again: its key was tried, so only the conflict is kept.
+    assert.equal(f.board.takeRepairMerge(card.id)?.runId, null, "the queued repair's record is unbound");
+    // The same work conflicts again: its key was tried, so only the conflict is kept and no fresh record is written.
     assert.throws(() => f.approve(card.id), IntegrationConflictError);
     assert.equal(starts.length, 1);
     assert.equal(f.fresh(card.id).conflictRepairs, 1);
+    assert.equal(f.board.takeRepairMerge(card.id), undefined);
   } finally { await f.close(); }
 });
 
@@ -420,14 +401,14 @@ test("L37: out of repairs, a conflict is marked handled and left for a person (r
     const starts: string[] = [];
     repairsStartedBy(f, starts);
     const card = f.reviewed();
-    for (let round = 0; round < loopGuards.conflictRepairs; round++) f.board.recordConflictRepair(card.id, `earlier-${round}`, "head", ["README.md"], "earlier");
+    for (let round = 0; round < loopGuards.localConflictRepairs; round++) f.board.recordConflictRepair(card.id, `earlier-${round}`, "head", ["README.md"], "earlier");
     f.board.clearCiFeedback(card.id);
     f.mainChange();
     assert.throws(() => f.approve(card.id), IntegrationConflictError);
     assert.deepEqual(starts, []);
     assert.match(f.fresh(card.id).conflictRepairKey ?? "", /!$/);
     assert.deepEqual(facts(f, card.id), { status: "review", approval: null, mergeFailure: ["README.md"], integrated: false, reviewWait: null, reviewAction: null });
-    assert.ok(f.notes(card.id).some(note => note.includes(`stopped repairing it automatically after ${loopGuards.conflictRepairs} repairs`)));
+    assert.ok(f.notes(card.id).some(note => note.includes(`stopped repairing it automatically after ${loopGuards.localConflictRepairs} repairs`)));
   } finally { await f.close(); }
 });
 
@@ -461,27 +442,16 @@ function agentApproved(f: Fixture) {
   return card;
 }
 
-test("L39: Approve all merges an agent-approved card whose work is what the reviewer saw, as L31 does", async t => {
+// Successful, stale and no-longer-approved Approve-all cases are owned by tests/auto-review.test.ts ("Approve all
+// merges the agent-approved cards…", "Approve all stops at a card whose work changed…", and "Approve all refuses a
+// card whose approval became a hand-off…"). This legacy fingerprint branch has no coverage there.
+test("L39: Approve all accepts a matching legacy fingerprint when no reviewed work was stored", async t => {
   const f = fixture(t, { autoReview: true });
   try {
     const card = agentApproved(f);
-    assert.equal(f.fresh(card.id).reviewAction, "agent_approved");
+    f.board.sqlite.prepare("UPDATE auto_review_jobs SET work='' WHERE runId=?").run(card.run.id);
     assert.equal(f.integration.approveAgentApproved(card.id).status, "done");
     assert.equal(facts(f, card.id).integrated, true);
-  } finally { await f.close(); }
-});
-
-test("L39: Approve all refuses a card that is not agent-approved, or whose work changed since the review", async t => {
-  const f = fixture(t, { autoReview: true });
-  try {
-    const waiting = f.reviewed();
-    assert.throws(() => f.integration.approveAgentApproved(waiting.id), /not agent-approved/);
-    const changed = agentApproved(f);
-    writeFileSync(join(changed.worktree, "notes.txt"), "edited after the review\n");
-    assert.equal(f.fresh(changed.id).reviewAction, "agent_approved", "the action reads the job, not the work");
-    assert.throws(() => f.integration.approveAgentApproved(changed.id), /changed since the agent reviewed it/);
-    assert.equal(f.board.getApproval(changed.id), undefined);
-    assert.equal(f.fresh(changed.id).status, "review");
   } finally { await f.close(); }
 });
 
@@ -492,13 +462,13 @@ test("L39: Approve all refuses a card that is not agent-approved, or whose work 
 // agent-approved repair does not merge when unattended review is turned off…"). The cases below are the ones it lacks.
 
 /** An agent reviewer that answers every review with `verdict`. */
-function reviewer(f: Fixture, verdict: object) {
+function reviewer(f: Fixture, verdict: object, script = "") {
   const bin = join(f.dir, "fake-reviewer");
   const events = [
     JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: JSON.stringify(verdict) }] } }),
     JSON.stringify({ type: "agent_settled", aborted: false }), "",
   ].join("\n");
-  writeFileSync(bin, `#!/bin/sh\ncat <<'EVENTS'\n${events}EVENTS\n`);
+  writeFileSync(bin, `#!/bin/sh\n${script}\ncat <<'EVENTS'\n${events}EVENTS\n`);
   chmodSync(bin, 0o755);
   return new AutoReview(f.board, f.integration, bin);
 }
@@ -556,11 +526,14 @@ test("L41: a new conflict during an approved repair's merge goes to L37, which b
   const f = fixture(t, { autoReview: true });
   try {
     const card = repaired(f);
-    f.mainChange("main changed again\n");
     const main = git(f.repo, "rev-parse", "main"), notes = f.notes(card.id).length;
-    await reviewer(f, { verdict: "approve", reason: "The resolution keeps both sides" }).tick();
+    // #220 pins the review's main before the reviewer starts. Move it afterwards to reach the merge-time conflict.
+    const moveMain = `printf 'main changed again\\n' > '${join(f.repo, "README.md")}'\ngit -C '${f.repo}' add README.md\ngit -C '${f.repo}' ${identity.join(" ")} commit -qm 'main changed again'`;
+    await reviewer(f, { verdict: "approve", reason: "The resolution keeps both sides" }, moveMain).tick();
     assert.equal(f.board.getAutoReviewJob(card.run.id)?.state, "approved", "not merged");
-    assert.equal(git(f.repo, "rev-parse", "main"), main);
+    const movedMain = git(f.repo, "rev-parse", "main");
+    assert.notEqual(movedMain, main, "the reviewer moved main after its base was pinned");
+    assert.equal(git(f.repo, "rev-parse", "main"), movedMain, "Topiary added no merge");
     assert.equal(card.starts.length, 2, "a second repair started");
     const next = f.latest(card.id);
     assert.notEqual(next.id, card.run.id);
@@ -577,35 +550,51 @@ test("L41: a new conflict during an approved repair's merge at the repair cap cr
   try {
     const card = repaired(f);
     // Two more rounds were spent elsewhere, so this repair was the last one allowed.
-    for (let round = 1; round < loopGuards.conflictRepairs; round++) f.board.recordConflictRepair(card.id, `elsewhere-${round}`, "head", ["README.md"], "elsewhere");
+    for (let round = 1; round < loopGuards.localConflictRepairs; round++) f.board.recordConflictRepair(card.id, `elsewhere-${round}`, "head", ["README.md"], "elsewhere");
     f.board.clearCiFeedback(card.id);
     f.board.clearMergeFailure(card.id);
-    f.mainChange("main changed again\n");
-    await reviewer(f, { verdict: "approve", reason: "The resolution keeps both sides" }).tick();
+    const moveMain = `printf 'main changed again\\n' > '${join(f.repo, "README.md")}'\ngit -C '${f.repo}' add README.md\ngit -C '${f.repo}' ${identity.join(" ")} commit -qm 'main changed again'`;
+    await reviewer(f, { verdict: "approve", reason: "The resolution keeps both sides" }, moveMain).tick();
     assert.equal(card.starts.length, 1, "no further repair");
-    assert.equal(f.board.repairMergeRun(card.id), null, "no fresh record: the next merge needs Approve");
+    assert.equal(f.board.repairMergeRun(card.id), null);
+    assert.equal(f.board.takeRepairMerge(card.id), undefined, "no fresh record: the next merge needs Approve");
     assert.match(f.fresh(card.id).conflictRepairKey ?? "", /!$/);
     assert.deepEqual(facts(f, card.id), { status: "review", approval: null, mergeFailure: ["README.md"], integrated: false, reviewWait: null, reviewAction: null });
   } finally { await f.close(); }
 });
 
-test("L42: dismissing a conflict clears only the merge failure, so a queued repair stays queued", async t => {
+test("L42: dismissing a conflict has no stage guard and cancels a queued repair, but keeps a prepared approval", async t => {
   const f = fixture(t);
   try {
-    const plain = f.reviewed();
-    f.board.recordMergeFailure(plain.id, ["README.md"], "conflict");
-    assert.equal(facts(f, plain.id).reviewAction, null);
-    f.board.clearMergeFailure(plain.id);
-    assert.deepEqual(facts(f, plain.id), { status: "review", approval: null, mergeFailure: null, integrated: false, reviewWait: null, reviewAction: "pr_ready" });
+    const failed = f.reviewed();
+    const retry = f.board.claim(failed.id);
+    f.board.attach(retry.id, process.pid, failed.worktree);
+    f.board.finish(retry.id, "failed", "Pi failed");
+    f.board.recordMergeFailure(failed.id, ["README.md"], "conflict on a Failed card");
+    f.board.clearMergeFailure(failed.id);
+    assert.equal(f.fresh(failed.id).status, "failed");
+    assert.equal(f.board.getMergeFailure(failed.id), undefined);
+
+    const prepared = preparedOffMain(f);
+    f.mainChange();
+    assert.throws(() => f.approve(prepared.id), IntegrationConflictError);
+    const approval = f.board.getApproval(prepared.id);
+    assert.equal(approval?.preparedHead, git(prepared.worktree, "rev-parse", "HEAD"));
+    f.board.clearMergeFailure(prepared.id);
+    assert.deepEqual(f.board.getApproval(prepared.id), approval, "dismissal does not cancel the prepared retry");
+    assert.equal(f.board.getCiFeedback(prepared.id), undefined);
+    assert.equal(f.board.getMergeFailure(prepared.id), undefined);
 
     f.integration.startConflictRepair = () => { throw new RunLimitError("at the limit"); };
     const queued = f.reviewed();
-    f.mainChange();
+    f.mainChange("main changed again\n");
     assert.throws(() => f.approve(queued.id), IntegrationConflictError);
+    assert.equal(f.fresh(queued.id).reviewWait, "rerun_queued");
     f.board.clearMergeFailure(queued.id);
     assert.equal(f.board.getMergeFailure(queued.id), undefined);
-    assert.equal(f.board.getCiFeedback(queued.id)?.source, "conflict");
-    assert.equal(f.fresh(queued.id).reviewWait, "rerun_queued");
+    assert.equal(f.board.getCiFeedback(queued.id), undefined);
+    assert.equal(f.fresh(queued.id).reviewWait, null);
+    assert.equal(f.board.isStartQueued(queued.id), false);
   } finally { await f.close(); }
 });
 
@@ -657,6 +646,23 @@ test("L43: a fast-forward, a pending approval, a dirty worktree, a pull-request 
     f.board.addRepo(f.repo);
     await f.integration.reconcileExternallyMerged();
     assert.equal(f.fresh(dirty.id).status, "done", "the same card back on a local board is");
+  } finally { await f.close(); }
+});
+
+test("L43: reconciliation requires the latest run's status to match and the original card branch", async t => {
+  const f = fixture(t);
+  t.mock.method(console, "error", () => {});
+  try {
+    const mismatched = f.reviewed("mismatched run\n");
+    f.board.sqlite.prepare("UPDATE runs SET status='failed' WHERE id=?").run(mismatched.run.id);
+    const detached = f.reviewed("detached work\n");
+    git(detached.worktree, "checkout", "-q", "--detach");
+    for (const card of [mismatched, detached]) git(f.repo, ...identity, "merge", "-q", "--no-ff", "--no-edit", "-X", "theirs", commitWork(card.worktree));
+    await f.integration.reconcileExternallyMerged();
+    for (const card of [mismatched, detached]) {
+      assert.equal(f.fresh(card.id).status, "review");
+      assert.equal(f.board.wasIntegrated(card.id), false);
+    }
   } finally { await f.close(); }
 });
 

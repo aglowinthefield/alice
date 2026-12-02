@@ -9,7 +9,7 @@ import { Worker } from "../server/worker.js";
 import { Integration, IntegrationConflictError } from "../server/integration.js";
 import { GitHubSync } from "../server/github.js";
 import { loopGuards } from "../server/repo-limits.js";
-import { approve, fixture as githubFixture, git, reviewedCard } from "./github-pr-fixture.js";
+import { approve, fixture as githubFixture, git, reviewedCard, waitForRun } from "./github-pr-fixture.js";
 
 // Lifecycle plan subtask c1 (docs/lifecycle.md, "Subtasks, in order"): pins today's guards for rows L0 to L17 and the
 // "Start intents" section, so the m cards that move these writers into server/lifecycle.ts can tell a planned change
@@ -556,14 +556,15 @@ test("Start intents: a rejected session or an output block that ends while Topia
   try {
     const { board } = f;
     const rejected = f.ready("Rejected"), blocked = f.ready("Blocked");
-    rejecting.start(rejected);
-    blocking.start(blocked);
+    const rejectedRun = rejecting.start(rejected), blockedRun = blocking.start(blocked);
     // Both Pi processes close only after this synchronous code, so each run ends with its worker draining.
     await Promise.all([rejecting.drain(), blocking.drain()]);
+    // Detached runs can finish after drain returns.
+    await Promise.all([waitForRun(board, rejectedRun.id), waitForRun(board, blockedRun.id)]);
     assert.deepEqual(board.listRuns(rejected.id).map(run => [run.status, run.failureKind]), [["failed", "invalid-history"]]);
-    assert.match(f.lastEvent(rejected.id).reason, /Topiary is restarting, so it did not start a fresh-session recovery/);
+    assert.match(f.lastEvent(rejected.id).reason, /restarting, so it did not start a fresh-session recovery/);
     assert.deepEqual(board.listRuns(blocked.id).map(run => [run.status, run.failureKind]), [["failed", "output-blocked"]]);
-    assert.match(f.lastEvent(blocked.id).reason, /Topiary is restarting, so it did not retry without narration/);
+    assert.match(f.lastEvent(blocked.id).reason, /restarting, so it did not retry without narration/);
   } finally { await rejecting.shutdown(); await blocking.shutdown(); f.close(); }
 });
 

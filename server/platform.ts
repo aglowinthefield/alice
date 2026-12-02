@@ -132,6 +132,64 @@ export function posixShell(
 }
 
 /**
+ * When process `pid` started, as an opaque string, or null when it is gone, a zombie, or the platform can't say. Two
+ * processes with the same pid never share a start time, so this tells a run's shim from a later process reusing its pid.
+ */
+export function processStartTime(pid: number, platform: string = process.platform): string | null {
+  try {
+    if (platform === "linux") {
+      // Fields after the command name, which may hold spaces, start at the state (field 3); field 22 is the start time.
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+      return fields[0] === "Z" ? null : fields[19] ?? null;
+    }
+    if (platform === "darwin") return execFileSync("platform.processStartTime.ps", "ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000 }).trim() || null;
+  } catch { /* Gone. */ }
+  return null;
+}
+
+/**
+ * Whether card runs need their own systemd scope to outlive a server restart, and how to make one.
+ * - `required`: this server runs as a systemd service, whose restart ends every process left in its cgroup.
+ * - `slice`: the user service's slice, when `systemd-run --user --scope` works here; null when it doesn't, and then a
+ *   restart ends runs, so they count as runs a restart has to wait for.
+ * - `flags`: `--expand-environment=no` where systemd-run knows it (systemd 254 and later, which expand `$` in the
+ *   command line), so paths reach the shim literally.
+ */
+/**
+ * How card runs' shims start under systemd: `slice` (with `cgroup`, that slice's cgroup path, under which each run's
+ * `topiary-run-<id>.scope` is found). The slice cgroup remains available for recovery even when creating new scopes fails.
+ */
+export type RunScope = { required: boolean; slice: string | null; cgroup: string | null; flags: string[] };
+
+/** `probe` runs systemd-run with the given arguments and says whether it succeeded. */
+export function detectRunScope(env: NodeJS.ProcessEnv, cgroup: () => string, probe: (args: string[]) => boolean, platform: string = process.platform): RunScope {
+  const none: RunScope = { required: false, slice: null, cgroup: null, flags: [] };
+  if (platform !== "linux" || !env.INVOCATION_ID) return none;
+  let parts: string[];
+  try { parts = (/^0::(.*)$/m.exec(cgroup())?.[1] ?? "").split("/"); } catch { return none; }
+  if (!parts.at(-1)?.endsWith(".service")) return none;
+  const slice = parts.at(-2) ?? "";
+  // A system service would need root for its scopes; only a service under the user's manager gets one.
+  const unscoped: RunScope = { required: true, slice: null, cgroup: null, flags: [] };
+  if (!slice.endsWith(".slice") || !parts.some(part => /^user@\d+\.service$/.test(part))) return unscoped;
+  const base = ["--user", "--scope", "--quiet", "--collect", `--slice=${slice}`];
+  for (const flags of [["--expand-environment=no"], []]) if (probe([...base, ...flags, "--", "true"])) return { required: true, slice, cgroup: parts.slice(0, -1).join("/"), flags };
+  return { ...unscoped, cgroup: parts.slice(0, -1).join("/") };
+}
+
+let scope: RunScope | undefined;
+/** `detectRunScope` for this process, checked once. */
+export function runScope(): RunScope {
+  if (scope) return scope;
+  scope = detectRunScope(process.env, () => readFileSync("/proc/self/cgroup", "utf8"), args => {
+    try { execFileSync("platform.runScope.probe", "systemd-run", args, { stdio: "ignore", timeout: 10_000 }); return true; } catch { return false; }
+  });
+  if (scope.required && !scope.slice) console.warn("systemd-run --user --scope does not work for this service, so a restart ends card runs and waits for them first.");
+  return scope;
+}
+
+/**
  * The Windows launcher behind `spawnTree`, run by PowerShell. It creates a job object, joins it, then starts the command
  * and waits for it, so the command is in the job before its first instruction and so is everything it starts, detached
  * children included. The job has KILL_ON_JOB_CLOSE and the launcher holds its only handle: when the launcher dies

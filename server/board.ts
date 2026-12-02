@@ -256,38 +256,50 @@ export class Board {
   }
   /** The database handle, for stores that keep their own tables beside the board's. */
   get sqlite(): DatabaseSync { return this.db; }
-  recoverInterruptedRuns(): void {
+  /** Ends every running run a restart cut off (see `cutOff`) except `keep`, the runs the worker reattaches to or is still ending. */
+  recoverInterruptedRuns(keep: readonly string[] = []): void {
     // Only the server calls this under the exclusive data-directory lock.
-    // A run whose Pi process is gone (systemd stops the service's children with it) is released to Failed and started
-    // again once, like an agent review cut off by a restart. A second interruption in a row stays in Failed for a
-    // person. A run whose process may still be running waits in Interrupted for someone to inspect it. The retry waits
-    // for a free run slot like a refused send-back, so a restart never starts more runs than the board and machine allow.
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
+    this.transaction(() => {
       // A crash between a provider rejection and its immediate retry leaves the failed run holding the repair.
       // No retry was retained. Do not let a later start claim that same repair for free.
       const stranded = this.db.prepare(`SELECT cards.id, conflictRepairRunId FROM cards JOIN runs ON runs.id=conflictRepairRunId
         WHERE cards.status='failed' AND runs.status='failed'`).all() as { id: string; conflictRepairRunId: string }[];
       for (const card of stranded) this.settleConflictRepair(card.id, card.conflictRepairRunId, true);
-      const runs = this.db.prepare("SELECT id, cardId, attempt, pid, worktree FROM runs WHERE status='running'").all() as Pick<Run, "id" | "cardId" | "attempt" | "pid" | "worktree">[];
-      for (const run of runs) {
-        this.db.prepare("UPDATE runs SET status='interrupted', error='Server restarted while this run was active', finishedAt=datetime('now') WHERE id=?").run(run.id);
-        if (this.getCard(run.cardId)?.status !== "running") continue;
-        if (runProcessAlive(run.pid, run.worktree)) { this.settleConflictRepair(run.cardId, run.id, true); continue; } // the bulk update below interrupts the card
-        this.db.prepare("UPDATE cards SET status='failed', updatedAt=? WHERE id=?").run(now(), run.cardId);
-        const previous = this.db.prepare("SELECT status FROM runs WHERE cardId=? AND attempt<? ORDER BY attempt DESC LIMIT 1").get(run.cardId, run.attempt) as { status: string } | undefined;
-        if (previous?.status === "interrupted") {
-          this.settleConflictRepair(run.cardId, run.id, true);
-          this.explain(run.cardId, "The server restarted while Pi was running, for the second attempt in a row; its process is gone, so the card waits in Failed");
-        } else {
-          this.explain(run.cardId, "The server restarted while Pi was running; its process is gone, so the card was released and will start again");
-          this.queueStart(run.cardId, { why: `after a server restart cut off attempt ${run.attempt}` });
-        }
-      }
-      this.db.exec(`UPDATE cards SET status='interrupted' WHERE status='running';
-        UPDATE card_events SET reason='The server restarted while Pi was running' WHERE toStatus='interrupted' AND reason='';`);
-      this.db.exec("COMMIT");
-    } catch (error) { this.db.exec("ROLLBACK"); throw error; }
+      const runs = this.db.prepare("SELECT * FROM runs WHERE status='running' AND id NOT IN (SELECT value FROM json_each(?))").all(JSON.stringify(keep)) as Run[];
+      for (const run of runs) this.cutOff(run, runProcessAlive(run.pid, run.worktree));
+    });
+  }
+  /** Ends one run a restart cut off, scheduling a retry only if the worker confirmed its processes are gone. */
+  interruptRun(id: string, uncertain = false): void {
+    const run = this.getRun(id);
+    if (run?.status !== "running") return;
+    this.pendingOutput.delete(id);
+    this.transaction(() => this.cutOff(run, uncertain));
+  }
+  /**
+   * A run a restart cut off. One whose Pi process is gone (`alive` false) is released to Failed and started again once,
+   * like an agent review cut off by a restart; a second interruption in a row stays in Failed for a person. One whose
+   * process may still be running waits in Interrupted for someone to inspect it. The retry waits for a free run slot
+   * like a refused send-back, so a restart never starts more runs than the board and machine allow.
+   */
+  private cutOff(run: Run, alive: boolean): void {
+    this.db.prepare("UPDATE runs SET status='interrupted', error='Server restarted while this run was active', finishedAt=datetime('now') WHERE id=?").run(run.id);
+    if (this.getCard(run.cardId)?.status !== "running") return;
+    if (alive) {
+      this.settleConflictRepair(run.cardId, run.id, true);
+      this.db.prepare("UPDATE cards SET status='interrupted', updatedAt=? WHERE id=?").run(now(), run.cardId);
+      this.explain(run.cardId, "The server restarted while Pi was running");
+      return;
+    }
+    this.db.prepare("UPDATE cards SET status='failed', updatedAt=? WHERE id=?").run(now(), run.cardId);
+    const previous = this.db.prepare("SELECT status FROM runs WHERE cardId=? AND attempt<? ORDER BY attempt DESC LIMIT 1").get(run.cardId, run.attempt) as { status: string } | undefined;
+    if (previous?.status === "interrupted") {
+      this.settleConflictRepair(run.cardId, run.id, true);
+      this.explain(run.cardId, "The server restarted while Pi was running, for the second attempt in a row; its process is gone, so the card waits in Failed");
+    } else {
+      this.explain(run.cardId, "The server restarted while Pi was running; its process is gone, so the card was released and will start again");
+      this.queueStart(run.cardId, { why: `after a server restart cut off attempt ${run.attempt}` });
+    }
   }
   recoverAutoReviews(): void {
     // Only the server may call this, after obtaining its exclusive data-directory lock.
@@ -2028,6 +2040,7 @@ export class Board {
   }
   getRun(id: string): Run | undefined { return this.db.prepare("SELECT * FROM runs WHERE id=?").get(id) as Run | undefined; }
   listRuns(cardId: string): Run[] { return this.db.prepare("SELECT * FROM runs WHERE cardId=? ORDER BY attempt DESC").all(cardId) as Run[]; }
+  listRunningRuns(): Run[] { return this.db.prepare("SELECT * FROM runs WHERE status='running' ORDER BY startedAt").all() as Run[]; }
   /** The card's runs, newest first, each with why it ran (first attempt, send-back, CI fix, retry or rerun). */
   listRunsWithKinds(cardId: string): (Run & { kind: RunKind })[] {
     const runs = this.listRuns(cardId);
@@ -2035,7 +2048,28 @@ export class Board {
     const kinds = classifyRuns(runs, this.listCardEvents(cardId), requested);
     return runs.map(run => ({ ...run, kind: kinds.get(run.id) ?? "first" }));
   }
-  attach(id: string, pid: number, worktree: string) { this.db.prepare("UPDATE runs SET pid=?, worktree=?, lastActivityAt=? WHERE id=? AND status='running'").run(pid, worktree, now(), id); }
+  /** `pidStart` is the process's start time (`processStartTime`), which tells it from a later process reusing the pid. */
+  attach(id: string, pid: number, worktree: string, pidStart: string | null = null) { this.db.prepare("UPDATE runs SET pid=?, pidStart=?, worktree=?, lastActivityAt=? WHERE id=? AND status='running'").run(pid, pidStart, worktree, now(), id); }
+  /**
+   * How far into the run's event log the board has applied, and the worker's state for what it writes next (the last
+   * worktree listing, stuck detection, whether the wrap-up notice is in), so a restarted server repeats nothing.
+   */
+  recordEventsOffset(id: string, offset: number, followState: string) { this.db.prepare("UPDATE runs SET eventsOffset=?, followState=? WHERE id=? AND status='running'").run(offset, followState, id); }
+  /**
+   * Restores the held-back transcript tail a restart lost. `replayed` is the tail rebuilt from the agent's own text in
+   * the run's event log. `heldOutput`, which every append keeps current, says how much of it was still held: a Topiary
+   * notice appended after the last event flushes the tail into the transcript, and then none is.
+   */
+  holdOutput(id: string, replayed: string) {
+    const held = this.getRun(id)?.heldOutput ?? 0, pending = held ? replayed.slice(-held) : "";
+    if (pending) this.pendingOutput.set(id, pending); else this.pendingOutput.delete(id);
+  }
+  /** Runs `fn` in one transaction, so what it writes lands together or not at all. `fn` must not open one itself. */
+  transaction<T>(fn: () => T): T {
+    this.db.exec("BEGIN IMMEDIATE");
+    try { const result = fn(); this.db.exec("COMMIT"); return result; }
+    catch (error) { this.db.exec("ROLLBACK"); throw error; }
+  }
   /** The run's agent reported something. Lets the board tell a working run from a quiet one. */
   touch(id: string) { this.db.prepare("UPDATE runs SET lastActivityAt=? WHERE id=? AND status='running'").run(now(), id); }
   recordAgent(id: string, label: string) {
@@ -2073,7 +2107,8 @@ export class Board {
     if (run?.status !== "running") return;
     const { safe, pending } = splitPending((this.pendingOutput.get(id) ?? "") + chunk);
     if (pending) this.pendingOutput.set(id, pending); else this.pendingOutput.delete(id);
-    if (safe) this.db.prepare("UPDATE runs SET output=? WHERE id=?").run((run.output + safe).slice(-60000), id);
+    // The held tail's length, never the tail itself, which may be the start of a secret.
+    this.db.prepare("UPDATE runs SET output=?, heldOutput=? WHERE id=?").run((run.output + safe).slice(-60000), pending.length, id);
   }
   /** `retryable` is false for a run Topiary or the operator ended (stop, timeout, protocol failure), whatever provider error came before. */
   finish(id: string, status: "review" | "failed", error: string | null = null, failureKind: ProviderFailureKind | null = null, retryable = true, transferRepair = false) {
@@ -2084,7 +2119,7 @@ export class Board {
     error = error && redact(error);
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      if (pending) this.db.prepare("UPDATE runs SET output=? WHERE id=?").run((run.output + settlePending(pending)).slice(-60000), id);
+      if (pending) this.db.prepare("UPDATE runs SET output=?, heldOutput=0 WHERE id=?").run((run.output + settlePending(pending)).slice(-60000), id);
       const kind = status === "failed" && isProviderFailureKind(failureKind) ? failureKind : null;
       const card = this.getCard(run.cardId);
       // A temporary provider failure of an automatic run goes back to Ready and waits out a backoff instead of pausing

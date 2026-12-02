@@ -1,20 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawn, execFileSync, type ChildProcess } from "node:child_process";
+import { execFileSync, type ChildProcess } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, rmSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Board } from "../server/board.js";
-
-async function freePort(): Promise<number> {
-  const listener = createServer();
-  await new Promise<void>(resolve => listener.listen(0, "127.0.0.1", resolve));
-  const address = listener.address();
-  if (!address || typeof address === "string") throw new Error("No test port");
-  await new Promise<void>(resolve => listener.close(() => resolve()));
-  return address.port;
-}
+import { startServer } from "./server.js";
 
 async function until<T>(read: () => Promise<T | undefined | false>, what: string): Promise<T> {
   const end = Date.now() + 15_000;
@@ -53,21 +44,12 @@ async function serverFixture(home: string, children: ChildProcess[], options: { 
   // Stays alive long enough for the test to observe the run as running.
   writeFileSync(fakePi, `#!/bin/sh\nprintf '%s\\n' '{"type":"turn_start"}'\nsleep 3\nprintf '%s\\n' '{"type":"agent_settled","aborted":false}'\n`);
   chmodSync(fakePi, 0o755);
-  const port = await freePort(), url = `http://127.0.0.1:${port}`;
+  let url = "";
   const launch = async () => {
-    const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
-      cwd: process.cwd(),
-      env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, TOPIARY_DATA_DIR: dataDir, TOPIARY_PORT: String(port), TOPIARY_PI_BIN: fakePi },
-      stdio: ["ignore", "pipe", "pipe", "ipc"],
-    });
-    children.push(child);
-    let output = "";
-    child.stderr?.on("data", chunk => { output += chunk.toString(); });
-    await until(async () => {
-      if (child.exitCode !== null) throw new Error(`Server exited: ${output}`);
-      try { await fetch(`${url}/api/boards`); return true; } catch { return false; }
-    }, "the server to listen");
-    return child;
+    const server = await startServer({ HOME: home, TOPIARY_DATA_DIR: dataDir, TOPIARY_PI_BIN: fakePi });
+    children.push(server.child);
+    url = server.url;
+    return server.child;
   };
   const request: Replay["request"] = async (path, method = "GET", input) => {
     const response = await fetch(`${url}/api${path}`, { method, headers: input ? { "Content-Type": "application/json" } : undefined, body: input ? JSON.stringify(input) : undefined });

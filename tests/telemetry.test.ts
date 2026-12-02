@@ -1,12 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync } from "node:fs";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { createServer as createHttpServer } from "node:http";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Telemetry, doctorCheck, errorType, runOutcome } from "../server/telemetry.js";
+import { startServer } from "./server.js";
 
 type Sent = { url: string; body: any };
 const fakePost = (sent: Sent[]) => async (url: string, init: { body: string }) => { sent.push({ url, body: JSON.parse(init.body) }); return { ok: true, status: 200 }; };
@@ -131,14 +131,6 @@ test("run outcomes, error types and doctor check names are reduced to the listed
   assert.equal(doctorCheck("/home/me/other"), undefined);
 });
 
-async function freePort(): Promise<number> {
-  const listener = createServer();
-  await new Promise<void>(resolve => listener.listen(0, "127.0.0.1", resolve));
-  const port = (listener.address() as { port: number }).port;
-  await new Promise<void>(resolve => listener.close(() => resolve()));
-  return port;
-}
-
 test("the server sends only counts once the Settings toggle is on, and nothing before", async () => {
   const home = mkdtempSync(join(tmpdir(), "topiary-telemetry-api-")), repo = join(home, "secret-repo-name");
   mkdirSync(repo); execFileSync("git", ["init", "-q", repo]);
@@ -146,24 +138,23 @@ test("the server sends only counts once the Settings toggle is on, and nothing b
   const bodies = () => received as readonly string[];
   const sink = createHttpServer((req, res) => { let text = ""; req.on("data", chunk => { text += chunk; }); req.on("end", () => { received.push(text); res.end("{}"); }); });
   await new Promise<void>(resolve => sink.listen(0, "127.0.0.1", resolve));
-  const port = await freePort();
-  const start = (endpoint: string | undefined) => spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
-    cwd: process.cwd(), stdio: ["ignore", "pipe", "pipe", "ipc"],
-    env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, TOPIARY_DATA_DIR: join(home, "data"), TOPIARY_PORT: String(port), TOPIARY_TELEMETRY_ENDPOINT: endpoint ?? "" },
-  });
-  const url = `http://127.0.0.1:${port}/api`;
+  let url = "";
+  const start = async (endpoint: string | undefined) => {
+    const server = await startServer({ HOME: home, TOPIARY_DATA_DIR: join(home, "data"), TOPIARY_TELEMETRY_ENDPOINT: endpoint ?? "" });
+    url = `${server.url}/api`;
+    return server.child;
+  };
   const call = async (path: string, method = "GET", input?: unknown) => { const r = await fetch(url + path, { method, headers: input ? { "Content-Type": "application/json" } : undefined, body: input ? JSON.stringify(input) : undefined }); return { status: r.status, data: await r.json() as any }; };
-  const up = async (child: ReturnType<typeof start>) => { const deadline = Date.now() + 8000; while (true) { try { await fetch(`${url}/boards`); return; } catch { if (Date.now() > deadline || child.exitCode !== null) throw new Error("server did not start"); await new Promise(r => setTimeout(r, 25)); } } };
-  const stop = (child: ReturnType<typeof start>) => new Promise<void>(resolve => { child.once("close", () => resolve()); if (process.platform === "win32") child.send({ type: "shutdown" }); else child.kill("SIGTERM"); });
+  const stop = (child: Awaited<ReturnType<typeof start>>) => new Promise<void>(resolve => { child.once("close", () => resolve()); if (process.platform === "win32") child.send({ type: "shutdown" }); else child.kill("SIGTERM"); });
   try {
     // No endpoint: hidden and refused.
-    let child = start(undefined); await up(child);
+    let child = await start(undefined);
     assert.equal((await call("/settings")).data.telemetryAvailable, false);
     assert.equal((await call("/settings", "PATCH", { telemetryEnabled: true })).status, 400);
     await stop(child);
 
     // Endpoint set, toggle off by default: events happen, nothing is sent.
-    child = start(`http://127.0.0.1:${(sink.address() as { port: number }).port}`); await up(child);
+    child = await start(`http://127.0.0.1:${(sink.address() as { port: number }).port}`);
     const settings = (await call("/settings")).data;
     assert.equal(settings.telemetryAvailable, true); assert.equal(settings.telemetryEnabled, false);
     await call("/settings", "PATCH", {}); await call("/telemetry/doctor", "POST", { checks: ["git"] });
@@ -171,7 +162,7 @@ test("the server sends only counts once the Settings toggle is on, and nothing b
     assert.equal(bodies().length, 0);
 
     // Turned on: errors and doctor failures are counted and flushed at shutdown.
-    child = start(`http://127.0.0.1:${(sink.address() as { port: number }).port}`); await up(child);
+    child = await start(`http://127.0.0.1:${(sink.address() as { port: number }).port}`);
     assert.equal((await call("/settings", "PATCH", { telemetryEnabled: true })).data.telemetryEnabled, true);
     await call("/settings", "PATCH", {});
     await call("/telemetry/doctor", "POST", { checks: ["git", "board " + repo, repo] });

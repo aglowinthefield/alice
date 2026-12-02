@@ -179,6 +179,7 @@ class ReviewerError extends Error {}
 
 /** The card is no longer this review's to act on (see `assertStillReviewing`). */
 class ReviewWithdrawn extends Error {}
+class RetryCancelled extends Error {}
 
 /** The reviewer's findings as text for a person: the reason, then each requested change. */
 function findingsText(verdict: ReviewerVerdict): string {
@@ -312,7 +313,15 @@ export class AutoReview {
     return now.onlyMainMoved && this.board.keepAutoReview(card.id, run.id, previous.runId, now.fingerprint);
   }
   private async process(card: Card, run: Run, repoBoard: RepoBoard): Promise<void> {
-    if (this.keepHandoff(card, run)) return;
+    /**
+     * A person's Review again (see `Board.reviewAgain`) is for the work its stopped review saw, kept with the job so a
+     * restart does not lose it. The work is checked against it at the snapshot below and again after the last await,
+     * just before Pi starts; on any difference the retry is cancelled, nothing is spent or pushed, and the job goes back
+     * to the stopped review. Topiary's own requeue for work it updated clears it, so that review always runs.
+     */
+    const retry = this.board.queuedRetry(run.id)?.fingerprint ?? "";
+    const sameRetryWork = (now: string) => { if (retry && now !== retry) throw new RetryCancelled(); };
+    if (!retry && this.keepHandoff(card, run)) return;
     try { this.board.beginAutoReview(card.id, run.id); }
     catch { return; } // Another action changed the candidate before it could be claimed.
     let fingerprint = "", work = "", reviewedWork = "";
@@ -320,6 +329,8 @@ export class AutoReview {
     let reviewed: ReviewedWork | undefined;
     /** Whether the hand-off below comes from the work alone, so `keepHandoff` may reuse it; never a reviewer failure. */
     let fromWorkAlone = false;
+    /** Whether the reviewer gave a verdict. A review that stops before one may be queued again by a person. */
+    let verdictGiven = false;
     /** Why the approval may no longer act on its own: unattended review was turned off, or back on, during the review. */
     const settingsChanged = () => {
       const current = this.board.getBoard(repoBoard.id);
@@ -345,7 +356,7 @@ export class AutoReview {
       const pullRequests = this.board.integrationFor(card.repo) === "github-pr";
       // The main this review judges the work against, pinned for the whole review: the merge, the diff and its limits,
       // the personas and the recorded base all use it.
-      const onMain = await this.onCurrentMain(card, run, worktree, pullRequests);
+      const onMain = await this.onCurrentMain(card, run, worktree, pullRequests, !!retry);
       let verdict: ReviewerVerdict;
       if (onMain.conflict) {
         // Decided before the diff's own checks: work that cannot merge goes back whatever else is in it. Nothing
@@ -356,6 +367,7 @@ export class AutoReview {
       } else {
         const diff = this.integration.reviewSummary(card, needsPatchSize(repoBoard), onMain.main);
         fingerprint = diff.fingerprint;
+        sameRetryWork(fingerprint);
         work = diff.work;
         // Brought up to date, the work's base is the pinned main itself.
         reviewed = { base: diff.base, tree: diff.tree };
@@ -372,12 +384,14 @@ export class AutoReview {
         const prompt = reviewerPrompt(card, promptDiff(diff.paths, diff.base), evidence, pullRequests, personaPaths(worktree, onMain.main), { name: onMain.name, sha: onMain.main });
         // The card can leave Review while Git runs or the earlier review is read; a reviewer must not start on it then.
         this.assertStillReviewing(card, run);
+        if (retry) sameRetryWork(this.currentFingerprint(card.id));
         this.board.setAutoReviewProgress(run.id, "The reviewer agent is reading the diff and running checks…");
         try {
           const stream = await this.review(prompt, card.repo, worktree, run.id, piModelArgs(this.board.agentModelFor(card.repo, "review")));
           verdict = reviewerVerdict(stream);
         } catch (error) { throw new ReviewerError(error instanceof Error ? error.message : String(error)); }
       }
+      verdictGiven = true;
       const latest = this.board.getCard(card.id);
       if (!latest || latest.title !== card.title || latest.body !== card.body) throw new PublicReviewError("Card changed during agent review");
       stillSameWork(latest, "agent review");
@@ -424,7 +438,8 @@ export class AutoReview {
       // which merges without a second Approve when it changed only the conflicting files.
       if (!pullRequests || !this.openPullRequest) {
         this.board.finishAutoReview(run.id, "approved", verdict.reason, fingerprint, undefined, "", { ...checks, work });
-        if (!pullRequests && await this.integration.mergeRepairedConflict(latest, fingerprint, verdict.humanChecks ?? [], () => settingsChanged().toLowerCase())) this.board.markAutoReviewMerged(run.id);
+        if (retry && repair) this.board.takeRepairMerge(card.id);
+        if (!retry && !pullRequests && await this.integration.mergeRepairedConflict(latest, fingerprint, verdict.humanChecks ?? [], () => settingsChanged().toLowerCase())) this.board.markAutoReviewMerged(run.id);
         return;
       }
       // A card it depends on merged during this review, so the approved tree is on an old main. The next tick brings
@@ -445,13 +460,17 @@ export class AutoReview {
         this.board.finishAutoReview(run.id, "needs_human", `Agent approved, but the push did not reach a pull request (the pre-push hook may have sent it back to the implementer): ${verdict.reason}`, fingerprint, undefined, "", checks);
       }
     } catch (error) {
+      if (error instanceof RetryCancelled || (retry && !fingerprint && !(error instanceof ReviewWithdrawn))) {
+        this.board.cancelReviewAgain(card.id, run.id);
+        return;
+      }
       if (error instanceof ReviewWithdrawn) { this.board.finishAutoReview(run.id, "needs_human", error.message, fingerprint); return; }
       // Git's own output stays in the local details, which `finishAutoReview` redacts before shortening.
       const reason = error instanceof CatchUpGitError ? `${error.message}: ${error.detail}` : error instanceof Error ? error.message : "Unknown auto-review failure";
       // Reviewer stderr can hold secrets, so the public pull request note never carries it. Only errors Topiary wrote
       // for this purpose are published; push, hook, git and reviewer failures stay local.
       const publicReason = error instanceof PublicReviewError ? reason : error instanceof ReviewerError ? "the agent reviewer failed or gave no usable verdict" : "Topiary hit an error; see the card's auto-review details";
-      this.board.finishAutoReview(run.id, "needs_human", reason, fingerprint, undefined, `The agent review stopped before a verdict: ${publicReason}`, { humanChecks: approvedChecks, reviewed, reviewedWork: fromWorkAlone ? reviewedWork : "" });
+      this.board.finishAutoReview(run.id, "needs_human", reason, fingerprint, undefined, `The agent review stopped before a verdict: ${publicReason}`, { humanChecks: approvedChecks, reviewed, noVerdict: !verdictGiven && !(error instanceof PublicReviewError), reviewedWork: fromWorkAlone ? reviewedWork : "" });
       console.error(`Auto-review left card ${card.id} for a human: ${reason}`);
     }
   }
@@ -463,7 +482,7 @@ export class AutoReview {
    * the card's, in Review, with this review running. Work that does not merge cleanly changes nothing and comes back as
    * `conflict`, a request for changes naming the files, never an approval.
    */
-  private async onCurrentMain(card: Card, run: Run, worktree: string, pullRequests: boolean): Promise<{ main: string; name: string; conflict?: ReviewerVerdict }> {
+  private async onCurrentMain(card: Card, run: Run, worktree: string, pullRequests: boolean, retry: boolean): Promise<{ main: string; name: string; conflict?: ReviewerVerdict }> {
     const name = pullRequests ? "origin/main" : "main", branch = `topiary/${card.id}`;
     this.board.setAutoReviewProgress(run.id, `Bringing the work up to date with ${name}…`);
     if (pullRequests) {
@@ -482,6 +501,11 @@ export class AutoReview {
     catch { throw new PublicReviewError(pullRequests ? "origin/main does not exist after fetching origin, so Topiary could not review the work against it" : "The repository has no local main branch, so Topiary could not review the work against it"); }
     const label = `${name} (${main.slice(0, 12)})`;
     const planned = await planCatchUp(worktree, main, branch);
+    // A manual retry must not change the work it was queued for to catch up with main.
+    if (retry && planned.outcome !== "current") {
+      if (planned.outcome === "ready") planned.plan.dispose();
+      throw new RetryCancelled();
+    }
     if (planned.outcome !== "ready") {
       this.assertStillReviewing(card, run);
       if (planned.outcome === "current") return { main, name };
@@ -514,6 +538,11 @@ export class AutoReview {
     const latest = this.board.getCard(card.id);
     if (latest?.status !== "review" || this.board.listRuns(card.id)[0]?.id !== run.id || this.board.getAutoReviewJob(run.id)?.state !== "running")
       throw new ReviewWithdrawn("The card left Review, or got a new attempt, while Topiary prepared its agent review; the review stopped before it changed anything");
+  }
+  /** The card's work fingerprint now, or "" when the card left Review or its worktree cannot be read: never the work a retry expects. */
+  private currentFingerprint(cardId: string): string {
+    const card = this.board.getCard(cardId);
+    try { return card ? this.integration.reviewFingerprint(card) : ""; } catch { return ""; }
   }
   /**
    * The agent reviewer's send-back of the last attempt before `run` that reached review, as the worker handed it to the

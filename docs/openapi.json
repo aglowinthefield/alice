@@ -6404,6 +6404,12 @@
                             },
                             "source": {
                               "type": "string"
+                            },
+                            "exactScope": {
+                              "type": "boolean"
+                            },
+                            "invalid": {
+                              "type": "string"
                             }
                           },
                           "required": [

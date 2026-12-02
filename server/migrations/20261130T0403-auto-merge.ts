@@ -1,11 +1,9 @@
 import type { DatabaseSync } from "node:sqlite";
+import { githubRepo } from "../github-url.js";
 
-// Merge automatically (delivery/I5). It is on for every board, new and existing, except silk-remix, whose operator
-// merges by hand. The runner runs this in one transaction, so an interrupted upgrade never leaves the column added
-// with silk-remix still on.
+// Identify existing boards by GitHub remote, not the name someone gave a local checkout.
 export default function autoMerge(db: DatabaseSync): void {
   db.exec(`ALTER TABLE boards ADD COLUMN autoMergeEnabled INTEGER NOT NULL DEFAULT 1;
-    UPDATE boards SET autoMergeEnabled=0 WHERE repo LIKE '%/silk-remix' OR repo LIKE '%\\silk-remix';
     -- The main commit whose failing checks paused automatic merging; empty when it is not paused.
     ALTER TABLE boards ADD COLUMN autoMergePausedSha TEXT NOT NULL DEFAULT '';
     -- The commit Topiary pushed for prPushedRunId, and a gh refusal as '<head> <error>'.
@@ -13,4 +11,9 @@ export default function autoMerge(db: DatabaseSync): void {
     ALTER TABLE cards ADD COLUMN autoMergeRefusal TEXT;
     -- The Git tree the agent reviewer approved; empty for any other verdict.
     ALTER TABLE auto_review_jobs ADD COLUMN approvedTree TEXT NOT NULL DEFAULT '';`);
+  const hold = db.prepare("UPDATE boards SET autoMergeEnabled=0 WHERE id=?");
+  for (const board of db.prepare("SELECT id, remoteUrl FROM boards").all()) {
+    const repo = githubRepo(String(board.remoteUrl))?.toLowerCase();
+    if (!repo || repo === "silkcx/silk-remix") hold.run(board.id);
+  }
 }

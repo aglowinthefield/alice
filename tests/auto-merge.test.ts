@@ -439,7 +439,7 @@ test("auto-merge: rolling main back to an older green commit does not resume mer
   } finally { f.cleanup(); }
 });
 
-test("auto-merge: Merge automatically is on for new boards, and its migration turns it on for every existing board but silk-remix", () => {
+test("auto-merge: Merge automatically is on for new boards, and its migration keeps Silk and unidentified remotes off regardless of checkout name", () => {
   const f = fixture();
   try {
     assert.equal(f.repoBoard.autoMergeEnabled, true);
@@ -447,10 +447,13 @@ test("auto-merge: Merge automatically is on for new boards, and its migration tu
     const handle = new DatabaseSync(path);
     try {
       migrate(handle, migrations.filter(item => item.name < name));
-      handle.prepare("INSERT INTO boards(id, repo) VALUES ('widgets', ?), ('remix', ?)").run(f.repo, f.upstream.replace(/upstream$/, "silk-remix"));
+      const insert = handle.prepare("INSERT INTO boards(id, repo, remoteUrl) VALUES (?, ?, ?)");
+      insert.run("remix", f.repo, "git@github.com:SilkCX/silk-remix.git");
+      insert.run("widgets", f.upstream.replace(/upstream$/, "silk-remix"), "https://github.com/acme/widgets");
+      insert.run("unknown", f.upstream, "");
       migrate(handle);
       const rows = handle.prepare("SELECT id, autoMergeEnabled, autoMergePausedSha FROM boards ORDER BY id").all();
-      assert.deepEqual(rows.map(row => ({ ...row })), [{ id: "remix", autoMergeEnabled: 0, autoMergePausedSha: "" }, { id: "widgets", autoMergeEnabled: 1, autoMergePausedSha: "" }]);
+      assert.deepEqual(rows.map(row => ({ ...row })), [{ id: "remix", autoMergeEnabled: 0, autoMergePausedSha: "" }, { id: "unknown", autoMergeEnabled: 0, autoMergePausedSha: "" }, { id: "widgets", autoMergeEnabled: 1, autoMergePausedSha: "" }]);
     } finally { handle.close(); }
   } finally { f.cleanup(); }
 });

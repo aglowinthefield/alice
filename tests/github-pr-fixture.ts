@@ -240,12 +240,25 @@ export async function waitFor(predicate: () => boolean) {
   }
 }
 
+/** A run finishing is a board event, not a property of how fast the host runs its Git and Pi child processes. */
+export async function waitForRun(board: Board, runId: string) {
+  if (board.getRun(runId)?.status !== "running") return;
+  await new Promise<void>((resolve, reject) => {
+    // A missing event is itself a failure; this is not a wait for a fixed duration.
+    const timeout = setTimeout(() => reject(new Error(`Timed out waiting for run ${runId}: ${JSON.stringify(board.getRun(runId))}`)), 30_000);
+    timeout.unref();
+    board.onRun((event, run) => {
+      if (event === "finished" && run.id === runId) { clearTimeout(timeout); resolve(); }
+    });
+  });
+}
+
 /** Runs the fake Pi on a new card so it reaches Review with an uncommitted feature.txt. */
 export async function reviewedCard(f: Fixture, title = "Add feature") {
   const card = f.board.createCard({ title, body: "Card body text.", repo: f.repo });
   f.board.setStatus(card.id, "ready");
   const run = new Worker(f.board, f.data, f.fakePi).start(f.board.getCard(card.id)!);
-  await waitFor(() => f.board.getRun(run.id)?.status !== "running");
+  await waitForRun(f.board, run.id);
   assert.equal(f.board.getRun(run.id)?.status, "review", f.board.getRun(run.id)?.error ?? "");
   return f.board.getCard(card.id)!;
 }

@@ -669,9 +669,9 @@ test("stopping a run during Worktrunk pre-start hooks fails it without starting 
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("a local-mode card worktree starts from origin/main when local main is behind it, and from main when ahead", async () => {
+test("a local-mode card worktree starts from local main, whatever the checkout has checked out, and a missing main fails the run", async () => {
   const dir = mkdtempSync(join(tmpdir(), "topiary-worker-"));
-  const repo = join(dir, "repo"), remote = join(dir, "origin.git"), other = join(dir, "other"), fakePi = join(dir, "pi-fake");
+  const repo = join(dir, "repo"), fakePi = join(dir, "pi-fake"), ran = join(dir, "pi-ran");
   const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();
   const commit = (cwd: string, file: string) => {
     writeFileSync(join(cwd, file), `${file}\n`);
@@ -681,36 +681,26 @@ test("a local-mode card worktree starts from origin/main when local main is behi
   try {
     execFileSync("git", ["init", "-q", "-b", "main", repo]);
     commit(repo, "README.md");
-    execFileSync("git", ["init", "-q", "--bare", "-b", "main", remote]);
-    git(repo, "remote", "add", "origin", remote);
-    git(repo, "push", "-q", "origin", "main");
-    execFileSync("git", ["clone", "-q", remote, other]);
-    commit(other, "upstream.txt");
-    git(other, "push", "-q", "origin", "main");
-    writeFileSync(fakePi, "#!/bin/sh\nexit 0\n");
+    const main = git(repo, "rev-parse", "main");
+    // The operator's checkout is on another branch with work main does not have.
+    git(repo, "checkout", "-q", "-b", "scratch");
+    commit(repo, "scratch.txt");
+    writeFileSync(fakePi, `#!/bin/sh\ntouch '${ran}'\nexit 0\n`);
     chmodSync(fakePi, 0o755);
     const board = new Board(join(dir, "board.sqlite")), data = join(dir, "data"), worker = new Worker(board, data, fakePi);
-    const behind = board.createCard({ title: "Behind", body: "", repo });
-    board.setStatus(behind.id, "ready");
-    const first = worker.start(board.getCard(behind.id)!);
-    assert.equal(git(join(data, "worktrees", behind.id), "rev-parse", "HEAD"), git(other, "rev-parse", "HEAD"), "starts from fetched origin/main");
+    const card = board.createCard({ title: "On main", body: "", repo });
+    board.setStatus(card.id, "ready");
+    const first = worker.start(board.getCard(card.id)!);
+    assert.equal(git(join(data, "worktrees", card.id), "rev-parse", "HEAD"), main, "starts from local main, not the checked-out branch");
     await waitFor(() => board.getRun(first.id)?.status !== "running");
+    rmSync(ran);
 
-    git(repo, "merge", "-q", "--ff-only", "origin/main");
-    commit(repo, "local.txt");
-    const ahead = board.createCard({ title: "Ahead", body: "", repo });
-    board.setStatus(ahead.id, "ready");
-    const second = worker.start(board.getCard(ahead.id)!);
-    assert.equal(git(join(data, "worktrees", ahead.id), "rev-parse", "HEAD"), git(repo, "rev-parse", "main"), "keeps unpushed local commits");
-    await waitFor(() => board.getRun(second.id)?.status !== "running");
-
-    git(repo, "remote", "set-url", "origin", join(dir, "missing.git"));
-    const offline = board.createCard({ title: "Offline", body: "", repo });
-    board.setStatus(offline.id, "ready");
-    const third = worker.start(board.getCard(offline.id)!);
-    assert.equal(git(join(data, "worktrees", offline.id), "rev-parse", "HEAD"), git(repo, "rev-parse", "main"));
-    assert.match(board.getRun(third.id)!.output, /git fetch origin failed/);
-    await waitFor(() => board.getRun(third.id)?.status !== "running");
+    // Without a main there is nothing to start the attempt on, so it fails before Pi starts.
+    git(repo, "branch", "-D", "main");
+    const second = worker.start(board.getCard(card.id)!);
+    assert.equal(second.status, "failed");
+    assert.match(second.error ?? "", /The repository has no local main branch/);
+    assert.equal(existsSync(ran), false, "Pi never started");
     board.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
@@ -1290,7 +1280,7 @@ test("the wrap-up extension steers only a busy session, once per message, so it 
 });
 
 for (const mode of ["local", "github-pr"] as const) {
-  test(`Run again on current main on a ${mode} board authorizes the card-branch update and nothing beyond it`, async () => {
+  test(`a Run again that Topiary cannot bring onto current main on a ${mode} board authorizes the card-branch update and nothing beyond it`, async () => {
     const dir = mkdtempSync(join(tmpdir(), "topiary-worker-"));
     const repo = join(dir, "repo"), remote = join(dir, "origin.git"), data = join(dir, "data"), fakePi = join(dir, "pi-fake"), promptFile = join(dir, "prompt.txt");
     const git = (...args: string[]) => execFileSync("git", ["-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", ...args], { encoding: "utf8" }).trim();
@@ -1313,20 +1303,27 @@ for (const mode of ["local", "github-pr"] as const) {
       await waitFor(() => board.getRun(first.id)?.status === "review");
       const plain = readFileSync(promptFile, "utf8");
       assert.match(plain, /Do not stage, commit, push, create a PR, merge, deploy, or post externally/, "an ordinary run keeps the blanket ban");
-      writeFileSync(join(repo, "NEW.md"), "main moved\n");
-      git("add", "NEW.md");
+      // The card's uncommitted work and main both change README.md, so Topiary cannot merge them itself.
+      const worktree = join(data, "worktrees", card.id), head = execFileSync("git", ["-C", worktree, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+      writeFileSync(join(worktree, "README.md"), "card edit\n");
+      writeFileSync(join(repo, "README.md"), "main moved\n");
+      git("add", "README.md");
       git("commit", "-qm", "main moves on");
       git("push", "-q", "origin", "main");
       const tip = git("rev-parse", "main");
-      const again = worker.start(board.getCard(card.id)!, "manual", "on current main", undefined, true, true);
+      const again = worker.start(board.getCard(card.id)!, "manual", "", undefined, true);
       await waitFor(() => board.getRun(again.id)?.status === "review");
       const prompt = readFileSync(promptFile, "utf8");
-      assert.ok(prompt.startsWith(`Task from Topiary card ${card.id}: Stale work\n\nKeep it working\n\nThis card sat in Review long enough`), "the catch-up task comes straight after the card");
+      assert.ok(prompt.startsWith(`Task from Topiary card ${card.id}: Stale work\n\nKeep it working\n\n${mode === "github-pr" ? "origin/main" : "The local `main`"} (${tip}) has moved past`), "the catch-up task comes straight after the card");
+      assert.match(prompt, /merging it conflicts in README\.md/);
+      assert.equal(readFileSync(join(worktree, "README.md"), "utf8"), "card edit\n", "the card's work is untouched");
+      assert.equal(execFileSync("git", ["-C", worktree, "rev-parse", "HEAD"], { encoding: "utf8" }).trim(), head, "the branch did not move");
       assert.ok(prompt.includes(`(${tip})`), "names the main tip to catch up with");
       assert.doesNotMatch(prompt, /Do not stage, commit/, "no rule contradicts the update it asks for");
       assert.match(prompt, /Do not change main, push, create a PR, deploy, or post externally\./);
       if (mode === "github-pr") {
         assert.match(prompt, /merge origin\/main into the card branch and commit the merge there/);
+        assert.match(prompt, /stash it first/);
         assert.match(prompt, /authorized to merge origin\/main into the card branch and to stage and commit that merge, and your fixes on top of it, on the card branch only/);
         assert.match(prompt, /pre-push hook/);
       } else {
@@ -1529,6 +1526,27 @@ test("the attempt after a run timeout continues the same Pi session with a conti
     assert.doesNotMatch(resumed.prompt, /Add the flag|Task from Topiary card/, "the session already holds the task");
     assert.match(f.board.getRun(next.id)!.output, /Continuing attempt 1's Pi session/);
     assert.ok(f.board.listCardEvents(f.card.id).some(event => /Attempt 2 started continuing attempt 1's session after its run timeout/.test(event.reason)));
+  } finally { f.cleanup(); }
+});
+
+test("a continued session whose branch Topiary could not bring onto the newly moved main gets the instructions and the rules for it", async () => {
+  const f = timeoutFixture(["hang", "ok"]);
+  try {
+    const first = await f.timeOut();
+    const repo = join(f.dir, "repo"), worktree = join(f.dir, "data", "worktrees", f.card.id);
+    writeFileSync(join(worktree, "README.md"), "the card's edit\n");
+    writeFileSync(join(repo, "README.md"), "main's edit\n");
+    execFileSync("git", ["-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qam", "main moves"]);
+    const tip = execFileSync("git", ["-C", repo, "rev-parse", "main"], { encoding: "utf8" }).trim();
+    const next = f.worker.start(f.board.getCard(f.card.id)!);
+    await waitFor(() => f.settled());
+    assert.equal(f.board.getRun(next.id)!.status, "review");
+    const [, resumed] = f.called();
+    assert.equal(resumed.resumed, true);
+    assert.ok(resumed.prompt.startsWith(continuationMessage(first)), resumed.prompt);
+    assert.match(resumed.prompt, new RegExp(`The local \`main\` \\(${tip}\\) has moved past this card's branch, and Topiary could not bring the worktree up to date itself: merging it conflicts in README\\.md`));
+    assert.match(resumed.prompt, /these rules replace the earlier ban on staging, committing and merging: .*rebase or merge local `main` into the card branch/s);
+    assert.equal(readFileSync(join(worktree, "README.md"), "utf8"), "the card's edit\n", "the card's work is untouched");
   } finally { f.cleanup(); }
 });
 

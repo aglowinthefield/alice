@@ -328,10 +328,22 @@ export const autoReviewJob = z
     reviewedBase: z.string(),
     approvedTree: z.string(),
     reviewedTree: z.string(),
+    /** 1 when the reviewer stopped before a verdict and Topiary did not refuse the work itself; see `Board.reviewAgainJob`. */
+    noVerdict: z.number(),
+    /** JSON `StoppedReview` (server/board.ts): the review a person's Review again repeats, until the retry finishes or is cancelled; empty otherwise. */
+    retry: z.string(),
     ...usageFields,
   })
   .meta({ id: "AutoReviewJob" });
 export type AutoReviewJob = z.infer<typeof autoReviewJob>;
+/** A card's agent review as its list serves it. */
+export const autoReviewEntry = autoReviewJob
+  .extend({
+    /** True on the latest review when it stopped without a verdict and the work is unchanged since: Review again queues another. */
+    reviewAgain: z.boolean(),
+  })
+  .meta({ id: "AutoReviewEntry" });
+export type AutoReviewEntry = z.infer<typeof autoReviewEntry>;
 export const mergeFailure = z.strictObject({
   cardId: z.string(),
   files: z.array(z.string()),

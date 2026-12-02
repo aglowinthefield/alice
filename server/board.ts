@@ -100,6 +100,8 @@ export type Approval = { cardId: string; runId: string; candidate: string; prepa
  * the changes a request_changes verdict asked for, and how many follow-up key indexes the run has handed out.
  */
 export type VerdictContext = { reviewed: { base: string; tree: string }; followUps?: FollowUp[]; requests?: { path: string; line?: number; comment: string }[]; followUpsIssued?: number };
+/** A review that stopped without a verdict, as a queued Review again keeps it: the work it saw, and what to restore if the retry is cancelled. */
+export type StoppedReview = { fingerprint: string; details: string; startedAt: string; finishedAt: string | null };
 export { conflictHotspotDays, type ConflictHotspot };
 // Conflict events older than this are pruned; only the hotspot window reads them.
 const conflictEventRetentionDays = 30;
@@ -202,6 +204,7 @@ export class Board {
   private pendingOutput = new Map<string, string>();
   /** Cards whose pull request GitHub sync is merging right now. No run starts on one meanwhile (runs/I1). */
   private merging = new Set<string>();
+  private readonly approvingPullRequests = new Set<string>();
   constructor(path: string) {
     this.db = new DatabaseSync(path);
     this.db.exec("PRAGMA journal_mode = WAL");
@@ -253,7 +256,7 @@ export class Board {
     // A review cut off by a restart goes back in the queue once. A second interruption is left for a person, so a
     // review that keeps taking the server down cannot loop.
     this.db.prepare(`UPDATE auto_review_jobs SET state='needs_human', finishedAt=?, interruptions=interruptions+1,
-      requeued=CASE WHEN interruptions=0 THEN 1 ELSE 0 END,
+      requeued=CASE WHEN interruptions=0 THEN 1 ELSE 0 END, retry=CASE WHEN interruptions=0 THEN retry ELSE '' END,
       details=CASE WHEN interruptions=0 THEN 'Server restarted during agent review; it will be reviewed again'
         ELSE 'Server restarted during agent review twice; inspect manually' END WHERE state='running'`).run(now());
   }
@@ -595,8 +598,11 @@ export class Board {
   listPullRequestCards(repo: string): Card[] {
     return this.listCards(repo).filter(card => card.attempts > 0 && (card.status === "review" || (card.status === "failed" && card.prNumber !== null)));
   }
-  /** The PR merged and its merge commit is on origin/main: the card is Done. */
-  recordPullRequestMerge(cardId: string, candidate: string, mergeCommit: string): Card {
+  /**
+   * The PR merged and its merge commit is on origin/main: the card is Done. With `cleanup`, the caller is about to
+   * remove the worktree and branch, and the card cannot be reopened (or so run again) until it calls `endCleanup`.
+   */
+  recordPullRequestMerge(cardId: string, candidate: string, mergeCommit: string, cleanup: boolean): Card {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const card = this.getCard(cardId), run = this.listRuns(cardId)[0];
@@ -607,9 +613,12 @@ export class Board {
       this.explain(cardId, `Pull request #${card.prNumber ?? "?"} merged; ${mergeCommit.slice(0, 7)} is on origin/main`);
       this.clearMergeFailure(cardId);
       this.db.exec("COMMIT");
+      if (cleanup) this.cleaningUp.add(cardId);
       return this.getCard(cardId)!;
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
   }
+  /** The merged card's worktree and branch are removed, or removal gave up: it can be reopened again. */
+  endCleanup(cardId: string): void { this.cleaningUp.delete(cardId); }
   /** Done cards on this board that Topiary merged into local main (`approvals.merged=1`), with the approved candidate. */
   listLocalMerges(repo: string): { card: Card; candidate: string }[] {
     const rows = this.db.prepare(`SELECT approvals.cardId, approvals.candidate FROM approvals JOIN cards ON cards.id=approvals.cardId
@@ -989,19 +998,76 @@ export class Board {
    * Topiary changed a Review card's work itself (brought it up to date with main), so a finished agent review of the
    * old work no longer counts and the card goes back in the queue. Returns whether an agent review is now waiting.
    * A card out of reviewer send-backs whose own changes stayed the same keeps its hand-off there; see `AutoReview.keepHandoff`.
+   * It replaces a person's Review again still waiting: the new work is reviewed whatever the retry expected.
    */
   requeueAutoReview(cardId: string, runId: string): boolean {
     const card = this.getCard(cardId), run = this.getRun(runId), repoBoard = card && this.boardForRepo(card.repo);
     if (!repoBoard?.autoReviewEnabled || !run) return false;
     // The checklist belongs to the review that no longer counts, so a save made on it before now is refused.
-    this.db.prepare("UPDATE auto_review_jobs SET requeued=1, humanChecksRevision=humanChecksRevision+1, humanChecksGeneration=humanChecksGeneration+1 WHERE runId=? AND state!='running'").run(runId);
+    this.db.prepare("UPDATE auto_review_jobs SET requeued=1, retry='', humanChecksRevision=humanChecksRevision+1, humanChecksGeneration=humanChecksGeneration+1 WHERE runId=? AND state!='running'").run(runId);
     return this.awaitsAutoReview(repoBoard, cardId, run);
+  }
+  /**
+   * The latest run's agent review when it stopped without a verdict and a person may queue the same run for another,
+   * under the board's usual review queue. The caller still checks the work is unchanged since: the job's fingerprint
+   * against the worktree's.
+   */
+  reviewAgainJob(cardId: string): AutoReviewJob | undefined {
+    const card = this.getCard(cardId), run = this.listRuns(cardId)[0], repoBoard = card && this.boardForRepo(card.repo);
+    if (card?.status !== "review" || !run || !repoBoard) return undefined;
+    const job = this.getAutoReviewJob(run.id);
+    if (job?.state !== "needs_human" || job.noVerdict !== 1 || job.requeued !== 0 || !job.fingerprint) return undefined;
+    return this.reviewable(repoBoard, cardId, run) ? job : undefined;
+  }
+  /**
+   * Queues `reviewAgainJob`'s review again, for the work that review saw. One write sets the queue flag and keeps the
+   * stopped review in `retry`, so no crash can leave a retry that is not bound to that work (see `AutoReview.process`).
+   * The auto-review tick starts it when the board has a free reviewer slot.
+   */
+  reviewAgain(cardId: string, runId: string): void {
+    const job = this.reviewAgainJob(cardId), stopped: StoppedReview | undefined = job && { fingerprint: job.fingerprint, details: job.details, startedAt: job.startedAt, finishedAt: job.finishedAt };
+    // The checklist belongs to the stopped review, so a save made on it before now is refused, as on any requeue.
+    const queued = !!stopped && job?.runId === runId && this.db.prepare(`UPDATE auto_review_jobs SET requeued=1, retry=?, humanChecksRevision=humanChecksRevision+1, humanChecksGeneration=humanChecksGeneration+1
+      WHERE runId=? AND cardId=? AND state='needs_human' AND requeued=0 AND noVerdict=1 AND fingerprint=?`).run(JSON.stringify(stopped), runId, cardId, stopped.fingerprint).changes === 1;
+    if (!queued) throw new Error("Only a Review card whose latest agent review stopped without a verdict, on work unchanged since, can be reviewed again");
+    this.noteCard(cardId, `Queued another agent review of attempt ${this.getRun(runId)?.attempt ?? "?"}, since the last one stopped without a verdict.`);
+  }
+  /** The stopped review a person's Review again on `runId` repeats, while that retry is queued or starting. */
+  queuedRetry(runId: string): StoppedReview | undefined {
+    const retry = this.getAutoReviewJob(runId)?.retry;
+    return retry ? JSON.parse(retry) as StoppedReview : undefined;
+  }
+  /**
+   * Cancels a person's Review again whose work changed before the reviewer started, whether it still waits or was just
+   * claimed: the job goes back to the stopped review it repeats, with that review's details and fingerprint, so the
+   * card returns to its hand-off and Review again comes back if the work does. False when no such retry exists.
+   */
+  cancelReviewAgain(cardId: string, runId: string): boolean {
+    const job = this.getAutoReviewJob(runId), stopped = this.queuedRetry(runId);
+    if (job?.cardId !== cardId || !stopped || (job.state !== "running" && !(job.state === "needs_human" && job.requeued === 1))) return false;
+    const cancelled = this.db.prepare(`UPDATE auto_review_jobs SET state='needs_human', requeued=0, retry='', noVerdict=1, fingerprint=?, details=?, startedAt=?, finishedAt=?,
+      humanChecks='', humanChecksTicked='', humanChecksRevision=humanChecksRevision+1, humanChecksGeneration=humanChecksGeneration+1 WHERE runId=? AND retry=?`)
+      .run(stopped.fingerprint, stopped.details, stopped.startedAt, stopped.finishedAt, runId, job.retry).changes === 1;
+    if (cancelled) this.noteCard(cardId, "Cancelled Review again: the work changed after it was queued, so the agent reviewer did not run. Review the changes yourself, or run the card again.");
+    return cancelled;
   }
   /** The run finished after auto-review was enabled and nothing (a person, an earlier job) has handled it yet. */
   private awaitsAutoReview(repoBoard: RepoBoard, cardId: string, run: Run): boolean {
+    return this.reviewable(repoBoard, cardId, run) && !(this.getAutoReviewJob(run.id)?.requeued === 0);
+  }
+  /** A human PR approval spans async GitHub checks. Claim the card before the first await. */
+  async withPullRequestApproval<T>(cardId: string, approve: () => Promise<T>): Promise<T> {
+    const run = this.listRuns(cardId)[0];
+    if (run && this.getAutoReviewJob(run.id)?.state === "running") throw new Error("Agent review is in progress; wait for its result");
+    if (this.approvingPullRequests.has(cardId)) throw new Error("Approval is already in progress");
+    this.approvingPullRequests.add(cardId);
+    try { return await approve(); } finally { this.approvingPullRequests.delete(cardId); }
+  }
+  /** `awaitsAutoReview` before its job is counted: whether an agent review of the run may be queued at all. */
+  private reviewable(repoBoard: RepoBoard, cardId: string, run: Run): boolean {
     return repoBoard.autoReviewEnabled &&
       run.status === "review" && !!run.finishedAt && !!repoBoard.autoReviewEnabledAt && run.finishedAt > repoBoard.autoReviewEnabledAt &&
-      !(this.getAutoReviewJob(run.id)?.requeued === 0) && !this.getApproval(cardId) && !this.getMergeFailure(cardId) &&
+      !this.approvingPullRequests.has(cardId) && !this.getApproval(cardId) && !this.getMergeFailure(cardId) &&
       !this.hasRequestedChanges(cardId, run.id) && !this.hasDraftReviewComments(cardId, run.id);
   }
   /** See `ReviewWait`. Anything this does not recognize as someone else's turn is the person's turn. */
@@ -1022,8 +1088,10 @@ export class Board {
   }
   private reviewWaitBesidesRerun(card: Omit<Card, "reviewWait" | "reviewQueue" | "reviewAction" | "startQueued" | "startQueuedForSlot">, repoBoard: RepoBoard, run: Run): ReviewWait | null {
     if (repoBoard.integration === "github-pr") {
-      // Before a pull request exists, an agent review in progress or queued is the agent's turn.
-      if (!card.prState && (this.getAutoReviewJob(run.id)?.state === "running" || this.awaitsAutoReview(repoBoard, card.id, run))) return "agent_review";
+      // Before a pull request exists, an agent review in progress or queued is the agent's turn, and so is a person's
+      // Review again on the hand-off PR opened for this run.
+      const retry = card.prState === "OPEN" && card.prPushedRunId === run.id && !!this.getAutoReviewJob(run.id)?.retry;
+      if ((!card.prState || retry) && (this.getAutoReviewJob(run.id)?.state === "running" || this.awaitsAutoReview(repoBoard, card.id, run))) return "agent_review";
       if (card.prState === "MERGED") return "github";
       // A PR opened for a reviewer handoff stays the person's turn until they act on it (a newer run replaces it).
       if (card.prState === "OPEN" && card.prPushedRunId === run.id && this.autoReviewHandoff(run.id) !== null) return null;
@@ -1132,7 +1200,7 @@ export class Board {
       // A requeued job keeps its row, so the interrupted attempt's spend and agent still count. A real review of a
       // reused hand-off counts as a review again.
       this.db.prepare(`INSERT INTO auto_review_jobs(cardId,runId,state,startedAt,inputTokens,outputTokens,cacheReadTokens,cacheWriteTokens,cost) VALUES (?,?,'running',?,0,0,0,0,0)
-        ON CONFLICT(runId) DO UPDATE SET state='running', details='', fingerprint='', work='', reviewedWork='', reusedFrom='', approvedTree='', humanChecks='', humanChecksTicked='', humanChecksRevision=humanChecksRevision+1, humanChecksGeneration=humanChecksGeneration+1, startedAt=excluded.startedAt, finishedAt=NULL, requeued=0 WHERE requeued=1`).run(cardId, runId, now());
+        ON CONFLICT(runId) DO UPDATE SET state='running', details='', fingerprint='', work='', reviewedWork='', reusedFrom='', approvedTree='', noVerdict=0, humanChecks='', humanChecksTicked='', humanChecksRevision=humanChecksRevision+1, humanChecksGeneration=humanChecksGeneration+1, startedAt=excluded.startedAt, finishedAt=NULL, requeued=0 WHERE requeued=1`).run(cardId, runId, now());
       this.db.exec("COMMIT");
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
   }
@@ -1141,10 +1209,10 @@ export class Board {
    * review without one (it failed, or the work changed under it) leaves the last verdict's in place for the next review.
    */
   finishAutoReview(runId: string, state: "needs_human" | "approved" | "merged" | "pull_request", details: string, fingerprint = "", changes?: { path: string; line?: number; comment: string }[], handoff = "",
-    { humanChecks, verdict, reviewedWork = "", work = "", approvedTree = "" }: { humanChecks?: string[]; verdict?: VerdictContext; reviewedWork?: string; work?: string; approvedTree?: string } = {}): void {
+    { humanChecks, verdict, reviewedWork = "", work = "", approvedTree = "", noVerdict = false }: { humanChecks?: string[]; verdict?: VerdictContext; reviewedWork?: string; work?: string; approvedTree?: string; noVerdict?: boolean } = {}): void {
     const context = verdict ? ", reviewedBase=?, reviewedTree=?, followUps=?, requests=?, followUpsIssued=MAX(followUpsIssued, ?)" : "";
-    this.db.prepare(`UPDATE auto_review_jobs SET state=?, details=?, fingerprint=?, work=?, finishedAt=?, changes=COALESCE(?, changes), handoff=?, humanChecks=?, humanChecksTicked='', humanChecksRevision=humanChecksRevision+1, humanChecksGeneration=humanChecksGeneration+1, reviewedWork=?, approvedTree=?${context} WHERE runId=? AND state='running'`)
-      .run(state, redact(details).slice(0, 4000), fingerprint, work, now(), changes ? JSON.stringify(redactValue(changes)) : null, redact(handoff), humanChecks?.length ? JSON.stringify(redactValue(humanChecks)) : "", reviewedWork, state === "approved" || state === "pull_request" ? approvedTree : "",
+    this.db.prepare(`UPDATE auto_review_jobs SET state=?, details=?, fingerprint=?, work=?, finishedAt=?, changes=COALESCE(?, changes), handoff=?, humanChecks=?, humanChecksTicked='', humanChecksRevision=humanChecksRevision+1, humanChecksGeneration=humanChecksGeneration+1, reviewedWork=?, approvedTree=?, noVerdict=?, retry=''${context} WHERE runId=? AND state='running'`)
+      .run(state, redact(details).slice(0, 4000), fingerprint, work, now(), changes ? JSON.stringify(redactValue(changes)) : null, redact(handoff), humanChecks?.length ? JSON.stringify(redactValue(humanChecks)) : "", reviewedWork, state === "approved" || state === "pull_request" ? approvedTree : "", noVerdict ? 1 : 0,
         ...(verdict ? [verdict.reviewed.base, verdict.reviewed.tree, verdict.followUps?.length ? JSON.stringify(redactValue(verdict.followUps)) : "", JSON.stringify(redactValue(verdict.requests ?? [])), verdict.followUpsIssued ?? 0] : []), runId);
   }
   /**
@@ -1156,7 +1224,7 @@ export class Board {
     try {
       const kept = this.listAutoReviewCandidates().some(item => item.card.id === cardId && item.run.id === runId) && (runId === fromRunId
         // The same run keeps its row, so its spend and ticked checks stay.
-        ? this.db.prepare("UPDATE auto_review_jobs SET fingerprint=?, requeued=0 WHERE runId=? AND requeued=1 AND state='needs_human'").run(fingerprint, runId).changes === 1
+        ? this.db.prepare("UPDATE auto_review_jobs SET fingerprint=?, requeued=0, retry='' WHERE runId=? AND requeued=1 AND state='needs_human'").run(fingerprint, runId).changes === 1
         // A new run gets a copy marked reused: it cost nothing, names no agent, asks for no rerun, and is not a review.
         : this.db.prepare(`INSERT OR IGNORE INTO auto_review_jobs(cardId,runId,state,details,fingerprint,startedAt,finishedAt,handoff,humanChecks,followUps,requests,reviewedBase,reviewedTree,reviewedWork,reusedFrom,inputTokens,outputTokens,cacheReadTokens,cacheWriteTokens,cost)
           SELECT cardId, ?, 'needs_human', details, ?, ?, ?, handoff, humanChecks, followUps, requests, reviewedBase, reviewedTree, reviewedWork, CASE WHEN reusedFrom<>'' THEN reusedFrom ELSE runId END, 0, 0, 0, 0, 0
@@ -1203,7 +1271,8 @@ export class Board {
   }
   /** The operator approved the PR opened for a handoff: the person has decided, so the handoff no longer waits. */
   resolveHandoff(runId: string): void {
-    this.db.prepare("UPDATE auto_review_jobs SET state='pull_request', approvedTree='', handoffPending=0 WHERE runId=? AND state='needs_human'").run(runId);
+    // The person's Approve decides instead of a Review again still waiting, so that retry never runs.
+    this.db.prepare("UPDATE auto_review_jobs SET state='pull_request', approvedTree='', noVerdict=0, handoffPending=0, requeued=0, retry='' WHERE runId=? AND state='needs_human'").run(runId);
   }
   /** Marks the handoff's findings comment on an existing pull request as not yet posted, or as posted. */
   setHandoffPending(runId: string, pending: boolean): void {
@@ -1452,6 +1521,7 @@ export class Board {
     expectCard(card, expected);
     if (card.status === "running" || card.status === "interrupted") throw new Error("Resolve the active or interrupted run first");
     if (card.status === "archived") throw new Error("Restore this archived card to Done first");
+    if (this.cleaningUp.has(id)) throw new Error("Topiary is removing this merged card's worktree and branch; reopen it once that finishes");
     if (this.getApproval(id)) throw new Error("Approval is in progress; retry Approve and merge into local main");
     if (status === "triage" && (card.status !== "ready" || this.listRuns(id).length)) throw new Error("Only unstarted Ready cards can move to Triage");
     if (status === "done" && this.listRuns(id).length) throw new Error("This card has run work, so Done needs Approve (to merge it) or Close without merging (`topiary close CARD_ID`), which keeps the work and can be reopened");
@@ -1793,6 +1863,7 @@ export class Board {
       if (card?.status !== "review" || run?.id !== runId || run.status !== "review" || approval?.candidate !== candidate || approval.runId !== runId) throw new Error("Approval state changed");
       this.db.prepare("UPDATE cards SET status='done', updatedAt=? WHERE id=?").run(now(), cardId);
       this.explain(cardId, `Attempt ${run.attempt} approved and merged into local main`);
+      this.db.prepare("UPDATE auto_review_jobs SET retry='', requeued=0 WHERE runId=? AND retry<>''").run(runId);
       this.db.prepare("UPDATE approvals SET merged=1 WHERE cardId=?").run(cardId);
       this.clearMergeFailure(cardId);
       this.db.prepare("DELETE FROM repair_merges WHERE cardId=?").run(cardId);
@@ -1970,6 +2041,11 @@ export class Board {
   }
   /** Listeners run after a run starts and after it finishes (review or failed). Their errors never reach the run. */
   private runListeners: ((event: "started" | "finished", run: Run) => void | Promise<void>)[] = [];
+  /**
+   * Done cards whose merged worktree and branch GitHub sync is removing (delivery/I3). A Done card runs again only
+   * after a reopen, and `setStatus` refuses that while the card is here. Graceful shutdown drains removal before unlocking the data directory.
+   */
+  private readonly cleaningUp = new Set<string>();
   onRun(listener: (event: "started" | "finished", run: Run) => void | Promise<void>): void { this.runListeners.push(listener); }
   private notifyRun(event: "started" | "finished", run: Run): void {
     const card = this.getCard(run.cardId);

@@ -183,7 +183,7 @@ function fixture() {
   // A run is reviewed only when it finishes after auto-review was turned on.
   mock.timers.tick(1000);
   // No send-back hook, so a request_changes verdict is handed to a person, as when a card is out of reruns.
-  const auto = new AutoReview(board, new Integration(board, data), piBin);
+  const integration = new Integration(board, data), auto = new AutoReview(board, integration, piBin);
   const card = board.createCard({ repo, title: criteriaCard.title, body: criteriaCard.body });
   const worktree = join(data, "worktrees", card.id);
   git(repo, "worktree", "add", "-qb", `topiary/${card.id}`, worktree, "HEAD");
@@ -200,7 +200,7 @@ function fixture() {
   };
   const run = attempt("schemas");
   return {
-    board, auto, card, run, attempt,
+    board, integration, auto, card, run, attempt,
     answer: (value: object | string) => writeFileSync(answer, settle(typeof value === "string" ? value : JSON.stringify(value))),
     prompts: () => readFileSync(prompts, "utf8").split("\n<<END>>\n").filter(Boolean),
     keys: (runId = run.id) => reviewerFollowUps(board.getAutoReviewJob(runId)!.followUps).map(item => `${item.key} ${item.title}`),
@@ -306,6 +306,30 @@ test("a failed re-review leaves the last verdict for the next one", () => withFi
   const third = item.prompts()[2];
   assert.match(third, /It requested these changes\.[^\n]*\n\[\{"path":"README\.md"/);
   assert.match(third, new RegExp(`git diff ${verdict.reviewedTree} `));
+}));
+
+test("Review again after an upgrade uses the earlier verdict, not the stopped review's tree", () => withFixture(async item => {
+  const asked = [{ path: "README.md", comment: "Add the contract test AC2 requires" }];
+  item.answer({ verdict: "request_changes", reason: "AC2 not met", changes: asked, followUps: [{ title: "Audit enums", body: "b" }] });
+  await item.auto.tick();
+  const earlier = item.board.getAutoReviewJob(item.run.id)!;
+  const next = item.attempt("added the test");
+  item.answer("no verdict");
+  await item.auto.tick();
+  // Before verdict history, even this failure stored the base and tree it inspected.
+  const current = item.board.getCard(item.card.id)!;
+  const diff = item.integration.reviewSummary(current, false);
+  item.board.sqlite.prepare("UPDATE auto_review_jobs SET reviewedBase=?, reviewedTree=? WHERE runId=?").run(diff.base, diff.tree, next.id);
+  history(item.board.sqlite);
+  await item.integration.reviewAgain(current);
+  const key = `follow-up:${item.run.id}:1`;
+  item.answer({ verdict: "approve", reason: "AC1 and AC2 met", followUps: [{ key, title: "Audit enums", body: "b" }] });
+  await item.auto.tick();
+  const prompt = item.prompts().at(-1)!;
+  assert.ok(prompt.includes(JSON.stringify(asked)));
+  assert.ok(prompt.includes(`git diff ${earlier.reviewedTree} ${diff.tree}`));
+  assert.deepEqual(item.keys(next.id), [`${key} Audit enums`]);
+  assert.equal(item.board.getAutoReviewJob(next.id)!.approvedTree, diff.tree);
 }));
 
 test("without criteria a reviewer cannot add unsolicited structured follow-ups", () => withFixture(async item => {

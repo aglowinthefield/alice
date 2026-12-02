@@ -2,6 +2,7 @@ import type { UsageFields } from "./usage.js";
 import type { Card, CardPriority, CardStatus } from "../shared/wire.js";
 import type {
   Attachment,
+  AutoReviewEntry,
   AutoReviewJob as AutoReviewJobWire,
   Chat as ChatWire,
   ChatLive,
@@ -110,6 +111,7 @@ export type AutoReviewJob = Pick<
       | "humanChecksGeneration"
     >
   > &
+  Partial<Pick<AutoReviewEntry, "reviewAgain">> &
   UsageFields;
 /** Settings as the API serves them (shared/api.ts); fields added after the first release are optional for older servers. */
 export type TopiarySettings = Pick<

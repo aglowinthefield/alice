@@ -25,6 +25,7 @@ topiary ready CARD_ID [--yes]
 topiary triage CARD_ID
 topiary start CARD_ID... --yes
 topiary recover CARD_ID --yes
+topiary review-again CARD_ID --yes
 topiary runs CARD_ID
 topiary conflicts
 topiary approve-approved [--yes]

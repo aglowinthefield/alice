@@ -4,6 +4,9 @@ import type { DatabaseSync } from "node:sqlite";
  * `requests = '[]'` means a verdict with no requests; an empty string means no recorded verdict.
  * Nothing here grants approval or changes the count of actual send-backs. */
 export default function reviewVerdictHistory(db: DatabaseSync): void {
+  // Review again binds to fingerprint. Older jobs also saved a tree for a stopped review, but that tree
+  // was never judged: it must not hide an earlier attempt's findings when the reviewer is retried.
+  db.exec("UPDATE auto_review_jobs SET reviewedBase='', reviewedTree='' WHERE noVerdict=1 AND requests='' AND changes=''");
   const save = db.prepare("UPDATE auto_review_jobs SET requests=?, reviewedBase=?, reviewedTree=? WHERE runId=?");
   for (const row of db.prepare("SELECT runId, state, changes, details, handoff, reviewedBase, reviewedTree, reviewedWork, work FROM auto_review_jobs WHERE requests=''").all()) {
     const details = String(row.details), handoff = String(row.handoff);

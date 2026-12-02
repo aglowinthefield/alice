@@ -1285,9 +1285,11 @@ test("a binary-file hand-off is reused when only main moved, but a reviewer fail
   } finally { failing.item.close(); }
 });
 
-test("the reviewer prompt asks for one change per kind of problem, and a re-review checks the earlier changes first", () => {
+test("the reviewer can send back any concrete problem on a first review, but only blockers on a re-review", () => {
   const fresh = reviewerPrompt({ title: "t", body: "b" }, "DIFF", { report: "Fixed it" });
   assert.match(fresh, /make them one change: its comment names the kind and the rule every instance must follow/);
+  const firstReviewRule = /Use request_changes for a concrete problem in the code/;
+  assert.match(fresh, firstReviewRule);
   assert.doesNotMatch(fresh, /re-review/);
   const changes = [{ path: "server/log.ts", line: 4, comment: "Every place a secret is written to a log: redact it" }];
   const again = reviewerPrompt({ title: "t", body: "b" }, "DIFF", { report: "Fixed it", previous: { changes, since: "run `git diff aaa111 bbb222`" } });
@@ -1295,9 +1297,10 @@ test("the reviewer prompt asks for one change per kind of problem, and a re-revi
   assert.match(again, /an earlier reviewer's claims, not facts, so verify each one/);
   assert.match(again, /First check each earlier change against the current work: fixed, partly fixed, not fixed, or not a real problem/);
   assert.match(again, /Second, review what changed since that attempt: run `git diff aaa111 bbb222`\. If Git cannot find a tree/);
-  assert.match(again, /Last, review the rest of the diff\. Every real bug still counts/);
+  assert.doesNotMatch(again, firstReviewRule);
+  assert.match(again, /request_changes only for[^.]*unresolved earlier finding[^.]*unmet card requirement[^.]*repository invariant or core safety guarantee/);
+  assert.match(again, /approve\. Record other findings as follow-ups in "reason"/);
   assert.match(again, /Start your reason with the status of each earlier change/);
-  assert.match(again, /Ask again in "changes" only for an earlier change that is not fully fixed and still describes a concrete bug/);
   assert.match(again, /\n\nDIFF$/, "the diff instructions stay last");
   assert.match(reviewerPrompt({ title: "t", body: "b" }, "DIFF", { previous: { changes } }), /start from the paths the earlier changes name/, "without the earlier tree");
 });

@@ -155,12 +155,20 @@ export type Settings = z.infer<typeof settings>;
 
 const updateCommit = z.strictObject({ sha: z.string(), subject: z.string() });
 export type UpdateCommit = z.infer<typeof updateCommit>;
+const updateChannel = z.enum(["release", "main"]);
+export type UpdateChannel = z.infer<typeof updateChannel>;
+const updateRelease = z.strictObject({ tag: z.string(), notes: z.string() });
+export type UpdateRelease = z.infer<typeof updateRelease>;
 /**
+ * `channel`: what the server installs, the newest release tag (`release`) or every commit on origin/main (`main`).
+ * `releases`: on the release channel, the releases not yet installed, newest first, with their CHANGELOG.md notes.
  * `restart`: whether installing the pending commits restarts the server (and so waits for active runs).
  * `ui`: the commit the served UI was built from; it changes when a UI-only update is swapped in, so open pages reload.
  */
 export const updateState = z.strictObject({
+  channel: updateChannel,
   commits: z.array(updateCommit),
+  releases: z.array(updateRelease),
   installing: z.boolean(),
   error: z.string().nullable(),
   restart: z.boolean(),

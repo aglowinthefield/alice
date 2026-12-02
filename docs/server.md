@@ -68,6 +68,7 @@ Then open `https://<machine>.<tailnet>.ts.net`. Add that name to `TOPIARY_ALLOWE
 `topiary service install` runs this checkout in the background: a systemd user service on Linux, or a launchd agent on macOS. It starts at login, restarts after a crash, and checks for updates every 2 minutes. It builds the UI first if `dist/` is missing. If the old service ran as Alice or Bakery, follow [Upgrading from Alice](upgrading-from-alice.md) first.
 
 - Settings go in `~/.config/topiary/topiary.env`. Install creates the file once with `TOPIARY_SERVE_UI=1` and `TOPIARY_HOST` (`--host`, default `127.0.0.1`) and never overwrites.
+- The service installs new releases. To follow every commit on `main` instead, set `TOPIARY_UPDATE_CHANNEL=main`. See [update channels](upgrading.md#a-service-updates-itself).
 - `topiary service restart` applies a changed env file. It waits for active runs to finish, as an update does.
 - `status` and `logs` show the server's state and its last 200 log lines. `stop` and `uninstall` end active runs at once, so they need `--yes`. Uninstall keeps the env file and the data directory.
 - On Linux the service starts at login. To start it at boot and keep it running after logout, run `loginctl enable-linger`; install says so when it is off.

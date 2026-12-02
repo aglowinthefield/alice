@@ -27,6 +27,7 @@ What this domain refuses. Each id is written in full as `server/I1` elsewhere. I
 - Each schema migration runs once, and a failed one stops startup (card ae5e6723, PR #116). A start copies the database to `backups/` and then runs every pending migration in one transaction, so a failure leaves the database as it was and the startup error names the copy (card acfb78cf).
 - Restoring a backup takes the data-directory lock, so it never replaces the database under a running server (card acfb78cf, extends I4).
 - Startup refuses a database whose `user_version` is above what the code knows, naming both versions, before any migration runs (card 61de31fe).
+- An install on the release channel moves `main` only to a commit that a stable `vX.Y.Z` tag points at, never to a commit on `origin/main` past it (card ad334eaf, `tests/update-channel.test.ts`).
 - Every API route is declared once in `server/contract.ts`, with its request and response schemas: the route table refuses a route missing from either side, `docs/openapi.json` is generated from it and the build fails when that file is stale, and `tests/contract.test.ts` checks every route's answers against it (card cf67c9dd).
 
 ## Standing questions

@@ -42,7 +42,7 @@ Besides Pi, the server runs these as your user:
 - **`wt`** ([Worktrunk](https://worktrunk.dev)), when installed: `wt hook pre-start` and `post-start` in each new worktree, `wt step rebase`, and `wt remove`. Those hooks run commands from the repository's `.config/wt.toml`. Set `TOPIARY_WT_BIN=` (empty) to skip them.
 - **`gh`**, for boards with a GitHub remote: reads (`gh api` for branch rules and protection, `gh pr list`, `gh pr view`, `gh run view --log-failed`, card PRs with their checks and comments over GraphQL) and writes (`gh pr create`, `gh pr comment`, `gh pr ready`, and a reaction on `/topiary` comments it acts on).
 - **`pi --list-models`**, to fill the model pickers.
-- **`scripts/update.sh`**, under `topiary service`: a `git fetch` of Topiary's own checkout every 2 minutes. Installing (fast-forward, `npm install`, and a UI build) runs on its own when every pending change is UI-only or nothing is running, and otherwise waits for **Update and restart** when the update needs a restart.
+- **`scripts/update.sh`**, under `topiary service`: a `git fetch` of Topiary's own checkout and its release tags every 2 minutes. Installing (a fast-forward to the newest release tag, or to `origin/main` with `TOPIARY_UPDATE_CHANNEL=main`, then `npm install` and a UI build) runs on its own when every pending change is UI-only or nothing is running, and otherwise waits for **Update and restart** when the update needs a restart.
 
 Topiary no longer runs a separate verification command. The agent reviewer runs the checks the repository's `AGENTS.md` and `CLAUDE.md` ask for, with all of its tools.
 

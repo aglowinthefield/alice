@@ -3,20 +3,33 @@ import { execFileSync } from "./blocking.js";
 import { cpSync, existsSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 
-// Updates for a hosted Topiary checkout. A timer fetches origin/main (scripts/update.sh); this lists what the fetch
-// brought in, plus anything merged into the checked-out main since the server started (approving a card merges it
-// locally), so the UI can show a changelog.
+// Updates for a hosted Topiary checkout. A timer fetches origin/main and the release tags (scripts/update.sh). The
+// update channel picks what to install from them: the newest release tag (`release`, the default), or origin/main
+// (`main`, opted into with TOPIARY_UPDATE_CHANNEL=main). This lists what that brings in, plus anything merged into
+// the checked-out main since the server started (approving a card merges it locally), so the UI can show a changelog,
+// and on the release channel each pending release's notes.
 // An update that touches only the browser UI swaps the new build in at once. Anything the server process runs (its
 // own files, the src modules it imports, dependencies, scripts) needs a restart, which the caller does after
 // draining active runs; the timer installs those only while nothing is running.
 
 export type { UpdateCommit, UpdateState } from "../shared/api.js";
-import type { UpdateCommit, UpdateState } from "../shared/api.js";
-type Install = () => Promise<void>;
+import type { UpdateChannel, UpdateCommit, UpdateRelease, UpdateState } from "../shared/api.js";
+/** Installs the update: fast-forwards main to `target` (a commit) unless it already contains it, then builds. */
+type Install = (target: string) => Promise<void>;
 
-/** Runs `scripts/update.sh install` (fast-forward, npm install, UI build into dist-next) in `root`. */
-export const installScript = (root: string): Install => () => new Promise((done, fail) => {
-  execFile("bash", ["scripts/update.sh", "install"], { cwd: root, timeout: 10 * 60_000, maxBuffer: 16 * 1024 * 1024 }, (error, _stdout, stderr) => {
+/** The channel TOPIARY_UPDATE_CHANNEL names: `main` opts in to every commit on origin/main, anything else follows releases. */
+export function updateChannel(value: string | undefined): UpdateChannel {
+  if (value === "main" || value === "release") return value;
+  if (value) console.warn(`TOPIARY_UPDATE_CHANNEL=${value} is not "release" or "main"; following releases.`);
+  return "release";
+}
+
+// A stable release tag. Pre-releases (v1.0.0-rc.1) are left out, as GitHub leaves them out of its latest release.
+const releaseTag = /^v\d+\.\d+\.\d+$/;
+
+/** Runs `scripts/update.sh install <target>` (fast-forward, npm install, UI build into dist-next) in `root`. */
+export const installScript = (root: string): Install => target => new Promise((done, fail) => {
+  execFile("bash", ["scripts/update.sh", "install", target], { cwd: root, timeout: 10 * 60_000, maxBuffer: 16 * 1024 * 1024 }, (error, _stdout, stderr) => {
     if (!error) return done();
     const detail = stderr.trim().split("\n").slice(-5).join("\n") || error.message;
     fail(new Error(detail));
@@ -25,6 +38,7 @@ export const installScript = (root: string): Install => () => new Promise((done,
 
 export class Updates {
   private commits: UpdateCommit[] = [];
+  private releases: UpdateRelease[] = [];
   private installing = false;
   private error: string | null = null;
   private restart = false;
@@ -39,6 +53,7 @@ export class Updates {
 
   constructor(
     private root: string,
+    private channel: UpdateChannel,
     private install: Install,
     private onInstalled: () => void,
     private onUiInstalled: () => void = () => promoteStagedUi(root, { keepOldAssets: true }),
@@ -48,19 +63,20 @@ export class Updates {
   }
 
   get state(): UpdateState {
-    return { commits: this.commits, installing: this.installing, error: this.error, restart: this.restart, ui: this.installedHead };
+    return { channel: this.channel, commits: this.commits, releases: this.releases, installing: this.installing, error: this.error, restart: this.restart, ui: this.installedHead };
   }
 
   /**
-   * Re-reads the pending commits: those on origin/main that the checked-out main lacks, and those merged into main
-   * since the server started. Only `main` checkouts update.
+   * Re-reads the pending commits: those on the channel's upstream that the checked-out main lacks, and those merged
+   * into main since the server started, plus the notes of each release not yet installed. Only `main` checkouts update.
    */
   refresh(): void {
     try {
-      if (this.git("updates.refresh.rev-parse", "rev-parse", "--abbrev-ref", "HEAD") !== "main") { this.commits = []; this.restart = false; return; }
-      // Newest first: what origin/main would bring in, then what was merged locally since startup. Merge commits are
+      if (this.git("updates.refresh.rev-parse", "rev-parse", "--abbrev-ref", "HEAD") !== "main") { this.commits = []; this.releases = []; this.restart = false; return; }
+      const upstream = this.upstream();
+      // Newest first: what the upstream would bring in, then what was merged locally since startup. Merge commits are
       // left out: approving a card adds a "Merge card:" commit on top of the card's own, which would list it twice.
-      const ranges = [this.originMain() && "HEAD..refs/remotes/origin/main", this.installedHead && `${this.installedHead}..HEAD`];
+      const ranges = [upstream && `HEAD..${upstream}`, this.installedHead && `${this.installedHead}..HEAD`];
       const log = ranges.filter((range): range is string => !!range).map(range => this.git("updates.refresh.log", "log", "--no-merges", "--format=%h%x09%s", range)).filter(Boolean).join("\n");
       // A reworked card lands one commit per attempt under the same subject; list it once, under the newest.
       const seen = new Set<string>();
@@ -71,10 +87,12 @@ export class Updates {
         seen.add(subject);
         return [{ sha, subject }];
       });
-      const targets = [this.originMain() && "refs/remotes/origin/main", "HEAD"].filter((ref): ref is string => !!ref);
+      this.releases = this.channel === "release" && upstream ? this.pendingReleases(upstream) : [];
+      const targets = [upstream, "HEAD"].filter((ref): ref is string => !!ref);
       this.restart = this.commits.length > 0 && targets.some(target => this.needsRestart(target));
     } catch (error) {
       this.commits = [];
+      this.releases = [];
       this.restart = false;
       console.warn(`Update check failed: ${error instanceof Error ? error.message : error}`);
     }
@@ -110,7 +128,9 @@ export class Updates {
 
   private async run(): Promise<void> {
     try {
-      await this.install();
+      // With no upstream yet (no release tag, or no fetched origin/main) only local merges are pending, so the
+      // install targets HEAD and just rebuilds.
+      await this.install(this.upstream() ?? "HEAD");
     } catch (error) {
       this.installing = false;
       this.error = error instanceof Error ? error.message : String(error);
@@ -145,10 +165,36 @@ export class Updates {
     return changed.some(path => !uiOnly(path, this.serverFiles));
   }
 
-  /** What an install would land on: the fetched origin/main and the checked-out HEAD. */
-  private target(): string { return `${this.originMain() ?? ""}:${this.revParse("updates.target.rev-parse", "HEAD") ?? ""}`; }
+  /** What an install would land on: the channel's upstream and the checked-out HEAD. */
+  private target(): string { return `${this.upstream() ?? ""}:${this.revParse("updates.target.rev-parse", "HEAD") ?? ""}`; }
 
-  private originMain(): string | null { return this.revParse("updates.originMain.rev-parse", "refs/remotes/origin/main"); }
+  /**
+   * The commit the channel installs: the fetched origin/main, or on the release channel the commit the newest release
+   * tag points at, so a release install never moves onto a commit no release tagged.
+   */
+  private upstream(): string | null {
+    if (this.channel === "main") return this.revParse("updates.upstream.rev-parse-main", "refs/remotes/origin/main");
+    const [newest] = this.releaseTags();
+    return newest ? this.revParse("updates.upstream.rev-parse-tag", `refs/tags/${newest}^{commit}`) : null;
+  }
+
+  /** Stable release tags, newest version first, narrowed by `git for-each-ref` filters. */
+  private releaseTags(...filters: string[]): string[] {
+    return this.git("updates.releaseTags.for-each-ref", "for-each-ref", "--sort=-v:refname", "--format=%(refname:strip=2)", ...filters, "refs/tags/v*")
+      .split("\n").filter(tag => releaseTag.test(tag));
+  }
+
+  /**
+   * The releases `upstream` brings that main lacks, newest first, each with its notes: the CHANGELOG.md section the
+   * release workflow publishes as the GitHub release (`scripts/release.mjs --notes`), read from the tag itself.
+   */
+  private pendingReleases(upstream: string): UpdateRelease[] {
+    return this.releaseTags(`--merged=${upstream}`, "--no-merged=HEAD").map(tag => {
+      let changelog = "";
+      try { changelog = this.git("updates.pendingReleases.show", "show", `refs/tags/${tag}:CHANGELOG.md`); } catch { /* a tag without a changelog has no notes */ }
+      return { tag, notes: changelogSection(changelog, tag.slice(1)) };
+    });
+  }
 
   private revParse(site: string, ref: string): string | null {
     try { return this.git(site, "rev-parse", "--verify", "-q", ref); } catch { return null; }
@@ -157,6 +203,18 @@ export class Updates {
   private git(site: string, ...args: string[]): string {
     return execFileSync(site, "git", ["-C", this.root, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
   }
+}
+
+/**
+ * The first CHANGELOG.md section headed with `version`, without its heading. It reads the format scripts/release.mjs
+ * writes, the same way its `--notes` does; tests/update-channel.test.ts checks the two agree.
+ */
+function changelogSection(changelog: string, version: string): string {
+  const lines = changelog.split("\n");
+  const start = lines.findIndex(line => line === `## ${version}` || line.startsWith(`## ${version} `));
+  if (start < 0) return "";
+  const end = lines.findIndex((line, index) => index > start && line.startsWith("## "));
+  return lines.slice(start + 1, end < 0 ? lines.length : end).join("\n").trim();
 }
 
 /**

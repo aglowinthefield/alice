@@ -86,6 +86,13 @@
                         {
                           "type": "object",
                           "properties": {
+                            "channel": {
+                              "type": "string",
+                              "enum": [
+                                "release",
+                                "main"
+                              ]
+                            },
                             "commits": {
                               "type": "array",
                               "items": {
@@ -101,6 +108,25 @@
                                 "required": [
                                   "sha",
                                   "subject"
+                                ],
+                                "additionalProperties": false
+                              }
+                            },
+                            "releases": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "properties": {
+                                  "tag": {
+                                    "type": "string"
+                                  },
+                                  "notes": {
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "tag",
+                                  "notes"
                                 ],
                                 "additionalProperties": false
                               }
@@ -125,7 +151,9 @@
                             }
                           },
                           "required": [
+                            "channel",
                             "commits",
+                            "releases",
                             "installing",
                             "error",
                             "restart",
@@ -356,6 +384,13 @@
                 "schema": {
                   "type": "object",
                   "properties": {
+                    "channel": {
+                      "type": "string",
+                      "enum": [
+                        "release",
+                        "main"
+                      ]
+                    },
                     "commits": {
                       "type": "array",
                       "items": {
@@ -371,6 +406,25 @@
                         "required": [
                           "sha",
                           "subject"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "releases": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "tag": {
+                            "type": "string"
+                          },
+                          "notes": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "tag",
+                          "notes"
                         ],
                         "additionalProperties": false
                       }
@@ -395,7 +449,9 @@
                     }
                   },
                   "required": [
+                    "channel",
                     "commits",
+                    "releases",
                     "installing",
                     "error",
                     "restart",

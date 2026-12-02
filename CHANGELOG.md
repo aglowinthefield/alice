@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A service installs releases, not every commit on `main`. The update check fetches the release tags and installs the newest `vX.Y.Z` tag, and the update notice shows that release's notes instead of commit subjects. To keep following `main`, set `TOPIARY_UPDATE_CHANNEL=main` in `~/.config/topiary/topiary.env` and run `topiary service restart`. **Settings > Updates** shows the channel.
+
 ## 0.2.0 - 2026-11-30
 
 Topiary's first tagged release. Later releases upgrade from this one. If you run Topiary from a checkout of `main`, read **Before you upgrade** first.

@@ -26,9 +26,16 @@ Then start the server again (`topiary service start` for a service) and upgrade.
 
 ## A service updates itself
 
-`topiary service install` checks for updates every 2 minutes by running `scripts/update.sh`, which only fetches `origin/main`. `npm start` on its own has no file watcher and never checks.
+`topiary service install` checks for updates every 2 minutes by running `scripts/update.sh`, which only fetches `origin/main` and the release tags. `npm start` on its own has no file watcher and never checks.
 
-When the fetch brings new commits, a notice in the bottom-left corner says how many and opens their subjects as a changelog. **Update and restart** runs `scripts/update.sh install`: it fast-forwards `main`, runs `npm install`, and builds the UI into `dist-next`.
+The server installs from one of two update channels, set with `TOPIARY_UPDATE_CHANNEL` in `~/.config/topiary/topiary.env`:
+
+- `release`, the default, follows the newest release: the highest `vX.Y.Z` tag. It never installs a commit on `main` that no release tagged, and it skips pre-release tags such as `v1.0.0-rc.1`.
+- `main` follows every commit on `origin/main`, for running Topiary ahead of its releases.
+
+**Settings > Updates** shows the channel. After changing it, run `topiary service restart`. Switching from `main` to `release` never moves a checkout back: it waits until a release newer than the checkout comes out.
+
+When the fetch brings a new release, a notice in the bottom-left corner names it and opens its release notes, the same `CHANGELOG.md` section its GitHub release shows. On the `main` channel the notice says how many commits are new and opens their subjects instead. **Update and restart** runs `scripts/update.sh install` with the commit to install: it fast-forwards `main` to it, runs `npm install`, and builds the UI into `dist-next`.
 
 The server then refuses new runs, pauses pickup, waits for active runs and the agent review to finish, and exits. Until then it keeps serving the UI that matches its own API. The service manager restarts it, and the new server moves `dist-next` over `dist`.
 

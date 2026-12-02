@@ -29,7 +29,7 @@ if (args[0] === "auth" && args[1] === "status") { console.log("Logged in to gith
 if (args[0] === "pr" && args[1] === "list") {
   const head = flag("--head");
   if (!head && fs.existsSync(path.join(dir, "list-fail"))) { console.error("HTTP 504: 504 Gateway Timeout (https://api.github.com/graphql)"); process.exit(1); }
-  console.log(JSON.stringify(prs.filter(pr => !head || pr.headRefName === head).reverse().map(pick)));
+  console.log(JSON.stringify(prs.filter(pr => (!head || pr.headRefName === head) && (flag("--state") !== "open" || pr.state === "OPEN")).reverse().map(pick)));
   process.exit(0);
 }
 if (args[0] === "pr" && args[1] === "view") {
@@ -50,14 +50,14 @@ if (args[0] === "pr" && args[1] === "ready") {
   if (pr) pr.isDraft = false;
   fs.writeFileSync(file, JSON.stringify(prs)); process.exit(0);
 }
-// pr merge refuses with merge-error's text while it exists, and when --match-head-commit is not the PR's head, as GitHub does.
+// pr merge refuses with merge-error's text while it exists, and when a --match-head-commit is not the PR's head, as GitHub does.
 // Otherwise it squash-merges as the signed-in "topiary-bot", unless merge-outcome says "queue" (exit 0, queued instead),
 // "noop" (exit 0, nothing happens), "other" (exit 0, someone else had already merged it) or "already" (the same account
 // squash-merged it first: gh only warns that it was already merged, and exits 0).
 if (args[0] === "pr" && args[1] === "merge") {
   if (fs.existsSync(path.join(dir, "merge-error"))) { process.stderr.write(fs.readFileSync(path.join(dir, "merge-error"), "utf8")); process.exit(1); }
   const pr = prs.find(item => item.number === Number(args[2]));
-  if (!pr || flag("--match-head-commit") !== pr.headRefOid) { console.error("GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)"); process.exit(1); }
+  if (!pr || (args.includes("--match-head-commit") && flag("--match-head-commit") !== pr.headRefOid)) { console.error("GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)"); process.exit(1); }
   const outcome = fs.existsSync(path.join(dir, "merge-outcome")) ? fs.readFileSync(path.join(dir, "merge-outcome"), "utf8").trim() : "";
   if (outcome === "queue") pr.isInMergeQueue = true;
   else if (outcome === "already") { Object.assign(pr, { state: "MERGED", mergedAt: new Date().toISOString(), mergedBy: { login: "topiary-bot" }, mergeCommit: { oid: "e".repeat(40) } }); console.error("! Pull request acme/widgets#" + pr.number + " was already merged"); }
@@ -76,6 +76,23 @@ if (args[0] === "run" && args[1] === "view") {
 }
 // A commit's combined checks come from commit-checks.json, a map of sha to state; a commit not in it has no checks.
 const rollup = sha => { const store = path.join(dir, "commit-checks.json"), state = (fs.existsSync(store) ? JSON.parse(fs.readFileSync(store, "utf8")) : {})[sha]; return state ? { state } : null; };
+// main's merge queue config: each object(expression: "refs/heads/main:<path>") the query asks for, read from origin's main
+// (FAKE_GH_ORIGIN); an expression naming any other ref finds nothing. config-fail fails the read, and config-override.json
+// replaces fields of the answer, as GitHub would for a binary or truncated blob.
+if (args[0] === "api" && args[1] === "graphql" && args.some(arg => arg.includes("mergify0"))) {
+  if (fs.existsSync(path.join(dir, "config-fail"))) { console.error("HTTP 502: Bad Gateway (https://api.github.com/graphql)"); process.exit(1); }
+  const query = args.find(arg => arg.startsWith("query=")), repository = { ref: { name: "main" } };
+  for (const [, alias, expression] of query.matchAll(/(\\w+): object\\(expression: "([^"]+)"\\)/g)) {
+    const file = expression.startsWith("refs/heads/main:") ? expression.slice("refs/heads/main:".length) : null;
+    let text = null;
+    try { if (file && process.env.FAKE_GH_ORIGIN) text = require("node:child_process").execFileSync("git", ["-C", process.env.FAKE_GH_ORIGIN, "show", "main:" + file], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }); } catch {}
+    repository[alias] = text === null ? null : { oid: "blob", text, isTruncated: false };
+  }
+  const override = path.join(dir, "config-override.json");
+  if (fs.existsSync(override)) Object.assign(repository, JSON.parse(fs.readFileSync(override, "utf8")));
+  console.log(JSON.stringify({ data: { repository } }));
+  process.exit(0);
+}
 // main's tip is origin's (FAKE_GH_ORIGIN), as GitHub would report it.
 if (args[0] === "api" && args[1] === "graphql" && args.some(arg => arg.includes("qualifiedName"))) {
   const oid = require("node:child_process").execFileSync("git", ["-C", process.env.FAKE_GH_ORIGIN, "rev-parse", "main"], { encoding: "utf8" }).trim();

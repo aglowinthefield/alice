@@ -22,7 +22,9 @@ export type Check = {
   conclusion?: string | null; state?: string | null; status?: string | null;
   name?: string; context?: string; workflowName?: string; startedAt?: string; completedAt?: string; detailsUrl?: string; targetUrl?: string;
 };
-import type { RepoPullRequest } from "../shared/api.js";
+import type { PullRequestMerged, RepoPullRequest } from "../shared/api.js";
+import { queueCommands, type MergeMethod, type QueueMethod } from "../shared/merge-method.js";
+import { parse as parseYaml } from "yaml";
 export type { RepoPullRequest };
 const prFields = "number,url,state,mergedAt,mergeCommit,headRefName,headRefOid,isDraft,statusCheckRollup";
 // statusCheckRollup is expensive: across 200 PRs on a busy repo GitHub's GraphQL API times out (HTTP 504).
@@ -192,6 +194,12 @@ const prCommentsQuery = `query($owner: String!, $name: String!, $number: Int!) {
   reviews(last: 50) { nodes { id submittedAt authorAssociation author { login } body comments(first: 100) { nodes { id createdAt authorAssociation author { login } body path line originalLine } } } }
 } } }`;
 
+/** Where Mergify reads its config, in its order; detection only needs to know one exists. */
+const mergifyConfigs = [".mergify.yml", ".mergify/config.yml", ".github/mergify.yml"];
+// Read from refs/heads/main explicitly: a tag or other ref named main must not stand in for the branch.
+const mergeConfigQuery = `query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { ref(qualifiedName: "refs/heads/main") { name }
+  ${mergifyConfigs.map((path, index) => `mergify${index}: object(expression: "refs/heads/main:${path}") { oid }`).join(" ")}
+  trunk: object(expression: "refs/heads/main:.trunk/trunk.yaml") { oid ... on Blob { text isTruncated } } } }`;
 const mainChecksQuery = `query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { ref(qualifiedName: "refs/heads/main") { target { oid ... on Commit { statusCheckRollup { state } } } } } }`;
 const mergeStateQuery = `query($owner: String!, $name: String!, $number: Int!) { viewer { login } repository(owner: $owner, name: $name) { pullRequest(number: $number) {
   state isDraft baseRefName headRefOid mergeable isMergeQueueEnabled isInMergeQueue autoMergeRequest { enabledAt }
@@ -218,7 +226,31 @@ class GhSignedOutError extends Error {}
 export class GitHub {
   private checkedAt = 0;
   private checking?: Promise<void>;
+  /**
+   * Per head branch (`owner/name:branch`): the end of Topiary's last queue comment or push there, and how many pushes
+   * have ended. Keyed by branch, not PR, because a push changes the head of every open PR from the branch at once.
+   */
+  private branchWrites = new Map<string, { tail: Promise<void>; pushes: number }>();
   constructor(private readonly ghBin = "gh", private readonly cwd?: string) {}
+  private branchWrite(repo: string, branch: string) {
+    const key = `${repo.toLowerCase()}:${branch}`;
+    let entry = this.branchWrites.get(key);
+    if (!entry) this.branchWrites.set(key, entry = { tail: Promise.resolve(), pushes: 0 });
+    return entry;
+  }
+  /**
+   * Runs `work` after every queue comment and push Topiary started earlier on `branch`'s pull requests has finished, and
+   * before any started later begins, so a queue command and a push that changes the PR's head never interleave.
+   */
+  exclusive<T>(repo: string, branch: string, work: () => Promise<T>): Promise<T> {
+    const entry = this.branchWrite(repo, branch), result = entry.tail.then(work);
+    entry.tail = result.then(() => {}, () => {});
+    return result;
+  }
+  /** How many of Topiary's pushes to `branch` have ended; a queue command checks no push ended since its checks began. */
+  pushesEnded(repo: string, branch: string): number { return this.branchWrite(repo, branch).pushes; }
+  /** Records the end, whatever its outcome, of a push to `branch`; see `pushToPullRequest`. */
+  pushEnded(repo: string, branch: string): void { this.branchWrite(repo, branch).pushes++; }
   private async gh(args: string[]): Promise<string> { return (await this.ghRun(args)).stdout; }
   private async ghRun(args: string[]): Promise<Exec> {
     try { return await run(this.ghBin, args, this.cwd); }
@@ -243,7 +275,7 @@ export class GitHub {
   }
   /** Open PRs for the Pull requests page: the cheap fields, about a second even on a busy repo. */
   async listOpenPullRequests(repo: string, author?: string): Promise<RepoPullRequest[]> {
-    return JSON.parse(await this.gh(["pr", "list", "--repo", repo, "--state", "open", ...(author ? ["--author", author] : []), "--limit", "1000", "--json", "number,title,url,author,headRefName,isDraft,updatedAt,createdAt,labels,assignees"])) as RepoPullRequest[];
+    return JSON.parse(await this.gh(["pr", "list", "--repo", repo, "--state", "open", ...(author ? ["--author", author] : []), "--limit", "1000", "--json", "number,title,url,author,headRefName,headRefOid,isDraft,updatedAt,createdAt,labels,assignees"])) as RepoPullRequest[];
   }
   /** The fields GitHub is slow to compute (seconds on a busy repo), fetched apart so they never hold up the list. */
   async listOpenPullRequestExtras(repo: string): Promise<(Pick<RepoPullRequest, "number" | "additions" | "deletions" | "reviewDecision"> & { mergeable?: string; statusCheckRollup?: Check[] })[]> {
@@ -266,6 +298,11 @@ export class GitHub {
     const found = JSON.parse(await this.gh(["pr", "list", "--repo", repo, "--head", branch, "--state", "all", "--json", prFields])) as PullRequest[];
     return found[0];
   }
+  /** Every open PR whose head is `branch`, newest first; `findByBranch` sees only the newest PR in any state. */
+  async openByBranch(repo: string, branch: string): Promise<number[]> {
+    const found = JSON.parse(await this.gh(["pr", "list", "--repo", repo, "--head", branch, "--state", "open", "--limit", "100", "--json", "number,state"])) as { number: number; state: string }[];
+    return found.filter(pr => pr.state === "OPEN").map(pr => pr.number);
+  }
   async view(repo: string, number: number): Promise<PullRequest> {
     return JSON.parse(await this.gh(["pr", "view", String(number), "--repo", repo, "--json", prFields])) as PullRequest;
   }
@@ -286,11 +323,11 @@ export class GitHub {
     return protection.required_pull_request_reviews ? "branch protection requires a pull request" : null;
   }
   /**
-   * Squash-merges a PR, but only while its head is still `head`: GitHub refuses if anyone pushed since. Never `--admin`,
-   * so branch protection and required reviews still apply. `gh` errors are thrown verbatim.
+   * Squash-merges a PR, with `head` only while its head is still that commit: GitHub refuses if anyone pushed since.
+   * Never `--admin`, so branch protection and required reviews still apply. `gh` errors are thrown verbatim.
    */
-  async merge(repo: string, number: number, head: string): Promise<{ alreadyMerged: boolean }> {
-    const { stdout, stderr } = await this.ghRun(["pr", "merge", String(number), "--repo", repo, "--squash", "--match-head-commit", head]);
+  async merge(repo: string, number: number, head?: string): Promise<{ alreadyMerged: boolean }> {
+    const { stdout, stderr } = await this.ghRun(["pr", "merge", String(number), "--repo", repo, "--squash", ...(head ? ["--match-head-commit", head] : [])]);
     // gh exits 0 on a PR someone merged first and only warns, so that warning is the one sign nothing merged now.
     return { alreadyMerged: /was already merged/i.test(`${stdout}\n${stderr}`) };
   }
@@ -300,6 +337,21 @@ export class GitHub {
     const target = JSON.parse(await this.gh(["api", "graphql", "-f", `query=${mainChecksQuery}`, "-f", `owner=${owner}`, "-f", `name=${name}`])).data?.repository?.ref?.target;
     if (!target?.oid) throw new Error(`GitHub reports no main branch for ${repo}`);
     return { sha: target.oid, state: target.statusCheckRollup?.state ?? null };
+  }
+  /**
+   * The main branch's merge queue config on GitHub, in one call: whether a Mergify config is there, and the text of
+   * Trunk's `.trunk/trunk.yaml` (null when GitHub confirms there is none). Throws when GitHub cannot say, reports no
+   * main branch, or has the file but not its whole text (binary, or cut short as too large), so an unreadable config
+   * is never taken for an absent one.
+   */
+  async mergeConfig(repo: string): Promise<{ mergify: boolean; trunk: string | null }> {
+    const [owner, name] = repo.split("/");
+    const found = JSON.parse(await this.gh(["api", "graphql", "-f", `query=${mergeConfigQuery}`, "-f", `owner=${owner}`, "-f", `name=${name}`])).data?.repository;
+    if (!found?.ref) throw new Error(`GitHub reports no main branch for ${repo}`);
+    const trunk = found.trunk;
+    if (trunk && (typeof trunk.text !== "string" || trunk.isTruncated !== false))
+      throw new Error(`GitHub did not return the whole of .trunk/trunk.yaml on main (${typeof trunk.text !== "string" ? "no text" : "truncated"})`);
+    return { mergify: mergifyConfigs.some((_, index) => found[`mergify${index}`]), trunk: trunk ? trunk.text : null };
   }
   /** One PR's merge state, live; see `MergeState`. */
   async mergeState(repo: string, number: number): Promise<MergeState> {
@@ -478,6 +530,118 @@ export async function detectGithubIntegration(board: Board, boardId: string, git
   return board.recordGithubProtection(boardId, after.remoteUrl, true, `main on ${repo} only accepts pull requests (${rule}).${outcome}`, false);
 }
 
+/**
+ * How main's config on GitHub says PRs merge: a Mergify config means its queue, a top-level `merge` key in Trunk's
+ * `.trunk/trunk.yaml` means Trunk's merge queue (the file alone may only configure Trunk Check), and anything else
+ * merges directly. Throws when GitHub cannot say or Trunk's config is not valid YAML, so an unreadable main is never
+ * taken for one without a queue.
+ */
+export async function detectMergeMethod(github: GitHub, repo: string): Promise<MergeMethod> {
+  const config = await github.mergeConfig(repo);
+  if (config.mergify) return "mergify";
+  if (config.trunk === null) return "direct";
+  let trunk: unknown;
+  try { trunk = parseYaml(config.trunk); }
+  catch (error) { throw new Error(`.trunk/trunk.yaml on main is not valid YAML: ${error instanceof Error ? error.message : String(error)}`); }
+  return trunk !== null && typeof trunk === "object" && !Array.isArray(trunk) && Object.hasOwn(trunk, "merge") ? "trunk" : "direct";
+}
+
+/**
+ * The board's merge method: the operator's choice, else what main's config on GitHub says now, recorded for the
+ * settings. When it cannot be read the board records that it does not know, and this throws: nothing merges on a guess.
+ */
+export async function mergeMethodOf(board: Board, github: GitHub, repoBoard: RepoBoard): Promise<MergeMethod> {
+  if (repoBoard.mergeMethodChosen && repoBoard.mergeMethod) return repoBoard.mergeMethod;
+  const repo = boardGithubRepo(repoBoard);
+  let detected: MergeMethod | null = null, failure: unknown;
+  try { detected = await detectMergeMethod(github, repo); }
+  catch (error) { failure = error; }
+  // A remote changed while GitHub was asked is another repository; its own detection writes its value.
+  const current = board.getBoard(repoBoard.id)?.remoteUrl === repoBoard.remoteUrl ? board.recordDetectedMergeMethod(repoBoard.id, detected) : undefined;
+  if (current?.mergeMethodChosen && current.mergeMethod) return current.mergeMethod;
+  if (detected) return detected;
+  if (failure instanceof GhSignedOutError) throw failure;
+  throw new Error(`Topiary could not read how ${repo} merges pull requests from main's config on GitHub, so it merges nothing until it can: ${failure instanceof Error ? failure.message : String(failure)}`);
+}
+
+/** Why GitHub's live state of a PR does not allow an unattended merge or queue at `head`; GitHub's own merge queue is checked apart. */
+const liveBlocks = (live: MergeState, head: string) => live.state !== "OPEN" || live.isDraft || live.headRefOid !== head || live.checksOf !== head ||
+  live.checks !== "SUCCESS" || live.mergeable !== "MERGEABLE" || live.baseRefName !== "main" || live.isInMergeQueue || live.autoMerge;
+const methodNames: Record<MergeMethod, string> = { direct: "a direct squash merge", mergify: queueCommands.mergify.queue, trunk: queueCommands.trunk.queue };
+/** The merge button was pressed on a view that no longer matches GitHub or the board: nothing was merged or queued. */
+export class StaleMergeError extends Error {}
+
+/**
+ * The Pull requests page's merge button. `shown` is what the page displayed: the board's method and the PR head. A
+ * changed method or head is refused (`StaleMergeError`) rather than merged some other way. A direct board squash-merges
+ * at that head; a queue board posts its command alone among Topiary's pushes to the PR (`postQueueCommand`). The
+ * outcome is what GitHub reports afterwards, not what the command implies.
+ */
+export async function mergePullRequest(board: Board, github: GitHub, repoBoard: RepoBoard, number: number, shown: { method: MergeMethod; head: string }): Promise<PullRequestMerged> {
+  const repo = boardGithubRepo(repoBoard), method = await mergeMethodOf(board, github, repoBoard);
+  if (method !== shown.method) throw new StaleMergeError(`This repository's pull requests now merge with ${methodNames[method]}, not ${methodNames[shown.method]}, so nothing was merged. Check pull request #${number} and press again`);
+  if (method === "direct") {
+    // GitHub refuses when the head moved since the page showed it.
+    await github.merge(repo, number, shown.head);
+    const after = await github.mergeState(repo, number);
+    return { outcome: after.state === "MERGED" ? "merged" : after.isInMergeQueue ? "queued" : "open" };
+  }
+  const changed = (pr: PullRequest) => pr.state !== "OPEN" || pr.headRefOid !== shown.head
+    ? new StaleMergeError(`Pull request #${number} changed since the page loaded (it is ${pr.state.toLowerCase()} at ${(pr.headRefOid ?? "").slice(0, 12)}), so nothing was queued. Check it and press again`) : undefined;
+  const before = await github.view(repo, number);
+  const early = changed(before);
+  if (early) throw early;
+  return github.exclusive(repo, before.headRefName, async () => {
+    // Read again with the branch to ourselves: a push may have moved the head while this waited.
+    const pr = await github.view(repo, number), late = changed(pr);
+    if (late) throw late;
+    if (pr.headRefName !== before.headRefName) throw new StaleMergeError(`Pull request #${number} now comes from ${pr.headRefName}, not ${before.headRefName}, so nothing was queued. Check it and press again`);
+    // The board as it is now, after every lookup: nothing is awaited from here until the comment is recorded.
+    const now = board.getBoard(repoBoard.id);
+    if (now?.remoteUrl !== repoBoard.remoteUrl) throw new StaleMergeError(`This board's repository changed since the page loaded, so nothing was queued on pull request #${number}`);
+    if (now.mergeMethod !== shown.method) throw new StaleMergeError(`This repository's pull requests now merge with ${now.mergeMethod ? methodNames[now.mergeMethod] : "a method Topiary has not read yet"}, not ${methodNames[shown.method]}, so nothing was queued. Check pull request #${number} and press again`);
+    await postQueueCommand(board, github, repo, number, method);
+    // GitHub confirmed the comment, not that the queue accepted it.
+    return { outcome: "posted" };
+  });
+}
+
+/**
+ * Posts `method`'s queue command on PR `number`; callers hold `GitHub.exclusive` for its branch. The queue is recorded
+ * first, so a push waiting for the PR takes it out again. A failed post keeps the record, since the comment may still
+ * have reached GitHub: the next push takes the PR out, and a dequeue of a PR that is not queued does no harm.
+ */
+async function postQueueCommand(board: Board, github: GitHub, repo: string, number: number, method: QueueMethod): Promise<void> {
+  board.recordQueued(repo, number, method);
+  await github.comment(repo, number, queueCommands[method].queue);
+}
+
+/**
+ * Runs `push`, which moves `branch` on GitHub, alone among Topiary's queue commands and pushes for that branch. Every
+ * open PR from the branch (the push changes all their heads) is first taken out of each merge queue Topiary put it in,
+ * with that queue's own command, so no queue merges a head nobody approved. Each queue stays recorded until its own
+ * dequeue comment succeeds; if one fails, or GitHub cannot list the branch's PRs, nothing is pushed (delivery/I4).
+ */
+export async function pushToPullRequest<T>(board: Board, github: GitHub, repo: string, branch: string, step: (text: string) => void, push: () => Promise<T>): Promise<T> {
+  step(`Waiting for Topiary's earlier queue comments and pushes on ${branch}`);
+  return github.exclusive(repo, branch, async () => {
+    let open: number[];
+    try { open = await github.openByBranch(repo, branch); }
+    catch (error) { throw new Error(`Topiary could not list the open pull requests from ${branch}, so it cannot tell whether one is in a merge queue, and pushed nothing: ${error instanceof Error ? error.message : String(error)}`); }
+    for (const number of open) {
+      for (const method of board.queuesOf(repo, number)) {
+        const command = queueCommands[method].dequeue;
+        step(`Taking pull request #${number} out of the merge queue (${command})`);
+        try { await github.comment(repo, number, command); }
+        catch (error) { throw new Error(`Topiary could not take pull request #${number} out of the merge queue with ${command}, so it pushed nothing: ${error instanceof Error ? error.message : String(error)}`); }
+        board.clearQueued(repo, number, method);
+      }
+    }
+    try { return await push(); }
+    finally { github.pushEnded(repo, branch); }
+  });
+}
+
 /** The repository a card's PR lives in: its override link's repository, else the board's. */
 function prRepo(card: Card, repo: string): string {
   return (card.prOverrideUrl && parsePullRequestUrl(card.prOverrideUrl)?.repo) || repo;
@@ -561,6 +725,10 @@ export class GitHubSync {
         return;
       }
       const syncStart = Date.now();
+      // Before any merge: main's config may have gained or lost a merge queue since the last pass. When it cannot be
+      // read the board records that, and automatic merging waits.
+      try { await mergeMethodOf(this.board, this.github, repoBoard); }
+      catch (error) { if (error instanceof GhSignedOutError) throw error; console.error(`[sync ${repo}] ${error instanceof Error ? error.message : String(error)}`); }
       // main's checks drive the pause banner every pass, whether or not a card is ready to merge.
       if (repoBoard.autoMergeEnabled) await this.mergingPaused(repoBoard, repo);
       for (const pending of this.board.listPendingHandoffs(repoBoard.repo)) {
@@ -663,7 +831,11 @@ export class GitHubSync {
   private async autoMerge(repoBoard: RepoBoard, card: Card, pr: PullRequest, repo: string, checks: string | null): Promise<{ error?: string }> {
     const head = pr.headRefOid;
     // The PR list's rollup is only a cheap first filter; GitHub's live combined state for the head decides below.
-    if (!head || checks !== "passing" || this.refusal(card, head)) return {};
+    // A queued PR waits for its queue; Topiary takes it out before it pushes a new attempt.
+    if (!head || checks !== "passing" || this.refusal(card, head) || this.board.queuesOf(repo, pr.number).length) return {};
+    // The method and the count of ended pushes are fixed before any lookup: a change to either during them is seen below.
+    const method = this.board.getBoard(repoBoard.id)?.mergeMethod, pushes = this.github.pushesEnded(repo, pr.headRefName);
+    if (!method) return { error: "Topiary does not merge this pull request automatically yet: it could not read how this repository merges pull requests from main's config on GitHub, and retries on the next sync." };
     const short = head.slice(0, 12);
     const first = this.mergeBlocker(repoBoard.id, card.id, pr.number, head, repo);
     if (typeof first === "string" || await this.localBlocker(repoBoard.repo, card.id, head, first.job.approvedTree)) return {};
@@ -687,15 +859,20 @@ export class GitHubSync {
         this.board.recordPullRequest(card.id, { ...pr, state: "MERGED", checks });
       return {};
     }
-    if (live.state !== "OPEN" || live.isDraft || live.headRefOid !== head || live.checksOf !== head || live.checks !== "SUCCESS" || live.mergeable !== "MERGEABLE" || live.baseRefName !== "main" || live.isInMergeQueue || live.autoMerge) return {};
+    if (liveBlocks(live, head)) return {};
     // gh would add it to the queue, ignoring --squash, instead of merging it.
     if (live.isMergeQueueEnabled) return { error: `Topiary does not merge this pull request automatically: main requires a merge queue, so a person adds it to the queue.` };
     if (await this.mergingPaused(repoBoard, repo) || await this.localBlocker(repoBoard.repo, card.id, head, first.job.approvedTree)) return {};
     // No await from here to the spawn: whatever the operator changed while GitHub and Git were asked is seen now.
     const last = this.mergeBlocker(repoBoard.id, card.id, pr.number, head, repo);
     if (typeof last === "string") { console.log(`[sync ${repo}] card ${card.id.slice(0, 8)} PR #${pr.number}: not merging, since ${last}`); return {}; }
-    if (last.job.approvedTree !== first.job.approvedTree || !this.board.beginAutoMerge(card.id)) return {};
+    if (last.job.approvedTree !== first.job.approvedTree) return {};
     const { run, forPerson } = last;
+    // A method changed during the lookups was not the one they were made for; the next pass decides with the new one.
+    if (this.board.getBoard(repoBoard.id)?.mergeMethod !== method) return {};
+    const why = `the agent reviewer approved attempt ${run.attempt} at this exact tree, ${forPerson ? `all ${forPerson} of its checks for a person are ticked` : "it left no checks for a person"}, the head ${short} is the commit Topiary pushed for that attempt, GitHub reported no conflict with main, and the head's combined checks passed`;
+    if (method !== "direct") return this.queue(repoBoard, card.id, pr, head, repo, method, why, pushes, first.job.approvedTree);
+    if (!this.board.beginAutoMerge(card.id)) return {};
     let after: MergeState;
     try {
       let result: { alreadyMerged: boolean };
@@ -721,10 +898,47 @@ export class GitHubSync {
     }
     if (after.state !== "MERGED") return refuse(`gh pr merge exited without error, but the pull request is still ${after.state.toLowerCase()}${after.isInMergeQueue ? " and in the merge queue" : after.autoMerge ? " with automatic merging turned on" : ""}`);
     console.log(`[sync ${repo}] card ${card.id.slice(0, 8)} PR #${pr.number} merged automatically at ${short} (attempt ${run.attempt})`);
-    const why = `the agent reviewer approved attempt ${run.attempt} at this exact tree, ${forPerson ? `all ${forPerson} of its checks for a person are ticked` : "it left no checks for a person"}, the head ${short} is the commit Topiary pushed for that attempt, GitHub reported no conflict with main, and the head's combined checks passed`;
     this.board.noteCard(card.id, `Topiary squash-merged pull request #${pr.number} automatically: ${why}`);
     await commentOnPullRequest(this.github, repo, pr.number, `Topiary squash-merged this pull request because **Merge automatically** is on for this board and every condition held: ${why}. No person merged it.`);
     return {};
+  }
+  /**
+   * Automatic merging on a board whose PRs merge through a comment-driven queue: posts the queue's command and lets the
+   * queue merge. The card is held so no run starts meanwhile (runs/I1), and the command waits for any push to the PR's
+   * branch in progress. With the branch to itself it reads main's checks, the PR's live state and the card's local work
+   * again, then, with no await before the comment is recorded, checks that no push ended since the lookups began
+   * (`pushes`) and the board's and card's conditions still hold, so the command never follows a head nobody approved.
+   * A failed post keeps the queue on record (see `postQueueCommand`) and is not retried automatically.
+   */
+  private async queue(repoBoard: RepoBoard, cardId: string, pr: PullRequest, head: string, repo: string, method: QueueMethod, why: string, pushes: number, approvedTree: string): Promise<{ error?: string }> {
+    const number = pr.number, branch = pr.headRefName, boardId = repoBoard.id;
+    if (!this.board.beginAutoMerge(cardId)) return {};
+    const command = queueCommands[method].queue;
+    try {
+      return await this.github.exclusive(repo, branch, async () => {
+        if (await this.mergingPaused(repoBoard, repo)) return {};
+        let live: MergeState;
+        try { live = await this.github.mergeState(repo, number); }
+        catch (error) { if (error instanceof GhSignedOutError) throw error; return {}; }
+        if (liveBlocks(live, head) || live.isMergeQueueEnabled || await this.localBlocker(repoBoard.repo, cardId, head, approvedTree)) {
+          console.log(`[sync ${repo}] card ${cardId.slice(0, 8)} PR #${number}: not queuing, since it changed while Topiary waited to queue it`);
+          return {};
+        }
+        const again = this.mergeBlocker(boardId, cardId, number, head, repo);
+        if (this.github.pushesEnded(repo, branch) !== pushes || typeof again === "string" || again.job.approvedTree !== approvedTree ||
+          this.board.getBoard(boardId)?.mergeMethod !== method || this.board.queuesOf(repo, number).length) return {};
+        try { await postQueueCommand(this.board, this.github, repo, number, method); }
+        catch (error) {
+          const message = `Topiary could not post ${command} on pull request #${number}: ${error instanceof Error ? error.message : String(error)}. The comment may still have reached GitHub, so Topiary treats the pull request as queued and takes it out before its next push. Press Queue merge on the Pull requests page to queue it.`;
+          this.board.noteCard(cardId, message);
+          if (error instanceof GhSignedOutError) { this.board.recordPullRequestError(cardId, message); throw error; }
+          return { error: message };
+        }
+        console.log(`[sync ${repo}] card ${cardId.slice(0, 8)} PR #${number} queued automatically with ${command}`);
+        this.board.noteCard(cardId, `Topiary queued pull request #${number} automatically with ${command}: ${why}`);
+        return {};
+      });
+    } finally { this.board.endAutoMerge(cardId); }
   }
   /** The card's error for a refusal of `head`, when Topiary has one on record; Topiary never tries that head again. */
   private refusal(card: Card, head: string | undefined): string | undefined {

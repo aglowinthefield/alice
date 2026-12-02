@@ -5,6 +5,7 @@ import { command, finishTreeKills } from "./platform.js";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { z } from "zod";
 import { HttpError, matchRoute, route, routeTable, runRoute } from "./router.js";
+import type { PullRequestMerged } from "../shared/api.js";
 import { boardSettingGroup, cardFields } from "./schemas.js";
 import { chmodSync, closeSync, createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync } from "node:fs";
 import { execFile } from "node:child_process";
@@ -33,7 +34,7 @@ import { attachmentPath, attachmentsPrompt, removeAttachmentFiles, removeCardAtt
 
 import { PullRequestFeed } from "./pull-request-feed.js";
 import { cardHistory } from "./card-history.js";
-import { GitHub, GitHubSync, boardGithubRepo, detectGithubIntegration } from "./github.js";
+import { GitHub, GitHubSync, StaleMergeError, detectGithubIntegration, mergeMethodOf, mergePullRequest } from "./github.js";
 import { acquireLock } from "./lock.js";
 import { parseDiff } from "../src/diff-lines.js";
 import { parseModelList, piModelArgs, validateAgentModels } from "../shared/agent-models.js";
@@ -408,10 +409,14 @@ const routes = routeTable([
   }),
   route("PATCH", "/api/boards/:board", {}, async ({ res, params, body }) => { const item = boardOf(params.board); send(res, 200, board.renameBoard(item.id, repoRoot((await body()).repo))); }),
   route("DELETE", "/api/boards/:board", {}, ({ res, params }) => { board.archiveBoard(boardOf(params.board).id); send(res, 200, { ok: true }); }),
-  route("POST", "/api/boards/:board/pull-requests/:number/merge", {}, async ({ res, params }) => {
-    // Trunk's merge queue is driven by this comment.
-    await github.comment(boardGithubRepo(boardOf(params.board)), params.number, "/trunk merge");
-    send(res, 200, { ok: true });
+  route("POST", "/api/boards/:board/pull-requests/:number/merge", {}, async ({ res, params, body }) => {
+    const repoBoard = boardOf(params.board);
+    let merged: PullRequestMerged;
+    try { merged = await mergePullRequest(board, github, repoBoard, params.number, await body()); }
+    catch (error) { throw error instanceof StaleMergeError ? new HttpError(409, error.message) : error; }
+    // Whatever happened, the page's next load shows the pull request as it is now.
+    finally { await pullFeed.refresh(repoBoard.id).catch(() => {}); }
+    send(res, 200, merged);
   }),
   route("GET", "/api/boards/:board/pull-requests", {}, async ({ res, params }) => {
     const repoBoard = boardOf(params.board);
@@ -461,6 +466,12 @@ const routes = routeTable([
         if (input.autoPullRequestEnabled && repoBoard.integration !== "github-pr") throw new Error("Automatic pull requests need a board that integrates through GitHub pull requests");
         send(res, 200, board.setAutoPullRequest(repoBoard.id, input.autoPullRequestEnabled!)); return;
       case "autoMerge": send(res, 200, board.setAutoMerge(repoBoard.id, input.autoMergeEnabled!)); return;
+      case "mergeMethod": {
+        const updated = board.setMergeMethod(repoBoard.id, input.mergeMethod ?? null);
+        // Back to detection: read main's config now, so the settings show what it says.
+        if (!updated.mergeMethodChosen) await mergeMethodOf(board, github, updated).catch(() => {});
+        send(res, 200, board.getBoard(updated.id)); return;
+      }
       case "diffLimits": send(res, 200, board.setAutoReviewDiffLimits(repoBoard.id, { maxFiles: input.autoReviewMaxFiles, maxPatchChars: input.autoReviewMaxPatchChars })); return;
       case "staleReviewDays": send(res, 200, board.setStaleReviewDays(repoBoard.id, input.staleReviewDays)); return;
       case "limits": send(res, 200, board.setLimitsEnabled(repoBoard.id, input.limitsEnabled!)); return;

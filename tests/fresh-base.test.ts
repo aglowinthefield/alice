@@ -7,13 +7,15 @@ import { Worker, currentMainInstructions } from "../server/worker.js";
 import { Integration } from "../server/integration.js";
 import { AutoReview, sendBackReason } from "../server/auto-review.js";
 import { addSecret } from "../server/secrets.js";
-import { fixture, type Fixture, git, commitArgs, waitFor, reviewedCard } from "./github-pr-fixture.js";
+import { fixture, type Fixture, git, commitArgs, waitFor, waitForRun, reviewedCard } from "./github-pr-fixture.js";
 
 // Every attempt starts on current main, and every agent review judges the work against current main: origin/main,
 // fetched at start, on a pull-request board, and local main otherwise.
 
 type Mode = "github-pr" | "local";
 const boardFor = (mode: Mode) => fixture(undefined, mode === "github-pr" ? "github-pr" : "default");
+/** Git's shell needs a POSIX path to a script on Windows, not `C:\...`. */
+const shellPath = (path: string) => process.platform === "win32" ? path.replace(/^([A-Za-z]):[\\/]/, (_, drive) => `/${drive.toLowerCase()}/`).replaceAll("\\", "/") : path;
 
 /** Moves main on: origin/main from another clone on a pull-request board, local main otherwise. Returns the new tip. */
 function moveMain(f: Fixture, mode: Mode, name: string, content = `${name}\n`): string {
@@ -70,7 +72,7 @@ test("a reviewer send-back of a branch with uncommitted work starts on current o
     assert.notEqual(tip, before);
     const retry = f.board.listRuns(card.id)[0];
     assert.equal(retry.attempt, 2, "the send-back started a new attempt");
-    await waitFor(() => f.board.getRun(retry.id)?.status !== "running");
+    await waitForRun(f.board, retry.id);
     assert.equal(f.board.getRun(retry.id)?.status, "review", f.board.getRun(retry.id)?.error ?? "");
     assert.equal(pi.head(), tip, "the agent started on the origin/main fetched at start");
     assert.match(pi.status(), /^\?\? feature\.txt$/m, "the card's work is still uncommitted");
@@ -89,7 +91,7 @@ test("a person's Run again on a card whose base main has moved past starts on cu
     const tip = moveMain(f, "local", "other.txt");
     const pi = recordingPi(f);
     const run = new Worker(f.board, f.data, pi.bin).start(f.board.getCard(card.id)!, "manual", "", undefined, true);
-    await waitFor(() => f.board.getRun(run.id)?.status !== "running");
+    await waitForRun(f.board, run.id);
     assert.equal(f.board.getRun(run.id)?.status, "review", f.board.getRun(run.id)?.error ?? "");
     assert.equal(pi.head(), tip, "the agent started on local main's tip");
     assert.match(pi.status(), /^ M README\.md$/m, "an edit to a tracked file stays uncommitted");
@@ -170,7 +172,7 @@ async function committedCard(f: Fixture, extra: Record<string, string> = {}) {
 }
 const retry = async (f: Fixture, cardId: string, bin: string) => {
   const run = new Worker(f.board, f.data, bin).start(f.board.getCard(cardId)!, "manual", "", undefined, true);
-  await waitFor(() => f.board.getRun(run.id)?.status !== "running");
+  await waitForRun(f.board, run.id);
   return f.board.getRun(run.id)!;
 };
 
@@ -220,7 +222,7 @@ test("closing a card while its review fetches origin leaves the worktree alone a
     const started = join(f.dir, "fetch-started"), gate = join(f.dir, "fetch-gate"), pack = join(f.dir, "gated-upload-pack");
     writeFileSync(pack, `#!/bin/sh\ntouch '${started}'\ni=0\nwhile [ ! -f '${gate}' ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done\nexec git-upload-pack "$@"\n`);
     chmodSync(pack, 0o755);
-    git(f.repo, "config", "remote.origin.uploadpack", pack);
+    git(f.repo, "config", "remote.origin.uploadpack", shellPath(pack));
     const ran = join(f.dir, "reviewer-ran");
     const ticking = new AutoReview(f.board, new Integration(f.board, f.data), reviewer(f, { verdict: "approve", reason: "ok" }, `touch '${ran}'`)).tick();
     await waitFor(() => existsSync(started));
@@ -340,7 +342,7 @@ test("bringing a card up to date runs Git off the event loop: a slow merge drive
     const started = join(f.dir, "driver-started"), gate = join(f.dir, "driver-gate"), done = join(f.dir, "driver-done"), driver = join(f.dir, "driver.sh");
     writeFileSync(driver, `#!/bin/sh\ntouch '${started}'\ni=0\nwhile [ ! -f '${gate}' ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done\ntouch '${done}'\nexec git merge-file "$2" "$1" "$3"\n`);
     chmodSync(driver, 0o755);
-    git(f.repo, "config", "merge.gate.driver", `'${driver}' %O %A %B`);
+    git(f.repo, "config", "merge.gate.driver", `${shellPath(driver)} %O %A %B`);
     writeFileSync(join(git(f.repo, "rev-parse", "--git-common-dir").replace(/^(?!\/)/, `${f.repo}/`), "info", "attributes"), "merge.txt merge=gate\n");
     const pi = recordingPi(f), worker = new Worker(f.board, f.data, pi.bin);
     const run = worker.start(f.board.getCard(card.id)!, "manual", "", undefined, true);
@@ -349,7 +351,7 @@ test("bringing a card up to date runs Git off the event loop: a slow merge drive
     assert.equal(existsSync(done), false, "the server's timers ran while the merge driver waited");
     assert.equal(existsSync(join(f.dir, "head")), false, "Pi waits for the update");
     writeFileSync(gate, "");
-    await waitFor(() => f.board.getRun(run.id)?.status !== "running");
+    await waitForRun(f.board, run.id);
     assert.equal(pi.head(), tip);
     assert.match(readFileSync(join(worktree, "merge.txt"), "utf8"), /line 1 from main[\s\S]*line 9 from the card/);
   } finally { f.cleanup(); }

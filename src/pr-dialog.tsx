@@ -154,7 +154,7 @@ export function PullRequestDialog({
                 className={`${field} font-mono`}
               />
             </label>
-            {draft.semantic && (
+            {draft.semantic && !draft.semantic.invalid && (
               <div className="text-xs text-muted-foreground">
                 {draft.semantic.source} requires type(scope): subject. Types:{" "}
                 {draft.semantic.types.join(", ")}.

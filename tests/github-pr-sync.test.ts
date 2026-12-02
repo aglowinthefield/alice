@@ -8,7 +8,7 @@ import { Worker } from "../server/worker.js";
 import { Integration } from "../server/integration.js";
 import { GitHub, GitHubSync, topiaryRequests, checksState, fixableFailures, maxCiReworks, trimFailedLog, updatePullRequestStatus, type PullRequest } from "../server/github.js";
 import type { Card } from "../server/board.js";
-import { fixture, git, commitArgs, waitFor, reviewedCard, approve, externalRow, conflictingPr, setCardColumns } from "./github-pr-fixture.js";
+import { fixture, git, commitArgs, waitFor, waitForRun, reviewedCard, approve, externalRow, conflictingPr, setCardColumns } from "./github-pr-fixture.js";
 
 // After the PR is open: syncing its state back to the card, sending CI failures and conflicts to the agent, and
 // /topiary comments on the PR.
@@ -97,7 +97,7 @@ test("github-pr: running a card again after its PR closed waits for Approve, whi
     assert.equal(f.board.getCard(card.id)?.status, "failed");
 
     const run = new Worker(f.board, f.data, f.fakePi).start(f.board.getCard(card.id)!);
-    await waitFor(() => f.board.getRun(run.id)?.status !== "running");
+    await waitForRun(f.board, run.id);
     assert.equal(f.board.getRun(run.id)?.status, "review", f.board.getRun(run.id)?.error ?? "");
     new Integration(f.board, f.data).recordChangedFiles(f.board.getCard(card.id)!);
     await f.sync.syncBoard(f.repoBoard.id);
@@ -141,7 +141,7 @@ test("github-pr: a sync that read the Failed card before it ran again does not l
     f.github.cardPullRequests = list;
     assert.equal(f.board.getCard(card.id)?.prNumber, null, "the held sync left #100 unlinked");
 
-    await waitFor(() => f.board.getRun(run.id)?.status !== "running");
+    await waitForRun(f.board, run.id);
     assert.equal(f.board.getRun(run.id)?.status, "review", f.board.getRun(run.id)?.error ?? "");
     new Integration(f.board, f.data).recordChangedFiles(f.board.getCard(card.id)!);
     await f.sync.syncBoard(f.repoBoard.id);
@@ -163,7 +163,7 @@ test("github-pr: a closed PR reopened after the card ran again is its PR again, 
     f.setPrs([{ ...pr, state: "CLOSED" }]);
     await f.sync.syncBoard(f.repoBoard.id);
     const run = new Worker(f.board, f.data, f.fakePi).start(f.board.getCard(card.id)!);
-    await waitFor(() => f.board.getRun(run.id)?.status !== "running");
+    await waitForRun(f.board, run.id);
     await f.sync.syncBoard(f.repoBoard.id);
     assert.equal(f.board.getCard(card.id)?.status, "review");
 
@@ -483,7 +483,7 @@ test("github-pr: a CI fix the operator stops after an output block during a sync
       const fix = worker.start(f.board.getCard(card.id)!, "manual", "to fix failing CI on the pull request");
       await waitFor(() => f.board.getRun(fix.id)!.output.includes("Provider request failed"));
       worker.stop(fix.id);
-      await waitFor(() => f.board.getRun(fix.id)!.status !== "running");
+      await waitForRun(f.board, fix.id);
     };
     await sync.syncBoard(f.repoBoard.id);
     assert.deepEqual(started, [], "the sync's Review snapshot does not restart the stopped fix");
@@ -494,7 +494,7 @@ test("github-pr: a CI fix the operator stops after an output block during a sync
     await sync.syncBoard(f.repoBoard.id);
     assert.deepEqual(started, [], "a Failed card's PR starts no runs");
     const manual = worker.start(f.board.getCard(card.id)!);
-    await waitFor(() => f.board.getRun(manual.id)!.status !== "running");
+    await waitForRun(f.board, manual.id);
     assert.match(readFileSync(prompts, "utf8"), /SENTINEL_CI_FAILURE/, "the operator's run gets the failures the stopped fix took");
   } finally { f.cleanup(); }
 });
@@ -574,7 +574,7 @@ test("github-pr: a CI fix run is pushed to the PR without Approve, but a run the
     // A run the operator started is not a CI fix: it waits for Approve.
     f.board.setStatus(card.id, "ready");
     const run = worker.start(f.board.getCard(card.id)!);
-    await waitFor(() => f.board.getRun(run.id)?.status !== "running");
+    await waitForRun(f.board, run.id);
     assert.equal(f.board.getRun(run.id)?.ciFix, 0);
     await sync.syncBoard(f.repoBoard.id);
     assert.equal(pushes(), fixed, "a normal run is not pushed automatically");

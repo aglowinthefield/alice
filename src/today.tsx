@@ -110,7 +110,7 @@ export function Today({
         <span>
           <b className="text-ink">{attention.length}</b> need you
         </span>
-        <span>
+        <span title="Model cost of card runs and agent reviews on all boards in the last 24 hours">
           <b className="text-ink">{formatCost(spent)}</b> last 24h
         </span>
       </p>
@@ -154,7 +154,12 @@ export function Today({
             )}
             {/* With no boards, setup stands in for Today, so an empty list here means a quiet day. */}
             {attention.length === 0 && (
-              <EmptyState mark="tick">Nothing needs you.</EmptyState>
+              <EmptyState
+                mark="tick"
+                action={cards.length === 0 && "Add your first card above."}
+              >
+                Nothing needs you.
+              </EmptyState>
             )}
             <CardList
               cards={waiting}
@@ -432,7 +437,10 @@ function Capture({
             </option>
           ))}
         </Select>
-        <label className="flex items-center gap-1.5 text-sm text-ink-muted">
+        <label
+          title="Hold the card in Triage. Nothing starts until you move it to Ready."
+          className="flex items-center gap-1.5 text-sm text-ink-muted"
+        >
           <Checkbox
             checked={triage}
             onCheckedChange={(checked) => {

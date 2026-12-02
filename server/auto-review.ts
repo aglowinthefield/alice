@@ -396,7 +396,7 @@ export class AutoReview {
             console.log(`Auto-review queued card ${card.id} to go back to its implementer when a run slot frees`);
             return;
           }
-          // The completed review becomes a handoff, so the draft pull request carries its findings instead of the card stalling.
+          // The completed review becomes a handoff, so the pull request carries its findings instead of the card stalling.
           this.board.handOffSendBack(run.id, "no rerun could be started");
           this.board.noteCard(card.id, `The agent reviewer sent this back, but Topiary could not start the new attempt: ${message}. Run it again to apply the requested changes, or review it yourself.`);
           console.error(`Auto-review could not restart card ${card.id}: ${message}`);
@@ -404,7 +404,7 @@ export class AutoReview {
         return;
       }
       if (verdict.verdict !== "approve") {
-        // On a pull-request board with automatic pull requests this hand-off opens a draft PR carrying these findings.
+        // On a pull-request board with automatic pull requests this hand-off opens a PR carrying these findings.
         const findings = findingsText(verdict);
         const checks = { humanChecks: verdict.humanChecks };
         if (repair) this.board.takeRepairMerge(card.id);
@@ -415,7 +415,8 @@ export class AutoReview {
         console.error(`Auto-review left card ${card.id} for a human: ${verdict.verdict}`);
         return;
       }
-      const checks = { humanChecks: verdict.humanChecks };
+      // The tree is what automatic merging later matches against the PR head (delivery/I5), so a re-push needs a new approval.
+      const checks = { humanChecks: verdict.humanChecks, approvedTree: reviewed.tree };
       // The work is verified unchanged, so a failed draft or push below still leaves this list for the person.
       approvedChecks = verdict.humanChecks;
       // On a local board, and on a pull-request board where Topiary cannot push, the agent's approval is advice and the

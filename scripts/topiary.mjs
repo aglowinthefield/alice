@@ -284,7 +284,11 @@ async function main() {
   if (command === "doctor") {
     if (opts.board) throw new Error("--board is not valid with doctor");
     const checks = await doctor({ origin, local: ["localhost", "127.0.0.1", "[::1]"].includes(origin.hostname), fetchBoards: () => request(origin, "/api/boards"), fetchStatus: () => request(origin, "/api/status"), fetchSettings: () => request(origin, "/api/settings"), cliVersion: readVersion(), cliPath: fileURLToPath(import.meta.url) });
-    print(checks, opts.json, report(checks));
+    // Only a real terminal gets the laid-out view with links on their own lines. FORCE_COLOR lays out other commands'
+    // piped output, but doctor's records must stay one tab-separated line each for scripts and bug reports.
+    const terminal = Boolean(process.stdout.isTTY) && pretty();
+    if (opts.json) console.log(JSON.stringify(checks, null, 2));
+    else for (const line of terminal ? layout(report(checks, { terminal })) : report(checks)) console.log(line);
     // Failed check names go to the server's opt-in telemetry, which counts them only when the operator turned it on.
     // Best effort: not awaited, and abandoned after a second, so a slow or stalled route never delays the exit or changes its status.
     const failed = checks.filter(check => check.status === "fail").map(check => check.name);

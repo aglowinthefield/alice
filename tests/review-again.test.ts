@@ -260,10 +260,10 @@ test("Topiary's own requeue of updated work replaces a waiting Review again, and
 });
 
 /**
- * A pull-request board where the card's review stopped without a verdict and automatic pull requests opened a draft for
+ * A pull-request board where the card's review stopped without a verdict and automatic pull requests opened a PR for
  * the hand-off, then a person queued Review again; the fake reviewer approves next. `reviewerRuns` counts its runs.
  */
-async function stoppedReviewWithDraft(title: string) {
+async function stoppedReviewWithPR(title: string, legacyDraft = false) {
   const f = githubFixture();
   f.board.setAutoReview(f.repoBoard.id, true);
   const card = await githubReviewedCard(f, title);
@@ -279,17 +279,31 @@ async function stoppedReviewWithDraft(title: string) {
   await auto.tick();
   const handedOff = f.board.getCard(card.id)!;
   await integration.openPullRequest(handedOff, integration.review(handedOff).fingerprint, f.github, undefined, "auto-pull-request", undefined, f.board.autoReviewHandoff(run.id)!);
-  assert.equal(isDraft(f), true);
-  assert.equal(f.board.getCard(card.id)!.reviewWait, null, "the draft is the person's turn");
+  assert.equal(isDraft(f), false, "new hand-offs open ready for review");
+  if (legacyDraft) f.setPrs(f.prs().map(pr => ({ ...pr, isDraft: true })));
+  assert.equal(f.board.getCard(card.id)!.reviewWait, null, "the hand-off is the person's turn");
   const queued = integration.reviewAgain(f.board.getCard(card.id)!);
-  assert.equal(queued.reviewWait, "agent_review", "a retry on the draft is the agent's turn");
+  assert.equal(queued.reviewWait, "agent_review", "a retry on the PR is the agent's turn");
   answer('{"verdict":"approve","reason":"Feature added"}');
   return { f, card, run, integration, auto, reviewerRuns };
 }
 const isDraft = (f: ReturnType<typeof githubFixture>) => (f.prs()[0] as { isDraft?: boolean }).isDraft;
 
+test("Review again on a ready hand-off records the reviewed tree and preserves the run's push evidence", async () => {
+  const { f, card, run, auto } = await stoppedReviewWithPR("Already ready");
+  try {
+    const pushed = f.board.getCard(card.id)!.prPushedSha;
+    assert.ok(pushed);
+    await auto.tick();
+    assert.equal(f.board.getAutoReviewJob(run.id)!.approvedTree, gitIn(f.repo, "rev-parse", `${pushed}^{tree}`));
+    assert.equal(f.board.getCard(card.id)!.prPushedSha, pushed);
+    assert.equal(f.board.getCard(card.id)!.reviewWait, "github");
+    assert.ok(!f.calls().some(call => call[0] === "pr" && call[1] === "ready"));
+  } finally { f.cleanup(); }
+});
+
 test("an approved Review again marks the run's hand-off draft ready", async () => {
-  const { f, card, run, auto } = await stoppedReviewWithDraft("Readied");
+  const { f, card, run, auto } = await stoppedReviewWithPR("Readied", true);
   try {
     await auto.tick();
     assert.equal(isDraft(f), false, "the approved draft is ready for review");
@@ -299,7 +313,7 @@ test("an approved Review again marks the run's hand-off draft ready", async () =
 });
 
 test("if GitHub refuses to mark the draft ready, the card stays with a person, whose Approve marks it ready", async () => {
-  const { f, card, run, integration, auto } = await stoppedReviewWithDraft("Refused");
+  const { f, card, run, integration, auto } = await stoppedReviewWithPR("Refused", true);
   try {
     writeFileSync(join(f.ghDir, "ready-error"), "");
     await auto.tick();
@@ -317,7 +331,7 @@ test("if GitHub refuses to mark the draft ready, the card stays with a person, w
 });
 
 test("an approved Review again leaves the draft for a person when origin's branch has commits the reviewer never saw", async () => {
-  const { f, card, run, auto } = await stoppedReviewWithDraft("Pushed to");
+  const { f, card, run, auto } = await stoppedReviewWithPR("Pushed to", true);
   try {
     // Someone pushes to the draft's branch on GitHub after the review stopped.
     const branch = `topiary/${card.id}`;
@@ -337,7 +351,7 @@ test("an approved Review again leaves the draft for a person when origin's branc
 });
 
 test("a person's Approve before a reviewer slot opens supersedes the queued Review again", async () => {
-  const { f, card, run, integration, auto, reviewerRuns } = await stoppedReviewWithDraft("Approved first");
+  const { f, card, run, integration, auto, reviewerRuns } = await stoppedReviewWithPR("Approved first");
   try {
     const current = f.board.getCard(card.id)!;
     await integration.openPullRequest(current, integration.review(current).fingerprint, f.github);

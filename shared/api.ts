@@ -98,6 +98,8 @@ export const repoBoard = z
     githubMainProtected: z.boolean().nullable(),
     integrationNote: z.string(),
     pushMainAfterMerge: z.boolean(),
+    autoMergeEnabled: z.boolean(),
+    autoMergePausedSha: z.string(),
     autoPullRequestEnabled: z.boolean(),
     autoPullRequestEnabledAt: z.string().nullable(),
     sharedCaches: z.array(z.enum(cacheNames)),
@@ -275,7 +277,7 @@ export const chatEvent = z
 export type ChatEvent = z.infer<typeof chatEvent>;
 
 /**
- * `handoff` is what Topiary posts on the draft pull request it opens when the review leaves the card for a person on a
+ * `handoff` is what Topiary posts on the pull request it opens when the review leaves the card for a person on a
  * board with automatic pull requests; empty for jobs from before it was kept.
  */
 export const autoReviewJob = z
@@ -315,6 +317,7 @@ export const autoReviewJob = z
     reusedFrom: z.string(),
     /** The merge base with main and the Git tree a send-back reviewed, so the next review can diff what changed since; empty otherwise. */
     reviewedBase: z.string(),
+    approvedTree: z.string(),
     reviewedTree: z.string(),
     /** 1 when the reviewer stopped before a verdict and Topiary did not refuse the work itself; see `Board.reviewAgainJob`. */
     noVerdict: z.number(),

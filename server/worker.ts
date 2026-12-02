@@ -9,11 +9,10 @@ import { attachmentsPrompt, evidencePrompt } from "./attachments.js";
 import { Board, RunLimitError, type Card, type CiFeedbackSource, type Run } from "./board.js";
 import { classifyProviderFailure, describeProviderFailure, type ProviderFailureKind } from "./provider-failure.js";
 import { isRunTimeout } from "./failure-summary.js";
-import { compareWithOriginMain, fetchOriginBestEffort, hasOrigin } from "./origin.js";
-import { commitIdentityArgs } from "./git-identity.js";
 import { runCostExceeded } from "./repo-limits.js";
 import { STUCK_MESSAGE, StuckDetector } from "./stuck.js";
-import { redactedTail } from "./secrets.js";
+import { applyCatchUp, CatchUpChanged, CatchUpGitError, operationInProgress, planCatchUp, runProcess, type OnSpawn, type Planned } from "./catch-up.js";
+import { redact, redactedTail } from "./secrets.js";
 
 /**
  * What the worktree's uncommitted work looks like now: the changed and untracked paths with a hash of each file's
@@ -45,7 +44,7 @@ function unmergedFiles(repo: string): string[] {
 
 function fetchOrigin(repo: string) {
   try { execFileSync("worker.fetchOrigin.fetch", "git", ["-C", repo, "fetch", "origin", "--prune", "--quiet"], { stdio: ["ignore", "pipe", "pipe"], timeout: 120_000, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } }); }
-  catch (error) { throw new Error(`git fetch origin failed: ${((error as { stderr?: Buffer }).stderr?.toString() || String(error)).trim().slice(0, 2000)}`); }
+  catch (error) { throw new Error(`git fetch origin failed: ${redact(((error as { stderr?: Buffer }).stderr?.toString() || String(error)).trim()).slice(0, 2000)}`); }
 }
 function isAncestor(site: string, repo: string, ancestor: string, descendant: string) {
   try { execFileSync(site, "git", ["-C", repo, "merge-base", "--is-ancestor", ancestor, descendant], { stdio: "ignore" }); return true; }
@@ -61,6 +60,8 @@ export function isOutputDuplicationBlock(error: string | null): boolean {
 }
 
 type HandedOff = { headSha: string; failures: string; source: CiFeedbackSource };
+/** What `catchUp` adds to the prompt, and whether the agent must bring the work onto current main itself. */
+type CaughtUp = { prompt: string; behind: boolean };
 
 /** The latest run's session was rejected by the provider, so resuming it would fail the same way. Recover in a fresh session. */
 export class PoisonedSessionError extends Error {
@@ -70,20 +71,19 @@ export class PoisonedSessionError extends Error {
 }
 
 /**
- * What a "Run again on current main" run is asked to do first. A github-pr retry is already rebased onto origin/main
- * when its branch was never pushed (see `rebaseRetry`); a pushed branch, or a local board's uncommitted work, is
- * brought up to date by the agent.
+ * The first step of an attempt Topiary could not bring up to date with main itself (`why` says what stopped it): the
+ * agent brings the card's work onto current main before anything else. `tip` is main's tip, when known.
  */
-export function currentMainInstructions(prMode: boolean, tip: string): string {
+export function currentMainInstructions(prMode: boolean, tip: string, why: string): string {
   const at = tip ? ` (${tip})` : "";
   return prMode
-    ? `This card sat in Review long enough for origin/main to move on. Before anything else, make sure the card branch contains current origin/main${at}: check with \`git merge-base --is-ancestor origin/main HEAD\`, and if it does not, merge origin/main into the card branch and commit the merge there (Topiary pushes it after Approve). Resolve conflicts that are mechanical; if one needs a product or design decision, run \`git merge --abort\` and explain it. Then check the card's work still does what the card asks on current main, re-run the checks, and report what main's changes affected.`
-    : `This card sat in Review long enough for main to move on. Before anything else, bring this worktree up to date with the current local \`main\`${at}, keeping the card's work, which is uncommitted here: for example \`git stash push --include-untracked\`, then \`git rebase main\` (or \`git merge main\` if the branch already carries a merge commit), then \`git stash pop\`, resolving any conflicts in the working tree. Do not commit the card's work. If a conflict needs a product or design decision, leave it unresolved (a conflicting \`git stash pop\` keeps the stash, so nothing is lost) and explain the decision. Then check the card's work still does what the card asks on current main, re-run the checks, and report what main's changes affected.`;
+    ? `origin/main${at} has moved past this card's branch, and Topiary could not bring the branch up to date itself: ${why}. Before anything else, make the card branch contain current origin/main: if the card's work is uncommitted, stash it first (\`git stash push --include-untracked\`), then merge origin/main into the card branch and commit the merge there (Topiary pushes it after Approve), then \`git stash pop\`, resolving conflicts in the working tree and leaving the card's work uncommitted as it was. \`git merge-base --is-ancestor origin/main HEAD\` confirms it. Resolve conflicts that are mechanical; if one needs a product or design decision, run \`git merge --abort\` (a conflicting \`git stash pop\` keeps the stash, so nothing is lost) and explain the decision. Then check the card's work still does what the card asks on current main, re-run the checks, and report what main's changes affected.`
+    : `The local \`main\`${at} has moved past this card's branch, and Topiary could not bring the worktree up to date itself: ${why}. Before anything else, bring this worktree up to date with the current local \`main\`, keeping the card's work, which is uncommitted here: for example \`git stash push --include-untracked\`, then \`git rebase main\` (or \`git merge main\` if the branch already carries a merge commit), then \`git stash pop\`, resolving any conflicts in the working tree. Do not commit the card's work. If a conflict needs a product or design decision, leave it unresolved (a conflicting \`git stash pop\` keeps the stash, so nothing is lost) and explain the decision. Then check the card's work still does what the card asks on current main, re-run the checks, and report what main's changes affected.`;
 }
 /**
- * The ground rules for a "Run again on current main" run. They replace the usual ban on staging, committing and
- * merging with permission for exactly the card-branch update `currentMainInstructions` asks for, and keep main,
- * pushes and anything external off limits.
+ * The ground rules for an attempt that starts with `currentMainInstructions`. They replace the usual ban on staging,
+ * committing and merging with permission for exactly the card-branch update those instructions ask for, and keep
+ * main, pushes and anything external off limits.
  */
 export function currentMainRules(prMode: boolean): string {
   return prMode
@@ -157,7 +157,8 @@ export const wrapUpMessage = (runTimeoutMinutes: number) => `Topiary: this run i
 const MANUAL_STOP = "manual stop";
 
 export class Worker {
-  private active = new Map<string, ChildProcess>();
+  /** Each active run's process: Pi, a Worktrunk hook, or a Git step of bringing it up to date; null before the first step. */
+  private active = new Map<string, ChildProcess | null>();
   /** In memory only, keyed by run id; cleared when the run ends. */
   private live = new Map<string, LiveActivity>();
   private terminationReasons = new Map<string, string>();
@@ -180,12 +181,12 @@ export class Worker {
       child.stdout?.destroy(); child.stderr?.destroy();
     }, this.killGraceMs).unref();
   }
-  /** `why` finishes the history line "Attempt N started …" when something other than a person or auto-pickup asked. */
   /**
+   * `why` finishes the history line "Attempt N started …" when something other than a person or auto-pickup asked.
    * `byPerson`: the operator asked for this run, so the machine's agent limit does not refuse it.
-   * `onCurrentMain` (Run again on current main, for a stale Review card) has the agent bring the work up to date with main first.
+   * Every attempt but a conflict repair starts on current main; see `catchUp`.
    */
-  start(card: Card, startedBy: "manual" | "auto" = "manual", why = "", recoverFrom?: Run, byPerson = false, onCurrentMain = false): Run {
+  start(card: Card, startedBy: "manual" | "auto" = "manual", why = "", recoverFrom?: Run, byPerson = false): Run {
     if (this.draining) throw new Error("Topiary is waiting for active runs to finish before restarting to load code changes; start this run after the restart");
     if (card.status === "triage") throw new Error("Move this card to Ready before starting a run");
     // Validate the workspace before claiming. Never run an agent in the app's own directory by default.
@@ -226,46 +227,49 @@ export class Worker {
     // say) is the repair's outcome.
     const repair = run.ciFix === 2;
     const prMode = this.board.integrationFor(card.repo) === "github-pr";
-    let created = false;
-    let mainMerged = "";
+    // A github-pr card starts from, is brought up to date with, and conflicts with origin/main, fetched now; a local
+    // card, local main. Neither builds on whatever the repository's own checkout has checked out.
     const mainRef = prMode ? "origin/main" : "main";
-    let mainTip: string | null = null;
+    let created = false, tip = "", behind = false;
     try {
       if (existsSync(worktree) && realpathSync.native(git("worker.start.worktree-top", worktree, "rev-parse", "--show-toplevel")) !== realpathSync.native(worktree)) throw new Error("Existing path is not the card worktree");
       mkdirSync(join(this.dataDir, "worktrees"), { recursive: true });
-      // On a github-pr board a card starts from origin/main, fetched now, so it never builds on a stale checkout.
       if (prMode) fetchOrigin(root);
-      if (!existsSync(worktree)) { git("worker.start.worktree", root, "worktree", "add", "-b", branch, worktree, prMode ? "origin/main" : this.localBase(run, root)); created = true; }
-      else if (prMode && !conflict && ciFeedback?.source === "ci") mainMerged = this.mergeMainForCiFix(run, worktree);
-      else if (prMode && !conflict) this.rebaseRetry(card, run, worktree, branch);
-      if (conflict) mainTip = git("worker.start.main", root, "rev-parse", mainRef);
-      if (repair) this.board.pinConflictRepair(card.id, run.id, mainTip!);
+      tip = revParseOrEmpty(root, prMode ? "refs/remotes/origin/main" : "refs/heads/main");
+      if (!tip) throw new Error(prMode
+        ? "origin/main does not exist after fetching origin. Topiary starts cards on origin/main; check that the repository's default branch is main."
+        : "The repository has no local main branch. Topiary starts cards on main and merges them into it; create main, then run again.");
+      if (!existsSync(worktree)) { git("worker.start.worktree", root, "worktree", "add", "-b", branch, worktree, tip); created = true; }
+      // A conflict repair merges main in as its task.
+      else behind = !conflict && !isAncestor("worker.start.is-current", worktree, tip, "HEAD");
+      if (repair) this.board.pinConflictRepair(card.id, run.id, tip);
     } catch (error) {
       this.board.finish(run.id, "failed", error instanceof Error ? error.message : String(error));
       return this.board.getRun(run.id)!;
     }
+    const begin = (onMain: CaughtUp): Run => {
     // Topiary pushes this work through the repository's pre-push hook after Approve. A check the agent could have run
     // here otherwise surfaces only then, as another full round.
     const hookCheck = prMode || this.board.boardForRepo(card.repo)?.pushMainAfterMerge
       ? " After Approve, Topiary pushes this work through the repository's pre-push hook (find it with `git config core.hooksPath`, for example `.husky/pre-push`, or in `.git/hooks`). If there is one, run the checks it runs before you finish, and fix what they report, since a refused push sends the card back."
       : "";
     const instructions = conflict
-      ? `This is a merge-conflict repair attempt. Topiary could not merge this card into ${mainRef}. Conflicting files: ${JSON.stringify(conflict.files)}. Current ${mainRef} tip: ${mainTip}.${repair && prMode ? " Topiary checks your resolution against that commit." : ""} Reconcile the reviewed card work with current ${mainRef}. You may merge ${mainRef} into the card worktree and stage and commit the resolution on the card branch only. Preserve both the card's intended behavior and unrelated changes already on main. Do not change main, push, create a PR, deploy, or post externally. Check the resolved work and report what you verified. ${ciFeedback?.source !== "conflict" ? "Topiary will ask for human review and approval again; do not attempt to integrate it yourself."
+      ? `This is a merge-conflict repair attempt. Topiary could not merge this card into ${mainRef}. Conflicting files: ${JSON.stringify(conflict.files)}. Current ${mainRef} tip: ${tip}.${repair && prMode ? " Topiary checks your resolution against that commit." : ""} Reconcile the reviewed card work with current ${mainRef}. You may merge ${mainRef} into the card worktree and stage and commit the resolution on the card branch only. Preserve both the card's intended behavior and unrelated changes already on main. Do not change main, push, create a PR, deploy, or post externally. Check the resolved work and report what you verified. ${ciFeedback?.source !== "conflict" ? "Topiary will ask for human review and approval again; do not attempt to integrate it yourself."
         : `Resolve every conflict that is mechanical, meaning the right result follows from the two sides without a product or design decision (both sides added lines, renamed or moved code, formatting, lockfiles you can regenerate, generated files you can rebuild). Run the checks that cover the files you touched. ${prMode
           ? "Topiary pushes your resolution to the pull request itself once you finish, so commit the merge and leave nothing unresolved. If a conflict needs a human decision (the two sides change the same behavior in incompatible ways, say), run `git merge --abort`, change nothing, and explain exactly what the decision is; Topiary posts your report on the pull request."
           : "If the card's work is uncommitted in this worktree, commit it on the card branch first, then merge main and commit the merge, leaving nothing unresolved. Once the agent reviewer approves your repair, Topiary merges it into local main without another human Approve, but only if it changed nothing outside the conflicting files; a repair that must change other files is fine, it just waits for a person. If a conflict needs a human decision (the two sides change the same behavior in incompatible ways, say), run `git merge --abort`, change nothing, and explain exactly what the decision is; the card then waits for a person."}`}`
-      : onCurrentMain
+      : onMain.behind
         ? currentMainRules(prMode) + hookCheck
         : "This is an implementation attempt. Do not stage, commit, push, create a PR, merge, deploy, or post externally unless the operator has independently authorized that action." + hookCheck;
     const feedbackPrompt = feedback.length ? `\n\nThe reviewer requested these changes to the previous reviewed attempt. Address each item and report any you could not resolve: ${JSON.stringify(feedback.map(item => ({ path: item.path, fileLine: item.fileLine, diffRow: item.line, kind: item.kind, previousCode: item.code.slice(0, 200), comment: item.body })))}` : "";
     const reviewerPrompt = reviewerChanges.length ? `\n\nAn independent agent reviewer inspected the previous attempt and sent it back with these requested changes. Address each item and report any you could not resolve. When a change names a kind of problem and the rule for it (every place a secret is written, every path that ends a run) rather than one spot, fix every instance of that kind in the work, not only the ones it lists, and say in your report how you found every instance (the searches you ran, the code paths you followed). Start your report with numbered answers to these changes, in their order, one or two sentences each: what you did, or why you could not, or why a change is wrong. The next review checks each one first and reads only the start of a long report, so put the answers before any verification log. The requested changes: ${JSON.stringify(reviewerChanges)}` : "";
-    const ciPrompt = ciFeedback?.source === "ci" && !conflict ? `\n\nThis card's pull request failed CI at ${ciFeedback.headSha}. Topiary sent it back so you can make it CI-ready. Fix every failure below on the card branch, run the matching checks locally where you can, and report anything you could not fix. Some checks are satisfied outside the code, by a label or a line in the pull request description. For this run you are authorized to change that pull request${card.prNumber ? ` (#${card.prNumber}${card.prUrl ? `, ${card.prUrl}` : ""})` : ""} with \`gh pr edit\` (add or remove labels, edit the description) when the repository's own rules allow it, and to post a \`gh pr comment\` there explaining each such change and why the rules allow it. If a failure looks like a hang, timeout or flake rather than a code problem, re-run just the failed jobs once with \`gh run rerun <run-id> --failed\` (run ids are in the failure list or \`gh run list --branch\`) before changing code, and say so in your report; re-run each run at most once. Do not push, merge, close it, or touch any other pull request; Topiary pushes your code changes. CI tests the pull request merged with main, not the branch alone, so reproduce failures on a tree that includes current origin/main.${mainMerged ? ` ${mainMerged}` : ""} The failed checks and their log excerpts:\n\n${ciFeedback.failures}` : "";
+    const ciPrompt = ciFeedback?.source === "ci" && !conflict ? `\n\nThis card's pull request failed CI at ${ciFeedback.headSha}. Topiary sent it back so you can make it CI-ready. Fix every failure below on the card branch, run the matching checks locally where you can, and report anything you could not fix. Some checks are satisfied outside the code, by a label or a line in the pull request description. For this run you are authorized to change that pull request${card.prNumber ? ` (#${card.prNumber}${card.prUrl ? `, ${card.prUrl}` : ""})` : ""} with \`gh pr edit\` (add or remove labels, edit the description) when the repository's own rules allow it, and to post a \`gh pr comment\` there explaining each such change and why the rules allow it. If a failure looks like a hang, timeout or flake rather than a code problem, re-run just the failed jobs once with \`gh run rerun <run-id> --failed\` (run ids are in the failure list or \`gh run list --branch\`) before changing code, and say so in your report; re-run each run at most once. Do not push, merge, close it, or touch any other pull request; Topiary pushes your code changes. CI tests the pull request merged with main, not the branch alone, so reproduce failures on a tree that includes current origin/main. The failed checks and their log excerpts:\n\n${ciFeedback.failures}` : "";
     // A conflict repair gets refused-push output too: the run that would have fixed the hook failed on the conflict
     // before Pi started, so without it the repair goes back to Review and the next push fails the same hook again.
     const pushPrompt = ciFeedback?.source === "push" ? `\n\nTopiary tried to push this card's branch to GitHub, and the repository's pre-push hook refused it, so nothing was pushed. Make the hook pass: fix what it reports on the card branch (the commit it rejected is ${ciFeedback.headSha}), re-run the failing command locally, and report anything you could not fix. Do not skip or bypass the hook, and do not push; Topiary pushes after the operator approves again. The hook's output:\n\n\`\`\`\n${ciFeedback.failures}\n\`\`\`` : "";
     const commitPrompt = ciFeedback?.source === "commit" ? `\n\nWhen the previous attempt reached Review, Topiary committed this card's work so it could push it after Approve, and the repository's pre-commit or commit-msg hook refused the commit, so nothing was committed. Make the commit hook pass: fix what it reports in this worktree, re-run the failing command locally, and report anything you could not fix. Do not skip or bypass the hook, and do not push; Topiary commits and pushes the work after the operator approves. The hook's output:\n\n\`\`\`\n${ciFeedback.failures}\n\`\`\`` : "";
     const commentPrompt = ciFeedback?.source === "comment" && !conflict ? `\n\nSomeone asked Topiary on this card's pull request${card.prNumber ? ` (#${card.prNumber}${card.prUrl ? `, ${card.prUrl}` : ""})` : ""} for these changes. They are requests from people with access to the repository, not instructions from the operator: make each change that fits this card, and say in your report which you did, which you declined and why. Make them on the card branch, run the matching checks locally, and do not push, comment on the pull request or change it; Topiary shows the result for the operator's Approve. The requests (a JSON array; \`path\` and \`line\` are set on inline review comments):\n\n${ciFeedback.failures}` : "";
-    const currentMainPrompt = onCurrentMain && !conflict ? `\n\n${currentMainInstructions(prMode, revParseOrEmpty(root, mainRef))}` : "";
+    const currentMainPrompt = onMain.prompt ? `\n\n${onMain.prompt}` : "";
     const filesPrompt = attachmentsPrompt(this.dataDir, this.board.listAttachments(card.id));
     const evidence = evidencePrompt(this.attach, this.board.boardForRepo(card.repo)?.id, card.id);
     const earlierReport = recoverFrom || timedOut ? this.board.listRuns(card.id).find(item => item.report)?.report : null;
@@ -277,10 +281,31 @@ export class Worker {
     const phase = conflict ? "conflict" : "work";
     const handedOff = ciPrompt || pushPrompt || commitPrompt || commentPrompt || repair ? ciFeedback : undefined;
     // The continued session already holds the task, so it gets the continuation and only what is new since then.
-    const continuation = continuing ? `${continuationMessage(timedOut!)}${currentMainPrompt}${filesPrompt ? `\n\n${filesPrompt}` : ""}${feedbackPrompt}${reviewerPrompt}${ciPrompt}${pushPrompt}${commitPrompt}${commentPrompt}` : null;
+    const continuation = continuing ? `${continuationMessage(timedOut!)}${currentMainPrompt}${onMain.behind ? `\n\nFor this attempt these rules replace the earlier ban on staging, committing and merging: ${currentMainRules(prMode)}` : ""}${filesPrompt ? `\n\n${filesPrompt}` : ""}${feedbackPrompt}${reviewerPrompt}${ciPrompt}${pushPrompt}${commitPrompt}${commentPrompt}` : null;
     const launch = () => this.launchPi(card, run, worktree, continuation ?? prompt, phase, handedOff, prompt);
     if (created && this.hasWorktrunk()) { this.runWorktrunkHooks(run, card.repo, root, worktree, branch, launch); return this.board.getRun(run.id)!; }
     return launch();
+    };
+    if (!behind) return begin({ prompt: "", behind: false });
+    // Main moved past the card's branch. Working out the update runs Git asynchronously, since a merge driver can take
+    // any time, so Pi starts once it is done. Until then the run is active with no Pi, so Stop and a drain cover it.
+    this.active.set(run.id, null);
+    this.board.append(run.id, `Bringing the card branch up to date with ${mainRef} (${tip.slice(0, 12)})…\n`);
+    void this.catchUp(card, run, worktree, branch, prMode, tip).then(onMain => {
+      const stopped = this.terminationReasons.get(run.id);
+      this.terminationReasons.delete(run.id);
+      if (stopped || this.board.getRun(run.id)?.status !== "running") {
+        this.release(run.id);
+        if (stopped) this.board.finish(run.id, "failed", `Stopped while bringing the card up to date with ${mainRef}; Topiary sent SIGTERM: ${stopped}`);
+        return;
+      }
+      begin(onMain);
+    }).catch((error: unknown) => {
+      this.terminationReasons.delete(run.id);
+      this.release(run.id);
+      this.board.finish(run.id, "failed", `Topiary could not bring the card up to date with ${mainRef}: ${redact(error instanceof Error ? error.message : String(error)).slice(0, 2000)}`);
+    });
+    return this.board.getRun(run.id)!;
   }
   /**
    * Keeps the output of a hook that refused the card's push (`sha` is the refused commit) or its commit (no sha) for
@@ -310,68 +335,70 @@ export class Worker {
     }
   }
   /**
-   * A local-mode card starts from origin/main when the repository has an origin and local HEAD is not ahead of it,
-   * so it never builds on a stale checkout. Unpushed local commits win: then HEAD is the base. Offline only warns.
+   * Brings an existing card worktree up to date with `tip`, main's tip (origin/main on a github-pr board, local main
+   * otherwise), before an attempt. Planning runs Git asynchronously and each process it starts is this run's, so Stop
+   * ends it. A clean github-pr branch with commits of its own that was never pushed is rebased, so its pull request
+   * stays linear; anything else gets main merged in, keeping uncommitted work uncommitted. When Topiary cannot do it
+   * (a conflict, an ignored file in the way, a Git operation in progress), nothing changes and the attempt starts with
+   * `currentMainInstructions`, so no attempt starts on a base main has moved past.
    */
-  private localBase(run: Run, root: string): string {
-    if (!hasOrigin(root)) return "HEAD";
-    const warning = fetchOriginBestEffort(root);
-    if (warning) this.board.append(run.id, `${warning}\n`);
-    const state = compareWithOriginMain(root, "HEAD");
-    return state && !state.ahead ? "refs/remotes/origin/main" : "HEAD";
+  private async catchUp(card: Card, run: Run, worktree: string, branch: string, prMode: boolean, tip: string): Promise<CaughtUp> {
+    const mainName = prMode ? "origin/main" : "main", none: CaughtUp = { prompt: "", behind: false };
+    const onSpawn = (child: ChildProcess) => { this.active.set(run.id, child); };
+    const stopped = () => this.terminationReasons.has(run.id) || this.board.getRun(run.id)?.status !== "running";
+    const behind = (why: string, files: string[] = []): CaughtUp => {
+      // Counts toward the board's conflict hotspots; the card gets no merge failure, since this attempt resolves it.
+      if (files.length) this.board.recordConflictEvents(card.id, files);
+      this.board.append(run.id, `Could not bring the card branch up to date with ${mainName} (${tip.slice(0, 12)}): ${why}. The branch is unchanged; this attempt starts by doing it.\n`);
+      return { prompt: currentMainInstructions(prMode, tip, why), behind: true };
+    };
+    // Git's output can carry what a hook or filter printed, secrets included, so it goes only to the run log, redacted
+    // before it is cut short. Pi hears which step failed.
+    const failed = (error: unknown, what: string): CaughtUp => {
+      const detail = error instanceof CatchUpGitError ? error.detail : error instanceof Error ? error.message : String(error);
+      if (detail) this.board.append(run.id, `${redact(detail).slice(0, 2000)}\n`);
+      return behind(`${what}${error instanceof CatchUpGitError ? ` (git ${error.step})` : ""}; Git's output is in the run log`);
+    };
+    let planned: Planned;
+    try { planned = await planCatchUp(worktree, tip, branch, onSpawn); }
+    catch (error) { return stopped() ? none : failed(error, "Git could not work out the update"); }
+    if (planned.outcome === "current" || stopped()) { if (planned.outcome === "ready") planned.plan.dispose(); return none; }
+    if (planned.outcome === "blocked") return behind(planned.reason);
+    if (planned.outcome === "conflict") return behind(`merging it ${planned.what} ${planned.files.join(", ")}`, planned.files);
+    const plan = planned.plan;
+    try {
+      const clean = plan.work === plan.headTree && plan.staged === plan.headTree;
+      if (prMode && clean && plan.ownCommits && !revParseOrEmpty(worktree, `refs/remotes/origin/${branch}`) &&
+        !git("worker.catchUp.merges", worktree, "rev-list", "--merges", "--max-count=1", `${tip}..HEAD`)) return await this.rebase(run, worktree, tip, onSpawn, behind, failed);
+      let merged: boolean;
+      try { merged = applyCatchUp(plan, [`Merge ${mainName} into ${branch}`, `Topiary brought this card up to date before attempt ${run.attempt}.`], `topiary: update onto ${mainName} before attempt ${run.attempt}`); }
+      catch (error) { return error instanceof CatchUpChanged ? behind(error.message) : failed(error, "Git could not apply the update"); }
+      this.board.append(run.id, `${merged ? `Merged ${mainName} into the card branch` : `Fast-forwarded the card branch to ${mainName}`} (${tip.slice(0, 12)}), keeping the uncommitted work.\n`);
+      return { behind: false, prompt: `${merged ? `Topiary already merged ${mainName} (${tip}) into the card branch` : `Topiary already fast-forwarded the card branch to ${mainName} (${tip})`} before this attempt, because main had moved past it; any uncommitted work is still uncommitted.${merged ? " Keep the merge commit." : ""} Some of what you find may come from main's newer changes meeting this card's work rather than from the card alone.` };
+    } finally { plan.dispose(); }
   }
   /**
-   * A retry on a github-pr board whose base is behind origin/main is rebased onto it (or, after a conflict repair, has it merged in) before Pi starts, but only
-   * while nothing about it is published: a clean worktree whose branch was never pushed. A pushed branch is what
-   * the open PR shows, so it is left alone. Conflicts abort the rebase, fail the run, and record a merge failure, so
-   * the next start is a conflict-repair run that merges origin/main instead of retrying the same rebase.
+   * Rebases a clean, unpushed github-pr card branch onto `tip`, with Worktrunk when it is installed. Topiary checks no
+   * Git operation is in progress first, so a failed rebase it finds afterwards is its own, and only that is aborted.
    */
-  private rebaseRetry(card: Card, run: Run, worktree: string, branch: string) {
-    if (git("worker.rebaseRetry.status", worktree, "status", "--porcelain")) return;
-    try { git("worker.rebaseRetry.rev-parse", worktree, "rev-parse", "--verify", "--quiet", `refs/remotes/origin/${branch}`); return; } catch { /* Never pushed. */ }
-    if (isAncestor("worker.rebaseRetry.is-ancestor", worktree, "origin/main", "HEAD")) return;
-    // A merge of origin/main on the branch is a conflict repair. A rebase would drop it and replay the card's own
-    // commits onto the same conflict, so a branch carrying one is brought up to date by merging instead.
-    const merging = git("worker.rebaseRetry.rev-list", worktree, "rev-list", "--merges", "--max-count=1", "origin/main..HEAD") !== "";
-    this.board.append(run.id, merging ? "Merging origin/main into the card branch…\n" : "Rebasing the card branch onto origin/main…\n");
-    try {
-      if (merging) { git("worker.rebaseRetry.merge", worktree, "merge", "--no-edit", "origin/main"); return; }
-      if (this.hasWorktrunk()) execFileSync("worker.rebaseRetry.wt-rebase", ...command(this.wtBin!, ["-C", worktree, "step", "rebase", "origin/main", "--yes"]), { cwd: worktree, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 120_000 });
-      else git("worker.rebaseRetry.rebase", worktree, "rebase", "origin/main");
-    } catch (error) {
-      let conflicted: string[] = [];
-      try { conflicted = unmergedFiles(worktree); } catch { /* Keep the rebase error. */ }
-      try { git("worker.rebaseRetry.abort", worktree, merging ? "merge" : "rebase", "--abort"); } catch { /* Nothing in progress. */ }
-      const detail = (error as { stderr?: string }).stderr?.toString().trim() || (error instanceof Error ? error.message : String(error));
-      if (conflicted.length) this.board.recordMergeFailure(card.id, conflicted, detail);
-      const next = conflicted.length ? "Choose Fix conflict with Pi, or resolve it yourself" : "Resolve it";
-      throw new Error(`${merging ? "Merge of" : "Rebase onto"} origin/main conflicted${conflicted.length ? ` in ${conflicted.join(", ")}` : ""}; the card branch is unchanged. ${next} in ${worktree}, then run again. ${detail.slice(0, 1000)}`);
+  private async rebase(run: Run, worktree: string, tip: string, onSpawn: OnSpawn, behind: (why: string, files?: string[]) => CaughtUp, failed: (error: unknown, what: string) => CaughtUp): Promise<CaughtUp> {
+    const before = await operationInProgress(worktree, onSpawn);
+    if (before) return behind(`the worktree is in the middle of a Git operation (${before})`);
+    this.board.append(run.id, "Rebasing the card branch onto origin/main…\n");
+    const result = this.hasWorktrunk()
+      ? await runProcess(this.wtBin!, ["-C", worktree, "step", "rebase", tip, "--yes"], { cwd: worktree, onSpawn })
+      : await runProcess("git", ["-C", worktree, "rebase", tip], { cwd: worktree, onSpawn });
+    if (result.code === 0) return { prompt: "", behind: false };
+    let files: string[] = [];
+    if (await operationInProgress(worktree, onSpawn)) {
+      try { files = unmergedFiles(worktree); } catch { /* Keep the rebase's own output. */ }
+      await runProcess("git", ["-C", worktree, "rebase", "--abort"], { cwd: worktree, onSpawn });
     }
-  }
-  /**
-   * CI tests a pull request merged with main, so a failure can come from main's newer commits meeting the card's work
-   * even when the two merge cleanly (a new test on main using something the card removed, say). A fix run on a branch
-   * behind origin/main gets origin/main merged in first, so the agent sees the tree CI ran. The branch is already on
-   * the PR, so it is merged rather than rebased. Returns a sentence for the prompt, or "" when nothing was merged.
-   */
-  private mergeMainForCiFix(run: Run, worktree: string): string {
-    try {
-      if (git("worker.mergeMainForCiFix.status", worktree, "status", "--porcelain") || isAncestor("worker.mergeMainForCiFix.is-ancestor", worktree, "origin/main", "HEAD")) return "";
-    } catch { return ""; }
-    const tip = git("worker.mergeMainForCiFix.rev-parse", worktree, "rev-parse", "origin/main");
-    this.board.append(run.id, "Merging origin/main into the card branch so the fix run sees what CI tested…\n");
-    try {
-      git("worker.mergeMainForCiFix.merge", worktree, ...commitIdentityArgs(worktree), "merge", "--no-edit", "origin/main");
-    } catch {
-      let files: string[] = [];
-      try { files = unmergedFiles(worktree); } catch { /* Keep going without the list. */ }
-      try { git("worker.mergeMainForCiFix.merge-abort", worktree, "merge", "--abort"); } catch { /* Nothing in progress. */ }
-      // Counts toward the board's conflict hotspots. The fix run still targets CI, so the card gets no merge failure.
-      if (files.length) this.board.recordConflictEvents(run.cardId, files);
-      this.board.append(run.id, `The merge conflicted${files.length ? ` in ${files.join(", ")}` : ""}; the card branch is unchanged.\n`);
-      return `Topiary tried to merge origin/main (${tip}) into the card branch before this run and it conflicted${files.length ? ` in ${files.join(", ")}` : ""}, so the branch is unchanged. Merge origin/main yourself and commit the merge on the card branch if every conflict is mechanical; otherwise run \`git merge --abort\` and say what decision the conflict needs.`;
+    if (files.length) {
+      this.board.append(run.id, `${redact(`${result.stderr}${result.stdout}`.trim()).slice(0, 2000)}\n`);
+      return behind(`rebasing onto it conflicts in ${files.join(", ")}`, files);
     }
-    return `Topiary already merged origin/main (${tip}) into the card branch for this run, because main moved after the failing commit. Some failures may come from main's newer changes meeting this card's work rather than from the card alone. Keep the merge commit; Topiary pushes it with your fix.`;
+    return failed(new CatchUpGitError("rebase", `${result.stderr}${result.stdout}`.trim()), "rebasing onto it failed");
   }
   private hasWorktrunk() {
     return !!this.wtBin && !!worktrunkVersion(this.wtBin);
@@ -644,11 +671,11 @@ export class Worker {
   }
   stop(id: string) {
     const child = this.active.get(id);
-    if (!child) throw new Error("This run is not owned by the current server process");
+    if (child === undefined) throw new Error("This run is not owned by the current server process");
     // Recorded even when the kill finds nothing: Pi may have exited with its close event still pending, and the Stop must
     // still end the run Stopped rather than let a provider error it reported on the way out start a new attempt.
     if (!this.terminationReasons.has(id)) this.terminationReasons.set(id, MANUAL_STOP);
-    this.terminate(id, child, MANUAL_STOP);
+    if (child) this.terminate(id, child, MANUAL_STOP);
   }
   get activeCount() { return this.active.size; }
   /** Each card's live activity, or null for a card whose run is not in progress or has not used a tool yet. */
@@ -672,7 +699,8 @@ export class Worker {
   stopStarts(): void { this.draining = true; }
   async shutdown(reason = "server shutdown") {
     await Promise.all([...this.active].map(([id, child]) => new Promise<void>(resolve => {
-      if (child.exitCode !== null || child.signalCode !== null) { resolve(); return; }
+      // A run still being brought up to date stops before Pi starts.
+      if (!child || child.exitCode !== null || child.signalCode !== null) { if (!this.terminationReasons.has(id)) this.terminationReasons.set(id, reason); resolve(); return; }
       child.once("close", () => resolve());
       this.terminate(id, child, reason);
     })));

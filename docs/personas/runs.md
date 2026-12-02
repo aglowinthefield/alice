@@ -21,6 +21,7 @@ What this domain refuses. Each id is written in full as `runs/I1` elsewhere. Ids
 
 ## Proposed invariants
 
+- No attempt starts on a base main has moved past (origin/main fetched at start on a pull-request board, local main otherwise). `Worker.catchUp` brings the worktree up to date first, keeping uncommitted work uncommitted, or the prompt opens with `currentMainInstructions`. A conflict repair merges main as its task. `tests/fresh-base.test.ts` covers a send-back and a person's Run again; promote once a person confirms it.
 - Stop and the run timeout end the whole process tree, so no tool keeps running or spending after its run ends. Card 84da10ba is building it; promote once a test enforces it on each platform.
 - Only `server/lifecycle.ts` changes a card's stage (card and run status, approvals, agent review state, queued starts, CI feedback, pull request status), so every start path shares one guard set. Promote once a test refuses those writes elsewhere; see [the lifecycle plan](../lifecycle.md).
 

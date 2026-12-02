@@ -71,7 +71,7 @@ flowchart LR
 - **Telemetry**, only with both `TOPIARY_TELEMETRY_ENDPOINT` set and the Settings toggle on. [docs/telemetry.md](telemetry.md) lists every field.
 - **Topiary's own updates**, under `topiary service`: a fetch from Topiary's repository every 2 minutes, and npm packages whenever an update installs, which UI-only updates, and any update while nothing is running, do without asking.
 
-The server listens on `127.0.0.1` with no login. If you bind it elsewhere, anyone who can reach the port controls every board. See [Hosting on another machine](reference.md#hosting-on-another-machine).
+The server listens on `127.0.0.1` with no login. If you bind it elsewhere, anyone who can reach the port controls every board. See [Hosting on another machine](server.md#hosting-on-another-machine).
 
 ## What Topiary stores
 
@@ -98,11 +98,11 @@ Outside that directory:
 | When | What Topiary pushes | Who decided |
 | --- | --- | --- |
 | Local board, Approve | Nothing, unless **Push main to origin after merging** is on. Then `git push origin main`. | You |
-| Unattended review approves an automatic conflict repair (local board) | The repaired card merges into local `main`; nothing is pushed unless **Push main to origin after merging** is on. Only when the repair changed nothing but the files that conflicted; see [Conflict repair on local boards](reference.md#conflict-repair-on-local-boards). | The agent reviewer. Otherwise the agent reviewer never merges on a local board. |
+| Unattended review approves an automatic conflict repair (local board) | The repaired card merges into local `main`; nothing is pushed unless **Push main to origin after merging** is on. Only when the repair changed nothing but the files that conflicted; see [Conflict repair on local boards](automation.md#conflict-repair-on-local-boards). | The agent reviewer. Otherwise the agent reviewer never merges on a local board. |
 | Pull request board, Approve | `topiary/<card>`, then `gh pr create` or an update to the open PR | You |
 | Unattended review approves (pull request board) | `topiary/<card>` and the PR | The agent reviewer |
-| **Open pull requests automatically** is on | `topiary/<card>` and its first PR, as soon as a run reaches Review | Nobody reviewed it; the PR comment says so |
-| Both of the above are on | The reviewer goes first. Its approval opens the PR. When it hands the card to a person or runs out of reruns, Topiary still pushes and opens a **draft** PR with its findings. | The agent reviewer, then nobody |
+| **Open pull requests automatically** is on | `topiary/<card>` and its first PR, as soon as a run reaches Review | Nobody reviewed it |
+| Both of the above are on | The reviewer goes first. Its approval opens the PR. When it hands the card to a person or runs out of reruns, Topiary still pushes and opens a PR ready for review with its findings first in the description. The card stays **Needs you**; automatic CI and conflict fixes pause for that attempt. | The agent reviewer, then nobody |
 | CI fix run reaches Review | The fix, to the same PR | Topiary, up to 3 CI fixes per card |
 | Conflict repair run reaches Review (the PR conflicts with `main`) | The merge with `main`, to the same PR | Topiary, up to 3 repairs per card |
 | **Publish as PR** | The approved commit to `topiary/<card>` | You |
@@ -127,5 +127,5 @@ Topiary has no setting that removes an agent's access. These steps do:
 - **Remove push credentials** from the user or container that runs Topiary: no SSH key with write access, no credential helper, no `gh` login. Local-merge boards work without them. Pull request boards need them for Topiary's own pushes, so an agent gets the same access.
 - **Protect `main` on the remote** with a ruleset that requires pull requests. A stray push then can't land on `main`, though it can still create branches.
 - **Use a fine-grained token** for `gh` scoped to the repositories you add, if Topiary must push.
-- **Run Topiary on a separate machine or account** that holds only the repositories and secrets you want agents to see. See [Hosting on another machine](reference.md#hosting-on-another-machine).
+- **Run Topiary on a separate machine or account** that holds only the repositories and secrets you want agents to see. See [Hosting on another machine](server.md#hosting-on-another-machine).
 - **Only add repositories you trust**, since their hooks, `.config/wt.toml`, and `AGENTS.md` run or steer agents with your permissions.

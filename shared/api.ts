@@ -519,6 +519,10 @@ const semanticTitleRules = z.strictObject({
   scopes: z.array(z.string()),
   requireScope: z.boolean(),
   source: z.string(),
+  /** A `config/pr-title-policy.json`, whose checker reads the title as is and compares its one scope whole. */
+  exactScope: z.boolean().optional(),
+  /** Why the rules file is unusable, so the repository's check fails every title. */
+  invalid: z.string().optional(),
 });
 export type SemanticTitleRules = z.infer<typeof semanticTitleRules>;
 const pullRequestDraft = z.strictObject({

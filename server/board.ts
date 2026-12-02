@@ -837,7 +837,7 @@ export class Board {
    * Review cards whose pull request Topiary should open without Approve, oldest finished run first. See
    * `setAutoPullRequest`. With auto-review on, the agent reviewer goes first: its approval opens the PR itself, and a
    * card it sends back reruns, so only a run whose review ended in a hand-off to a person (or that no review covers,
-   * because it finished before auto-review was turned on) is a candidate here, and its PR opens as a draft.
+   * because it finished before auto-review was turned on) is a candidate here.
    * Only a card's first PR is opened this way: updating a pushed PR still takes Approve (CI fixes excepted, which
    * GitHub sync pushes), and so does replacing a PR that closed unmerged. Each run is tried once, and a card at most `loopGuards.autoPullRequestPushes` times, so a pre-push
    * hook that keeps refusing the agent's fixes cannot loop forever.
@@ -872,7 +872,12 @@ export class Board {
     const job = this.getAutoReviewJob(run.id);
     return !!job && (job.state !== "needs_human" || (job.changes !== "" && job.handoff === ""));
   }
-  /** What the agent reviewer left for a person on this run, for the draft pull request; null when it never reviewed it. */
+  /** A ready pull request can still be waiting on a person, even when its checks fail. */
+  hasReviewHandoff(cardId: string): boolean {
+    const run = this.db.prepare("SELECT id FROM runs WHERE cardId=? ORDER BY attempt DESC LIMIT 1").get(cardId) as { id: string } | undefined;
+    return !!run && this.autoReviewHandoff(run.id) !== null;
+  }
+  /** What the agent reviewer left for a person on this run, for the pull request; null when it never reviewed it. */
   autoReviewHandoff(runId: string): string | null {
     const job = this.getAutoReviewJob(runId);
     // Requested changes stay on the job for a manual retry; a handoff marks them as findings for a person instead of a rerun.
@@ -942,7 +947,7 @@ export class Board {
       // Before a pull request exists, an agent review in progress or queued is the agent's turn.
       if (!card.prState && (this.getAutoReviewJob(run.id)?.state === "running" || this.awaitsAutoReview(repoBoard, card.id, run))) return "agent_review";
       if (card.prState === "MERGED") return "github";
-      // A draft opened for a reviewer handoff stays the person's turn until they act on it (a newer run replaces it).
+      // A PR opened for a reviewer handoff stays the person's turn until they act on it (a newer run replaces it).
       if (card.prState === "OPEN" && card.prPushedRunId === run.id && this.autoReviewHandoff(run.id) !== null) return null;
       // A run newer than the pushed one (a CI fix, a rerun) waits for Approve to push it.
       if (card.prState !== "OPEN" || (!card.prOverrideUrl && card.prPushedRunId !== run.id)) return null;
@@ -958,6 +963,7 @@ export class Board {
     if (card.status !== "review" || wait || run?.status !== "review" || run.changedFiles === null) return null;
     if (this.getApproval(card.id) || this.getMergeFailure(card.id)) return null;
     if (run.changedFiles === 0) return "accept_findings";
+    if (card.prState === "OPEN" && card.prPushedRunId === run.id && this.autoReviewHandoff(run.id) !== null) return "needs_you";
     if (card.prState === "CLOSED" || card.prChecks === "failing") return null;
     const job = this.getAutoReviewJob(run.id);
     if (job?.state === "approved") return "agent_approved";
@@ -1101,7 +1107,7 @@ export class Board {
   }
   /**
    * The reviewer's requested rerun cannot start (not a capacity wait): the completed review becomes a human handoff, so
-   * its requested changes go to the draft pull request as findings and the card no longer waits on a rerun.
+   * its requested changes go to the pull request as findings and the card no longer waits on a rerun.
    */
   handOffSendBack(runId: string, why: string): void {
     const job = this.getAutoReviewJob(runId);
@@ -1111,7 +1117,7 @@ export class Board {
     this.db.prepare("UPDATE auto_review_jobs SET handoff=?, details=? WHERE runId=?")
       .run(`The agent reviewer asked for changes, but Topiary could not start the rerun (${why}):\n\n${reason}${findings ? `\n\n${findings}` : ""}`, `Agent requested changes, but the rerun could not start: ${reason}`.slice(0, 4000), runId);
   }
-  /** The operator approved the draft opened for a handoff: the person has decided, so the handoff no longer waits. */
+  /** The operator approved the PR opened for a handoff: the person has decided, so the handoff no longer waits. */
   resolveHandoff(runId: string): void {
     this.db.prepare("UPDATE auto_review_jobs SET state='pull_request', handoffPending=0 WHERE runId=? AND state='needs_human'").run(runId);
   }

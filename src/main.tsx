@@ -3979,8 +3979,8 @@ export function App() {
                       on. If unattended review is on, the agent reviewer goes
                       first. Its approval opens the pull request, and a card it
                       sends back runs again. A card it hands to a person, or a
-                      card with no reruns left, gets a draft pull request with
-                      its findings.
+                      card with no reruns left, gets a pull request with its
+                      findings.
                     </span>
                   </span>
                 </label>
@@ -4407,9 +4407,8 @@ export function App() {
                 opens the pull request, and a local board waits for your
                 Approve. Nothing merges into main without you. With automatic
                 pull requests on, a card the reviewer hands to a person still
-                gets a draft pull request with its findings. Unattended review
-                does not start Ready cards. To start them, turn on Auto pickup
-                above.
+                gets a pull request with its findings. Unattended review does
+                not start Ready cards. To start them, turn on Auto pickup above.
               </p>
               <label className="mt-3 flex items-center gap-2 text-xs">
                 Agent reviews at the same time

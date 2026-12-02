@@ -7,7 +7,7 @@ import { join, resolve } from "node:path";
 import { Board, RunLimitError, type AutoReviewJob, type Card } from "./board.js";
 import { loopGuards } from "./repo-limits.js";
 import { mergesLocally } from "../shared/card-state.js";
-import { boardGithubRepo, fetchOrigin, repairStillConflicts, type GitHub, postPullRequestComment, updatePullRequestStatus } from "./github.js";
+import { boardGithubRepo, fetchOrigin, pushToPullRequest, repairStillConflicts, type GitHub, postPullRequestComment, updatePullRequestStatus } from "./github.js";
 import { cardTitle, pullRequestBody, pullRequestTitle, readPullRequestRules, type DraftDiff } from "./pr-draft.js";
 import { semanticTitleProblem } from "../src/pr-title.js";
 import { githubMarkdown } from "./github-markdown.js";
@@ -928,9 +928,12 @@ export class Integration {
         git("integration.openPullRequest.merge", worktree, "merge", "--ff-only", "--quiet", `refs/remotes/origin/${branch}`);
       } else {
         const checked = passed === candidate;
-        step(checked ? `Pushing ${branch} (its pre-push hook already passed when the run reached Review)` : `Pushing ${branch} (the repository's pre-push hooks run first)`);
-        // A plain push: if the branch on GitHub moved after the fetch, Git still refuses instead of overwriting it.
-        try { updated = await push(worktree, `${candidate}:refs/heads/${branch}`, checked ? ["--no-verify"] : []); }
+        const pushCandidate = () => {
+          step(checked ? `Pushing ${branch} (its pre-push hook already passed when the run reached Review)` : `Pushing ${branch} (the repository's pre-push hooks run first)`);
+          return push(worktree, `${candidate}:refs/heads/${branch}`, checked ? ["--no-verify"] : []);
+        };
+        // A fetched tip can roll back before Git starts. Even an apparent no-op takes the branch lock and dequeues.
+        try { updated = await pushToPullRequest(this.board, github, repoBoard, worktree, branch, step, pushCandidate); }
         catch (error) {
           if (error instanceof PushError && error.hookFailed) throw new PushHookError(error, candidate);
           // Origin's branch moved between the fetch and the push. Git refused rather than overwrite it; do not retry.
@@ -1080,6 +1083,7 @@ export class Integration {
       const content = (await github.findByBranch(slug, branch))?.state === "OPEN" ? null : { title: cardTitle(card), body: card.body };
       if (content) refuseTitle(repo, content.title, "Rename the card so its title passes, then publish again");
       const state = remoteBranchState(repo, branch, candidate, null);
+      // Open PRs from the branch may be in a merge queue Topiary put them in; each push below takes them out first.
       let toPush = candidate;
       let merged = 0;
       if (state === "diverged") {
@@ -1089,8 +1093,12 @@ export class Integration {
         try {
           git("integration.publishLocalMerge.worktree-add", repo, "worktree", "add", "--detach", scratch, candidate);
           ({ merged, head: toPush } = mergeRemoteBranch(scratch, branch, true));
-          step(`Pushing ${branch} (the repository's pre-push hooks run first)`);
-          try { await push(scratch, `${toPush}:refs/heads/${branch}`); }
+          try {
+            await pushToPullRequest(this.board, github, repoBoard, scratch, branch, step, () => {
+              step(`Pushing ${branch} (the repository's pre-push hooks run first)`);
+              return push(scratch, `${toPush}:refs/heads/${branch}`);
+            });
+          }
           catch (error) {
             if (error instanceof PushError && !error.hookFailed && /\[(remote )?rejected\]|non-fast-forward|fetch first/.test(error.output))
               throw new Error(`${branch} on origin changed while Topiary was pushing, so Git refused the push and nothing was overwritten. Publish again to merge the new commits`);
@@ -1100,9 +1108,11 @@ export class Integration {
           try { git("integration.publishLocalMerge.worktree-remove", repo, "worktree", "remove", "--force", scratch); } catch { rmSync(scratch, { recursive: true, force: true }); }
         }
       } else if (state === "push") {
-        step(`Pushing ${branch} (the repository's pre-push hooks run first)`);
         // A plain push: if topiary/<id> on GitHub moved after the fetch, Git still refuses instead of overwriting it.
-        await push(repo, `${candidate}:refs/heads/${branch}`);
+        await pushToPullRequest(this.board, github, repoBoard, repo, branch, step, () => {
+          step(`Pushing ${branch} (the repository's pre-push hooks run first)`);
+          return push(repo, `${candidate}:refs/heads/${branch}`);
+        });
       }
       step("Opening the pull request");
       const pr = await this.ensurePullRequest(card, this.board.listRuns(card.id)[0]?.output ?? "", slug, github, state === "on-origin" ? null : { sha: toPush, why: merged ? `work the operator approved in Topiary and merged into local main earlier, merged with ${merged} commit${merged === 1 ? "" : "s"} already on the branch, now published as a pull request` : "work the operator approved in Topiary and merged into local main earlier, now published as a pull request" }, content);

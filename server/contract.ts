@@ -25,6 +25,7 @@ import {
   nonBlank,
   numberRule,
   pullNumber,
+  pullRequestMerge,
   pullRequestDraft as pullRequestFields,
   repoPath,
   repositoryPath,
@@ -67,6 +68,7 @@ import {
   mergeFailure,
   modelList,
   ok,
+  pullRequestMerged,
   published,
   pushKey,
   pushProgress,
@@ -235,7 +237,8 @@ export const api = {
   "DELETE /api/boards/:board": { responses: { 200: ok } },
   "POST /api/boards/:board/pull-requests/:number/merge": {
     params: { number: pullNumber },
-    responses: { 200: ok },
+    body: pullRequestMerge,
+    responses: { 200: pullRequestMerged },
   },
   "GET /api/boards/:board/pull-requests": {
     responses: { 200: z.array(listedPullRequest) },

@@ -426,7 +426,7 @@ test("a run's log and replay keep out a token the restarted server no longer kno
 test("under a systemd service without working scopes, a run is one a restart waits for", { skip }, async () => {
   const f = fixture(`emit({ type: "agent_start" }); await wait("go"); settle("Done.");`);
   try {
-    const worker = f.worker(undefined, { required: true, slice: null, flags: [] }), run = f.start(worker);
+    const worker = f.worker(undefined, { required: true, slice: null, cgroup: null, flags: [] }), run = f.start(worker);
     await f.shim(run.id);
     await pause(700);
     assert.equal(worker.blockingCount, 1);
@@ -444,25 +444,30 @@ test("detectRunScope gives card runs a scope only under a systemd user service w
   const userService = () => "0::/user.slice/user-1000.slice/user@1000.service/agents.slice/topiary.service\n";
   const calls: string[][] = [];
   const probe = (accepts: (args: string[]) => boolean) => (args: string[]) => { calls.push(args); return accepts(args); };
-  assert.deepEqual(detectRunScope({}, userService, probe(() => true), "linux"), { required: false, slice: null, flags: [] });
-  assert.deepEqual(detectRunScope({ INVOCATION_ID: "x" }, userService, probe(() => true), "darwin"), { required: false, slice: null, flags: [] });
-  assert.deepEqual(detectRunScope({ INVOCATION_ID: "x" }, () => "0::/user.slice/user-1000.slice/user@1000.service/app.slice/run-1.scope\n", probe(() => true), "linux"), { required: false, slice: null, flags: [] });
-  assert.deepEqual(detectRunScope({ INVOCATION_ID: "x" }, userService, probe(() => true), "linux"), { required: true, slice: "agents.slice", flags: ["--expand-environment=no"] });
-  assert.deepEqual(detectRunScope({ INVOCATION_ID: "x" }, userService, probe(args => !args.includes("--expand-environment=no")), "linux"), { required: true, slice: "agents.slice", flags: [] });
-  assert.deepEqual(detectRunScope({ INVOCATION_ID: "x" }, userService, probe(() => false), "linux"), { required: true, slice: null, flags: [] });
+  assert.deepEqual(detectRunScope({}, userService, probe(() => true), "linux"), { required: false, slice: null, cgroup: null, flags: [] });
+  assert.deepEqual(detectRunScope({ INVOCATION_ID: "x" }, userService, probe(() => true), "darwin"), { required: false, slice: null, cgroup: null, flags: [] });
+  assert.deepEqual(detectRunScope({ INVOCATION_ID: "x" }, () => "0::/user.slice/user-1000.slice/user@1000.service/app.slice/run-1.scope\n", probe(() => true), "linux"), { required: false, slice: null, cgroup: null, flags: [] });
+  assert.deepEqual(detectRunScope({ INVOCATION_ID: "x" }, userService, probe(() => true), "linux"), { required: true, slice: "agents.slice", cgroup: "/user.slice/user-1000.slice/user@1000.service/agents.slice", flags: ["--expand-environment=no"] });
+  assert.deepEqual(detectRunScope({ INVOCATION_ID: "x" }, userService, probe(args => !args.includes("--expand-environment=no")), "linux"), { required: true, slice: "agents.slice", cgroup: "/user.slice/user-1000.slice/user@1000.service/agents.slice", flags: [] });
+  assert.deepEqual(detectRunScope({ INVOCATION_ID: "x" }, userService, probe(() => false), "linux"), { required: true, slice: null, cgroup: null, flags: [] });
   calls.length = 0;
-  assert.deepEqual(detectRunScope({ INVOCATION_ID: "x" }, () => "0::/system.slice/topiary.service\n", probe(() => true), "linux"), { required: true, slice: null, flags: [] });
+  assert.deepEqual(detectRunScope({ INVOCATION_ID: "x" }, () => "0::/system.slice/topiary.service\n", probe(() => true), "linux"), { required: true, slice: null, cgroup: null, flags: [] });
   assert.deepEqual(calls, [], "a system service gets no user scope");
 });
 
 // Real systemd-run, where a user manager answers (not in CI).
 const systemdRun = (args: string[]) => spawnSync("systemd-run", ["--user", "--scope", "--quiet", "--collect", ...args], { stdio: "ignore", timeout: 10_000 }).status === 0;
 const noSystemd = process.platform !== "linux" ? "systemd is Linux only" : !systemdRun(["--", "true"]) && "no systemd user manager";
+/** The scopes a server running as `topiary.service` in `topiary-test.slice` under this user's manager gives its runs. */
+const testScope = () => {
+  const uid = process.getuid!();
+  return detectRunScope({ INVOCATION_ID: "x" }, () => `0::/user.slice/user-${uid}.slice/user@${uid}.service/topiary.slice/topiary-test.slice/topiary.service\n`, args => systemdRun(args.slice(4)));
+};
 
 test("under systemd a run's shim gets its own scope, with a literal dollar in the data path, and only then outlives a restart", { skip: noSystemd }, async () => {
   const f = fixture(`emit({ type: "agent_start" }); await wait("go"); say("done\\n"); settle("Done.");`, "data$HOME");
   try {
-    const scope = detectRunScope({ INVOCATION_ID: "x" }, () => "0::/user.slice/user-1000.slice/user@1000.service/topiary-test.slice/topiary.service\n", args => systemdRun(args.slice(4)));
+    const scope = testScope();
     assert.equal(scope.slice, "topiary-test.slice");
     const worker = f.worker(undefined, scope), run = f.start(worker);
     const info = await f.shim(run.id);
@@ -477,7 +482,7 @@ test("under systemd a run's shim gets its own scope, with a literal dollar in th
 test("a run whose systemd scope cannot be set up fails visibly and never counts as surviving a restart", { skip: noSystemd }, async () => {
   const f = fixture(`emit({ type: "agent_start" }); settle("Done.");`);
   try {
-    const worker = f.worker(undefined, { required: true, slice: "foo.service", flags: [] }), run = f.start(worker);
+    const worker = f.worker(undefined, { required: true, slice: "foo.service", cgroup: null, flags: [] }), run = f.start(worker);
     assert.equal(worker.blockingCount, 1);
     const finished = await f.finished(run.id);
     assert.equal(finished.status, "failed");
@@ -616,7 +621,7 @@ test("under systemd a run ends only once a tool that left Pi's process group is 
   say("done\\n"); settle("Done.");`);
   try {
     const toolPidFile = join(f.dir, "tool.pid");
-    const scope = detectRunScope({ INVOCATION_ID: "x" }, () => "0::/user.slice/user-1000.slice/user@1000.service/topiary-test.slice/topiary.service\n", args => systemdRun(args.slice(4)));
+    const scope = testScope();
     const run = f.start(f.worker(undefined, scope));
     const toolPid = Number(await until(() => existsSync(toolPidFile) && readFileSync(toolPidFile, "utf8"), "the tool to start"));
     await until(() => existsSync(join(f.runDir(run.id), "pi-exit.json")), "Pi to exit");
@@ -626,6 +631,32 @@ test("under systemd a run ends only once a tool that left Pi's process group is 
     assert.equal(finished.status, "review", finished.error ?? "");
   } finally { f.cleanup(); }
 });
+
+for (const [what, breakInfo] of [["missing", (path: string) => rmSync(path)], ["invalid", (path: string) => writeFileSync(path, JSON.stringify({ shimPid: 0, piPid: "x" }))]] as const) {
+  test(`under systemd a run whose shim died and whose shim.json is ${what} ends only once its scope is empty`, { skip: noSystemd }, async () => {
+    // Pi and a tool that left Pi's group and ignores SIGTERM: with shim.json gone, only the run's scope still finds them.
+    const f = fixture(`emit({ type: "agent_start" }); say("working\\n");
+    const tool = require("node:child_process").spawn("sh", ["-c", "trap '' TERM; exec sleep 60"], { detached: true, stdio: "ignore" });
+    fs.writeFileSync(require("node:path").join(__dirname, "tool.pid"), String(tool.pid)); tool.unref();
+    await wait("never");`);
+    try {
+      const scope = testScope(), toolPidFile = join(f.dir, "tool.pid");
+      const first = f.worker(undefined, scope), run = f.start(first);
+      const { shimPid, piPid } = await f.shim(run.id);
+      const toolPid = Number(await until(() => existsSync(toolPidFile) && readFileSync(toolPidFile, "utf8"), "the tool to start"));
+      await first.shutdown("server received SIGTERM", true);
+      process.kill(shimPid, "SIGKILL");
+      await until(() => !alive(shimPid), "the shim to die");
+      breakInfo(join(f.runDir(run.id), "shim.json"));
+      f.worker(undefined, scope).reattach();
+      assert.equal(f.board.getRun(run.id)!.status, "running", "not over while its scope holds Pi and the tool");
+      const finished = await f.finished(run.id);
+      assert.equal(running(piPid), false, "Pi was ended first");
+      assert.equal(running(toolPid), false, "and so was the tool");
+      assert.notEqual(finished.status, "running");
+    } finally { f.cleanup(); }
+  });
+}
 
 test("the worktree listing in a run's transcript keeps no part of a secret in a long file name", { skip }, async () => {
   const token = "listing-secret-93be1c47a2d05f68";

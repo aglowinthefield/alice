@@ -1,15 +1,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, mkdirSync, openSync, closeSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, openSync, closeSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const shim = join(import.meta.dirname, "..", "server", "pi-shim.mjs");
 const token = "shim-test-token-7a1d93c5e2";
 
-/** Runs the shim on a fresh run directory with `input` on stdin, and resolves with the directory once it exits. */
-async function runShim(input: unknown, prepare?: (dir: string) => void) {
+/** Starts the shim on a fresh run directory with `input` on stdin. */
+function startShim(input: unknown, prepare?: (dir: string) => void) {
   const root = mkdtempSync(join(tmpdir(), "topiary-shim-")), dir = join(root, "run");
   mkdirSync(dir);
   const now = Date.now();
@@ -20,8 +20,23 @@ async function runShim(input: unknown, prepare?: (dir: string) => void) {
   const child = spawn(process.execPath, [shim, dir], { stdio: ["pipe", "ignore", errors] });
   closeSync(errors);
   child.stdin?.end(JSON.stringify(input));
-  await new Promise(resolve => child.once("exit", resolve));
-  return { root, dir, files: () => readdirSync(dir).filter(name => readFileSync(join(dir, name)).includes(token)) };
+  const exited = new Promise<number | null>(resolve => child.once("exit", resolve));
+  return { root, dir, child, exited, files: () => readdirSync(dir).filter(name => readFileSync(join(dir, name)).includes(token)) };
+}
+/** Runs the shim (see `startShim`) and resolves once it exits. */
+async function runShim(input: unknown, prepare?: (dir: string) => void) {
+  const shim = startShim(input, prepare);
+  await shim.exited;
+  return shim;
+}
+/** Polls a real process's effect, for at most about 10 seconds. */
+async function until<T>(check: () => T, what: string): Promise<NonNullable<T>> {
+  for (let i = 0; i < 500; i++) {
+    const value = check();
+    if (value) return value;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  throw new Error(`Timed out waiting for ${what}`);
 }
 
 test("the shim keeps known secrets out of exit.json and its own diagnostics", { skip: process.platform === "win32" && "POSIX shim paths" }, async () => {
@@ -51,4 +66,29 @@ test("a spool write that fails stops Pi and is recorded as the run's failure", {
     assert.equal(exit.signal, "SIGTERM", "Pi was stopped");
     assert.equal(readFileSync(join(run.dir, "stop-reason"), "utf8"), exit.spoolError);
   } finally { rmSync(run.root, { recursive: true, force: true }); }
+});
+
+test("a shim that can't write shim.json keeps supervising Pi and writes it once it can", { skip: process.platform === "win32" && "POSIX shim paths" }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "topiary-shim-gate-")), gate = join(root, "go");
+  const pi = `const fs = require("node:fs"); process.stdout.write(JSON.stringify({ type: "turn_start" }) + "\\n");
+const timer = setInterval(() => { if (!fs.existsSync(${JSON.stringify(root)})) process.exit(0); if (fs.existsSync(${JSON.stringify(gate)})) { clearInterval(timer); process.stdout.write(JSON.stringify({ type: "agent_settled", aborted: false }) + "\\n"); } }, 20);`;
+  // A directory where the shim writes shim.json first makes that write fail.
+  const shim = startShim({ command: process.execPath, args: ["-e", pi], secrets: [] }, dir => mkdirSync(join(dir, "shim.json.tmp")));
+  let exited = false;
+  void shim.exited.then(() => { exited = true; });
+  try {
+    await until(() => readFileSync(join(shim.dir, "events.jsonl"), "utf8").includes("turn_start"), "Pi's first event");
+    await until(() => readFileSync(join(shim.dir, "shim.log"), "utf8").includes("Could not write shim.json"), "the write error");
+    assert.equal(exited, false, "the shim still runs while Pi does");
+    assert.equal(existsSync(join(shim.dir, "shim.json")), false);
+    rmSync(join(shim.dir, "shim.json.tmp"), { recursive: true });
+    const info = await until(() => existsSync(join(shim.dir, "shim.json")) && JSON.parse(readFileSync(join(shim.dir, "shim.json"), "utf8")), "shim.json");
+    assert.equal(info.shimPid, shim.child.pid);
+    writeFileSync(gate, "");
+    assert.equal(await shim.exited, 0);
+    assert.equal(JSON.parse(readFileSync(join(shim.dir, "exit.json"), "utf8")).code, 0);
+  } finally {
+    shim.child.kill("SIGKILL");
+    rmSync(shim.root, { recursive: true, force: true }); rmSync(root, { recursive: true, force: true });
+  }
 });

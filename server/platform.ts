@@ -156,21 +156,26 @@ export function processStartTime(pid: number, platform: string = process.platfor
  * - `flags`: `--expand-environment=no` where systemd-run knows it (systemd 254 and later, which expand `$` in the
  *   command line), so paths reach the shim literally.
  */
-export type RunScope = { required: boolean; slice: string | null; flags: string[] };
+/**
+ * How card runs' shims start under systemd: `slice` (with `cgroup`, that slice's cgroup path, under which each run's
+ * `topiary-run-<id>.scope` is found) when systemd-run scopes work, else null.
+ */
+export type RunScope = { required: boolean; slice: string | null; cgroup: string | null; flags: string[] };
 
 /** `probe` runs systemd-run with the given arguments and says whether it succeeded. */
 export function detectRunScope(env: NodeJS.ProcessEnv, cgroup: () => string, probe: (args: string[]) => boolean, platform: string = process.platform): RunScope {
-  const none: RunScope = { required: false, slice: null, flags: [] };
+  const none: RunScope = { required: false, slice: null, cgroup: null, flags: [] };
   if (platform !== "linux" || !env.INVOCATION_ID) return none;
   let parts: string[];
   try { parts = (/^0::(.*)$/m.exec(cgroup())?.[1] ?? "").split("/"); } catch { return none; }
   if (!parts.at(-1)?.endsWith(".service")) return none;
   const slice = parts.at(-2) ?? "";
   // A system service would need root for its scopes; only a service under the user's manager gets one.
-  if (!slice.endsWith(".slice") || !parts.some(part => /^user@\d+\.service$/.test(part))) return { required: true, slice: null, flags: [] };
+  const unscoped: RunScope = { required: true, slice: null, cgroup: null, flags: [] };
+  if (!slice.endsWith(".slice") || !parts.some(part => /^user@\d+\.service$/.test(part))) return unscoped;
   const base = ["--user", "--scope", "--quiet", "--collect", `--slice=${slice}`];
-  for (const flags of [["--expand-environment=no"], []]) if (probe([...base, ...flags, "--", "true"])) return { required: true, slice, flags };
-  return { required: true, slice: null, flags: [] };
+  for (const flags of [["--expand-environment=no"], []]) if (probe([...base, ...flags, "--", "true"])) return { required: true, slice, cgroup: parts.slice(0, -1).join("/"), flags };
+  return unscoped;
 }
 
 let scope: RunScope | undefined;

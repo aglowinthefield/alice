@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { execFileSync } from "./blocking.js";
 import { command, killTree, processStartTime, spawnTree, worktrunkVersion, type RunScope } from "./platform.js";
 import { closeSync, existsSync, fstatSync, watch, type FSWatcher, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { initialPiStreamState, INVALID_STREAM, reducePiLine, stuckTool, type LiveActivity, type PiEffect } from "./pi-events.js";
 import { piModelArgs, type AgentPhase } from "../shared/agent-models.js";
 import { attachmentsPrompt, evidencePrompt } from "./attachments.js";
@@ -228,29 +228,31 @@ function piGroupAlive(info: ShimInfo | null): boolean {
   if (start !== null) return start === info.piStart;
   try { process.kill(-info.piPid, 0); return true; } catch { return false; }
 }
+/** What a run may have left running: Pi's group, from `shim.json`, and the cgroup of the run's own systemd scope. */
+type Remains = { info: ShimInfo | null; scope: string | null };
 /** Whether the run's own systemd scope still holds processes, including tools that left Pi's group. */
-function scopeAlive(info: ShimInfo | null, runId: string): boolean {
-  if (!info?.cgroup?.endsWith(`/${scopeUnit(runId)}`)) return false;
-  try { return readFileSync(`/sys/fs/cgroup${info.cgroup}/cgroup.procs`, "utf8").trim() !== ""; } catch { return false; }
+function scopeAlive(scope: string | null): boolean {
+  if (!scope) return false;
+  try { return readFileSync(`/sys/fs/cgroup${scope}/cgroup.procs`, "utf8").trim() !== ""; } catch { return false; }
 }
 /** Whether any of a run's processes are left once its shim is gone. */
-function leftovers(info: ShimInfo | null, runId: string): boolean { return piGroupAlive(info) || scopeAlive(info, runId); }
-function endLeftovers(info: ShimInfo | null, runId: string, signal: NodeJS.Signals) {
+function leftovers({ info, scope }: Remains): boolean { return piGroupAlive(info) || scopeAlive(scope); }
+function endLeftovers({ info, scope }: Remains, signal: NodeJS.Signals) {
   if (piGroupAlive(info)) try { process.kill(-info!.piPid, signal); } catch { /* Gone meanwhile. */ }
-  if (scopeAlive(info, runId)) try { execFileSync("worker.endLeftovers.systemctl-kill", "systemctl", ["--user", "kill", `--signal=${signal}`, scopeUnit(runId)], { stdio: "ignore", timeout: 10_000 }); } catch { /* Gone meanwhile. */ }
+  if (scopeAlive(scope)) try { execFileSync("worker.endLeftovers.systemctl-kill", "systemctl", ["--user", "kill", `--signal=${signal}`, basename(scope!)], { stdio: "ignore", timeout: 10_000 }); } catch { /* Gone meanwhile. */ }
 }
 /**
  * Ends what a dead shim left of a run. Each call says whether anything is left, sending SIGTERM the first time and
  * SIGKILL every grace period after. It never stops checking: a process that outlives SIGKILL keeps the run open.
  */
-function leftoverReaper(info: () => ShimInfo | null, runId: string, graceMs: number) {
+function leftoverReaper(remains: () => Remains, graceMs: number) {
   let killAt = 0;
   const reap = () => {
-    const current = info();
-    if (!leftovers(current, runId)) return false;
+    const current = remains();
+    if (!leftovers(current)) return false;
     const now = Date.now();
-    if (!killAt) { killAt = now + graceMs; reap.reaped = true; endLeftovers(current, runId, "SIGTERM"); }
-    else if (now >= killAt) { killAt = now + graceMs; endLeftovers(current, runId, "SIGKILL"); }
+    if (!killAt) { killAt = now + graceMs; reap.reaped = true; endLeftovers(current, "SIGTERM"); }
+    else if (now >= killAt) { killAt = now + graceMs; endLeftovers(current, "SIGKILL"); }
     return true;
   };
   reap.reaped = false;
@@ -283,7 +285,7 @@ export class Worker {
   /** How long Pi gets to exit after SIGTERM before Topiary sends SIGKILL; tests shorten it. */
   killGraceMs = 5_000;
   /** How card runs' shims start; the server sets it from `runScope()`. Without it, no systemd scope. */
-  scope: RunScope = { required: false, slice: null, flags: [] };
+  scope: RunScope = { required: false, slice: null, cgroup: null, flags: [] };
   private terminate(id: string, reason: string) {
     if (this.active.get(id)?.stop()) this.noteStop(id, reason);
   }
@@ -614,7 +616,7 @@ export class Worker {
     const found: { run: Run; spec: RunSpec; shimDead: boolean }[] = [], unfollowable: { run: Run; spec: RunSpec | null }[] = [];
     for (const run of this.board.listRunningRuns()) {
       const dir = this.runDir(run.id), spec = readSpec(join(dir, "run.json"));
-      const shimDead = !sameProcess(run.pid, run.pidStart), left = !shimDead || leftovers(this.shimInfo(run.id), run.id);
+      const shimDead = !sameProcess(run.pid, run.pidStart), left = !shimDead || leftovers(this.remains(run.id));
       if (spec && run.worktree && existsSync(join(dir, "events.jsonl")) && (left || existsSync(join(dir, "exit.json")))) found.push({ run, spec, shimDead });
       // Something of a run whose log or run.json is gone or unreadable may still be running: it is ended before the run
       // is marked, with the worker's own kill grace when run.json can't give the run's.
@@ -640,7 +642,7 @@ export class Worker {
    * it can write to the worktree: its shim (SIGTERM, which makes it end Pi's group) and whatever its dead shim left.
    */
   private endUnfollowable(run: Run, graceMs: number) {
-    const reap = leftoverReaper(() => this.shimInfo(run.id), run.id, graceMs);
+    const reap = leftoverReaper(() => this.remains(run.id), graceMs);
     let ended!: () => void, termAt = 0;
     const finish = () => {
       clearInterval(loop);
@@ -654,10 +656,10 @@ export class Worker {
     };
     const step = () => {
       if (sameProcess(run.pid, run.pidStart)) {
-        // The shim ends Pi's group itself; SIGKILL goes to it only once that group can be ended without it.
-        const now = Date.now(), info = this.shimInfo(run.id);
+        // The shim ends Pi's group itself; SIGKILL goes to it only once what it runs can be ended without it.
+        const now = Date.now(), { info, scope } = this.remains(run.id);
         if (!termAt) { termAt = now; process.kill(run.pid!, "SIGTERM"); }
-        else if (info && now - termAt >= graceMs) process.kill(run.pid!, "SIGKILL");
+        else if ((info || scopeAlive(scope)) && now - termAt >= graceMs) process.kill(run.pid!, "SIGKILL");
         return;
       }
       if (reap()) return;
@@ -670,7 +672,20 @@ export class Worker {
     const loop = setInterval(guarded, FOLLOW_MS);
     guarded();
   }
-  private shimInfo(id: string) { return readJson<ShimInfo>(join(this.runDir(id), "shim.json")); }
+  /** A run's `shim.json`, or null when it is missing or its pids are not real ones (`-0` would signal this server's group). */
+  private shimInfo(id: string): ShimInfo | null {
+    const info = readJson<Partial<ShimInfo> | null>(join(this.runDir(id), "shim.json"));
+    const pid = (value: unknown) => Number.isSafeInteger(value) && (value as number) > 0;
+    return info && typeof info === "object" && pid(info.shimPid) && pid(info.piPid) ? info as ShimInfo : null;
+  }
+  /**
+   * What a run may have left running. Its scope is the one `shim.json` names, or else the scope of that name under this
+   * server's slice, so a run whose `shim.json` is missing or unreadable still has its scope ended.
+   */
+  private remains(id: string): Remains {
+    const info = this.shimInfo(id), unit = scopeUnit(id);
+    return { info, scope: info?.cgroup?.endsWith(`/${unit}`) ? info.cgroup : this.scope.cgroup && `${this.scope.cgroup}/${unit}` };
+  }
   /**
    * Applies a run's Pi events from its log as they arrive and finishes the run once Pi has exited.
    * - `launched`: the shim this server just started, and what only this server knows about the run.
@@ -873,7 +888,7 @@ export class Worker {
       };
     }
     /** True while a shim that died left some of Pi's processes behind; ends them. */
-    const reap = leftoverReaper(() => this.shimInfo(run.id), run.id, spec.graceMs);
+    const reap = leftoverReaper(() => this.remains(run.id), spec.graceMs);
     /** Reads the log a batch at a time, yielding between batches, then finishes the run if Pi has exited. */
     const tick = () => {
       if (closed) return;

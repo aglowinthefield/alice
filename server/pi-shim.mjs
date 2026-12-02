@@ -58,8 +58,18 @@ for (const secret of secrets) addSecret(secret);
 
 const group = process.platform !== "win32";
 const pi = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"], detached: group, windowsHide: true });
-const cgroup = process.platform === "linux" ? /^0::(.*)$/m.exec(readFileSync("/proc/self/cgroup", "utf8"))?.[1] ?? null : null;
-if (pi.pid) writeAtomic("shim.json", JSON.stringify({ shimPid: process.pid, shimStart: processStartTime(process.pid), piPid: pi.pid, piStart: processStartTime(pi.pid), cgroup }));
+let cgroup = null;
+try { if (process.platform === "linux") cgroup = /^0::(.*)$/m.exec(readFileSync("/proc/self/cgroup", "utf8"))?.[1] ?? null; } catch { /* No cgroup v2. */ }
+// Pi already runs, so a shim.json that can't be written (a full disk, say) is retried while the shim keeps supervising
+// Pi: exiting would leave Pi running with nothing to stop it.
+const shimInfo = pi.pid ? JSON.stringify({ shimPid: process.pid, shimStart: processStartTime(process.pid), piPid: pi.pid, piStart: processStartTime(pi.pid), cgroup }) : null;
+let infoWritten = !shimInfo, infoError = false;
+const writeInfo = () => {
+  if (infoWritten) return;
+  try { writeAtomic("shim.json", shimInfo); infoWritten = true; }
+  catch (error) { if (!infoError) { infoError = true; process.stderr.write(`Could not write shim.json, retrying: ${error.message}\n`); } }
+};
+writeInfo();
 
 // Under systemd the shim runs in the run's own scope (named for its run directory), which also holds any tool that left
 // Pi's group with setsid. Elsewhere such a tool can't be told apart from the user's other processes.
@@ -86,7 +96,7 @@ const stop = () => {
   killer = setTimeout(() => signal("SIGKILL"), graceMs);
 };
 process.on("SIGTERM", stop);
-const watchdog = setInterval(() => { if (!existsSync(dir) || existsSync(file("stop-reason"))) { clearInterval(watchdog); stop(); } }, 200);
+const watchdog = setInterval(() => { writeInfo(); if (!existsSync(dir) || existsSync(file("stop-reason"))) { clearInterval(watchdog); stop(); } }, 200);
 const at = (time, action) => setTimeout(action, Math.max(0, time - Date.now()));
 const wrapUp = at(wrapUpAt, () => {
   try { writeFileSync(file("wrap-up-sent"), "", { flag: "wx" }); } catch { return; }

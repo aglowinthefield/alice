@@ -1,5 +1,5 @@
 // c5 in docs/lifecycle.md: pins "Review sub-stages today", the rule behind a Review card's `reviewWait` and
-// `reviewAction`. `deriveStage` in m0 must reproduce every row. A row changes only with a planned change that names it.
+// `reviewAction`, which Board reads from `deriveStage` in server/lifecycle.ts. A row changes only with a planned change that names it.
 // Each guard or precedence rule has a row where it alone decides the result, so another guard cannot hide a regression.
 import { test } from "node:test";
 import assert from "node:assert/strict";

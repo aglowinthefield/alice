@@ -21,8 +21,9 @@ import { repoColors, repoIcons, type RepoColor, type RepoIcon } from "../src/rep
 import { parseTime, type StatsInput } from "./stats.js";
 import type { ActiveWork } from "./metrics.js";
 import { migrate } from "./migrate.js";
-import type { Card, CardPriority, CardSource, CardStatus, ReviewAction, ReviewWait, Run } from "../shared/wire.js";
-export type { Card, CardPriority, CardSource, CardStatus, ReviewAction, ReviewWait, Run };
+import { awaitsAutoReview, deriveStage, handoffText, readFacts } from "./lifecycle.js";
+import type { Card, CardPriority, CardSource, CardStatus, ReviewWait, Run } from "../shared/wire.js";
+export type { Card, CardPriority, CardSource, CardStatus, Run };
 import type { Attachment, AutoReviewJob, CardRef, Chat, ChatMessage, ChatPart, DiscussionMessage, MergeFailure, RepoBoard, ReviewComment, TopiarySettings } from "../shared/api.js";
 export type { Attachment, AutoReviewJob, Chat, ChatMessage, ChatPart, DiscussionMessage, MergeFailure, RepoBoard, ReviewComment, TopiarySettings } from "../shared/api.js";
 export { reviewActionLabels } from "../shared/card-state.js";
@@ -956,11 +957,7 @@ export class Board {
     return !!run && this.autoReviewHandoff(run.id) !== null;
   }
   /** What the agent reviewer left for a person on this run, for the pull request; null when it never reviewed it. */
-  autoReviewHandoff(runId: string): string | null {
-    const job = this.getAutoReviewJob(runId);
-    // Requested changes stay on the job for a manual retry; a handoff marks them as findings for a person instead of a rerun.
-    return job?.state === "needs_human" && (job.changes === "" || job.handoff !== "") ? job.handoff || "The agent review did not reach a verdict." : null;
-  }
+  autoReviewHandoff(runId: string): string | null { return handoffText(this.getAutoReviewJob(runId)); }
   /**
    * Records that Topiary is opening `runId`'s pull request on its own, which holds an agent slot until
    * `finishAutoPullRequest`. False when the run is no longer a candidate.
@@ -999,54 +996,12 @@ export class Board {
   }
   /** The run finished after auto-review was enabled and nothing (a person, an earlier job) has handled it yet. */
   private awaitsAutoReview(repoBoard: RepoBoard, cardId: string, run: Run): boolean {
-    return repoBoard.autoReviewEnabled &&
-      run.status === "review" && !!run.finishedAt && !!repoBoard.autoReviewEnabledAt && run.finishedAt > repoBoard.autoReviewEnabledAt &&
-      !(this.getAutoReviewJob(run.id)?.requeued === 0) && !this.getApproval(cardId) && !this.getMergeFailure(cardId) &&
-      !this.hasRequestedChanges(cardId, run.id) && !this.hasDraftReviewComments(cardId, run.id);
-  }
-  /** See `ReviewWait`. Anything this does not recognize as someone else's turn is the person's turn. */
-  private reviewWait(card: Omit<Card, "reviewWait" | "reviewQueue" | "reviewAction" | "startQueued" | "startQueuedForSlot">, repoBoard: RepoBoard | undefined, run = this.listRuns(card.id)[0]): ReviewWait | null {
-    if (card.status !== "review" || !repoBoard) return null;
-    if (run?.status !== "review") return null;
-    const wait = this.reviewWaitBesidesRerun(card, repoBoard, run);
-    // A reviewer send-back (see `AutoReview.process`), a person's requested changes (the request-changes route) or an
-    // automatic conflict repair on a local board that the run limit refused waits in `queued_starts` for a slot. While
-    // the pushed PR waits on GitHub, AutoPickup holds it.
-    if (wait === "github") return wait;
-    const job = this.getAutoReviewJob(run.id);
-    const sentBack = !card.prState && job?.state === "needs_human" && job.changes !== "" && job.handoff === "";
-    const localRepair = repoBoard.integration !== "github-pr" && this.getCiFeedback(card.id)?.source === "conflict";
-    if ((sentBack || localRepair || this.hasRequestedChanges(card.id, run.id)) &&
-      this.db.prepare("SELECT 1 FROM queued_starts WHERE cardId=? AND untilSlot=1").get(card.id)) return "rerun_queued";
-    return wait;
-  }
-  private reviewWaitBesidesRerun(card: Omit<Card, "reviewWait" | "reviewQueue" | "reviewAction" | "startQueued" | "startQueuedForSlot">, repoBoard: RepoBoard, run: Run): ReviewWait | null {
-    if (repoBoard.integration === "github-pr") {
-      // Before a pull request exists, an agent review in progress or queued is the agent's turn.
-      if (!card.prState && (this.getAutoReviewJob(run.id)?.state === "running" || this.awaitsAutoReview(repoBoard, card.id, run))) return "agent_review";
-      if (card.prState === "MERGED") return "github";
-      // A PR opened for a reviewer handoff stays the person's turn until they act on it (a newer run replaces it).
-      if (card.prState === "OPEN" && card.prPushedRunId === run.id && this.autoReviewHandoff(run.id) !== null) return null;
-      // A run newer than the pushed one (a CI fix, a rerun) waits for Approve to push it.
-      if (card.prState !== "OPEN" || (!card.prOverrideUrl && card.prPushedRunId !== run.id)) return null;
-      if (this.getCiFeedback(card.id)?.source === "conflict" || this.getCiFeedback(card.id)?.source === "comment") return "ci_fix";
-      if (card.prChecks !== "failing") return "github";
-      return card.prCiPending || this.getCiFeedback(card.id)?.source === "ci" ? "ci_fix" : null;
-    }
-    if (this.getAutoReviewJob(run.id)?.state === "running" || this.awaitsAutoReview(repoBoard, card.id, run)) return "agent_review";
-    return null;
-  }
-  /** See `ReviewAction`. Mirrors when card details offer Approve or Accept findings. */
-  private reviewAction(card: Omit<Card, "reviewWait" | "reviewQueue" | "reviewAction" | "startQueued" | "startQueuedForSlot">, wait: ReviewWait | null, run: Run | undefined): ReviewAction | null {
-    if (card.status !== "review" || wait || run?.status !== "review" || run.changedFiles === null) return null;
-    if (this.getApproval(card.id) || this.getMergeFailure(card.id)) return null;
-    if (run.changedFiles === 0) return "accept_findings";
-    if (card.prState === "OPEN" && card.prPushedRunId === run.id && this.autoReviewHandoff(run.id) !== null) return "needs_you";
-    if (card.prState === "CLOSED" || card.prChecks === "failing") return null;
-    const job = this.getAutoReviewJob(run.id);
-    if (job?.state === "approved") return "agent_approved";
-    if (job?.state === "needs_human") return "needs_you";
-    return "pr_ready";
+    // Only a run that could still be queued pays for the reads below.
+    if (!repoBoard.autoReviewEnabled || run.status !== "review") return false;
+    return awaitsAutoReview({
+      board: repoBoard, run, job: this.getAutoReviewJob(run.id), approval: this.getApproval(cardId) ? "pending" : null, mergeFailure: !!this.getMergeFailure(cardId),
+      requestedChanges: this.hasRequestedChanges(cardId, run.id), draftComments: this.hasDraftReviewComments(cardId, run.id),
+    });
   }
   /** Records how many files a run changes; see `Run.changedFiles`. */
   /** What Topiary prepared for opening a run's pull request when the run reached Review (see `Readiness`), as stored JSON. */
@@ -1077,9 +1032,9 @@ export class Board {
       const { failedError, failedKind, ...fields } = row;
       const failureSummary = row.status === "failed" ? summarizeFailure({ error: failedError, failureKind: failedKind, prState: row.prState }) : null;
       const card = { ...fields, failureSummary, createdCardIds: row.createdCardIds === null ? null : JSON.parse(row.createdCardIds) as string[], dependsOn: JSON.parse(row.dependsOn) as string[], blocked: row.blocked !== 0, locallyMerged: row.locallyMerged !== 0, planOnly: row.planOnly !== 0 };
-      const run = card.status === "review" ? this.listRuns(card.id)[0] : undefined;
-      const reviewWait = card.status === "review" ? this.reviewWait(card, boards.get(card.repo), run) : null;
-      return { ...card, reviewWait, reviewQueue: reviewQueue(card, reviewWait), reviewAction: this.reviewAction(card, reviewWait, run), startQueued: queued.has(card.id), startQueuedForSlot: queued.get(card.id) ?? false };
+      const facts = card.status === "review" ? readFacts(this.db, card.id) : undefined;
+      const { wait: reviewWait, action: reviewAction } = facts ? deriveStage(facts) : { wait: null, action: null };
+      return { ...card, reviewWait, reviewQueue: reviewQueue(card, reviewWait), reviewAction, startQueued: queued.has(card.id), startQueuedForSlot: queued.get(card.id) ?? false };
     });
   }
   getAutoReviewJob(runId: string): AutoReviewJob | undefined {

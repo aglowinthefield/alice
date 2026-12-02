@@ -765,6 +765,8 @@ test("requesting changes while waiting on GitHub or an unfinished dependency kee
       return { status: response.status, data: await response.json() };
     }
     const board = (await request("/boards", "POST", { repo })).data;
+    // This fixture models a pushed PR waiting on CI. A review handoff would put it back in the person's hands.
+    assert.equal((await request(`/boards/${board.id}/settings`, "PATCH", { autoReviewEnabled: false })).data.autoReviewEnabled, false);
     const toReview = async (title: string) => {
       const card = (await request(`/boards/${board.id}/cards`, "POST", { title, body: "" })).data;
       const base = `/boards/${board.id}/cards/${card.id}`;

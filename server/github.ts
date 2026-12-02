@@ -468,9 +468,9 @@ ${checkFragment}`;
   async editComment(repo: string, commentId: string, body: string): Promise<void> {
     await this.gh(["api", "-X", "PATCH", `repos/${repo}/issues/comments/${commentId}`, "-f", `body=${commentBody(body)}`]);
   }
-  /** Opens a PR (a draft one when asked) and returns its URL. The title and body are redacted. `gh` errors (title rules, permissions) are thrown verbatim. */
-  async create(repo: string, branch: string, title: string, body: string, draft = false): Promise<string> {
-    const output = await this.gh(["pr", "create", "--repo", repo, "--head", branch, "--base", "main", "--title", redact(title), "--body", redact(body), ...(draft ? ["--draft"] : [])]);
+  /** Opens a PR ready for review and returns its URL. The title and body are redacted. `gh` errors (title rules, permissions) are thrown verbatim. */
+  async create(repo: string, branch: string, title: string, body: string): Promise<string> {
+    const output = await this.gh(["pr", "create", "--repo", repo, "--head", branch, "--base", "main", "--title", redact(title), "--body", redact(body)]);
     const url = output.trim().split("\n").reverse().find(line => parsePullRequestUrl(line.trim()));
     if (!url) throw new Error(`gh pr create did not print a pull request URL: ${output.trim().slice(0, 500)}`);
     return url.trim();
@@ -745,8 +745,9 @@ export class GitHubSync {
       if (card.status === "failed") { this.board.recordPullRequest(card.id, { ...pr, checks }); return; }
       if (await this.pushCiFix(card, pr, repo)) return;
       const fresh = this.board.getCard(card.id) ?? card;
-      const ci = await this.sendBackComments(fresh, pr, repo) ?? await this.sendBackConflict(fresh, pr, repo)
-        ?? (pr.checksError ? { error: `GitHub could not return the pull request's checks, so Topiary checks them again on the next sync: ${pr.checksError}` } : await this.sendBackFailingCi(fresh, pr, repo));
+      const ci = await this.sendBackComments(fresh, pr, repo) ?? (this.board.hasReviewHandoff(card.id) ? {} :
+        await this.sendBackConflict(fresh, pr, repo)
+          ?? (pr.checksError ? { error: `GitHub could not return the pull request's checks, so Topiary checks them again on the next sync: ${pr.checksError}` } : await this.sendBackFailingCi(fresh, pr, repo)));
       console.debug(`[sync ${repo}] card ${card.id.slice(0, 8)} PR #${pr.number} open checks=${checks}${ci.pending ? " ci-pending" : ""}${ci.rework ? " sending-back" : ""}${ci.error ? ` note=${ci.error.slice(0, 160)}` : ""}`);
       this.board.recordPullRequest(card.id, { ...pr, checks, error: ci.error, ciPending: ci.pending || !!ci.rework });
       if (ci.rework) {
@@ -869,6 +870,7 @@ export class GitHubSync {
       await commentOnPullRequest(this.github, repo, pr.number, `This pull request conflicts with main at ${short}${files.length ? ` in ${files.map(file => `\`${file}\``).join(", ")}` : ""}. Topiary stopped repairing it automatically because ${reason}. A person needs to resolve it.`);
       return said(`The pull request conflicts with main${files.length ? ` in ${files.join(", ")}` : ""}; ${reason}, so a person needs to resolve it.`);
     }
+    if (this.board.hasReviewHandoff(card.id)) return {};
     this.board.recordConflictRepair(card.id, key, head, files, details || "GitHub reports a conflict with main");
     await updatePullRequestStatus(this.github, this.board, card.id, repo, pr.number, `This pull request conflicts with main at ${short}${files.length ? ` in ${files.map(file => `\`${file}\``).join(", ")}` : ""}. Topiary sent it back to its coding agent to merge main in (automatic conflict repair ${card.conflictRepairs + 1} of ${maxConflictRepairs}). The resolution will be pushed here when it's ready.`);
     return this.startRework(card);
@@ -925,6 +927,7 @@ export class GitHubSync {
     // A cancelled check (fail-fast stopping the other legs, say) never ran, so it may hide more failures behind these.
     const cancelled = latestChecks(pr).filter(check => outcome(check) === "CANCELLED").map(checkName).filter(Boolean);
     if (cancelled.length) sections.push(`### Not run\nThese checks were cancelled before they finished, so they may hide further failures: ${cancelled.slice(0, 12).join(", ")}. Run the repository's full local verification, not only the checks that failed above, so this round fixes everything.`);
+    if (this.board.hasReviewHandoff(card.id)) return {};
     this.board.recordCiFailure(card.id, head, sections.join("\n\n"));
     await updatePullRequestStatus(this.github, this.board, card.id, repo, pr.number, `CI failed at ${head.slice(0, 12)}: ${failures.map(check => `\`${checkName(check) || "check"}\``).join(", ")}. Topiary sent this back to its coding agent with the failure logs (automatic fix run ${card.ciReworks + 1} of ${maxCiReworks}). The fix will be pushed here when it's ready.`);
     return this.startRework(card);
@@ -939,9 +942,11 @@ export class GitHubSync {
     const run = this.board.listRuns(card.id)[0];
     if (card.prOverrideUrl || card.status !== "review" || run?.status !== "review" || !run.ciFix || card.prPushedRunId === run.id) return false;
     const worktree = join(this.dataDir, "worktrees", card.id);
+    if (this.board.autoReviewHandoff(run.id) !== null) return false;
     let unchanged: boolean;
     try { unchanged = await git(worktree, "rev-parse", "HEAD") === pr.headRefOid && !(await git(worktree, "status", "--porcelain")); }
     catch { return false; }
+    if (this.board.hasReviewHandoff(card.id)) return false;
     if (unchanged) {
       // The PR already holds everything this run has, so the run counts as pushed and the card is the operator's turn.
       this.board.recordPullRequestPush(card.id, run.id);
@@ -966,7 +971,11 @@ export class GitHubSync {
    */
   private startRework(card: Card): { rework: () => unknown } {
     const rework = this.rework!;
-    return { rework: () => { const fresh = this.board.getCard(card.id); return fresh?.status === "review" ? rework(fresh) : undefined; } };
+    return { rework: () => {
+      const fresh = this.board.getCard(card.id);
+      if (fresh?.status !== "review") return;
+      if (this.board.hasReviewHandoff(card.id) && this.board.getCiFeedback(card.id)?.source !== "comment") return;
+      return rework(fresh); } };
   }
   /**
    * Removes a Done card's worktree and branch. A squash merge leaves the branch unmerged by Git ancestry, so

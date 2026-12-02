@@ -26,7 +26,7 @@ export function acquireLock(path: string, log: (message: string) => void = conso
     const recorded = readLock(path);
     if (recorded === null) continue; // removed between our open and read
     const pid = /^\s*(\d+)\s*$/.exec(recorded)?.[1];
-    if (!pid) throw new Error(`Topiary found a lock at ${path} without a PID. Another server may be starting; if not, remove the lock.`);
+    if (!pid) throw new Error(`Topiary found a lock at ${path} without a PID. Another server may be starting, or one crashed while starting. Remove the lock only after checking that no process owns this data directory: https://github.com/aglowinthefield/topiary/blob/main/docs/troubleshooting.md#checking-that-no-server-owns-the-data-directory`);
     if (alive(Number(pid))) throw new Error(`Topiary already owns this data directory (PID ${pid}, lock ${path}).`);
     // Only remove the exact stale lock we inspected, not one another server just wrote.
     if (readLock(path) !== recorded) continue;

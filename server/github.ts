@@ -8,6 +8,7 @@ import { githubRepo, parsePullRequestUrl } from "./github-url.js";
 import { githubMarkdown } from "./github-markdown.js";
 import { conflictRepairRefusal, loopGuards } from "./repo-limits.js";
 import { redact } from "./secrets.js";
+import { moveRootMain, pendingRootMove } from "./root-main.js";
 
 // GitHub pull request integration. On a `github-pr` board a card is Done once its PR has merged on GitHub
 // and the merge commit is on origin/main. Local main is only ever fast-forwarded to origin/main.
@@ -103,18 +104,23 @@ export async function fetchOrigin(repo: string): Promise<void> {
  * refuses a fast-forward that would overwrite one. Returns true when main moved.
  */
 export async function fastForwardMain(repo: string): Promise<boolean> {
-  try { await git(repo, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"); }
+  let origin: string;
+  try { origin = await git(repo, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"); }
   catch { throw new Error("origin/main does not exist; fetch the repository's origin and check its default branch is main"); }
   let head = "";
   try { head = await git(repo, "symbolic-ref", "--quiet", "--short", "HEAD"); } catch { /* Detached HEAD. */ }
   if (head !== "main") throw new Error(`The repository root is ${head ? `on branch ${head}` : "in detached HEAD"}, not main. Check out main at ${repo}; Topiary keeps it in step with origin/main`);
   const dirty = (await run("git", ["-C", repo, "status", "--porcelain", "--untracked-files=no"])).stdout.split("\n").filter(Boolean).map(line => line.slice(3));
-  if (dirty.length) throw new Error(`Local main at ${repo} has uncommitted changes (${dirty.slice(0, 5).join(", ")}${dirty.length > 5 ? ", …" : ""}). Topiary fast-forwards main only from a clean checkout; commit them on a branch or discard them`);
-  const ahead = Number(await git(repo, "rev-list", "--count", "origin/main..main"));
-  const behind = Number(await git(repo, "rev-list", "--count", "main..origin/main"));
+  const tip = await git(repo, "rev-parse", "refs/heads/main");
+  const interrupted = await pendingRootMove(repo);
+  if (interrupted && (interrupted.owner !== "pr-sync" || interrupted.to !== origin || interrupted.from !== tip)) throw new Error("Another main update was interrupted; inspect the checkout before retrying");
+  if (!interrupted && dirty.length) throw new Error(`Local main at ${repo} has uncommitted changes (${dirty.slice(0, 5).join(", ")}${dirty.length > 5 ? ", …" : ""}). Topiary fast-forwards main only from a clean checkout; commit them on a branch or discard them`);
+  const ahead = Number(await git(repo, "rev-list", "--count", `${origin}..${tip}`));
+  const behind = Number(await git(repo, "rev-list", "--count", `${tip}..${origin}`));
   if (ahead) throw new Error(`Local main ${behind ? "has diverged from" : "is ahead of"} origin/main (${ahead} local commit${ahead === 1 ? "" : "s"}${behind ? `, ${behind} behind` : ""}). Topiary only fast-forwards main; move the local commits to a branch and reset main yourself`);
   if (!behind) return false;
-  try { await git(repo, "merge", "--ff-only", "--quiet", "origin/main"); }
+  // Not `merge --ff-only`: Git would fast-forward whichever branch the root has checked out by the time it writes.
+  try { await moveRootMain(repo, tip, origin, "merge", () => {}, "pr-sync", interrupted?.id); }
   catch (error) { throw new Error(`Fast-forward of main to origin/main failed: ${(error as Error).message}`); }
   return true;
 }
@@ -1003,14 +1009,17 @@ export class GitHubSync {
       try {
         const pr = found.get(card.id);
         if (pr instanceof Error) throw pr;
-        if (pr && this.board.getCard(card.id)?.attempts === card.attempts) await this.settle(repoBoard, card, pr, prRepo(card, repo));
+        if (pr && this.board.getCard(card.id)?.attempts === card.attempts) await this.board.settlingPullRequest(card.id, () => this.settle(repoBoard, card, pr, prRepo(card, repo)));
       } catch (error) {
         if (error instanceof GhSignedOutError) throw error;
+        if (this.board.held(card.id)) continue;
         this.board.recordPullRequestError(card.id, `Could not check the pull request: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
   }
   private async settle(repoBoard: RepoBoard, card: Card, pr: PullRequest, repo: string): Promise<void> {
+    // A local Approve holds the card (its board was switched from pull requests): the next sync settles it.
+    if (this.board.held(card.id)) return;
     // Checks GitHub could not return this time keep the card's last known state, and send nothing back or drop nothing.
     const checks = pr.checksError ? card.prChecks : checksState(pr);
     if (pr.state !== "MERGED" && card.prState === "MERGED" && card.prNumber === pr.number) return;
@@ -1026,7 +1035,7 @@ export class GitHubSync {
         await this.sendBackConflict(fresh, pr, repo) ?? (pr.checksError ? { error: `GitHub could not return the pull request's checks, so Topiary checks them again on the next sync: ${pr.checksError}` } : await this.sendBackFailingCi(fresh, pr, repo));
       const ci: { rework?: () => unknown; error?: string; pending?: boolean } = sentBack.rework || sentBack.error || sentBack.pending || comments?.blockMerge || this.board.hasReviewHandoff(card.id)
         ? sentBack : await this.autoMerge(repoBoard, fresh, pr, repo, checks);
-      if (this.board.getCard(card.id)?.prState === "MERGED") return;
+      if (this.board.held(card.id) || this.board.getCard(card.id)?.prState === "MERGED") return;
       console.debug(`[sync ${repo}] card ${card.id.slice(0, 8)} PR #${pr.number} open checks=${checks}${ci.pending ? " ci-pending" : ""}${ci.rework ? " sending-back" : ""}${ci.error ? ` note=${ci.error.slice(0, 160)}` : ""}`);
       // A refusal of this head stays on the card whatever later polls find, since that head is never tried again.
       this.board.recordPullRequest(card.id, { ...pr, checks, error: ci.error ?? this.refusal(this.board.getCard(card.id) ?? fresh, pr.headRefOid), ciPending: ci.pending || !!ci.rework });
@@ -1051,7 +1060,7 @@ export class GitHubSync {
     // again, so a merged PR the card no longer stands behind cannot settle it or delete its work (delivery/I3).
     let seen = this.mergeState(card);
     const stale = () => {
-      if (this.stopped) return true;
+      if (this.stopped || this.board.approvalPending(card.id)) return true;
       const fresh = this.board.getCard(card.id);
       if (fresh && this.mergeState(fresh) === seen && this.board.getBoard(repoBoard.id)?.remoteUrl === repoBoard.remoteUrl) return false;
       console.log(`[sync ${repo}] card ${card.id.slice(0, 8)} changed while merged PR #${pr.number} was checked; the next sync settles it`);
@@ -1483,7 +1492,7 @@ export class GitHubSync {
       return false;
     }
     if (!this.autoApprove) return false;
-    if (this.board.hasRequestedChanges(card.id, run.id) || this.board.hasDraftReviewComments(card.id, run.id) || this.board.getApproval(card.id)) return false;
+    if (this.board.hasRequestedChanges(card.id, run.id) || this.board.hasDraftReviewComments(card.id, run.id) || this.board.approvalPending(card.id)) return false;
     try {
       await this.autoApprove(card);
       return true;

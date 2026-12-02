@@ -665,7 +665,8 @@ const routes = routeTable([
     send(res, 201, board.addReviewComment(id, run.id, diff.fingerprint, input.path, input.line, line.kind, line.code, input.body, line.newLine ?? line.oldLine ?? null));
   }),
   route("POST", "/api/boards/:board/cards/:card/request-changes", {}, async ({ res, params, body }) => {
-    const { item } = cardOf(params), id = item.id, { fingerprint } = await body();
+    const { fingerprint } = await body();
+    const { item } = cardOf(params), id = item.id;
     if (integration.reviewFingerprint(item) !== fingerprint) throw new Error("Work changed since review; refresh the diff before requesting changes");
     const comments = board.requestChanges(id, board.listRuns(id)[0].id, fingerprint);
     // Start the next attempt now so the feedback reaches Pi without a separate Run again.
@@ -824,17 +825,18 @@ server.listen(port, bindHost, () => { console.log(`Topiary listening on http://$
     updateTimer = setInterval(() => void updates.poll(idle()), 30_000);
   }
   // Starts queued while the previous server drained for a restart.
-  for (const cardId of board.takeQueuedStarts()) {
+  for (const cardId of board.listDrainQueuedStarts()) {
     const card = board.getCard(cardId);
-    if (!card || ["triage", "running", "done", "archived"].includes(card.status)) continue;
+    if (!card || ["triage", "running", "done", "archived"].includes(card.status)) { board.cancelQueuedStart(cardId); continue; }
     const why = "from a start queued during the last restart";
     // A card that now waits on a dependency keeps its start, which AutoPickup makes once the dependencies are Done.
-    if (card.blocked) { board.queueStart(cardId, { why }); continue; }
+    if (card.blocked) { board.deferDrainStart(cardId, why); continue; }
     try { worker.start(card, "manual", why, undefined, true); }
     catch (error) {
       // The board's run limit is full (a restart retry may hold the slot): wait for a free slot instead of dropping it.
-      if (error instanceof RunLimitError) { board.queueStart(cardId, { why }); continue; }
+      if (error instanceof RunLimitError) { board.deferDrainStart(cardId, why); continue; }
       const message = error instanceof Error ? error.message : String(error);
+      board.cancelQueuedStart(cardId);
       board.noteCard(cardId, `A start queued during the last restart could not run: ${message}`);
       console.error(`Queued start for card ${cardId} failed: ${message}`);
     }

@@ -110,7 +110,7 @@ Each input that `deriveStage` or a guard reads has one owner group and moves in 
 | `external_integrations`; `cards.status` on a merge; `cards.prMergeUnproven` (new column) | `recordPullRequestMerge`, `recordExternalIntegration` | m5b |
 | `ci`, `conflict` and `comment` feedback; `merge_failures`; `runs.ciFix`; `repair_merges` records; the owned cursors `ciReworkSha`, `ciReworks`, `conflictRepairKey`, `conflictRepairs`, `prCommentsSeen` | `recordCiFailure`, `recordConflictRepair`, `recordCommentRequests`, `dropCiFeedback`, `startCiFix`, `restoreCiFeedback`, `clearCiFeedback`, `recordMergeFailure`, `clearMergeFailure`, `recordRepairMerge`, `takeRepairMerge`, `markCiHandled`, `markConflictHandled`, `markCommentsSeen` | m6 |
 | `auto_review_jobs.state`, `requeued`, `changes`, `handoff`, `work`, `reusedFrom` | `beginAutoReview`, `finishAutoReview`, `keepAutoReview`, `requeueAutoReview`, `recoverAutoReviews`, `handOffSendBack`, `resolveHandoff`, `markAutoReviewMerged` | m7 |
-| `queued_starts`, plus new `intent` and `byPerson` columns | `queueStart`, `cancelQueuedStart`, `takeQueuedStarts` | m8 |
+| `queued_starts`, plus new `intent` and `byPerson` columns | `queueStart`, `cancelQueuedStart`, `deferDrainStart`, `claim` | m8 |
 
 The cursors are owned because they gate paid work (`runs/I2`). The `merge_failures` clears inside `finish`, `recordApproval`, `completeApproval`, `recordPullRequestMerge`, `recordExternalIntegration` and `recordPublishedLocalMerge` move with their parent method.
 
@@ -139,7 +139,7 @@ Each transition writes in one `BEGIN IMMEDIATE` transaction (a savepoint inside 
 | L4 | `triage`, `ready`, `failed`, `review.*` | close | no approval | `done.closed` | `closeReview` |
 | L5 | `failed`, `review.*` | move to Ready | no approval | `ready` | `setStatus('ready')` |
 | L6 | `interrupted` | resolve | the process is gone | `failed` | `resolveInterrupted` |
-| L7 | `ready`, `failed`, `review.*` | queue start | not `triage`; ignored when a row exists | re-derived | `queueStart` |
+| L7 | `ready`, `failed`, `review.*` | queue start | not `triage`; drain starts require finished dependencies; ignored when a row exists | re-derived | `queueStart` |
 | L8 | any | cancel queued start | none; drops an unbound repair merge too | re-derived | `cancelQueuedStart` |
 
 ### Runs
@@ -168,7 +168,7 @@ Each transition writes in one `BEGIN IMMEDIATE` transaction (a savepoint inside 
 | L26 | `review.agent_reviewing` | restart | second interruption | `review.person` | `recoverAutoReviews` |
 | L27 | `review.*` without an open PR or override | parent merged, work updated from main | no approval and no agent review running, otherwise deferred; rechecked in the write section, which does not await | re-derived | `Integration.updateDependent`, `requeueAutoReview` |
 | L28 | `review.person`, `review.agent_review_queued` | add or delete a draft comment | latest run, no approval, no requested changes, under 25 drafts | re-derived (see Overlaps) | `addReviewComment`, `deleteReviewComment` |
-| L29 | `review.person` | request changes | latest run, no approval, drafts only on the current fingerprint | L10 (person), L7, or same with a note when the PR waits on GitHub | `requestChanges`, route `request-changes` |
+| L29 | `review.person` | request changes | latest run, no approval, drafts only on the current fingerprint | L10 (person), L7, or same with a note when a dependency is unfinished or the PR waits on GitHub | `requestChanges`, route `request-changes` |
 | L30 | `review.person` (`accept_findings`) | accept findings | no agent review running (Integration), no approval (Board), fingerprint matches, no changed files | `done.closed` | `Integration.acceptFindings`, `Board.acceptFindings` |
 
 ### Review on a local board
@@ -247,13 +247,13 @@ Today `queued_starts` has one row per card (`cardId`, `queuedAt`, `untilSlot`, `
 
 | Row | Written by | Consumed today | Waits today | Dropped today |
 |---|---|---|---|---|
-| Drain (`untilSlot=0`) | routes `start` and `request-changes` while draining | at listen, `takeQueuedStarts` deletes every drain row first, then starts each with `byPerson` | `RunLimitError` re-queues it as a slot row, losing `byPerson` | skipped statuses silently; other refusals with a note |
-| Slot (`untilSlot=1`) | `RunLimitError` fallbacks, reviewer send-back, local repair, restart retry | each `AutoPickup` tick; any `claim` deletes the slot row | `reviewWait='github'`, board or machine capacity (for person-origin rows too), `RunLimitError` | wrong status, board removed, other start errors |
+| Drain (`untilSlot=0`) | routes `start` and `request-changes` while draining | at listen, replay lists drain rows and starts each with `byPerson`; `claim` consumes the row | an unfinished dependency or `RunLimitError` moves the row to the slot queue in place, losing `byPerson` | skipped statuses silently; other refusals with a note |
+| Slot (`untilSlot=1`) | `RunLimitError` fallbacks, reviewer send-back, local repair, restart retry | each `AutoPickup` tick; any `claim` deletes the slot row | unfinished dependencies, `reviewWait='github'`, board or machine capacity (for person-origin rows too), `RunLimitError` | wrong status, board removed, other start errors |
 
 The plan (m8, P10) changes three things:
 
 - A migration adds `intent` and `byPerson`. Each consumer re-applies that intent's eligibility, and a `byPerson` row skips the machine limit (`runs/I3`). A restart retry is claimed only while the card is still Failed on the same cut-off attempt, so it stays one-shot (`runs/I4`).
-- A row is deleted only by the `claim` that consumes it, or by a cancel. `takeQueuedStarts` becomes a read. When a drain start must wait, the same transaction turns it into a slot row with its `intent` and `byPerson` kept, so `AutoPickup` consumes it later.
+- When a drain start moves to the slot queue, keep its `intent` and `byPerson` so `AutoPickup` can apply them later.
 - A wait lasts only while its reason holds:
   - Capacity ends when a run ends (E1).
   - Draining ends at the restart.

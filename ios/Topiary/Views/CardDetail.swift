@@ -131,6 +131,13 @@ struct CardDetailSheet: View {
                 .padding(16).padding(.bottom, 24)
             }
             Divider().overlay(T.border)
+            if card.status == .review, card.blocked == true, let latest = model.runs.first,
+               model.comments.contains(where: { $0.runId == latest.id && $0.state == "requested" }) {
+                Text(card.startQueued == true
+                     ? "Feedback saved. The queued run waits for the unfinished cards."
+                     : "Feedback saved without starting a run. Run again once the unfinished cards are Done.")
+                    .font(.ui(12)).foregroundStyle(T.mutedFg).padding(.horizontal, 12)
+            }
             footer(card).padding(12)
         }
     }

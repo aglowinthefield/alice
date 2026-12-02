@@ -60,12 +60,21 @@ test("POST /start during a drain answers 202 queued, starts no run, and persists
     assert.deepEqual((await request(`/boards/${boardId}/cards/${ready.id}/runs`)).data, [], "no run starts while draining");
     assert.equal((await request(`/boards/${boardId}/cards/${triage.id}/start`, "POST")).status, 400, "a Triage card cannot be queued");
 
+    const blocked = (await request(`/boards/${boardId}/cards`, "POST", { title: "Blocked", body: "" })).data;
+    const base = `/boards/${boardId}/cards/${blocked.id}`;
+    assert.equal((await request(`${base}/status`, "POST", { status: "ready" })).status, 200);
+    assert.equal((await request(`${base}/dependencies`, "POST", { dependsOn: triage.id })).status, 200);
+    const refused = await request(`${base}/start`, "POST");
+    assert.equal(refused.status, 400);
+    assert.match(refused.data.error, /Waiting on 1 unfinished card: Triage/);
+    assert.deepEqual((await request(`${base}/runs`)).data, []);
+
     // The queue survives the restart: the next process reads it from the database.
     const exited = new Promise(resolve => child.once("exit", resolve));
     child.kill("SIGTERM");
     await exited;
     const board = new Board(join(dataDir, "topiary.sqlite"));
-    try { assert.deepEqual(board.takeQueuedStarts(), [ready.id]); } finally { board.close(); }
+    try { assert.deepEqual(board.listDrainQueuedStarts(), [ready.id]); } finally { board.close(); }
   } finally {
     child.kill("SIGKILL");
     rmSync(home, { recursive: true, force: true });

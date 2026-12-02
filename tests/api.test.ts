@@ -4,6 +4,7 @@ import { spawn, execFileSync, type ChildProcess } from "node:child_process";
 import { chmodSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { request as httpRequest } from "node:http";
+import { once } from "node:events";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -824,7 +825,7 @@ test("a queued attempt for requested changes does not start while the card's pus
   });
 });
 
-test("requesting changes while the pushed PR waits on GitHub keeps the comments and starts nothing, even during a drain", async () => {
+test("requesting changes while waiting on GitHub or an unfinished dependency keeps the comments and starts nothing, even during a drain", async () => {
   const home = mkdtempSync(join(tmpdir(), "topiary-reqwait-"));
   const repo = join(home, "code", "alpha");
   mkdirSync(repo, { recursive: true });
@@ -862,7 +863,7 @@ test("requesting changes while the pushed PR waits on GitHub keeps the comments 
       return { card, base };
     };
     db = new DatabaseSync(join(home, "data", "topiary.sqlite"));
-    const first = await toReview("Waiting"), second = await toReview("Draining");
+    const first = await toReview("Waiting"), second = await toReview("Draining"), late = await toReview("Late dependency");
     db!.prepare("UPDATE boards SET integration='github-pr' WHERE id=?").run(board.id);
     const requestWhileWaiting = async ({ card, base }: { card: { id: string }; base: string }) => {
       db!.prepare("UPDATE cards SET prState='MERGED' WHERE id=?").run(card.id);
@@ -883,6 +884,26 @@ test("requesting changes while the pushed PR waits on GitHub keeps the comments 
     child.send({ type: "drain" });
     await drained;
     await requestWhileWaiting(second);
+
+    // The server has the headers, but cannot decide whether to start until it has the whole request.
+    const fingerprint = (await request(`${late.base}/review?fingerprint=1`)).data.fingerprint;
+    assert.equal((await request(`${late.base}/comments`, "POST", { fingerprint, path: "", line: 0, body: "Keep this feedback" })).status, 201);
+    const pending = httpRequest(`${url}/api${late.base}/request-changes`, { method: "POST", headers: { Expect: "100-continue", "Content-Type": "application/json" } });
+    const continued = once(pending, "continue");
+    pending.flushHeaders();
+    await continued;
+    try {
+      assert.equal((await request(`${late.base}/dependencies`, "POST", { dependsOn: first.card.id })).status, 200);
+      const result = once(pending, "response");
+      pending.end(JSON.stringify({ fingerprint }));
+      const [response] = await result;
+      response.resume();
+      assert.equal(response.statusCode, 200);
+    } finally { pending.destroy(); }
+    assert.equal((await request(`${late.base}/comments`)).data[0].state, "requested");
+    assert.equal((await request(`${late.base}/runs`)).data.length, 1);
+    assert.equal((await request(`/boards/${board.id}/cards`)).data.find((card: { id: string }) => card.id === late.card.id).startQueued, false);
+    assert.ok((await request(`${late.base}/history`)).data.some((entry: { text: string }) => /unfinished cards/.test(entry.text)));
   } finally {
     db?.close(); // An open handle keeps board.sqlite locked on Windows.
     if (child.exitCode === null) {

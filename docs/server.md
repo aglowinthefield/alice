@@ -31,7 +31,7 @@ sequenceDiagram
 
 If the server stops during an agent review anyway (a crash, or stopping `npm run dev`), the review is queued again when it starts. A second interruption of the same review leaves the card for you.
 
-A run you start while the server drains is queued and starts after the restart. If the board's run limit is full by then, for example because a run cut off by the restart took the slot to try again, it waits for a free slot instead of being dropped.
+During a drain, Start still refuses cards with unfinished dependencies. An accepted start stays queued across restarts until it can run. If a dependency becomes unfinished after the start was queued, or the board's run limit fills up, the start waits without holding a slot. You can cancel it while it waits.
 
 If the server crashes, the supervisor restarts it after 1 second, backing off to 30 seconds while it keeps failing. A file change restarts it immediately. Stopping `npm run dev` stops running agents.
 

@@ -227,7 +227,7 @@ Every intent ends in `claim`, which runs the shared checks: the card is not `run
 
 | Intent | Started by | `byPerson` today | Its own eligibility today |
 |---|---|---|---|
-| Person start | route `POST start` | yes | refused while `reviewWait='github'`; "on current main" needs Review; may claim during `ready.backoff` |
+| Person start | route `POST start` | yes | refused while `reviewWait='github'`; may claim during `ready.backoff` |
 | Person's requested changes | route `request-changes` | yes | skipped with a note while `reviewWait='github'` |
 | Person recovery | route `recover` | yes | latest run failed with `invalid-history`, not draining |
 | Pickup | `AutoPickup` | no | `status='ready'`, pickup on, no blocker, refusal or integration error, backoff elapsed |

@@ -111,8 +111,9 @@ test("L1: moving a Triage card to Ready brings the Triage cards it waits on, and
   assert.deepEqual(board.moveToReadyWithDependencies(top.id).map(card => card.title), ["Top"]);
   assert.equal(f.statusOf(hidden.id), "triage");
 
-  const lone = board.createCard({ title: "Lone", body: "", repo });
+  const lone = board.createCard({ title: "Plain move", body: "", repo, dependsOn: [hidden.id] });
   assert.equal(board.setStatus(lone.id, "ready").status, "ready");
+  assert.equal(f.statusOf(hidden.id), "triage");
   assert.equal(f.lastEvent(lone.id).reason, "Moved to Ready");
 }));
 
@@ -390,7 +391,10 @@ test("L11: a run that succeeds moves the card to Review, clears its retry backof
   assert.deepEqual([after.status, after.autoRetries, after.autoRetryAt], ["review", 0, null]);
   assert.equal(board.getMergeFailure(card.id), undefined);
   assert.equal(f.lastEvent(card.id).reason, "Attempt 2 finished; waiting for review");
+  const events = board.listCardEvents(card.id);
   board.finish(run.id, "failed", "late");
+  assert.equal(f.statusOf(card.id), "review");
+  assert.deepEqual(board.listCardEvents(card.id), events);
   assert.equal(board.getRun(run.id)!.status, "review", "finishing a run that is no longer running changes nothing");
 }));
 

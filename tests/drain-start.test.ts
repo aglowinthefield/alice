@@ -67,23 +67,23 @@ test("POST /start during a drain queues any card but Triage, refuses a run on cu
     assert.equal((await request(`/boards/${boardId}/cards/${done.id}/status`, "POST", { status: "done" })).status, 200);
     const db = new DatabaseSync(join(dataDir, "topiary.sqlite"));
     try {
-      db.prepare("UPDATE cards SET status='running' WHERE id=?").run(running.id);
-      for (const id of [review.id, waiting.id]) {
-        db.prepare("UPDATE cards SET status='review' WHERE id=?").run(id);
-        db.prepare("INSERT INTO runs(id, cardId, attempt, status, sessionId, startedAt, startedBy, turnsIncomplete, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, cost) VALUES (?, ?, 1, 'review', ?, ?, 'manual', 0, 0, 0, 0, 0, 0)")
-          .run(`run-${id}`, id, `topiary-${id}`, new Date().toISOString());
+      for (const [id, state] of [[running.id, "running"], [review.id, "review"], [waiting.id, "review"]]) {
+        db.prepare("UPDATE cards SET status=? WHERE id=?").run(state, id);
+        db.prepare("INSERT INTO runs(id, cardId, attempt, status, sessionId, startedAt, startedBy, turnsIncomplete, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, cost) VALUES (?, ?, 1, ?, ?, ?, 'manual', 0, 0, 0, 0, 0, 0)")
+          .run(`run-${id}`, id, state, `topiary-${id}`, new Date().toISOString());
       }
       db.prepare("UPDATE boards SET integration='github-pr' WHERE id=?").run(boardId);
       db.prepare("UPDATE cards SET prState='MERGED' WHERE id=?").run(waiting.id);
     } finally { db.close(); } // An open handle keeps the database locked on Windows.
     for (const item of [done, running]) assert.equal((await request(`/boards/${boardId}/cards/${item.id}/start`, "POST")).status, 202);
-    // Refused without queueing: a run on current main during the drain, and any start while the PR waits on GitHub.
+    assert.deepEqual((await request(`/boards/${boardId}/cards/${running.id}/runs`)).data.map((r: { id: string }) => r.id), [`run-${running.id}`]);
+    // Old clients may still send currentMain; it no longer changes how a start is queued.
     const refused = async (id: string, input: unknown, error: RegExp) => {
       const reply = await request(`/boards/${boardId}/cards/${id}/start`, "POST", input);
       assert.equal(reply.status, 400);
       assert.match(reply.data.error, error);
     };
-    await refused(review.id, { currentMain: true }, /run again on current main after the restart/);
+    assert.equal((await request(`/boards/${boardId}/cards/${review.id}/start`, "POST", { currentMain: true })).status, 202);
     await refused(waiting.id, undefined, /Waiting on GitHub CI/);
     await refused(waiting.id, { currentMain: true }, /Waiting on GitHub CI/);
 
@@ -92,7 +92,7 @@ test("POST /start during a drain queues any card but Triage, refuses a run on cu
     child.kill("SIGTERM");
     await exited;
     const board = new Board(join(dataDir, "topiary.sqlite"));
-    try { assert.deepEqual(board.takeQueuedStarts(), [ready.id, done.id, running.id]); } finally { board.close(); }
+    try { assert.deepEqual(board.takeQueuedStarts(), [ready.id, done.id, running.id, review.id]); } finally { board.close(); }
   } finally {
     child.kill("SIGKILL");
     rmSync(home, { recursive: true, force: true });

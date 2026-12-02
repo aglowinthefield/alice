@@ -59,7 +59,7 @@ First a base wait, tested in order. On a pull-request board:
 
 1. No `prState`, and the job is `running` or `awaitsAutoReview` holds: `agent_review` (sub-stage `review.agent_reviewing` or `review.agent_review_queued`).
 2. `prState='MERGED'`: `github` (`review.github`, waiting for the merge to reach `origin/main`).
-3. The PR is open, `prPushedRunId` is the latest run, and `autoReviewHandoff` is not null: no wait (`review.person`, the handoff draft). This beats step 6 even when checks are pending or green.
+3. The PR is open, `prPushedRunId` is the latest run, and `autoReviewHandoff` is not null: no wait (`review.person`, the reviewer handoff). This beats step 6 even when checks are pending or green.
 4. The PR is not open, or there is no override and `prPushedRunId` is not the latest run: no wait (`review.person`, work not pushed).
 5. `conflict` or `comment` feedback: `ci_fix` (`review.ci_fix`).
 6. Checks not failing: `github` (`review.github`).
@@ -73,7 +73,7 @@ Then the rerun override: if the base wait is not `github`, a `queued_starts` row
 - the person requested changes on the latest run;
 - a local board holds `conflict` feedback.
 
-The override beats `agent_review`, `ci_fix` and the handoff draft.
+The override beats `agent_review`, `ci_fix` and the reviewer handoff.
 
 `reviewAction` is set only with no wait. It is null when `changedFiles` is null, an approval is pending, or a `merge_failures` row exists. It is `accept_findings` for zero changed files. It is null for `prState='CLOSED'` or failing checks. Otherwise it is `agent_approved` (job `approved`), `needs_you` (job `needs_human`), or `pr_ready`.
 
@@ -133,13 +133,13 @@ Each transition writes in one `BEGIN IMMEDIATE` transaction (a savepoint inside 
 | Id | From | Event | Guard today | To | Writer today |
 |---|---|---|---|---|---|
 | L0 | none | create | dependencies valid; a used idempotency key returns its card, and a key closed unused (`resolveIdempotencyKey`) refuses | `ready`, or `triage` for undecided sources or `triage: true` | `createCard` |
-| L1 | `triage` | move to Ready | Triage dependencies move with it | `ready` | `setStatus`, `moveToReadyWithDependencies` |
+| L1 | `triage` | move to Ready | Only `moveToReadyWithDependencies` moves Triage dependencies with it | `ready` | `setStatus`, `moveToReadyWithDependencies` |
 | L2 | `ready` | move to Triage | no runs | `triage` | `setStatus` |
 | L3 | `triage`, `ready` | mark Done | no runs, no approval | `done.closed` | `setStatus` |
 | L4 | `triage`, `ready`, `failed`, `review.*` | close | no approval | `done.closed` | `closeReview` |
 | L5 | `failed`, `review.*` | move to Ready | no approval | `ready` | `setStatus('ready')` |
 | L6 | `interrupted` | resolve | the process is gone | `failed` | `resolveInterrupted` |
-| L7 | any but `triage` | queue start | `queueStart` refuses only `triage` and ignores a second row. Route `start` refuses a card waiting on GitHub before anything else. During a drain it also refuses an "on current main" start, then queues any other card, `done` and `running` included. The replay at listen skips missing cards and `triage`, `running`, `done` and `archived` rows. The other callers queue only after a refused claim or from `failed` or `review.*`. | re-derived | `queueStart` |
+| L7 | any but `triage` | queue start | `queueStart` refuses only `triage` and ignores a second row. Route `start` refuses a card waiting on GitHub before anything else. During a drain it queues any other eligible card, `done` and `running` included. The replay at listen skips missing cards and `triage`, `running`, `done` and `archived` rows. The other callers queue only after a refused claim or from `failed` or `review.*`. | re-derived | `queueStart` |
 | L8 | any | cancel queued start | none; drops an unbound repair merge too | re-derived | `cancelQueuedStart` |
 
 ### Runs
@@ -198,7 +198,7 @@ Each transition writes in one `BEGIN IMMEDIATE` transaction (a savepoint inside 
 | L52 | `review.person`, no PR | automatic PR | `awaitsAutoPullRequest`, agent slot claimed | `review.pushing` | `claimAutoPullRequest`, `AutoPullRequest` |
 | L53 | `review.person`, latest run a CI fix | push the CI fix | see "Automatic PR feedback" | `review.pushing` | `GitHubSync.pushCiFix` |
 | L54 | as L53 | CI fix changed nothing | worktree `HEAD` is the PR head and clean | re-derived; the run counts as pushed | `pushCiFix`, `recordPullRequestPush` |
-| L55 | `review.pushing` | push and PR succeeded | none | re-derived (`review.github`, or `review.person` for a handoff draft) | `recordPullRequest`, `recordPullRequestPush` |
+| L55 | `review.pushing` | push and PR succeeded | none | re-derived (`review.github`, or `review.person` for a reviewer handoff) | `recordPullRequest`, `recordPullRequestPush` |
 | L56 | `review.pushing`, or Review readiness | hook refused | readiness stops after 2 send-backs in a row; the push path has no cap; the claim refuses during an agent-review push, so that output is cleared | L10 (hook fix), or `review.hook_fix_queued` at the run limit or while draining | `sendBackRefusedPush`, `Readiness`, `sendBackHookFailure`, `recordPushFailure` |
 | L57 | `review.pushing` | push failed otherwise | none | re-derived, with the error | `trackPush`, `recordPullRequestError` |
 | L58 | `review.github` | CI failed | see "Automatic PR feedback" | `review.ci_fix`, then L10 (rework) | `recordCiFailure`, `startRework` |
@@ -227,7 +227,7 @@ Every intent ends in `claim`, which runs the shared checks: the card is not `run
 
 | Intent | Started by | `byPerson` today | Its own eligibility today | Pinned by |
 |---|---|---|---|---|
-| Person start | route `POST start` | yes | refused while `reviewWait='github'`; "on current main" needs Review; may claim during `ready.backoff` | GitHub wait: `github-pr-sync` "a manual start is refused while the card waits on GitHub CI", and during a drain `drain-start`; current main needs Review: `route-parity`; current main during a drain: `drain-start`; backoff: c1 |
+| Person start | route `POST start` | yes | refused while `reviewWait='github'`; may claim during `ready.backoff` | GitHub wait: `github-pr-sync` "a manual start is refused while the card waits on GitHub CI", and during a drain `drain-start`; backoff: c1 |
 | Person's requested changes | route `request-changes` | yes | skipped with a note while `reviewWait='github'` | `api` "requesting changes while the pushed PR waits on GitHub ...", for an open PR with pending checks and a merged PR, with and without a drain |
 | Person recovery | none today: the UI and CLI post to `recover`, which has had no route since the route table (404) | yes, through `Worker.recover` | card and latest run failed with `invalid-history`, not draining | c1; the 404: `route-parity` |
 | Pickup | `AutoPickup` | no | `status='ready'`, pickup on, no blocker, refusal or integration error, backoff elapsed | c1 |
@@ -265,7 +265,7 @@ c6 pins today's queue behaviour, including a drain start that hits a GitHub wait
 
 ## Automatic PR feedback
 
-These guards stop repeated paid work (`runs/I2`) and keep strangers from steering the agent. `GitHubSync.settle` runs in this order for an open PR on a Review card: the CI-fix push first, then comments, then conflict, then CI. It sends nothing back for a Failed card.
+These guards stop repeated paid work (`runs/I2`) and keep strangers from steering the agent. `GitHubSync.settle` runs in this order for an open PR on a Review card: the CI-fix push first, then comments, then conflict, then CI. It sends nothing back for a Failed card. While the latest review has an unresolved handoff, sync records the PR and its checks and handles explicit `/topiary` requests, but does not push a CI fix or start a CI or conflict repair.
 
 ### First admission
 

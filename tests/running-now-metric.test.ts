@@ -1,8 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { execFileSync, spawn } from "node:child_process";
-import { createServer } from "node:net";
+import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Board } from "../server/board.js";
@@ -10,6 +9,7 @@ import { renderMetrics, type ActiveWork, type Live } from "../server/metrics.js"
 import { parseTime } from "../server/stats.js";
 import { Worker } from "../server/worker.js";
 import { blockingStats } from "../server/blocking.js";
+import { startServer } from "./server.js";
 
 // topiary_active_run_started_seconds: one series per run, agent review and pull request draft going now, for
 // Grafana's Running now table.
@@ -124,32 +124,15 @@ test("a run going now has one Running now series, gone once the run finishes", a
   }
 });
 
-async function freePort() {
-  const listener = createServer();
-  await new Promise<void>(resolve => listener.listen(0, "127.0.0.1", resolve));
-  const port = (listener.address() as { port: number }).port;
-  await new Promise<void>(resolve => listener.close(() => resolve()));
-  return port;
-}
-
-/** Starts Topiary's server on a free port with its data in `home`, and resolves once it answers. */
-async function startServer(home: string, env: Record<string, string>) {
-  const port = await freePort();
-  const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
-    cwd: process.cwd(), stdio: ["ignore", "pipe", "pipe"],
-    env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, TOPIARY_DATA_DIR: join(home, "data"), TOPIARY_PORT: String(port), ...env },
-  });
-  const url = (path: string) => `http://127.0.0.1:${port}${path}`;
-  const deadline = Date.now() + 8000;
-  while (true) {
-    try { await fetch(url("/api/boards")); break; }
-    catch { if (Date.now() > deadline || child.exitCode !== null) throw new Error("server did not start"); await new Promise(r => setTimeout(r, 25)); }
-  }
+/** Starts Topiary's server with its data in `home`. */
+async function metricsServer(home: string, env: Record<string, string>) {
+  const { child, url: origin } = await startServer({ HOME: home, TOPIARY_DATA_DIR: join(home, "data"), ...env });
+  const url = (path: string) => `${origin}${path}`;
   const stop = () => new Promise<void>(resolve => { if (child.exitCode !== null) return resolve(); child.once("close", () => resolve()); child.kill("SIGTERM"); });
   return { url, stop, metrics: async () => (await fetch(url("/metrics"))).text() };
 }
 
-type Drafting = { server: Awaited<ReturnType<typeof startServer>>; boardId: string; cardId: string; labels: string; startedAfter: number; pids: () => number[]; stops: () => number[]; release: () => void };
+type Drafting = { server: Awaited<ReturnType<typeof metricsServer>>; boardId: string; cardId: string; labels: string; startedAfter: number; pids: () => number[]; stops: () => number[]; release: () => void };
 /**
  * Runs `body` against a server whose manual-approval github-pr board has a card in Review, which the server starts
  * drafting at startup. The drafter (the only Pi call without tools) records its pid and holds the draft open until the
@@ -173,7 +156,7 @@ async function withDrafting(name: string, slowStop: boolean, body: (drafting: Dr
     });
     const startedAfter = Date.now() / 1000;
     // A slow-stopping drafter must outlast the SIGKILL that follows SIGTERM, however slow the machine.
-    server = await startServer(home, { TOPIARY_METRICS: "1", TOPIARY_PI_BIN: pi, ...(slowStop && { TOPIARY_KILL_AFTER_MS: "60000" }) });
+    server = await metricsServer(home, { TOPIARY_METRICS: "1", TOPIARY_PI_BIN: pi, ...(slowStop && { TOPIARY_KILL_AFTER_MS: "60000" }) });
     await body({ server, boardId, cardId, startedAfter, labels: `repo="${repoLabel(repo)}",card="${cardId}",title="Add the feature file",kind="pr_draft"`,
       pids: () => lines(drafters), stops: () => lines(stopped), release: () => writeFileSync(releaseFile, "") });
   } finally {
@@ -238,11 +221,11 @@ test("/metrics lists an agent review while it runs, and drops it once the review
   const repo = gitRepo(home, { "README.md": "fixture\n" });
   // The reviewer (a --print call) waits for the gate and gives no verdict, so the review settles as needing a person.
   const pi = fakePi(home, "pi-fake", `if (process.argv.includes("--print")) { await until(${JSON.stringify(gate)}); emit(settled); } else { ${workBody} }`);
-  let server: Awaited<ReturnType<typeof startServer>> | undefined;
+  let server: Awaited<ReturnType<typeof metricsServer>> | undefined;
   try {
     const { cardId } = await reviewCard(home, repo, pi, (board, id) => board.setAutoReview(id, true));
     const startedAfter = Date.now() / 1000;
-    server = await startServer(home, { TOPIARY_METRICS: "1", TOPIARY_PI_BIN: pi });
+    server = await metricsServer(home, { TOPIARY_METRICS: "1", TOPIARY_PI_BIN: pi });
     const series = async () => runningNow(await server!.metrics());
     await waitFor(async () => (await series()).length > 0);
     const text = await server.metrics();

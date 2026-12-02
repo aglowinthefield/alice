@@ -1,20 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { spawn } from "node:child_process";
 import { request as httpRequest } from "node:http";
 import { mkdtempSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-
-async function freePort() {
-  const listener = createServer();
-  await new Promise<void>(resolve => listener.listen(0, "127.0.0.1", resolve));
-  const address = listener.address();
-  if (!address || typeof address === "string") throw new Error("no port");
-  await new Promise<void>(resolve => listener.close(() => resolve()));
-  return address.port;
-}
+import { startServer } from "./server.js";
 
 function call(port: number, host: string, method = "GET", origin?: string): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -28,20 +18,8 @@ function call(port: number, host: string, method = "GET", origin?: string): Prom
 
 async function withServer(env: Record<string, string>, run: (port: number) => Promise<void>) {
   const home = mkdtempSync(join(tmpdir(), "topiary-remote-"));
-  const port = await freePort();
-  const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
-    cwd: process.cwd(),
-    env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, TOPIARY_DATA_DIR: join(home, "data"), TOPIARY_PORT: String(port), ...env },
-    stdio: "ignore",
-  });
-  try {
-    const deadline = Date.now() + 8000;
-    while (true) {
-      try { await call(port, "127.0.0.1"); break; }
-      catch { if (Date.now() > deadline) throw new Error("Server did not start"); await new Promise(r => setTimeout(r, 25)); }
-    }
-    await run(port);
-  } finally { child.kill(); }
+  const { child, port } = await startServer({ HOME: home, TOPIARY_DATA_DIR: join(home, "data"), ...env });
+  try { await run(port); } finally { child.kill(); }
 }
 
 test("remote hostnames are rejected unless listed in TOPIARY_ALLOWED_HOSTS", async () => {

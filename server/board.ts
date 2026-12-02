@@ -69,6 +69,41 @@ function parsePriority(value: unknown): CardPriority {
 /** Why a card has feedback waiting for its next run: failed CI, a refused push, a merge conflict, or a request made on the PR. */
 export type CiFeedbackSource = "ci" | "push" | "commit" | "conflict" | "comment";
 /** Sources only Topiary itself sets; API callers may not claim them. */
+// Checks on request input that need nothing from the database. The handlers reach them through Board, after their
+// lookups; tests/openapi.test.ts checks docs/openapi.json against them.
+/** The distinct cards of a bulk action: 1 to 500. */
+export function selectedCards(ids: string[]): string[] {
+  const unique = [...new Set(ids)];
+  if (!unique.length || unique.length > 500) throw new Error("Select between 1 and 500 cards");
+  return unique;
+}
+/** A board's remote, trimmed: empty, or an http(s) URL of at most 500 UTF-16 code units. */
+export function remoteLink(remoteUrl: string): string {
+  const value = remoteUrl.trim();
+  if (value) {
+    let url: URL | undefined;
+    try { url = new URL(value); } catch { /* Reported below. */ }
+    if (value.length > 500 || !url || (url.protocol !== "https:" && url.protocol !== "http:"))
+      throw new Error("Remote repository link must be an http:// or https:// URL (maximum 500 characters)");
+  }
+  return value;
+}
+/** A card's pull request override, trimmed: empty for the topiary/<card> branch, or a GitHub pull request link. */
+export function pullRequestLink(url: string): { value: string; pr?: { repo: string; number: number } } {
+  const value = url.trim();
+  if (value && !parsePullRequestUrl(value)) throw new Error("Pull request link must look like https://github.com/OWNER/REPO/pull/NUMBER");
+  return { value, pr: value ? parsePullRequestUrl(value)! : undefined };
+}
+/** A create's idempotency key, or null for none: not blank, and at most 200 UTF-16 code units. */
+export function checkIdempotencyKey(key: string | null): string | null {
+  if (key !== null && (!key.trim() || key.length > 200)) throw new Error("Idempotency key must be 1 to 200 characters");
+  return key;
+}
+/** A position in an agent review's list of human checks, before the list's length is known. */
+export const checkIndex = (index: number) => Number.isSafeInteger(index) && index >= 0;
+/** A review comment's own fields: text of 1 to 1000 code units, a path of at most 1000, and a file comment's line from 1. A card comment has no path and line 0. */
+export const reviewCommentInput = (path: string, line: number, body: string) =>
+  !!body.trim() && body.length <= 1000 && path.length <= 1000 && Number.isSafeInteger(line) && line >= (path ? 1 : 0) && (!!path || line === 0);
 const serverOnlySources = new Set(["manual", "plan", "sentinel", "pr-comment"]);
 /**
  * Sources whose cards start in Triage: a follow-up is an agent's suggestion nobody has decided on, `api` is a caller that
@@ -81,6 +116,7 @@ const sourceRule = { error: "Source must be a lower-case name of up to 40 letter
 /** A source from an API caller: a lower-case name of up to 40 letters, digits, dots, dashes or underscores. Absent or null means none. */
 export const cardSource = z.string(sourceRule).regex(/^[a-z0-9][a-z0-9._-]{0,39}$/, sourceRule)
   .refine(value => !serverOnlySources.has(value), { error: issue => `Source ${String(issue.input)} is set by Topiary itself` })
+  .meta({ pattern: `^(?!(?:${[...serverOnlySources].join("|")})$)[a-z0-9][a-z0-9._-]{0,39}$` })
   .nullish().transform(value => value ?? undefined);
 /**
  * The source an idempotency key's prefix implies, or null when it implies none. Only prefixes one path writes count:
@@ -359,13 +395,7 @@ export class Board {
   setRemoteUrl(id: string, remoteUrl: string): RepoBoard {
     const board = this.getBoard(id);
     if (!board) throw new Error("Board not found");
-    const value = remoteUrl.trim();
-    if (value) {
-      let url: URL | undefined;
-      try { url = new URL(value); } catch { /* Reported below. */ }
-      if (value.length > 500 || !url || (url.protocol !== "https:" && url.protocol !== "http:"))
-        throw new Error("Remote repository link must be an http:// or https:// URL (maximum 500 characters)");
-    }
+    const value = remoteLink(remoteUrl);
     if (board.integration === "github-pr" && !githubRepo(value)) throw new Error("This board integrates through GitHub pull requests; its remote must stay a https://github.com/OWNER/REPO link");
     // A new remote is a new repository: what was detected about the old one no longer applies.
     if (value === board.remoteUrl) return board;
@@ -423,9 +453,8 @@ export class Board {
     if (!card) throw new Error("Card not found");
     if (card.status === "done" || card.status === "archived") throw new Error("This card is already Done");
     if (this.merging.has(cardId) || (card.prState === "MERGED" && !this.wasIntegrated(cardId))) throw new Error("Wait for the pull request merge to finish");
-    const value = url.trim();
-    if (value && !parsePullRequestUrl(value)) throw new Error("Pull request link must look like https://github.com/OWNER/REPO/pull/NUMBER");
-    const board = this.boardForRepo(card.repo), pr = value ? parsePullRequestUrl(value)! : undefined, repo = board && githubRepo(board.remoteUrl);
+    const { value, pr } = pullRequestLink(url);
+    const board = this.boardForRepo(card.repo), repo = board && githubRepo(board.remoteUrl);
     if (pr && repo && pr.repo.toLowerCase() !== repo.toLowerCase()) throw new Error(`Pull request is in ${pr.repo}, but this board's remote is ${repo}`);
     this.db.prepare("UPDATE cards SET prOverrideUrl=?, prNumber=?, prUrl=?, prState=NULL, prChecks=NULL, prError=NULL, updatedAt=? WHERE id=?")
       .run(value || null, pr?.number ?? null, value || null, now(), cardId);
@@ -1248,7 +1277,7 @@ export class Board {
     const stale = () => new StaleChecklistError("The agent reviewer's checklist changed since you opened it; reload to see the current one");
     if (job.state === "running" || job.humanChecksRevision !== revision) throw stale();
     const checks: string[] = job.humanChecks ? JSON.parse(job.humanChecks) : [];
-    if (!Number.isSafeInteger(index) || index < 0 || index >= checks.length) throw new Error("No such check on this review");
+    if (!checkIndex(index) || index >= checks.length) throw new Error("No such check on this review");
     const current = new Set<number>(job.humanChecksTicked ? JSON.parse(job.humanChecksTicked) : []);
     if (ticked) current.add(index); else current.delete(index);
     const value = current.size ? JSON.stringify([...current].sort((a, b) => a - b)) : "";
@@ -1425,8 +1454,7 @@ export class Board {
     /** Defaults to what the key's prefix implies (see `sourceFromKey`), then `ui` or `api` by origin. */ source?: CardSource;
     /** Starts the card in Triage whatever its source, for a card its author is unsure of. */ triage?: boolean;
     /** Runs inside the same transaction, after the card exists. If it throws, no card is made. */ inTransaction?: (card: Card) => void }): Card {
-    const key = input.idempotencyKey ?? null;
-    if (key !== null && (!key.trim() || key.length > 200)) throw new Error("Idempotency key must be 1 to 200 characters");
+    const key = checkIdempotencyKey(input.idempotencyKey ?? null);
     const existing = key === null ? undefined : this.getCardByIdempotencyKey(input.repo, key);
     if (existing) return existing;
     if (key !== null && this.db.prepare("SELECT 1 FROM closed_idempotency_keys WHERE repo=? AND key=?").get(input.repo, key))
@@ -1555,8 +1583,7 @@ export class Board {
   }
   // Archiving only hides Done cards in a separate lane. It never touches runs, worktrees, or Git.
   setArchived(repo: string, ids: string[], archived: boolean): Card[] {
-    const unique = [...new Set(ids)];
-    if (!unique.length || unique.length > 500) throw new Error("Select between 1 and 500 cards");
+    const unique = selectedCards(ids);
     const from = archived ? "done" : "archived", to = archived ? "archived" : "done";
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -1577,8 +1604,7 @@ export class Board {
    * This cannot be undone, which is why it only takes archived cards.
    */
   purgeAttachments(repo: string, ids: string[]): { cardId: string; files: number; bytes: number }[] {
-    const unique = [...new Set(ids)];
-    if (!unique.length || unique.length > 500) throw new Error("Select between 1 and 500 cards");
+    const unique = selectedCards(ids);
     this.db.exec("BEGIN IMMEDIATE");
     try {
       for (const id of unique) {
@@ -1695,7 +1721,7 @@ export class Board {
   }
   /** A comment with an empty `path` is general: it belongs to the review, not to a line (line 0, no code). */
   addReviewComment(cardId: string, runId: string, fingerprint: string, path: string, line: number, kind: ReviewComment["kind"], code: string, body: string, fileLine: number | null = null): ReviewComment {
-    if (!body.trim() || body.length > 1000 || path.length > 1000 || code.length > 10000 || !Number.isSafeInteger(line) || line < (path ? 1 : 0) || (!path && (line !== 0 || code || fileLine !== null)) || (fileLine !== null && (!Number.isSafeInteger(fileLine) || fileLine < 1))) throw new Error("Invalid review comment");
+    if (!reviewCommentInput(path, line, body) || code.length > 10000 || (!path && (code || fileLine !== null)) || (fileLine !== null && (!Number.isSafeInteger(fileLine) || fileLine < 1))) throw new Error("Invalid review comment");
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const card = this.getCard(cardId), run = this.listRuns(cardId)[0];

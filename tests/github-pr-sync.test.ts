@@ -1,14 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { spawn } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { Worker } from "../server/worker.js";
 import { Integration } from "../server/integration.js";
 import { GitHub, GitHubSync, topiaryRequests, checksState, fixableFailures, maxCiReworks, trimFailedLog, updatePullRequestStatus, type PullRequest } from "../server/github.js";
 import type { Card } from "../server/board.js";
-import { fixture, type Fixture, git, commitArgs, waitFor, reviewedCard, approve, externalRow } from "./github-pr-fixture.js";
+import { fixture, git, commitArgs, waitFor, reviewedCard, approve, externalRow, conflictingPr, setCardColumns } from "./github-pr-fixture.js";
 
 // After the PR is open: syncing its state back to the card, sending CI failures and conflicts to the agent, and
 // /topiary comments on the PR.
@@ -16,6 +16,7 @@ import { fixture, type Fixture, git, commitArgs, waitFor, reviewedCard, approve,
 test("github-pr: when the board's pull request query times out, each Review card is still linked and settled on its own", async () => {
   const f = fixture();
   try {
+    f.board.setAutoMerge(f.repoBoard.id, false); // Count PR lookups without the live check on main.
     // One card opened its PR through Approve; the other's PR was opened outside Topiary, so the card has no PR number yet.
     const open = await reviewedCard(f, "Open one");
     await approve(f, open.id);
@@ -612,19 +613,6 @@ test("github-pr: a CI fix run that changes nothing says so on the PR and the car
   } finally { f.cleanup(); }
 });
 
-/** A card whose PR is open and pushed, with main then changing `file` so the PR conflicts. */
-async function conflictingPr(f: Fixture, file: string, mainText: string) {
-  const card = await reviewedCard(f);
-  await approve(f, card.id);
-  const [pr] = f.prs();
-  const pushed = git(f.origin, "rev-parse", `refs/heads/topiary/${card.id}`);
-  git(f.upstream, "pull", "-q", "--ff-only", "origin", "main");
-  mkdirSync(dirname(join(f.upstream, file)), { recursive: true });
-  writeFileSync(join(f.upstream, file), mainText); git(f.upstream, "add", file); git(f.upstream, ...commitArgs, "main edits it"); git(f.upstream, "push", "-q", "origin", "main");
-  f.setPrs([{ ...pr, headRefOid: pushed, mergeable: "CONFLICTING", statusCheckRollup: [] }]);
-  return { card, pr, pushed };
-}
-
 test("github-pr: a small documentation conflict with main is repaired and pushed without Approve", async () => {
   const f = fixture();
   writeFileSync(f.fakePi, `#!/bin/sh\nmkdir -p docs && echo card > docs/notes.md\nprintf '%s\\n' '{"type":"agent_settled","aborted":false}'\n`);
@@ -673,21 +661,21 @@ test("github-pr: any conflict is attempted, and an agent that leaves it alone sa
     assert.equal(said.length, 1);
     assert.match(said[0].body, /resolve the conflict/);
     assert.equal(f.board.listRuns(card.id).length, 2, "not retried for the same conflict");
+    assert.equal(f.board.getCard(card.id)!.conflictRepairFailures, 1, "the repair that changed nothing failed, counted once");
   } finally { f.cleanup(); }
 });
 
-test("github-pr: after three automatic conflict repairs a person is told, once", async () => {
+test("github-pr: after ten automatic conflict repairs in all a person is told, once", async () => {
   const f = fixture();
   const started: string[] = [];
   const sync = new GitHubSync(f.board, f.data, f.github, undefined, 60_000, card => { started.push(card.id); }, async () => undefined);
   try {
     const { card } = await conflictingPr(f, "feature.txt", "main version\n");
-    const db = new DatabaseSync(join(f.dir, "board.sqlite"));
-    try { db.prepare("UPDATE cards SET conflictRepairs=3 WHERE id=?").run(card.id); } finally { db.close(); }
+    setCardColumns(f, card.id, { conflictRepairs: 10 });
     await sync.syncBoard(f.repoBoard.id);
     await sync.syncBoard(f.repoBoard.id);
     assert.deepEqual(started, [], "no repair run");
-    assert.equal(f.comments().filter(c => /3 automatic repairs have already been tried/.test(c.body)).length, 1);
+    assert.equal(f.comments().filter(c => /it has already been repaired automatically 10 times/.test(c.body)).length, 1);
     // Main moving on does not reopen a conflict a person already has.
     writeFileSync(join(f.upstream, "other.txt"), "x\n"); git(f.upstream, "add", "other.txt"); git(f.upstream, ...commitArgs, "main moves"); git(f.upstream, "push", "-q", "origin", "main");
     await sync.syncBoard(f.repoBoard.id);

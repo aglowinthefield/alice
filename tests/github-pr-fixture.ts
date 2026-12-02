@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { Board } from "../server/board.js";
@@ -54,6 +54,20 @@ if (args[0] === "pr" && args[1] === "ready") {
   if (pr) pr.isDraft = false;
   fs.writeFileSync(file, JSON.stringify(prs)); process.exit(0);
 }
+// pr merge refuses with merge-error's text while it exists, and when --match-head-commit is not the PR's head, as GitHub does.
+// Otherwise it squash-merges as the signed-in "topiary-bot", unless merge-outcome says "queue" (exit 0, queued instead),
+// "noop" (exit 0, nothing happens), "other" (exit 0, someone else had already merged it) or "already" (the same account
+// squash-merged it first: gh only warns that it was already merged, and exits 0).
+if (args[0] === "pr" && args[1] === "merge") {
+  if (fs.existsSync(path.join(dir, "merge-error"))) { process.stderr.write(fs.readFileSync(path.join(dir, "merge-error"), "utf8")); process.exit(1); }
+  const pr = prs.find(item => item.number === Number(args[2]));
+  if (!pr || flag("--match-head-commit") !== pr.headRefOid) { console.error("GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)"); process.exit(1); }
+  const outcome = fs.existsSync(path.join(dir, "merge-outcome")) ? fs.readFileSync(path.join(dir, "merge-outcome"), "utf8").trim() : "";
+  if (outcome === "queue") pr.isInMergeQueue = true;
+  else if (outcome === "already") { Object.assign(pr, { state: "MERGED", mergedAt: new Date().toISOString(), mergedBy: { login: "topiary-bot" }, mergeCommit: { oid: "e".repeat(40) } }); console.error("! Pull request acme/widgets#" + pr.number + " was already merged"); }
+  else if (outcome !== "noop") Object.assign(pr, { state: "MERGED", mergedAt: new Date().toISOString(), mergedBy: { login: outcome === "other" ? "someone-else" : "topiary-bot" }, mergeCommit: { oid: "f".repeat(40) } });
+  fs.writeFileSync(file, JSON.stringify(prs)); process.exit(0);
+}
 if (args[0] === "pr" && args[1] === "comment") {
   if (fs.existsSync(path.join(dir, "comment-error"))) { console.error("comment failed"); process.exit(1); }
   fs.appendFileSync(path.join(dir, "comments.log"), JSON.stringify({ number: Number(args[2]), body: flag("--body") }) + "\\n");
@@ -63,6 +77,25 @@ if (args[0] === "run" && args[1] === "view") {
   const log = path.join(dir, "job-" + flag("--job") + ".log");
   if (!fs.existsSync(log)) { console.error("job not found"); process.exit(1); }
   process.stdout.write(fs.readFileSync(log, "utf8")); process.exit(0);
+}
+// A commit's combined checks come from commit-checks.json, a map of sha to state; a commit not in it has no checks.
+const rollup = sha => { const store = path.join(dir, "commit-checks.json"), state = (fs.existsSync(store) ? JSON.parse(fs.readFileSync(store, "utf8")) : {})[sha]; return state ? { state } : null; };
+// main's tip is origin's (FAKE_GH_ORIGIN), as GitHub would report it.
+if (args[0] === "api" && args[1] === "graphql" && args.some(arg => arg.includes("qualifiedName"))) {
+  const oid = require("node:child_process").execFileSync("git", ["-C", process.env.FAKE_GH_ORIGIN, "rev-parse", "main"], { encoding: "utf8" }).trim();
+  console.log(JSON.stringify({ data: { repository: { ref: { target: { oid, statusCheckRollup: rollup(oid) } } } } }));
+  process.exit(0);
+}
+// One PR's live merge state, from prs.json. baseRefName falls back to the --base it was created with.
+if (args[0] === "api" && args[1] === "graphql" && args.some(arg => arg.includes("isMergeQueueEnabled"))) {
+  const pr = prs.find(item => item.number === Number((args.find(arg => arg.startsWith("number=")) ?? "").slice(7)));
+  console.log(JSON.stringify({ data: { viewer: { login: "topiary-bot" }, repository: { pullRequest: pr && {
+    state: pr.state, isDraft: !!pr.isDraft, baseRefName: pr.baseRefName ?? pr.base ?? "main", headRefOid: pr.headRefOid, mergeable: pr.mergeable ?? "UNKNOWN",
+    isMergeQueueEnabled: !!pr.isMergeQueueEnabled, isInMergeQueue: !!pr.isInMergeQueue, autoMergeRequest: pr.autoMergeRequest ?? null, mergedBy: pr.mergedBy ?? null,
+    mergeCommit: pr.mergeCommit ? { oid: pr.mergeCommit.oid, parents: { totalCount: pr.mergeParents ?? 1 } } : null,
+    commits: { nodes: [{ commit: { oid: pr.headRefOid, statusCheckRollup: rollup(pr.headRefOid) } }] },
+  } } } }));
+  process.exit(0);
 }
 if (args[0] === "api" && args[1] === "graphql") {
   if (args.some(arg => arg.startsWith("query=mutation"))) { console.log("{}"); process.exit(0); }
@@ -160,6 +193,7 @@ export function fixture(wtBin?: string, integration: "github-pr" | "default" = "
   const previousPath = process.env.PATH;
   process.env.PATH = `${bin}${delimiter}${previousPath}`;
   process.env.FAKE_GH_DIR = ghDir;
+  process.env.FAKE_GH_ORIGIN = origin;
   const board = new Board(join(dir, "board.sqlite"));
   const repoBoard = board.addRepo(repo);
   board.setAutoReview(repoBoard.id, false);
@@ -192,7 +226,7 @@ export function fixture(wtBin?: string, integration: "github-pr" | "default" = "
     git(upstream, "merge", "-q", "--squash", "FETCH_HEAD"); git(upstream, ...commitArgs, `squash ${branch}`); git(upstream, "push", "-q", "origin", "main");
     return git(upstream, "rev-parse", "HEAD");
   };
-  const cleanup = () => { board.close(); process.env.PATH = previousPath; delete process.env.FAKE_GH_DIR; rmSync(dir, { recursive: true, force: true }); };
+  const cleanup = () => { board.close(); process.env.PATH = previousPath; delete process.env.FAKE_GH_DIR; delete process.env.FAKE_GH_ORIGIN; rmSync(dir, { recursive: true, force: true }); };
   return { dir, ghDir, origin, repo, upstream, data, fakePi, board, repoBoard, github, sync, prs, setPrs, calls, comments, statusComments, status, landUpstream, squashMerge, cleanup };
 }
 export type Fixture = ReturnType<typeof fixture>;
@@ -226,3 +260,28 @@ export const externalRow = (f: Fixture, cardId: string) => {
   try { return db.prepare("SELECT runId, candidate, mergeCommit, integratedAt FROM external_integrations WHERE cardId=?").get(cardId) as { mergeCommit: string; candidate: string } | undefined; }
   finally { db.close(); }
 };
+
+/** Sets card columns the board has no method for, as an older Topiary would have left them. */
+export function setCardColumns(f: Fixture, cardId: string, values: Record<string, string | number>) {
+  const db = new DatabaseSync(join(f.dir, "board.sqlite"));
+  try { db.prepare(`UPDATE cards SET ${Object.keys(values).map(name => `${name}=?`).join(", ")} WHERE id=?`).run(...Object.values(values), cardId); }
+  finally { db.close(); }
+}
+
+/** Lands a commit on origin/main that rewrites `file`, as another merged pull request would. */
+export function mainEdits(f: Fixture, file: string, text: string) {
+  git(f.upstream, "pull", "-q", "--ff-only", "origin", "main");
+  mkdirSync(dirname(join(f.upstream, file)), { recursive: true });
+  writeFileSync(join(f.upstream, file), text); git(f.upstream, "add", file); git(f.upstream, ...commitArgs, "main edits it"); git(f.upstream, "push", "-q", "origin", "main");
+}
+
+/** A card whose PR is open and pushed, with main then changing `file` so the PR conflicts. */
+export async function conflictingPr(f: Fixture, file: string, mainText: string) {
+  const card = await reviewedCard(f);
+  await approve(f, card.id);
+  const [pr] = f.prs();
+  const pushed = git(f.origin, "rev-parse", `refs/heads/topiary/${card.id}`);
+  mainEdits(f, file, mainText);
+  f.setPrs([{ ...pr, headRefOid: pushed, mergeable: "CONFLICTING", statusCheckRollup: [] }]);
+  return { card, pr, pushed };
+}

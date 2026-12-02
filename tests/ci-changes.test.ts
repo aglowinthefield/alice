@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 // @ts-expect-error plain .mjs script without types
-import { plan, windowsTree } from "../scripts/ci-changes.mjs";
+import { changedFiles, plan, windowsTree } from "../scripts/ci-changes.mjs";
 
 const linux = "ubuntu-latest", macos = "macos-latest";
 
@@ -10,6 +13,23 @@ test("docs, Markdown and issue templates alone skip the tests", () => {
   assert.deepEqual(plan(["README.md", "docs/desktop.md", ".github/ISSUE_TEMPLATE/bug.yml"]), { test: false, os: [] });
   // The generated API contract is checked by the build, which runs with the tests.
   assert.equal(plan(["docs/openapi.json"]).test, true);
+});
+
+test("the troubleshooting page runs the tests, since one checks it against doctor", () => {
+  assert.deepEqual(plan(["docs/troubleshooting.md"]), { test: true, os: [linux] });
+});
+
+test("renaming the troubleshooting page to another Markdown file still runs the tests", t => {
+  const repo = mkdtempSync(join(tmpdir(), "topiary-ci-changes-"));
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: repo });
+  git("init", "-q");
+  mkdirSync(join(repo, "docs"));
+  writeFileSync(join(repo, "docs", "troubleshooting.md"), "# Troubleshooting\n\n## `pi`\n\nInstall Pi.\n");
+  git("add", "."); git("commit", "-qm", "page");
+  git("mv", "docs/troubleshooting.md", "docs/help.md"); git("commit", "-qm", "rename");
+  assert.deepEqual(changedFiles(repo).sort(), ["docs/help.md", "docs/troubleshooting.md"], "the old path is listed, not only the rename's destination");
+  assert.equal(plan(changedFiles(repo)).test, true);
 });
 
 test("a test and a dev dependency run on Linux only", () => {

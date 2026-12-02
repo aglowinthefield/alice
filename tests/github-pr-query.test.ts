@@ -3,10 +3,17 @@ import assert from "node:assert/strict";
 import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { GitHubSync, findCardPullRequests, maxCheckPages, prsPerQuery } from "../server/github.js";
-import { fixture, type Fixture, git, reviewedCard, approve, externalRow } from "./github-pr-fixture.js";
+import { fixture as githubFixture, type Fixture, git, reviewedCard, approve, externalRow } from "./github-pr-fixture.js";
 
 // Each sync reads every card's PR in one GraphQL query: by number for a card with a recorded or linked PR, by
 // `topiary/<card>` for the rest.
+
+// Measure PR polling on its own, without automatic merging's independent live main check.
+function fixture() {
+  const f = githubFixture();
+  f.board.setAutoMerge(f.repoBoard.id, false);
+  return f;
+}
 
 /** The gh calls one sync makes, leaving out the cached sign-in check. */
 async function syncCalls(f: Fixture) {

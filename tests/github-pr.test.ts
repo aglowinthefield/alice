@@ -205,6 +205,7 @@ test("github-pr: a card starts from origin/main, Approve pushes and opens a PR, 
     assert.equal(git(f.repo, "rev-parse", "main"), staleMain, "nothing merged into local main");
     assert.equal(git(f.repo, "rev-list", "--count", `origin/main..${pushed}`), "1", "one card commit on top of the fetched origin/main");
 
+    f.board.setAutoMerge(f.repoBoard.id, false); // Count PR lookups without the live check on main.
     // Open: stays in Review with the PR number and checks state; local main catches up with origin.
     f.setPrs([{ ...pr, headRefOid: pushed, statusCheckRollup: [{ status: "IN_PROGRESS", conclusion: "" }] }]);
     const before = f.calls().length;
@@ -512,7 +513,7 @@ test("github-pr with Worktrunk: wt removes a squash-merged Done card and rebases
     await approve(f, card.id);
     const [pr] = f.prs().filter(item => item.headRefName === `topiary/${card.id}`);
     const merge = f.squashMerge(`topiary/${card.id}`);
-    f.setPrs([{ ...pr, state: "MERGED", mergedAt: new Date().toISOString(), mergeCommit: { oid: merge } }]);
+    f.setPrs([{ ...pr, state: "MERGED", mergedAt: new Date().toISOString(), mergeCommit: { oid: merge }, headRefOid: git(f.origin, "rev-parse", `topiary/${card.id}`) }]);
     await f.sync.syncBoard(f.repoBoard.id);
     assert.equal(f.board.getCard(card.id)?.status, "done", f.board.getBoard(f.repoBoard.id)?.integrationError);
     assert.equal(existsSync(worktree), false, "wt removed the worktree");

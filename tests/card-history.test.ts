@@ -58,10 +58,11 @@ test("history rebuilds runs from before events were recorded and labels agent re
     board.finish(run.id, "review");
     const raw = new DatabaseSync(join(dir, "board.sqlite"));
     raw.exec("DELETE FROM card_events");
+    raw.prepare(`INSERT INTO auto_review_jobs (cardId, runId, state, details, startedAt, finishedAt)
+      VALUES (?, ?, 'needs_human', 'Sent back to the implementer: fix the budget check', '2026-01-01T00:00:01.000Z', '2026-01-01T00:00:02.000Z')`).run(card.id, run.id);
     raw.close();
     const old = { ...board.getCard(card.id)!, createdAt: "2026-01-01T00:00:00.000Z" };
-    const job = { cardId: card.id, runId: run.id, state: "needs_human" as const, details: "Sent back to the implementer: fix the budget check", fingerprint: "", work: "", startedAt: "2026-01-01T00:00:01.000Z", finishedAt: "2026-01-01T00:00:02.000Z", agent: "", interruptions: 0, requeued: 0, changes: "[]", handoff: "", handoffPending: 0, humanChecks: "", humanChecksTicked: "", humanChecksRevision: 0, humanChecksGeneration: 0, reviewedWork: "", reusedFrom: "", reviewedBase: "", reviewedTree: "", approvedTree: "", noVerdict: 0, retry: "", inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, cost: 0 };
-    const history = cardHistory(old, board.listCardEvents(card.id), board.listRuns(card.id), [job]);
+    const history = cardHistory(old, board.listCardEvents(card.id), board.listRuns(card.id), board.listAutoReviewJobs(card.id));
     assert.deepEqual(history.map(h => h.text), ["Card created", "Agent reviewer requested changes of attempt 1", "Attempt 1 started", "Attempt 1 finished; waiting for review"]);
     assert.equal(history[1].detail, "fix the budget check");
   });

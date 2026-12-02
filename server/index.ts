@@ -211,8 +211,8 @@ async function sendBackRefusedPush(card: Card, push: () => Promise<Card>): Promi
       throw new Error(`${error.message}\n\nTopiary could not send it back to the agent: ${startError instanceof Error ? startError.message : String(startError)}`);
     }
     if (!started) {
-      board.noteCard(card.id, "The pre-push hook refused the push. Its output goes to the agent once a run can start (the repository is at its run limit, or Topiary is restarting)");
-      throw new Error(`${error.message}\n\nTopiary cannot start a run yet (the repository is at its run limit, or Topiary is restarting), so it sends this to the agent as soon as one can start.`);
+      board.noteCard(card.id, "The pre-push hook refused the push. Its output goes to the agent once a run can start (the repository is at its run limit, Topiary is restarting, or the card waits on unfinished cards)");
+      throw new Error(`${error.message}\n\nTopiary cannot start a run yet (the repository is at its run limit, Topiary is restarting, or the card waits on unfinished cards), so it sends this to the agent as soon as one can start.`);
     }
     return board.getCard(card.id)!;
   }
@@ -669,12 +669,15 @@ const routes = routeTable([
     send(res, 201, board.addReviewComment(id, run.id, diff.fingerprint, input.path, input.line, line.kind, line.code, input.body, line.newLine ?? line.oldLine ?? null));
   }),
   route("POST", "/api/boards/:board/cards/:card/request-changes", {}, async ({ res, params, body }) => {
-    const { item } = cardOf(params), id = item.id, { fingerprint } = await body();
+    const { fingerprint } = await body();
+    const { item } = cardOf(params), id = item.id;
     if (integration.reviewFingerprint(item) !== fingerprint) throw new Error("Work changed since review; refresh the diff before requesting changes");
     const comments = board.requestChanges(id, board.listRuns(id)[0].id, fingerprint);
     // Start the next attempt now so the feedback reaches Pi without a separate Run again.
     // Same guard as /start: while the pushed PR waits on GitHub, a revision must not run beside it. The comments stay requested for the next run.
     if (item.reviewWait === "github") board.noteCard(id, "Changes are requested, but the pushed pull request is waiting on GitHub, so no new attempt started. Run it again once the checks finish to send Pi your feedback.");
+    // No run starts while a dependency is unfinished (runs/I1); the comments stay requested for the next run.
+    else if (item.blocked) board.noteCard(id, "Changes are requested, but this card waits on unfinished cards, so no new attempt started. Run it again once they are Done to send Pi your feedback.");
     else if (draining.on) board.queueStart(id);
     else {
       try { worker.start(board.getCard(id)!, "manual", "", undefined, true); }
@@ -826,15 +829,18 @@ server.listen(port, bindHost, () => { console.log(`Topiary listening on http://$
     updateTimer = setInterval(() => void updates.poll(idle()), 30_000);
   }
   // Starts queued while the previous server drained for a restart.
-  for (const cardId of board.takeQueuedStarts()) {
+  for (const cardId of board.listDrainQueuedStarts()) {
     const card = board.getCard(cardId);
-    if (!card || ["triage", "running", "done", "archived"].includes(card.status)) continue;
+    if (!card || ["triage", "running", "done", "archived"].includes(card.status)) { board.cancelQueuedStart(cardId); continue; }
     const why = "from a start queued during the last restart";
+    // A card that now waits on a dependency keeps its start, which AutoPickup makes once the dependencies are Done.
+    if (card.blocked) { board.deferDrainStart(cardId, why); continue; }
     try { worker.start(card, "manual", why, undefined, true); }
     catch (error) {
       // The board's run limit is full (a restart retry may hold the slot): wait for a free slot instead of dropping it.
-      if (error instanceof RunLimitError) { board.queueStart(cardId, { why }); continue; }
+      if (error instanceof RunLimitError) { board.deferDrainStart(cardId, why); continue; }
       const message = error instanceof Error ? error.message : String(error);
+      board.cancelQueuedStart(cardId);
       board.noteCard(cardId, `A start queued during the last restart could not run: ${message}`);
       console.error(`Queued start for card ${cardId} failed: ${message}`);
     }

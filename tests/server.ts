@@ -14,6 +14,10 @@ export function startServer(env: Record<string, string | undefined> = {}) {
     env: { ...process.env, TOPIARY_PORT: "0", ...env },
     stdio: ["ignore", "pipe", "pipe", "ipc"],
   });
+  // A test cancelled before readiness still stops its server. The close listener removes this for servers that ended.
+  const cleanup = () => { child.kill("SIGKILL"); };
+  process.once("exit", cleanup);
+  child.once("close", () => { process.off("exit", cleanup); });
   let printed = "";
   const output = () => printed;
   child.stdout?.on("data", chunk => { printed += chunk.toString(); });
@@ -24,8 +28,8 @@ export function startServer(env: Record<string, string | undefined> = {}) {
       if (type === "listening" && port) resolve({ child, port, url: `http://127.0.0.1:${port}`, output });
     });
     child.once("error", reject);
-    // `close` rather than `exit`, so the error carries all of the server's output.
-    child.once("close", (code, signal) => reject(new Error(`Server did not start: it exited with ${signal ?? code}\n${printed}`)));
+    // A descendant can hold the output pipes after the server dies. Reject on exit, with the stderr captured so far.
+    child.once("exit", (code, signal) => reject(new Error(`Server did not start: it exited with ${signal ?? code}\n${printed}`)));
   });
 }
 

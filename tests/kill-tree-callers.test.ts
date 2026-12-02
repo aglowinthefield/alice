@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { ChildProcess, execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { mock } from "node:test";
@@ -24,9 +26,10 @@ const until = async (done: () => boolean) => { for (let i = 0; i < 150 && !done(
  * started through a shell would be; only Topiary's own job still holds it. A `stubborn` descendant ignores SIGTERM and
  * holds Pi's stdout, so the run cannot finish until Topiary force-kills it.
  */
-function hangingPi(dir: string, flood: number, stubborn = false) {
+function hangingPi(dir: string, flood: number, stubborn = false, readyUrl?: string) {
   const path = join(dir, "pi-hang");
-  const descendant = `${stubborn ? 'process.on("SIGTERM",()=>{});' : ""}require("fs").writeFileSync(${JSON.stringify(join(dir, "descendant.pid"))},String(process.pid));setInterval(()=>{},1000)`;
+  const ready = readyUrl ? `fetch(${JSON.stringify(readyUrl)}).catch(()=>{});` : "";
+  const descendant = `${stubborn ? 'process.on("SIGTERM",()=>{});' : ""}require("fs").writeFileSync(${JSON.stringify(join(dir, "descendant.pid"))},String(process.pid));${ready}setInterval(()=>{},1000)`;
   writeFileSync(path, `#!/usr/bin/env node
 require("child_process").spawn(process.execPath, ["-e", ${JSON.stringify(descendant)}], { stdio: ["ignore", ${stubborn ? '"inherit"' : '"ignore"'}, "ignore"], detached: process.platform === "win32" });
 // Output comes only once the descendant runs, so a caller that stops Pi on it never races the pid file.
@@ -49,13 +52,13 @@ async function checkDescendant(pi: ReturnType<typeof hangingPi>) {
 const descendantRecorded = (dir: string) => existsSync(join(dir, "descendant.pid")) && readFileSync(join(dir, "descendant.pid"), "utf8") !== "";
 
 /** A committed repository, a board with one Ready card in it, and a worker whose Pi is `hangingPi`. */
-function cardRun(dir: string, stubborn = false) {
+function cardRun(dir: string, stubborn = false, readyUrl?: string) {
   const repo = join(dir, "repo");
   execFileSync("git", ["init", "-q", "-b", "main", repo]);
   writeFileSync(join(repo, "README.md"), "fixture\n");
   execFileSync("git", ["-C", repo, "add", "README.md"]);
   execFileSync("git", ["-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "initial"]);
-  const pi = hangingPi(dir, 0, stubborn);
+  const pi = hangingPi(dir, 0, stubborn, readyUrl);
   const board = new Board(join(dir, "board.sqlite")), worker = new Worker(board, join(dir, "data"), pi.path);
   const card = board.createCard({ title: "Hang", body: "", repo });
   board.setStatus(card.id, "ready");
@@ -97,10 +100,29 @@ test("a discussion that runs past ten minutes stops Pi and what Pi started", () 
 }));
 
 test("an agent review runs for its board's run time limit, then stops Pi and what Pi started", () => withDir(async dir => {
-  const { pi, board, card } = cardRun(dir);
+  let ready!: () => void;
+  const reviewerReady = new Promise<void>(resolve => { ready = resolve; });
+  const control = createServer((request, response) => {
+    response.end();
+    if (request.url === "/ready") ready();
+  });
+  await new Promise<void>(resolve => control.listen(0, "127.0.0.1", resolve));
+  const readyUrl = `http://127.0.0.1:${(control.address() as AddressInfo).port}/ready`;
+  const { pi, board, card } = cardRun(dir, false, readyUrl);
   const repoBoard = board.boardForRepo(card.repo)!, data = join(dir, "data");
   board.setRunLimits(repoBoard.id, { timeoutMinutes: 30 });
   const auto = new AutoReview(board, new Integration(board, data), pi.path);
+  const stopRequests: number[] = [];
+  const processKill = process.kill;
+  mock.method(process, "kill", ((pid: number, signal?: NodeJS.Signals | number) => {
+    if (signal === "SIGTERM") stopRequests.push(pid);
+    return processKill(pid, signal);
+  }) as typeof process.kill);
+  const childKill = ChildProcess.prototype.kill;
+  mock.method(ChildProcess.prototype, "kill", function (this: ChildProcess, signal?: NodeJS.Signals | number) {
+    if (signal === "SIGTERM" || signal === undefined) stopRequests.push(this.pid ?? 0);
+    return childKill.call(this, signal);
+  });
   // Date is mocked too, so the run can finish after auto-review was turned on without a real wait.
   mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
   try {
@@ -114,16 +136,21 @@ test("an agent review runs for its board's run time limit, then stops Pi and wha
     board.finish(run.id, "review");
     board.recordChangedFiles(run.id, 1);
     const reviewed = auto.tick();
-    await until(() => descendantRecorded(dir));
+    await reviewerReady;
     mock.timers.tick(20 * 60_000);
-    await realSleep(200);
+    assert.deepEqual(stopRequests, [], "the old fixed 20-minute limit did not request termination");
     assert.equal(board.getAutoReviewJob(run.id)?.state, "running", "still reviewing after the old fixed 20 minutes");
     mock.timers.tick(10 * 60_000);
+    assert.equal(stopRequests.length, 1, "the board's 30-minute limit requested termination");
     await reviewed;
     const job = board.getAutoReviewJob(run.id);
     assert.equal(job?.state, "needs_human");
     assert.equal(job?.details, "Agent review timed out after 30 min, the board's run time limit");
-  } finally { mock.timers.reset(); board.close(); }
+  } finally {
+    mock.reset();
+    board.close();
+    await new Promise<void>(resolve => { control.close(() => resolve()); control.closeAllConnections(); });
+  }
   await checkDescendant(pi);
 }));
 

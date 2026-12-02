@@ -51,18 +51,21 @@ export function reviewerFollowUps(json = ""): (FollowUp & { key: string })[] {
  * Gives each of a review's follow-ups for run `runId` a key, so a decision on one never lands on another. One that
  * repeats an earlier review's suggestion with its key (`carried`) keeps that key, which may name an earlier run. Any
  * other gets the next index of this run no suggestion has had: past `issued` (how many the run has handed out, kept
- * through empty and failed reviews) and past every key of this run in `taken` (the report's follow-ups and cards already
+ * through empty and failed reviews) and skipping keys in `taken` (the report's follow-ups and cards already
  * made). An index is never handed to a different suggestion, even one nobody decided on, since a page still showing the
  * old one could make it a card. Returns the keyed list and the run's new `issued`.
  */
 export function keyFollowUps(listed: FollowUp[], runId: string, carried: FollowUp[], taken: string[], issued = 0): { items: (FollowUp & { key: string })[]; issued: number } {
   const known = new Set(carried.map(item => item.key));
-  const prefix = followUpKey(runId, 0).slice(0, -1);
-  const indexes = [...taken, ...carried.map(item => item.key ?? "")].filter(key => key.startsWith(prefix) && /^\d+$/.test(key.slice(prefix.length)));
-  let next = Math.max(issued, 1 + Math.max(-1, ...indexes.map(key => Number(key.slice(prefix.length)))));
+  const reserved = new Set([...taken, ...known]);
+  let next = issued;
+  function allocate() {
+    while (reserved.has(followUpKey(runId, next))) next++;
+    return followUpKey(runId, next++);
+  }
   const used = new Set<string>();
   const items = listed.map(item => {
-    const key = item.key && known.has(item.key) && !used.has(item.key) ? item.key : followUpKey(runId, next++);
+    const key = item.key && known.has(item.key) && !used.has(item.key) ? item.key : allocate();
     used.add(key);
     return { title: item.title, body: item.body, key };
   });

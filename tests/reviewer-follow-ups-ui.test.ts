@@ -19,17 +19,17 @@ const base = { body: "", repo: "/tmp/repo", priority: 0, createdAt: "2026-01-01"
  * made from follow-ups. The mock answers the follow-up lookup with the made cards of every run it names, records each
  * lookup's run ids, and makes a card for each create.
  */
-async function open(report: string | null, followUps: { title: string; body: string; key: string }[], made: Record<string, unknown>[] = []) {
+async function open(report: string | null, followUps: { title: string; body: string; key: string }[], made: Record<string, unknown>[] = [], later?: "failed" | "empty") {
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
   const card = { ...base, id: "card", title: "Response schemas and a contract test", source: "ui", status: "review", attempts: 2, idempotencyKey: null };
   const run = { id: "run", cardId: "card", attempt: 2, status: "review", report, output: "", error: null, startedAt: "2026-01-01", finishedAt: "2026-01-01", turns: 1, turnsIncomplete: 0, startedBy: "manual", agent: "", lastActivityAt: null, ciFix: 0, failureKind: null, recoveryOf: null, retryScheduled: 0, changedFiles: null };
-  const job = { cardId: "card", runId: "run", state: "approved", details: "AC1 met; AC2 met", fingerprint: "", startedAt: "2026-01-01", finishedAt: "2026-01-01", agent: "", interruptions: 0, requeued: 0, changes: "", followUps: JSON.stringify(followUps) };
+  const job = { cardId: "card", runId: "run", state: "approved", details: "AC1 met; AC2 met", fingerprint: "", startedAt: "2026-01-01", finishedAt: "2026-01-01", agent: "", interruptions: 0, requeued: 0, changes: "", requests: "[]", followUps: JSON.stringify(followUps) };
   const data: Record<string, unknown> = {
     "/api/boards": [{ id: "board", repo: "/tmp/repo" }],
     "/api/settings": { confirmRunStart: false, cardDetailsLayout: "dialog", theme: "default" },
     "/api/boards/board/cards": [card],
-    "/api/boards/board/cards/card/runs": [run],
-    "/api/boards/board/cards/card/auto-review": [job],
+    "/api/boards/board/cards/card/runs": [...(later ? [{ ...run, id: "next", attempt: 3, report: "New attempt report" }] : []), run],
+    "/api/boards/board/cards/card/auto-review": [...(later ? [{ ...job, runId: "next", state: later === "failed" ? "needs_human" : "approved", requests: later === "failed" ? "" : "[]", followUps: "" }] : []), job],
     "/api/boards/board/cards/card/approval": { pending: false },
     "/api/boards/board/cards/card/push-progress": null,
     "/api/boards/board/cards/card/review": { fingerprint: "a".repeat(64), files: [] },
@@ -62,7 +62,8 @@ async function open(report: string | null, followUps: { title: string; body: str
   await page.goto(new URL("/board/board", server.resolvedUrls!.local[0]).href);
   await page.getByRole("button", { name: /Response schemas/ }).first().click();
   const rows = page.getByTestId("follow-up");
-  await rows.nth(followUps.length - 1).waitFor();
+  if (later) await page.getByText("New attempt report", { exact: true }).waitFor();
+  if (later !== "empty") await rows.nth(followUps.length - 1).waitFor();
   return { page, rows, cards, lookups };
 }
 
@@ -111,4 +112,20 @@ test("with no report, the reviewer's follow-ups still show, and each acts only o
     assert.equal(cards.find(item => item.id === "decided")!.status, "ready", "and left the decided one alone");
     assert.equal(cards.length, 2, "nothing new was made");
   } finally { await page.close(); }
+});
+
+
+test("a failed review on a newer attempt keeps earlier suggestions actionable; an empty verdict clears them", async () => {
+  const item = { title: "Audit enums", body: "check each", key: "follow-up:run:2" };
+  for (const later of ["failed", "empty"] as const) {
+    const { page, rows, cards } = await open(null, [item], [], later);
+    try {
+      if (later === "empty") assert.equal(await rows.count(), 0);
+      else {
+        await rows.first().getByRole("button", { name: "Add to Triage" }).click();
+        await rows.first().getByText("In Triage").waitFor();
+        assert.equal(cards[0].idempotencyKey, item.key);
+      }
+    } finally { await page.close(); }
+  }
 });

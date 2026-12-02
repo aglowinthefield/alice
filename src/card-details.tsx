@@ -361,6 +361,15 @@ export function CardDetails({
   const side = settings?.cardDetailsLayout === "side";
   /** The agent review of the latest attempt, whose checks a person ticks before deciding. */
   const latestJob = shownJob(autoJobs.find((job) => job.runId === runs[0]?.id));
+  const latestVerdict = reviewEntries.find(
+    ({ job }) => job?.requests || job?.reviewedTree || job?.followUps,
+  )?.job;
+  const report =
+    card &&
+    ["review", "done", "archived"].includes(card.status) &&
+    runs[0]?.status === "review"
+      ? runs[0].report
+      : null;
   /** Takes a run's job from a save or reload answer, unless the list on screen has a newer revision. */
   const mergeJob = (job: AutoReviewJob) =>
     setAutoJobs((jobs) =>
@@ -871,14 +880,13 @@ export function CardDetails({
                   />
                 )}
                 {card &&
-                  ["review", "done", "archived"].includes(card.status) &&
-                  runs[0]?.status === "review" &&
-                  (runs[0].report ||
-                    reviewerFollowUps(latestJob?.followUps).length > 0) && (
+                  runs[0] &&
+                  (report ||
+                    reviewerFollowUps(latestVerdict?.followUps).length > 0) && (
                     <RunReport
-                      report={runs[0].report ?? ""}
+                      report={report ?? ""}
                       runId={runs[0].id}
-                      reviewerFollowUps={latestJob?.followUps}
+                      reviewerFollowUps={latestVerdict?.followUps}
                       followUpsPath={`/boards/${boardId}/cards/${card.id}/follow-ups`}
                       planCreated={
                         !!card.createdCardIds ||

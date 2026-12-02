@@ -23,6 +23,8 @@ const maxHumanChecks = 8;
 const maxHumanCheckLength = 200;
 /** The prompt asks for at most 10 follow-ups; more still count, up to the 20 a run report can list. */
 const maxFollowUps = 20;
+// The created card's 16,000-character body also includes the source card's UUID, title (up to 200), and label.
+const maxFollowUpBody = 15_700;
 /** A card goes back to its implementer at most this many times; after that a person decides. */
 const maxReviewerSendBacks = loopGuards.reviewerSendBacks;
 /** The card's text, hashed, for telling whether a later review would judge the same card. */
@@ -118,10 +120,10 @@ const criteriaWords = String.raw`(?:acceptance(?:\s+criteri(?:a|on))?|criteria|d
  * criteria after it or below ("**Done when** the lane shows the count", "**Done when:**"), or a plain label alone on
  * its line or ending in a colon ("Done when:", "Acceptance criteria: the count updates").
  */
-const criteriaHeading = new RegExp(String.raw`^\s*(?:#{1,6}\s+(?:\*\*|__)?\s*${criteriaWords}\s*:?\s*(?:\*\*|__)?\s*:?\s*$|(?:\*\*|__)\s*${criteriaWords}\s*:?\s*(?:\*\*|__)\s*:?|${criteriaWords}\s*(?::|$))`, "i");
+const criteriaHeading = new RegExp(String.raw`^\s*(?:#{1,6}\s+(?:\*\*|__)?\s*${criteriaWords}\s*(?::\s*(?:\*\*|__)?\s*|(?:\*\*|__)\s*:?\s*|$)|(?:\*\*|__)\s*${criteriaWords}\s*:?\s*(?:\*\*|__)\s*:?|${criteriaWords}\s*(?::|$))`, "i");
 const markdownHeading = /^\s{0,3}(#{1,6})\s/;
 /** A bold label on its own, or a short "Label:" line. */
-const labelLine = (line: string) => /^\s*(?:\*\*|__)[^*_]+(?:\*\*|__):?\s*$/.test(line) || /^\s*[\w ]{2,30}:\s*$/.test(line);
+const labelLine = (line: string) => /^\s*(?:\*\*|__)[^*_]+(?:\*\*|__):?\s*$/.test(line) || /^\s*[A-Za-z][\w -]{1,30}:(?:\s|$)/.test(line);
 /** A criterion standing on its own: numbered ("AC1: …", "- **AC2**: …", "- [ ] AC3 …") or an outcome checklist item ("- [ ] The count updates"). */
 const criterionLine = /^\s*(?:[-*+]\s+\[[ xX]\]\s+\S|(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*|__)?AC-?\s?\d+\b)/;
 type FenceRole = "open" | "inside" | "close" | null;
@@ -133,7 +135,7 @@ type FenceRole = "open" | "inside" | "close" | null;
 function fenceRoles(lines: string[]): FenceRole[] {
   let open: { char: string; length: number } | null = null;
   return lines.map(line => {
-    const marker = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
     if (open) {
       if (marker && marker[1][0] === open.char && marker[1].length >= open.length && !marker[2].trim()) {
         open = null;
@@ -149,7 +151,7 @@ function fenceRoles(lines: string[]): FenceRole[] {
 }
 
 /**
- * The card's acceptance criteria, whole: the section under its first criteria heading or label (see
+ * The card's acceptance criteria, whole: the sections under its criteria headings or labels (see
  * `criteriaHeading`), plus every criterion standing on its own elsewhere (see `criterionLine`) with what continues it:
  * indented lines, and a fenced block that is indented or directly follows. A heading's section runs to the next heading
  * at its level or above, so nested headings stay in it; a label's runs to the next heading or label. Fenced code is an
@@ -159,20 +161,30 @@ function fenceRoles(lines: string[]): FenceRole[] {
 export function acceptanceCriteria(body: string): string | null {
   const lines = body.split("\n");
   const roles = fenceRoles(lines);
-  const prose = (index: number) => index < lines.length && roles[index] === null;
-  const picked = new Set<number>();
-  const start = lines.findIndex((line, index) => prose(index) && criteriaHeading.test(line));
-  if (start >= 0) {
-    const level = markdownHeading.exec(lines[start])?.[1].length;
-    picked.add(start);
-    for (let index = start + 1; index < lines.length; index++) {
-      const heading = prose(index) && markdownHeading.exec(lines[index]);
-      if (prose(index) && (level ? heading && heading[1].length <= level : heading || labelLine(lines[index]))) break;
-      picked.add(index);
-    }
-  }
+  const prose = (index: number) => index < lines.length && roles[index] === null && !/^(?: {4}|\t)/.test(lines[index]);
+  const picked: string[] = [];
+  let section: number | null = null; // Zero for a label; otherwise the heading level.
+  let excludedLevel: number | null = null;
   for (let index = 0; index < lines.length; index++) {
-    if (picked.has(index) || !prose(index) || !criterionLine.test(lines[index])) continue;
+    const line = lines[index], heading = prose(index) ? markdownHeading.exec(line)?.[1].length : undefined;
+    const label = prose(index) && labelLine(line) && !criterionLine.test(line);
+    if (prose(index) && criteriaHeading.test(line)) {
+      section = heading ?? 0;
+      excludedLevel = null;
+      picked.push(line.replace(criteriaHeading, ""));
+      continue;
+    }
+    if (heading || label) {
+      const excluded = /^\s*(?:#{1,6}\s+)?(?:\*\*|__)?(?:out of scope|follow[- ]?ups?|examples?)\b/i.test(line);
+      if (excluded || (section !== null && (section === 0 || (heading && heading <= section)))) section = null;
+      if (excluded) excludedLevel = heading ?? 0;
+      else if (excludedLevel === 0 || (excludedLevel !== null && heading && heading <= excludedLevel)) excludedLevel = null;
+    }
+    if (section !== null) {
+      picked.push(line);
+      continue;
+    }
+    if (excludedLevel !== null || !prose(index) || !criterionLine.test(line)) continue;
     let end = index, fenced = false;
     for (let next = index + 1; next < lines.length; next++) {
       const role = roles[next], line = lines[next];
@@ -187,11 +199,10 @@ export function acceptanceCriteria(body: string): string | null {
       } else if (/^\s+\S/.test(line) && !criterionLine.test(line)) end = next;
       else if (line.trim()) break;
     }
-    for (let line = index; line <= end; line++) picked.add(line);
+    for (let i = index; i <= end; i++) picked.push(lines[i]);
     index = end;
   }
-  const text = [...picked].sort((x, y) => x - y).map(index => index === start ? lines[index].replace(criteriaHeading, "") : lines[index]).join("\n").trim();
-  return text || null;
+  return picked.join("\n").trim() || null;
 }
 
 /**
@@ -294,7 +305,7 @@ function findingsText(verdict: ReviewerVerdict): string {
   return changes ? `${verdict.reason}\n\n${changes}` : verdict.reason;
 }
 
-export function reviewerVerdict(stream: string): ReviewerVerdict {
+export function reviewerVerdict(stream: string, allowFollowUps = true): ReviewerVerdict {
   let text: string;
   try { text = settledReply(stream, { toolUse: true }); }
   catch (error) { throw new Error(`Agent review did not settle with one complete verdict: ${(error as Error).message}`); }
@@ -305,7 +316,7 @@ export function reviewerVerdict(stream: string): ReviewerVerdict {
   const fields = answer as Record<string, unknown>;
   const invalid = () => new Error(`Agent review verdict is invalid or ambiguous: ${JSON.stringify(text.trim().slice(0, 300))}`);
   const sendsBack = fields.verdict === "request_changes";
-  const keys = Object.keys(fields).filter(key => key !== "followUps" && (sendsBack || key !== "humanChecks")).sort().join(",");
+  const keys = Object.keys(fields).filter(key => (!allowFollowUps || key !== "followUps") && (sendsBack || key !== "humanChecks")).sort().join(",");
   if (keys !== (sendsBack ? "changes,reason,verdict" : "reason,verdict") ||
     (fields.verdict !== "approve" && fields.verdict !== "needs_human" && !sendsBack) ||
     typeof fields.reason !== "string" || !fields.reason.trim()) throw invalid();
@@ -317,7 +328,7 @@ export function reviewerVerdict(stream: string): ReviewerVerdict {
   const followUps = (listed as FollowUp[] | undefined)?.slice(0, maxFollowUps).map(item => {
     const title = item.title.trim();
     // The same 120-character cap a run report's follow-up titles get.
-    return { title: title.length > 120 ? `${title.slice(0, 117)}...` : title, body: item.body.trim(), ...(item.key ? { key: item.key.trim() } : {}) };
+    return { title: title.length > 120 ? `${title.slice(0, 117)}...` : title, body: item.body.trim().slice(0, maxFollowUpBody), ...(item.key ? { key: item.key.trim() } : {}) };
   }) ?? [];
   const extra = followUps.length ? { followUps } : {};
   if (!sendsBack) {
@@ -486,7 +497,7 @@ export class AutoReview {
       let verdict: ReviewerVerdict;
       try {
         const stream = await this.review(prompt, card.repo, run.worktree, run.id, piModelArgs(this.board.agentModelFor(card.repo, "review")));
-        verdict = reviewerVerdict(stream);
+        verdict = reviewerVerdict(stream, !!acceptanceCriteria(card.body ?? ""));
       } catch (error) { throw new ReviewerError(error instanceof Error ? error.message : String(error)); }
       const latest = this.board.getCard(card.id);
       if (!latest || latest.title !== card.title || latest.body !== card.body) throw new PublicReviewError("Card changed during agent review");
@@ -573,9 +584,8 @@ export class AutoReview {
    * The agent review this one follows. Without acceptance criteria that is only the send-back of the last attempt before
    * `run` that reached review, as the worker handed it to the implementer: not when a person requested changes on that
    * attempt, since those went instead. With criteria it is the last verdict on the card: this run's own (`prior`, read
-   * before the review was claimed), or else the latest earlier attempt's, whose requests count unless a person's
-   * replaced them. A failed review, or a hand-off kept for a later attempt, carries the verdict before it. `now` is this
-   * review's work.
+   * before the review was claimed), or else the latest earlier attempt's, including requests that still need verification even when
+   * a person also left feedback. A failed review, or a kept hand-off, carries the verdict before it. `now` is this review's work.
    */
   private async previousReview(card: Card, run: Run, prior: AutoReviewJob | undefined, cwd: string, now: ReviewedWork): Promise<PreviousReview | undefined> {
     const since = async (job?: AutoReviewJob) => job?.reviewedBase && job.reviewedTree && now.tree ? { since: await sinceInstruction(cwd, { base: job.reviewedBase, tree: job.reviewedTree }, now) } : {};
@@ -589,9 +599,8 @@ export class AutoReview {
     for (const item of [run, ...earlier]) {
       const job = item.id === run.id ? prior : this.board.getAutoReviewJob(item.id);
       // Older send-backs kept their changes but not the work they saw.
-      const requested: RequestedChange[] = JSON.parse(job?.requests || job?.changes || "[]");
-      if (!job?.reviewedTree && !requested.length) continue;
-      const changes = item.id !== run.id && this.board.hasRequestedChanges(card.id, item.id) ? [] : requested;
+      const changes: RequestedChange[] = JSON.parse(job?.requests || job?.changes || "[]");
+      if (!job?.requests && !job?.reviewedTree && !changes.length) continue;
       const followUps = reviewerFollowUps(job?.followUps);
       return { changes, ...(followUps.length ? { followUps } : {}), ...await since(job) };
     }

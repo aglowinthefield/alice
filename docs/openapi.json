@@ -4792,8 +4792,12 @@
             "required": true,
             "description": "One of the card's runs. Repeat it to list the follow-ups of several runs, as a reviewer suggestion carried over from an earlier attempt keeps that attempt's key.",
             "schema": {
-              "type": "string",
-              "minLength": 1
+              "minItems": 1,
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
             }
           }
         ],

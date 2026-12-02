@@ -103,6 +103,8 @@ export type AutoReviewJob = Pick<
       AutoReviewJobWire,
       | "humanChecks"
       | "followUps"
+      | "requests"
+      | "reviewedTree"
       | "humanChecksTicked"
       | "humanChecksRevision"
       | "humanChecksGeneration"

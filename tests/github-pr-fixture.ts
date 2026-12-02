@@ -186,11 +186,12 @@ export function fixture(wtBin?: string, integration: "github-pr" | "default" = "
   writeFileSync(fakePi, `#!/bin/sh\necho "feature from $(basename "$PWD")" > feature.txt\nprintf '%s\\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Added feature.txt"}}' '{"type":"agent_settled","aborted":false}'\n`);
   chmodSync(fakePi, 0o755);
   execFileSync("git", ["init", "-q", "--bare", "-b", "main", origin]);
-  execFileSync("git", ["clone", "-q", origin, upstream], { stdio: "ignore" });
+  // Fixture files use LF, including when Git checks them out in a linked worktree on Windows.
+  execFileSync("git", ["clone", "-q", "-c", "core.autocrlf=false", origin, upstream], { stdio: "ignore" });
   git(upstream, "checkout", "-q", "-b", "main");
   writeFileSync(join(upstream, "README.md"), "fixture\n");
   git(upstream, "add", "README.md"); git(upstream, ...commitArgs, "initial"); git(upstream, "push", "-q", "origin", "main");
-  execFileSync("git", ["clone", "-q", origin, repo], { stdio: "ignore" });
+  execFileSync("git", ["clone", "-q", "-c", "core.autocrlf=false", origin, repo], { stdio: "ignore" });
   const previousPath = process.env.PATH;
   process.env.PATH = `${bin}${delimiter}${previousPath}`;
   process.env.FAKE_GH_DIR = ghDir;

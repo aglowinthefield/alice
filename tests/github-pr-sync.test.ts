@@ -379,8 +379,11 @@ test("github-pr: a CI fix run starts from origin/main merged in, and hears about
     writeFileSync(join(f.ghDir, "job-55.log"), "CI\tlint\t2026-10-27T14:18:51.5173558Z feature.txt: missing newline\n");
     f.setPrs([{ ...pr, headRefOid: pushed, statusCheckRollup: [lint, cancelled] }]);
     await sync.syncBoard(f.repoBoard.id);
-    await waitFor(() => f.board.getCard(card.id)!.status === "review");
-    const run = f.board.listRuns(card.id)[0];
+    const started = f.board.listRuns(card.id)[0];
+    assert.equal(started.attempt, 2);
+    await waitForRun(f.board, started.id);
+    assert.equal(f.board.getCard(card.id)!.status, "review");
+    const run = f.board.getRun(started.id)!;
     f.board.recordChangedFiles(run.id, 1);
     assert.equal(run.status, "review", `${run.error} ${run.output}`);
     assert.match(run.output, /Merged origin\/main into the card branch \(/);
@@ -522,7 +525,11 @@ test("github-pr: conflicts from CI-fix merges and PR conflict repairs count towa
     ]);
     assert.deepEqual(f.board.conflictHotspots(), {});
     await sync.syncBoard(f.repoBoard.id);
-    await waitFor(() => cards.every(card => { const [run] = f.board.listRuns(card.id); return run.attempt === 2 && run.status !== "running"; }));
+    await Promise.all(cards.map(card => {
+      const [run] = f.board.listRuns(card.id);
+      assert.equal(run.attempt, 2);
+      return waitForRun(f.board, run.id);
+    }));
 
     const ciRun = f.board.listRuns(ciFix.id)[0];
     assert.match(ciRun.output, /merging it conflicts in notes ü\.md\. The branch is unchanged/);

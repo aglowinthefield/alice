@@ -275,7 +275,7 @@ export const chatEvent = z
 export type ChatEvent = z.infer<typeof chatEvent>;
 
 /**
- * `handoff` is what Topiary posts on the draft pull request it opens when the review leaves the card for a person on a
+ * `handoff` is what Topiary posts on the pull request it opens when the review leaves the card for a person on a
  * board with automatic pull requests; empty for jobs from before it was kept.
  */
 export const autoReviewJob = z

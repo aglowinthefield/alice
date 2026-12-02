@@ -1,4 +1,4 @@
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync, execFileSync, type ChildProcess } from "node:child_process";
 import { existsSync, mkdtempSync, mkdirSync, writeFileSync, chmodSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
@@ -23,13 +23,15 @@ async function freePort(): Promise<number> {
   return address.port;
 }
 
+// The real clock, which `until` keeps using while a test mocks the worker's.
+const realNow = Date.now, realSetTimeout = setTimeout;
 async function until<T>(read: () => Promise<T | undefined | null | false> | T | undefined | null | false, what: string, timeoutMs = 20_000): Promise<T> {
-  const end = Date.now() + timeoutMs;
+  const end = realNow() + timeoutMs;
   while (true) {
     const value = await read();
     if (value) return value;
-    if (Date.now() > end) throw new Error(`Timed out waiting for ${what}`);
-    await new Promise(resolve => setTimeout(resolve, 50));
+    if (realNow() > end) throw new Error(`Timed out waiting for ${what}`);
+    await new Promise(resolve => realSetTimeout(resolve, 50));
   }
 }
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
@@ -511,23 +513,37 @@ test("a run stopped just before a restart still fails as stopped when Pi then ex
 });
 
 test("a Pi that exited on time is not failed as timed out while its shim is still ending a leftover tool past the deadline", { skip }, async () => {
-  // The leftover ignores SIGTERM, so the shim's cleanup lasts its whole grace period, past the run's deadline.
+  // Pi exits at once, minutes before its wrap-up and deadline. A tool it leaves in its group ignores SIGTERM and lasts
+  // until the test opens `cleanup`, so the shim is still ending it when the next server's clock is past the deadline.
   const f = fixture(`emit({ type: "agent_start" }); await wait("go");
-  require("node:child_process").spawn("sh", ["-c", "trap '' TERM; sleep 30"], { stdio: "ignore" });
-  say("done\\n"); settle("Done."); setTimeout(() => process.exit(0), 100);`);
+  const cleanup = require("node:path").join(__dirname, "gates", "cleanup"), gates = require("node:path").join(__dirname, "gates");
+  require("node:child_process").spawn("sh", ["-c", "trap '' TERM; while [ -d \\"$0\\" ] && [ ! -f \\"$1\\" ]; do sleep 0.05; done", gates, cleanup], { stdio: "ignore" });
+  say("done\\n"); settle("Done."); process.exit(0);`);
+  const timing = { runTimeoutMs: 10 * 60_000, wrapUpLeadMs: 60_000 };
   try {
-    const first = f.worker({ runTimeoutMs: 2000, wrapUpLeadMs: 1000 }, undefined, 4000), run = f.start(first);
+    const first = f.worker(timing, undefined, 60_000), run = f.start(first);
     await f.shim(run.id);
     await first.shutdown("server received SIGTERM", true);
     f.gate("go");
-    await until(() => existsSync(join(f.runDir(run.id), "pi-exit.json")), "Pi to exit");
-    const { deadline } = readJson(join(f.runDir(run.id), "run.json"));
-    await until(() => Date.now() > deadline + 200, "the deadline to pass");
-    assert.ok(!existsSync(join(f.runDir(run.id), "exit.json")), "the shim is still ending the leftover");
-    f.worker({ runTimeoutMs: 2000, wrapUpLeadMs: 1000 }, undefined, 4000).reattach();
-    const finished = await f.finished(run.id);
-    assert.equal(finished.status, "review", finished.error ?? "");
-    assert.doesNotMatch(finished.output, /Topiary asked Pi to stop/);
+    const exited = await until(() => existsSync(join(f.runDir(run.id), "pi-exit.json")) && readJson(join(f.runDir(run.id), "pi-exit.json")), "Pi to exit");
+    const { deadline, wrapUpAt } = readJson(join(f.runDir(run.id), "run.json"));
+    assert.ok(exited.exitedAt < wrapUpAt, "Pi exited before its wrap-up was due");
+    // The next server starts with its clock past the deadline while the shim is still ending the tool, so its timeout
+    // and wrap-up timers fire at once.
+    mock.timers.enable({ apis: ["Date", "setTimeout"], now: deadline + 60_000 });
+    try {
+      f.worker(timing, undefined, 60_000).reattach();
+      mock.timers.tick(1);
+      await until(async () => { await new Promise(resolve => setImmediate(resolve)); return true; }, "the timers' effects");
+      assert.equal(existsSync(join(f.runDir(run.id), "stop-reason")), false, "no timeout reached the run");
+      assert.equal(existsSync(join(f.runDir(run.id), "wrap-up-sent")), false, "and no wrap-up");
+      assert.equal(existsSync(join(f.runDir(run.id), "exit.json")), false, "the shim is still ending the tool");
+      assert.equal(f.board.getRun(run.id)!.status, "running");
+      f.gate("cleanup");
+      const finished = await f.finished(run.id);
+      assert.equal(finished.status, "review", finished.error ?? "");
+      assert.doesNotMatch(finished.output, /wrap up|Topiary asked Pi to stop/i);
+    } finally { mock.timers.reset(); }
   } finally { f.cleanup(); }
 });
 

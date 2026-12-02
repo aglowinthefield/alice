@@ -9,7 +9,7 @@ import { machineChecks, run } from "../server/doctor.ts";
 function lockCheck(env) {
   const lock = serverLock(env);
   if (!lock) return null;
-  return !lock.pid ? { status: "warn", name: "server lock", detail: `${lock.path} has no PID; remove it if no server is starting` }
+  return !lock.pid ? { status: "warn", name: "server lock", detail: `${lock.path} has no PID; a server may be starting or crashed while starting, so check that no process owns the data directory before removing it` }
     : lock.alive ? { status: "pass", name: "server lock", detail: `held by running PID ${lock.pid}` }
     : { status: "pass", name: "server lock", detail: `stale lock from PID ${lock.pid}; the next server takes it over` };
 }
@@ -56,6 +56,23 @@ function serverInfo(status, settings) {
   return rows.map(row => ({ status: "info", ...row }));
 }
 
+// Each warning and failure links its section of docs/troubleshooting.md, whose headings are the check names.
+const TROUBLESHOOTING = "https://github.com/aglowinthefield/topiary/blob/main/docs/troubleshooting.md";
+
+// A new warning or failure must register a section before the CLI can emit its help link.
+export const troubleshootingChecks = Object.freeze([
+  "topiary server", "server", "node", "git", "git identity", "pi", "pi models", "worktrunk", "gh", "data dir", "server lock", "service", "board",
+]);
+
+/** The troubleshooting anchor for a check: its name, with every board check sharing `board`. */
+export function troubleshootingAnchor(name) {
+  const key = name.startsWith("board ") ? "board" : name;
+  if (!troubleshootingChecks.includes(key)) throw new Error(`No troubleshooting section registered for ${key}`);
+  return key.replaceAll(" ", "-");
+}
+
+const withHelp = check => check.status === "fail" || check.status === "warn" ? { ...check, help: `${TROUBLESHOOTING}#${troubleshootingAnchor(check.name)}` } : check;
+
 /** Runs every check. `fetchBoards` resolves to the server's boards or throws when it is unreachable. */
 export async function doctor({ env = process.env, origin, local, fetchBoards, fetchStatus, fetchSettings, cliVersion, cliPath }) {
   let boards = null, serverCheck;
@@ -77,14 +94,25 @@ export async function doctor({ env = process.env, origin, local, fetchBoards, fe
   const info = [...(cliPath ? [{ status: "info", name: "cli path", detail: cliPath }] : []), ...envInfo(env), ...serverInfo(status, settings)];
   // The server line goes right after the versions so the instance being checked is the first thing read.
   const boardRows = (await Promise.all((boards ?? []).map(board => boardChecks(board, local, origin.hostname)))).flat();
-  return [...versions, serverCheck, ...machine, ...boardRows, ...info];
+  return [...versions, serverCheck, ...machine, ...boardRows, ...info].map(withHelp);
 }
 
-export function report(checks) {
+// A tab or line break in a name or detail (a multiline Git or GitHub error) would split one check across records.
+const field = text => String(text).replace(/\t/g, "\\t").replace(/\r/g, "\\r").replace(/\n/g, "\\n");
+
+/**
+ * The text lines for `checks`: one tab-separated record of status, name and detail per check. The detail ends with the
+ * check's fix, then a warning's or failure's link. On a terminal the link goes on its own line under the record instead.
+ */
+export function report(checks, { terminal = false } = {}) {
   const label = { pass: "PASS", warn: "WARN", fail: "FAIL", info: "INFO" };
   const count = status => checks.filter(check => check.status === status).length;
   return [
-    ...checks.map(check => `${label[check.status]}\t${check.name}\t${check.detail}${check.fix ? `; fix: ${check.fix}` : ""}`),
+    ...checks.flatMap(check => {
+      const row = `${label[check.status]}\t${field(check.name)}\t${field(`${check.detail}${check.fix ? `; fix: ${check.fix}` : ""}`)}`;
+      if (!check.help) return [row];
+      return terminal ? [row, `\t\thelp: ${check.help}`] : [`${row}; help: ${check.help}`];
+    }),
     `${count("pass")} passed, ${count("warn")} warnings, ${count("fail")} failed`,
   ];
 }

@@ -4,7 +4,7 @@ Topiary 0.2.0 reads none of the names it had as Alice or, before that, Bakery. T
 
 Don't move the data directory. The database and Git both record each card worktree by its absolute path inside it, so a moved directory leaves cards pointing at worktrees that are gone.
 
-`~` below is your home directory, `%USERPROFILE%` on Windows. Run `alice` commands from the old checkout before you update it.
+`~` below is your home directory, `%USERPROFILE%` on Windows. Run `alice` commands from the old checkout before you update it. If the service sets `XDG_CONFIG_HOME`, use that directory in place of `~/.config` below.
 
 ## 1. Settle pull requests
 
@@ -31,14 +31,15 @@ Older and newer versions applied these rules differently, so confirm the directo
    - For a service, run `alice service uninstall --yes`. It removes the `alice.service` or `bakery.service` units, or the `dev.alice.*` or `dev.bakery.*` launch agents on macOS, and keeps the env file and the data directory.
    - If the checkout has already updated and has no `alice` command, run `systemctl --user disable --now alice.service alice-update.timer` (or the `bakery` names), or remove the launch agents.
    - Stop a server you run by hand, or from Task Scheduler on Windows, the way you started it.
-2. Check that no process holds the data directory's `server.lock`.
-3. Copy the whole data directory somewhere safe, for example `cp -a ~/.local/share/alice ~/alice-backup`. On Windows, copy the folder in Explorer or with `robocopy <data dir> <backup> /E`.
+2. Check that no process holds the data directory's `server.lock` or database, as in [Checking that no server owns the data directory](troubleshooting.md#checking-that-no-server-owns-the-data-directory). Use the database name from step 2.
+3. With all servers stopped, copy the data directory (including the database, its sidecars and `attachments/`) and the old env file, if present, into a new private backup directory. Verify the copies before renaming anything.
+4. If you linked the old CLI with npm, remove the link from the old checkout before updating it (`npm rm -g alice` or `npm rm -g bakery`).
 
 ## 4. Rename the database in place
 
 In the data directory:
 
-1. If a `topiary.sqlite` is already there, rename it to `topiary.sqlite.unused` so nothing overwrites it.
+1. Stop if **any** destination exists: `topiary.sqlite`, `topiary.sqlite-wal`, `topiary.sqlite-shm`, or the new env file `~/.config/topiary/topiary.env`. Do not overwrite another install or combine its sidecars with the old database.
 2. Rename `alice.sqlite` (or `bakery.sqlite`) to `topiary.sqlite`.
 3. Rename its `-wal` and `-shm` files the same way if they exist, for example `alice.sqlite-wal` to `topiary.sqlite-wal`.
 
@@ -70,11 +71,13 @@ npx vite build --outDir dist-next --emptyOutDir
 
 The server moves `dist-next` over `dist` when it starts, so it serves Topiary's UI instead of Alice's. Building into `dist-next` also replaces a leftover Alice build there, which would otherwise take the new one's place. `topiary service install` alone builds only when `dist/` is missing, so it would keep serving Alice's UI.
 
+If you use the CLI outside the checkout, run `npm link` now. Browser settings start fresh. Enter the server address again in desktop and iOS clients.
+
 Then start Topiary:
 
 - As a service on Linux or macOS: `npm run topiary -- service install`.
 - By hand: `env TOPIARY_SERVE_UI=1 TOPIARY_DATA_DIR=<data dir> npm start`.
-- On Windows: start `npm start` from Task Scheduler at logon, as [Running as a service](reference.md#running-as-a-service) describes, after setting the variables from step 6.
+- On Windows: start `npm start` from Task Scheduler at logon, as [Running as a service](server.md#running-as-a-service) describes, after setting the variables from step 6.
 
 On its first start, Topiary copies the database to `<data dir>/backups/` and migrates it to the 0.2.0 schema.
 

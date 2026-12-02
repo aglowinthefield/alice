@@ -292,12 +292,13 @@ function gitAsync(cwd: string, args: string[], signal: AbortSignal): Promise<str
  * `flags` go before the remote: `--dry-run` to run only the pre-push hook, `--no-verify` to skip it. Aborting
  * `signal` kills Git and the hook it is running (their whole process group).
  */
-function pushBranch(cwd: string, refspec: string, onLine: (line: string, replace: boolean) => void, options: { flags?: string[]; signal?: AbortSignal } = {}): Promise<void> {
+function pushBranch(cwd: string, refspec: string, onLine: (line: string, replace: boolean) => void, options: { flags?: string[]; signal?: AbortSignal } = {}): Promise<boolean> {
   return new Promise((resolve, reject) => {
     if (options.signal?.aborted) { reject(new Error("Cancelled")); return; }
-    const child = spawn("git", ["-C", cwd, "push", "--progress", ...(options.flags ?? []), "origin", refspec], { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, GIT_TERMINAL_PROMPT: "0" }, detached: !!options.signal && process.platform !== "win32" });
+    const child = spawn("git", ["-C", cwd, "push", "--porcelain", "--progress", ...(options.flags ?? []), "origin", refspec], { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, GIT_TERMINAL_PROMPT: "0" }, detached: !!options.signal && process.platform !== "win32" });
     const abort = () => killGroup(child);
     options.signal?.addEventListener("abort", abort, { once: true });
+    let updated = false;
     const output: string[] = [];
     // Per stream: text not yet ended by a newline, and whether the next line redraws the last (after a bare \r).
     const state = { stdout: { pending: "", redraw: false }, stderr: { pending: "", redraw: false } };
@@ -312,6 +313,8 @@ function pushBranch(cwd: string, refspec: string, onLine: (line: string, replace
       const parts = (current.pending + chunk.toString("utf8")).split(/(\r\n|\r|\n)/);
       current.pending = parts.pop() ?? "";
       for (let i = 0; i < parts.length; i += 2) {
+        // Git's final porcelain record names the exact refspec. '=' means the remote already had it.
+        if (stream === "stdout" && parts[i].split("\t")[1] === refspec) updated = [" ", "*"].includes(parts[i][0]);
         emit(parts[i], current.redraw);
         current.redraw = parts[i + 1] === "\r";
       }
@@ -323,12 +326,12 @@ function pushBranch(cwd: string, refspec: string, onLine: (line: string, replace
       options.signal?.removeEventListener("abort", abort);
       for (const stream of ["stdout", "stderr"] as const) if (state[stream].pending) emit(state[stream].pending, state[stream].redraw);
       if (options.signal?.aborted) { reject(new Error("Cancelled")); return; }
-      if (code === 0) { resolve(); return; }
+      if (code === 0) { resolve(updated); return; }
       const detail = output.filter(line => line.trim()).join("\n") || `git push exited with code ${code}`;
       // The end of the output names the failing check; keep it when the output is long.
       // Git prints "! [rejected]" lines when the remote refuses and "fatal:" when it cannot connect. A hook failing
       // prints neither: only the hook's own output, then "error: failed to push some refs".
-      const hookFailed = !output.some(line => /^\s*! \[|^(fatal|remote):/.test(line));
+      const hookFailed = !output.some(line => /^!\t|^\s*! \[|^(fatal|remote):/.test(line));
       const body = (detail.length > 6000 ? "…" + detail.slice(-6000) : detail);
       reject(new PushError(`push failed: ${hookFailed ? "the repository's pre-push hook refused it.\n\n" : ""}${body}`, detail, hookFailed));
     });
@@ -353,7 +356,7 @@ export class Integration {
   pushProgress(cardId: string): PushProgress | null { return this.progress.get(cardId) ?? null; }
 
   /** Runs `work` as a tracked push of `cardId`: steps and push output go to `pushProgress`, and so does the outcome. */
-  private async trackPush<T>(cardId: string, work: (step: (name: string) => void, push: (cwd: string, refspec: string, flags?: string[]) => Promise<void>) => Promise<T>): Promise<T> {
+  private async trackPush<T>(cardId: string, work: (step: (name: string) => void, push: (cwd: string, refspec: string, flags?: string[]) => Promise<boolean>) => Promise<T>): Promise<T> {
     const entry: PushProgress = { step: "Starting", log: [], startedAt: new Date().toISOString(), finishedAt: null, error: null };
     this.progress.set(cardId, entry);
     const step = (name: string) => { entry.step = name; };
@@ -883,6 +886,7 @@ export class Integration {
   async openPullRequest(card: Card, reviewedFingerprint: string, github: GitHub, draft?: { title: string; body: string }, pushedBy: "operator" | "ci-fix" | "agent-review" | "auto-pull-request" = "operator", prechecked?: () => Promise<string | null>, handoff?: string): Promise<Card> {
     const repoBoard = this.board.boardForRepo(card.repo);
     if (repoBoard?.integration !== "github-pr") throw new Error("This board merges locally; use Approve and merge into local main");
+    if (this.board.getCard(card.id)?.prState === "MERGED" && !this.board.wasIntegrated(card.id)) throw new Error("This pull request has merged; wait for GitHub sync to finish");
     if (card.prOverrideUrl) throw new Error(`This card is linked to ${card.prOverrideUrl}. Topiary only pushes topiary/${card.id}; update that pull request yourself, or clear the link`);
     const slug = boardGithubRepo(repoBoard);
     return this.trackPush(card.id, async (step, push) => {
@@ -913,6 +917,7 @@ export class Integration {
       await fetchOrigin(repo);
       if (!git("integration.openPullRequest.rev-list", repo, "rev-list", "refs/remotes/origin/main.." + candidate)) throw new Error("This card has no commits that are not already on origin/main");
       const state = remoteBranchState(repo, branch, candidate, null);
+      let updated = false;
       if (state === "diverged") {
         step(`Merging origin/${branch} into the card worktree`);
         const { merged, head } = mergeRemoteBranch(worktree, branch);
@@ -927,18 +932,18 @@ export class Integration {
         const checked = passed === candidate;
         step(checked ? `Pushing ${branch} (its pre-push hook already passed when the run reached Review)` : `Pushing ${branch} (the repository's pre-push hooks run first)`);
         // A plain push: if the branch on GitHub moved after the fetch, Git still refuses instead of overwriting it.
-        try { await push(worktree, `${candidate}:refs/heads/${branch}`, checked ? ["--no-verify"] : []); }
+        try { updated = await push(worktree, `${candidate}:refs/heads/${branch}`, checked ? ["--no-verify"] : []); }
         catch (error) {
           if (error instanceof PushError && error.hookFailed) throw new PushHookError(error, candidate);
           // Origin's branch moved between the fetch and the push. Git refused rather than overwrite it; do not retry.
-          if (error instanceof PushError && /! \[(remote )?rejected\]|non-fast-forward|fetch first/.test(error.output))
+          if (error instanceof PushError && /\[(remote )?rejected\]|non-fast-forward|fetch first/.test(error.output))
             throw new Error(`${branch} on origin changed while Topiary was pushing, so Git refused the push and nothing was overwritten. Approve again to merge the new commits into the card worktree\n\n${error.message}`);
           throw error;
         }
       }
       step(hasOpenPr ? "Updating the pull request" : "Opening the pull request");
       const why = { "operator": "changes the operator reviewed and approved in Topiary", "ci-fix": "a fix for the failing CI, pushed automatically without human review", "agent-review": "changes Topiary's agent reviewer approved, pushed automatically without human review", "auto-pull-request": "changes pushed automatically when the run reached Review, without human review" }[pushedBy];
-      const pushed = state === "push" ? { sha: candidate, why } : null;
+      const pushed = updated ? { sha: candidate, why } : null;
       const pr = await this.ensurePullRequest(card, run.output, slug, github, pushed, { title, body: draft ? draft.body : card.body }, handoff);
       // A failed findings comment is kept and retried by the GitHub sync rather than lost.
       if (handoff && !pr.handoffPosted) this.board.setHandoffPending(run.id, true);
@@ -948,7 +953,11 @@ export class Integration {
         this.board.resolveHandoff(run.id);
       }
       this.board.recordPullRequest(card.id, { number: pr.number, url: pr.url, state: "OPEN" });
-      this.board.recordPullRequestPush(card.id, run.id, failedRepair);
+      // Only a commit Topiary's push put on origin counts (delivery/I5): when origin was ahead, or already held this exact
+      // commit, its head may be someone else's. An up-to-date push keeps a push Topiary made earlier for this same attempt.
+      const earlier = this.board.getCard(card.id);
+      const verified = this.board.getBoard(repoBoard.id)?.remoteUrl === repoBoard.remoteUrl && state === "push" && (updated || (earlier?.prPushedRunId === run.id && earlier.prPushedSha === candidate));
+      this.board.recordPullRequestPush(card.id, run.id, verified ? candidate : null, failedRepair);
       return this.board.getCard(card.id)!;
     });
   }
@@ -1063,7 +1072,7 @@ export class Integration {
           step(`Pushing ${branch} (the repository's pre-push hooks run first)`);
           try { await push(scratch, `${toPush}:refs/heads/${branch}`); }
           catch (error) {
-            if (error instanceof PushError && !error.hookFailed && /! \[(remote )?rejected\]|non-fast-forward|fetch first/.test(error.output))
+            if (error instanceof PushError && !error.hookFailed && /\[(remote )?rejected\]|non-fast-forward|fetch first/.test(error.output))
               throw new Error(`${branch} on origin changed while Topiary was pushing, so Git refused the push and nothing was overwritten. Publish again to merge the new commits`);
             throw error;
           }

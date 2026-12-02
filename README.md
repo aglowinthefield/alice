@@ -2,7 +2,7 @@
 
 <img src="docs/images/topiary.png" alt="Topiary" width="96" align="right" />
 
-A local kanban board that hands coding tasks to [Pi](https://pi.dev) agents, one Git worktree per card, and merges nothing into your `main` branch until you approve it, apart from a conflict repair the agent reviewer approves. It runs on `127.0.0.1` with one SQLite file and no account. Pi runs with your credentials, so read the [trust model](docs/security.md) first.
+A local kanban board that hands coding tasks to [Pi](https://pi.dev) agents, one Git worktree per card. On GitHub boards, Topiary can merge an agent-approved PR after checks pass. On local boards, only an agent-approved conflict repair merges without your approval. It runs on `127.0.0.1` with one SQLite file and no account. Pi runs with your credentials, so read the [trust model](docs/security.md) first.
 
 ## Install
 
@@ -43,7 +43,7 @@ Docs: [Reference](docs/reference.md) · [CLI](docs/cli.md) · [Troubleshooting](
 
 - **Agents step on your work.** Running an agent in your checkout mixes its edits with yours. Topiary gives each task a separate worktree.
 - **Parallel tasks collide.** Cards run side by side without sharing files, and dependencies make a card wait until the cards it needs are Done.
-- **Changes land unreviewed.** Review shows the diff, lets you comment on lines and send the card back, and only your approval merges it.
+- **Changes land unreviewed.** Review shows the diff and lets you request changes. Turn off **Merge automatically** in a GitHub board's settings to keep the final decision.
 - **Work gets lost between sessions.** Cards, attempts, transcripts, costs and review history stay on the board, and a retry continues the same Pi session.
 - **Spend is invisible.** Each attempt shows its tokens and cost, the board shows the last 24 hours, and an optional daily budget stops automatic pickup.
 - **Babysitting.** Opt-in automatic pickup starts Ready cards for you, and unattended review (on for new boards) checks finished cards, sends fixable problems back, and opens the PR on pull-request boards without you.

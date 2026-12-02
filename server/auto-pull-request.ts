@@ -5,7 +5,7 @@ import type { Board, Card } from "./board.js";
  * `Board.listAutoPullRequestCandidates`), without waiting for Approve. `draft` writes the title and body, which can take
  * minutes; afterwards the card and board are reloaded and the push only happens if the card is still eligible. `push`
  * pushes like Approve does and returns the card. With auto-review on, the agent reviewer goes first; a run it handed to a
- * person gets a draft pull request, and `push` receives the reviewer's findings to post on it. A failure stays on the card's pull request error and History for a person.
+ * person gets a pull request, and `push` receives the reviewer's findings to post on it. A failure stays on the card's pull request error and History for a person.
  */
 export type PullRequestDraft = { title: string; body: string };
 export class AutoPullRequest {
@@ -57,11 +57,11 @@ export class AutoPullRequest {
       const fingerprint = this.fingerprint(card), optedInAt = this.board.boardForRepo(card.repo)?.autoPullRequestEnabledAt;
       const drafted = await this.draft(card, fingerprint);
       const fresh = this.refreshed(card, runId, optedInAt);
-      // A run the agent reviewer handed to a person opens as a draft, with its findings on the pull request.
+      // A run the agent reviewer handed to a person opens for human review, with the findings first.
       const handoff = this.board.boardForRepo(card.repo)?.autoReviewEnabled ? this.board.autoReviewHandoff(runId) ?? undefined : undefined;
       const opened = await this.push(fresh, fingerprint, drafted, handoff);
       if (opened.prUrl && opened.prState === "OPEN") {
-        this.board.noteCard(card.id, handoff ? `Opened ${opened.prUrl} as a draft after the agent reviewer left the card for a person` : `Opened ${opened.prUrl} automatically when the run reached Review`);
+        this.board.noteCard(card.id, handoff ? `Opened ${opened.prUrl} for human review with the agent reviewer's findings` : `Opened ${opened.prUrl} automatically when the run reached Review`);
         console.log(`Opened ${opened.prUrl} automatically for card ${card.id} in ${card.repo}`);
       }
     } catch (error) {

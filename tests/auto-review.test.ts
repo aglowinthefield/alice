@@ -1019,7 +1019,7 @@ test("a reviewer's send-back at the run limit waits for a free slot instead of l
   } finally { item.close(); }
 });
 
-test("a card the reviewer hands to a person, or sends back too often, becomes a candidate for a draft pull request with the findings", async () => {
+test("a card the reviewer hands to a person, or sends back too often, becomes a candidate for a pull request with the findings", async () => {
   for (const verdict of ['{"verdict":"needs_human","reason":"Product call"}', requestChanges]) {
     const item = fixture(verdict);
     try {
@@ -1156,14 +1156,14 @@ async function outOfSendBacks(fakePi = (calls: string) => `#!/bin/sh\necho revie
   };
 }
 
-test("out of reviewer send-backs, a card only main moved under keeps its hand-off and draft pull request; a CI fix is still reviewed", async () => {
+test("out of reviewer send-backs, a card only main moved under keeps its hand-off and pull request; a CI fix is still reviewed", async () => {
   const f = await outOfSendBacks(), { item, cardId, current } = f;
   try {
     await f.auto.tick();
     assert.equal(f.reviews(), 1);
     const handedOff = item.board.getAutoReviewJob(current.run.id)!;
     assert.match(handedOff.handoff, /Binary files need a person/);
-    // Topiary opened the draft pull request for the hand-off.
+    // Topiary opened the pull request for the hand-off.
     assert.ok(item.board.claimAutoPullRequest(cardId, current.run.id));
     item.board.recordPullRequest(cardId, { number: 7, url: "https://github.com/example/repo/pull/7", state: "OPEN" });
     item.board.recordPullRequestPush(cardId, current.run.id);
@@ -1184,7 +1184,7 @@ test("out of reviewer send-backs, a card only main moved under keeps its hand-of
     assert.match(item.board.listCardEvents(cardId).at(-1)?.reason ?? "", /^Kept the agent reviewer's hand-off without reviewing again/);
     const card = item.board.getCard(cardId)!;
     assert.deepEqual({ wait: card.reviewWait, action: card.reviewAction, pushedRun: card.prPushedRunId }, { wait: null, action: "needs_you", pushedRun: current.run.id }, "the draft stays the person's");
-    assert.deepEqual({ pushed: f.pushed, candidates: item.board.listAutoPullRequestCandidates(), pending: item.board.listPendingHandoffs(item.repo) }, { pushed: [], candidates: [], pending: [] }, "the draft pull request is not touched");
+    assert.deepEqual({ pushed: f.pushed, candidates: item.board.listAutoPullRequestCandidates(), pending: item.board.listPendingHandoffs(item.repo) }, { pushed: [], candidates: [], pending: [] }, "the pull request is not touched");
 
     // A conflict repair that only merges newer main in changes none of the card's own changes either.
     f.commitMain("third.txt", "third\n", "a third card");

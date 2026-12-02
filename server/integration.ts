@@ -878,8 +878,7 @@ export class Integration {
    * the agent reviewer's approval on a board with auto-review on. Only "operator" means a person reviewed it.
    * `prechecked` waits for the hook check that started when the run reached Review (see `checkHooks`) and returns
    * the commit whose pre-push hook passed, or null; pushing exactly that commit skips the hook.
-   * `handoff` is the agent reviewer's findings when it left the card for a person: a new PR then opens as a draft and
-   * the findings are posted on it.
+   * `handoff` puts the agent reviewer's findings first in a new PR or in a comment on an existing one.
    */
   async openPullRequest(card: Card, reviewedFingerprint: string, github: GitHub, draft?: { title: string; body: string }, pushedBy: "operator" | "ci-fix" | "agent-review" | "auto-pull-request" = "operator", prechecked?: () => Promise<string | null>, handoff?: string): Promise<Card> {
     const repoBoard = this.board.boardForRepo(card.repo);
@@ -942,9 +941,9 @@ export class Integration {
       const pr = await this.ensurePullRequest(card, run.output, slug, github, pushed, { title, body: draft ? draft.body : card.body }, handoff);
       // A failed findings comment is kept and retried by the GitHub sync rather than lost.
       if (handoff && !pr.handoffPosted) this.board.setHandoffPending(run.id, true);
-      // Explicit approval is the person's decision on a handoff draft: it becomes ready for review.
+      // Earlier versions opened handoffs as drafts. Approve still releases those.
       if (pushedBy === "operator" && this.board.autoReviewHandoff(run.id) !== null) {
-        await github.ready(slug, pr.number);
+        if (pr.isDraft) await github.ready(slug, pr.number);
         this.board.resolveHandoff(run.id);
       }
       this.board.recordPullRequest(card.id, { number: pr.number, url: pr.url, state: "OPEN" });
@@ -991,7 +990,7 @@ export class Integration {
    * The open PR from `topiary/<id>`, or a new one with `content` (default: the card title and body) plus the footer and
    * run summary. `pushed` is what Topiary just pushed, added to an open PR's status comment; null when nothing was pushed.
    */
-  private async ensurePullRequest(card: Card, output: string, slug: string, github: GitHub, pushed: { sha: string; why: string } | null, content?: { title: string; body: string }, handoff?: string): Promise<{ number: number; url: string; handoffPosted: boolean }> {
+  private async ensurePullRequest(card: Card, output: string, slug: string, github: GitHub, pushed: { sha: string; why: string } | null, content?: { title: string; body: string }, handoff?: string): Promise<{ number: number; url: string; isDraft: boolean; handoffPosted: boolean }> {
     const branch = `topiary/${card.id}`;
     const existing = await github.findByBranch(slug, branch);
     let url = existing?.state === "OPEN" ? existing.url : "";
@@ -999,16 +998,16 @@ export class Integration {
     if (existing && url && pushed) await updatePullRequestStatus(github, this.board, card.id, slug, existing.number, `Topiary pushed ${pushed.sha.slice(0, 12)}: ${pushed.why}.`, summary || undefined);
     let handoffPosted = true;
     if (!url) {
-      // The findings go in the body so they exist the moment the draft does; a separate comment could fail and never be retried.
+      // Put the findings in the body so the first reviewer sees them even if comments fail.
       const body = pullRequestBody(content?.body ?? card.body, card, { output });
-      url = await github.create(slug, branch, content?.title ?? cardTitle(card), handoff ? `${body}\n\n---\n\n${githubMarkdown(handoff)}` : body, !!handoff);
+      url = await github.create(slug, branch, content?.title ?? cardTitle(card), handoff ? `${githubMarkdown(handoff)}\n\n---\n\n${body}` : body);
       this.delivered("pr", undefined);
     } else if (handoff && existing?.state === "OPEN") {
       // An existing pull request gets the findings as a comment; if it fails, the caller records it as pending.
       try { await postPullRequestComment(github, slug, existing.number, handoff); }
       catch (error) { console.error(`Could not post the reviewer's findings on ${slug}#${existing.number}: ${error instanceof Error ? error.message : String(error)}`); handoffPosted = false; }
     }
-    return { number: Number(url.match(/\/pull\/(\d+)/)?.[1]), url, handoffPosted };
+    return { number: Number(url.match(/\/pull\/(\d+)/)?.[1]), url, isDraft: existing?.state === "OPEN" && !!existing.isDraft, handoffPosted };
   }
 
   /**

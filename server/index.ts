@@ -70,7 +70,11 @@ if (promoteStagedUi(process.cwd())) console.log("Serving the UI built by the las
 let board: Board;
 try { board = new Board(join(dataDir, "topiary.sqlite")); board.recoverAutoReviews(); sweepOrphanAttachments(dataDir, board.allAttachmentKeys()); }
 catch (error) { closeSync(lock); unlinkSync(lockPath); throw error; }
-const piBin = process.env.TOPIARY_PI_BIN ?? "pi";
+// A relative path in a binary setting is one from where the server started, as with TOPIARY_DATA_DIR (dataDir); agents,
+// hooks and gh run elsewhere. A bare name still resolves from PATH.
+const binSetting = (value: string) => /[\\/]/.test(value) ? resolve(value) : value;
+const piBin = binSetting(process.env.TOPIARY_PI_BIN ?? "pi");
+const wtBin = binSetting(process.env.TOPIARY_WT_BIN ?? "wt");
 const staged = new StagedUploads(join(dataDir, "attachments", "uploads"));
 // An upload nobody claims within a day was abandoned (its dialog closed). This frees its disk without waiting for a restart.
 setInterval(() => staged.expire(), 3_600_000).unref();
@@ -92,7 +96,7 @@ const chats = new Chats(board, {
   topic: (repoBoard, message) => drained(writeTopic(piBin, repoBoard.repo, piModelArgs(board.agentModelFor(repoBoard.repo, "draft")), message)),
 });
 // Work agents save screenshots and other evidence as card attachments through the CLI, which finds this server through its environment.
-const worker = new Worker(board, dataDir, piBin, process.env.TOPIARY_WT_BIN ?? "wt", {
+const worker = new Worker(board, dataDir, piBin, wtBin, {
   cli: join(import.meta.dirname, "..", "scripts", "topiary.mjs"),
   env: workEnv,
 });
@@ -185,9 +189,9 @@ let updateTimer: NodeJS.Timeout | undefined;
 // Browser notifications through Web Push, for browsers that turned them on in Settings. See server/push.ts.
 const push = new PushNotifications(board, board.sqlite, dataDir);
 // github-pr boards: `gh` resolves from PATH unless TOPIARY_GH_BIN names it. TOPIARY_GITHUB_SYNC_MS sets the per-board interval.
-const github = new GitHub(process.env.TOPIARY_GH_BIN || "gh");
+const github = new GitHub(binSetting(process.env.TOPIARY_GH_BIN || "gh"));
 const pullFeed = new PullRequestFeed(board, github);
-const githubSync = new GitHubSync(board, dataDir, github, process.env.TOPIARY_WT_BIN ?? "wt", Number(process.env.TOPIARY_GITHUB_SYNC_MS) || 60_000,
+const githubSync = new GitHubSync(board, dataDir, github, wtBin, Number(process.env.TOPIARY_GITHUB_SYNC_MS) || 60_000,
   card => worker.start(card, "manual", board.getCiFeedback(card.id)?.source === "comment" ? "to make the changes requested on the pull request" : "to fix failing CI on the pull request"),
   // A CI fix's push counts toward a restart drain. Once one has begun no push starts, and the sync leaves the card for
   // the next server's, which pushes it.

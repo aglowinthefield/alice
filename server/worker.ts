@@ -161,8 +161,6 @@ const MANUAL_STOP = "manual stop";
 const piShim = join(import.meta.dirname, "pi-shim.mjs");
 /** How often a run's event log and exit are checked besides when the log changes. */
 const FOLLOW_MS = 500;
-/** How much of a reattached run's replayed text is kept to restore the transcript tail the board held back. */
-const HELD_TAIL_MAX = 10_000;
 /** Most of a run's event log read in one go before the server yields to other work. */
 const READ_BATCH = 1 << 20;
 /** The transient systemd scope a run's shim starts in under a systemd user service. */
@@ -921,8 +919,10 @@ export class Worker {
       return read.length > 0 && start + read.length < end;
     };
     // A reattached run first rebuilds what the board already holds, without applying any of it again: the stream
-    // state, the live activity and the transcript tail the board held back.
+    // state, the live activity and the transcript tail the board held back. Only that tail's `heldOutput` characters are
+    // kept, however long: the text before them is already in the transcript.
     let replaying = !launched, replayedText = "";
+    const heldLength = run.heldOutput;
     const replayLine = (line: string) => {
       const result = reducePiLine(stream, line, { now: Date.now(), worktree, redact });
       stream = result.state;
@@ -930,7 +930,7 @@ export class Worker {
         if (effect.type === "live") this.live.set(run.id, effect.activity);
         // The raw tail, not this server's idea of what might start a secret: the board held back as much of it as the
         // last server's secrets called for (`heldOutput`), and this server may know fewer.
-        if (effect.type === "append") replayedText = (replayedText + effect.text).slice(-HELD_TAIL_MAX);
+        if (effect.type === "append" && heldLength) replayedText = (replayedText + effect.text).slice(-heldLength);
       }
     };
     const applyLine = (line: string) => {

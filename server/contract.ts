@@ -420,7 +420,7 @@ export const api = {
     responses: { 200: card },
   },
   "GET /api/boards/:board/cards/:card/follow-ups": {
-    query: { runId: z.string().min(1).describe("One of the card's runs.") },
+    query: { runId: z.array(z.string().min(1)).min(1).describe("One of the card's runs. Repeat it to list the follow-ups of several runs, as a reviewer suggestion carried over from an earlier attempt keeps that attempt's key.") },
     responses: { 200: z.array(card) },
   },
   "GET /api/boards/:board/cards/:card/runs": {

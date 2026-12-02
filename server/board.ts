@@ -13,6 +13,7 @@ import { validateRunCostLimit, validateRunTimeoutMinutes } from "../shared/run-l
 import { isProviderFailureKind, type ProviderFailureKind } from "./provider-failure.js";
 import { isManualStop, isRunTimeout, summarizeFailure } from "./failure-summary.js";
 import { addWebhookSecret, redact, redactValue, settlePending, splitPending } from "./secrets.js";
+import type { FollowUp } from "../src/follow-ups.js";
 import { parsePlan } from "../src/plan.js";
 import { validateStaleReviewDays } from "../src/stale-review.js";
 import { conflictHotspotCards, conflictHotspotDays, type ConflictHotspot } from "../src/model.js";
@@ -130,6 +131,11 @@ function sourceFromKey(key: string | null): CardSource | null {
 const finishedStatuses = "('done', 'archived')";
 type CardRow = Omit<Card, "dependsOn" | "blocked" | "reviewWait" | "reviewQueue" | "reviewAction" | "startQueued" | "startQueuedForSlot" | "locallyMerged" | "planOnly" | "createdCardIds" | "failureSummary"> & { createdCardIds: string | null; dependsOn: string; blocked: number; locallyMerged: number; planOnly: number; failedError: string | null; failedKind: string | null };
 export type Approval = { cardId: string; runId: string; candidate: string; preparedHead: string | null; merged: number };
+/**
+ * What a review that reached a verdict leaves for the next review of its run: the work it saw, its follow-ups (keyed),
+ * the changes a request_changes verdict asked for, and how many follow-up key indexes the run has handed out.
+ */
+export type VerdictContext = { reviewed: { base: string; tree: string }; followUps?: FollowUp[]; requests?: { path: string; line?: number; comment: string }[]; followUpsIssued?: number };
 /** A review that stopped without a verdict, as a queued Review again keeps it: the work it saw, and what to restore if the retry is cancelled. */
 export type StoppedReview = { fingerprint: string; details: string; startedAt: string; finishedAt: string | null };
 export { conflictHotspotDays, type ConflictHotspot };
@@ -1237,10 +1243,16 @@ export class Board {
       this.db.exec("COMMIT");
     } catch (error) { this.db.exec("ROLLBACK"); throw error; }
   }
+  /**
+   * Ends the review of `runId`. `verdict` is the context of the verdict it reached, which replaces the last one's; a
+   * review without one (it failed, or the work changed under it) leaves the last verdict's in place for the next review.
+   */
   finishAutoReview(runId: string, state: "needs_human" | "approved" | "merged" | "pull_request", details: string, fingerprint = "", changes?: { path: string; line?: number; comment: string }[], handoff = "",
-    { humanChecks, reviewed, reviewedWork = "", work = "", approvedTree = "", noVerdict = false }: { humanChecks?: string[]; reviewed?: { base: string; tree: string }; reviewedWork?: string; work?: string; approvedTree?: string; noVerdict?: boolean } = {}): void {
-    this.db.prepare("UPDATE auto_review_jobs SET state=?, details=?, fingerprint=?, work=?, finishedAt=?, changes=?, handoff=?, humanChecks=?, humanChecksTicked='', humanChecksRevision=humanChecksRevision+1, humanChecksGeneration=humanChecksGeneration+1, reviewedBase=?, reviewedTree=?, reviewedWork=?, approvedTree=?, noVerdict=?, retry='' WHERE runId=? AND state='running'")
-      .run(state, redact(details).slice(0, 4000), fingerprint, work, now(), changes ? JSON.stringify(redactValue(changes)) : "", redact(handoff), humanChecks?.length ? JSON.stringify(redactValue(humanChecks)) : "", reviewed?.base ?? "", reviewed?.tree ?? "", reviewedWork, state === "approved" || state === "pull_request" ? approvedTree : "", noVerdict ? 1 : 0, runId);
+    { humanChecks, verdict, reviewedWork = "", work = "", approvedTree = "", noVerdict = false }: { humanChecks?: string[]; verdict?: VerdictContext; reviewedWork?: string; work?: string; approvedTree?: string; noVerdict?: boolean } = {}): void {
+    const context = verdict ? ", reviewedBase=?, reviewedTree=?, followUps=?, requests=?, followUpsIssued=MAX(followUpsIssued, ?)" : "";
+    this.db.prepare(`UPDATE auto_review_jobs SET state=?, details=?, fingerprint=?, work=?, finishedAt=?, changes=COALESCE(?, changes), handoff=?, humanChecks=?, humanChecksTicked='', humanChecksRevision=humanChecksRevision+1, humanChecksGeneration=humanChecksGeneration+1, reviewedWork=?, approvedTree=?, noVerdict=?, retry=''${context} WHERE runId=? AND state='running'`)
+      .run(state, redact(details).slice(0, 4000), fingerprint, work, now(), changes ? JSON.stringify(redactValue(changes)) : null, redact(handoff), humanChecks?.length ? JSON.stringify(redactValue(humanChecks)) : "", reviewedWork, state === "approved" || state === "pull_request" ? approvedTree : "", noVerdict ? 1 : 0,
+        ...(verdict ? [verdict.reviewed.base, verdict.reviewed.tree, verdict.followUps?.length ? JSON.stringify(redactValue(verdict.followUps)) : "", JSON.stringify(redactValue(verdict.requests ?? [])), verdict.followUpsIssued ?? 0] : []), runId);
   }
   /**
    * Keeps the reviewer hand-off on `fromRunId` (this run's own, or the card's previous run's) for `runId` at `fingerprint`
@@ -1253,8 +1265,8 @@ export class Board {
         // The same run keeps its row, so its spend and ticked checks stay.
         ? this.db.prepare("UPDATE auto_review_jobs SET fingerprint=?, requeued=0, retry='' WHERE runId=? AND requeued=1 AND state='needs_human'").run(fingerprint, runId).changes === 1
         // A new run gets a copy marked reused: it cost nothing, names no agent, asks for no rerun, and is not a review.
-        : this.db.prepare(`INSERT OR IGNORE INTO auto_review_jobs(cardId,runId,state,details,fingerprint,startedAt,finishedAt,handoff,humanChecks,reviewedWork,reusedFrom,inputTokens,outputTokens,cacheReadTokens,cacheWriteTokens,cost)
-          SELECT cardId, ?, 'needs_human', details, ?, ?, ?, handoff, humanChecks, reviewedWork, CASE WHEN reusedFrom<>'' THEN reusedFrom ELSE runId END, 0, 0, 0, 0, 0
+        : this.db.prepare(`INSERT OR IGNORE INTO auto_review_jobs(cardId,runId,state,details,fingerprint,startedAt,finishedAt,handoff,humanChecks,followUps,requests,reviewedBase,reviewedTree,reviewedWork,reusedFrom,inputTokens,outputTokens,cacheReadTokens,cacheWriteTokens,cost)
+          SELECT cardId, ?, 'needs_human', details, ?, ?, ?, handoff, humanChecks, followUps, requests, reviewedBase, reviewedTree, reviewedWork, CASE WHEN reusedFrom<>'' THEN reusedFrom ELSE runId END, 0, 0, 0, 0, 0
           FROM auto_review_jobs WHERE runId=? AND cardId=? AND state='needs_human'`)
           .run(runId, fingerprint, now(), now(), fromRunId, cardId).changes === 1);
       this.db.exec("COMMIT");

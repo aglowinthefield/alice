@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 // @ts-expect-error plain .mjs script without types
-import { changedFiles, plan, windowsTree } from "../scripts/ci-changes.mjs";
+import { changedFiles, plan, windowsBase, windowsTree } from "../scripts/ci-changes.mjs";
 
 const linux = "ubuntu-latest", macos = "macos-latest";
 
@@ -59,6 +59,14 @@ test("process-tree code and its tests run the focused Windows job, and other cha
   }
   assert.equal(windowsTree([]), true, "an empty diff");
   for (const file of ["README.md", "src/review.tsx", "server/board.ts", "tests/worker.test.ts"]) assert.equal(windowsTree([file]), false, file);
+});
+
+test("fresh-base code and its integration tests run the focused Windows job", () => {
+  for (const file of ["server/catch-up.ts", "server/worker.ts", "server/auto-review.ts", "tests/fresh-base.test.ts", "tests/github-pr.test.ts", "tests/github-pr-sync.test.ts", "tests/github-pr-fixture.ts", "tests/setup.ts", ".github/workflows/ci.yml", "scripts/ci-changes.mjs"]) {
+    assert.equal(windowsBase(["README.md", file]), true, file);
+  }
+  assert.equal(windowsBase([]), true, "an empty diff");
+  for (const file of ["README.md", "src/review.tsx", "server/board.ts", "tests/platform.test.ts"]) assert.equal(windowsBase([file]), false, file);
 });
 
 test("Playwright tests without the -ui suffix select macOS", () => {

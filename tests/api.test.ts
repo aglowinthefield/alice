@@ -8,6 +8,7 @@ import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { emptyAgentModels } from "../shared/agent-models.js";
+import { Board } from "../server/board.js";
 
 /**
  * Resolves once the server answers, and fails at once if it exits first. A cold `tsx` start on a busy CI runner
@@ -890,6 +891,85 @@ test("requesting changes while the pushed PR waits on GitHub keeps the comments 
     await requestWhileWaiting(cards[3], "merged");
   } finally {
     db?.close(); // An open handle keeps board.sqlite locked on Windows.
+    if (child.exitCode === null) {
+      child.kill("SIGTERM");
+      await new Promise(resolve => child.once("close", resolve));
+    }
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("comments and requested changes on a stale snapshot are refused and change nothing, whether the work or its base moved (delivery/I2)", async () => {
+  const home = mkdtempSync(join(tmpdir(), "topiary-stale-review-"));
+  const repo = join(home, "code", "alpha"), data = join(home, "data");
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", ...args], { encoding: "utf8" }).trim();
+  mkdirSync(repo, { recursive: true }); mkdirSync(join(data, "worktrees"), { recursive: true });
+  execFileSync("git", ["init", "-q", "-b", "main", repo]);
+  writeFileSync(join(repo, "README.md"), "original\n");
+  git(repo, "add", "README.md"); git(repo, "commit", "-qm", "initial");
+  // The card waits in Review before the server starts, so the test needs no run to finish.
+  const seed = new Board(join(data, "topiary.sqlite")), repoBoard = seed.addRepo(repo);
+  seed.setAutoReview(repoBoard.id, false);
+  const card = seed.createCard({ repo, title: "Rework", body: "" });
+  seed.setStatus(card.id, "ready");
+  const run = seed.claim(card.id), worktree = join(data, "worktrees", card.id);
+  git(repo, "worktree", "add", "-qb", `topiary/${card.id}`, worktree, "HEAD");
+  seed.attach(run.id, process.pid, worktree);
+  seed.finish(run.id, "review");
+  seed.close();
+  const port = await freePort();
+  const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
+    cwd: process.cwd(),
+    // Startup reconciliation's background `git status` must not take this fixture's index while the test writes it.
+    env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, USERPROFILE: home, TOPIARY_DATA_DIR: data, TOPIARY_PORT: String(port), TOPIARY_PI_BIN: join(home, "no-pi"), TOPIARY_WT_BIN: join(home, "no-wt") },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let output = "";
+  child.stderr?.on("data", chunk => { output += chunk.toString(); });
+  try {
+    const url = `http://127.0.0.1:${port}`;
+    async function request(path: string, method = "GET", input?: unknown) {
+      const response = await fetch(`${url}/api${path}`, { method, headers: input ? { "Content-Type": "application/json" } : undefined, body: input ? JSON.stringify(input) : undefined });
+      return { status: response.status, data: await response.json() };
+    }
+    await serverStarted(url, child, () => output);
+    const base = `/boards/${repoBoard.id}/cards/${card.id}`;
+    const comments = async () => ((await request(`${base}/comments`)).data as { body: string; state: string }[]).map(item => `${item.state}:${item.body}`).sort();
+    const listed = async () => ((await request(`/boards/${repoBoard.id}/cards`)).data as { id: string; startQueued: boolean }[]).find(item => item.id === card.id)!;
+    // The fingerprint covers the run, the merge base with main and the work's tree. Each case changes one of the last two.
+    const work = () => ({ tree: git(worktree, "rev-parse", "HEAD^{tree}"), status: git(worktree, "status", "--porcelain"), base: git(worktree, "merge-base", "main", "HEAD") });
+    const cases: { what: string; prepare?: () => void; change: () => void; moved: "tree" | "base" }[] = [
+      { what: "the base moved", moved: "base",
+        // The card adds a file main then adds too, so merging main moves the base and leaves the tree as it was.
+        prepare: () => { writeFileSync(join(worktree, "other.txt"), "other\n"); git(worktree, "add", "other.txt"); git(worktree, "commit", "-qm", "card adds other.txt"); },
+        change: () => {
+          writeFileSync(join(repo, "other.txt"), "other\n"); git(repo, "add", "other.txt"); git(repo, "commit", "-qm", "main adds other.txt");
+          git(worktree, "merge", "-q", "--no-edit", "main");
+        } },
+      { what: "the work changed", moved: "tree", change: () => writeFileSync(join(worktree, "README.md"), "original\nedited after the review\n") },
+    ];
+    const drafts: string[] = [];
+    for (const { what, prepare, change, moved } of cases) {
+      prepare?.();
+      const fingerprint = (await request(`${base}/review?fingerprint=1`)).data.fingerprint as string;
+      assert.equal((await request(`${base}/comments`, "POST", { fingerprint, path: "", line: 0, body: `before: ${what}` })).status, 201, what);
+      drafts.push(`draft:before: ${what}`);
+      const before = work();
+      change();
+      const after = work();
+      if (moved === "base") assert.deepEqual({ tree: after.tree, status: after.status, baseMoved: after.base !== before.base }, { tree: before.tree, status: before.status, baseMoved: true }, "only the base moved");
+      else assert.deepEqual({ base: after.base, statusChanged: after.status !== before.status }, { base: before.base, statusChanged: true }, "only the work changed");
+      const comment = await request(`${base}/comments`, "POST", { fingerprint, path: "", line: 0, body: `after: ${what}` });
+      assert.deepEqual({ status: comment.status, error: comment.data.error }, { status: 400, error: "Work changed since review; refresh the diff before commenting" }, what);
+      const requested = await request(`${base}/request-changes`, "POST", { fingerprint });
+      assert.deepEqual({ status: requested.status, error: requested.data.error }, { status: 400, error: "Work changed since review; refresh the diff before requesting changes" }, what);
+      // The routes refuse before they write, so nothing is left to wait for.
+      assert.deepEqual(await comments(), [...drafts].sort(), `${what}: no comment written or requested`);
+      assert.equal((await request(`${base}/runs`)).data.length, 1, `${what}: no attempt started`);
+      assert.equal((await listed()).startQueued, false, `${what}: none queued`);
+    }
+    assert.ok(!((await request(`${base}/history`)).data as { text: string }[]).some(entry => /Changes requested/.test(entry.text)));
+  } finally {
     if (child.exitCode === null) {
       child.kill("SIGTERM");
       await new Promise(resolve => child.once("close", resolve));

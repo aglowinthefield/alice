@@ -185,3 +185,4 @@ The Windows desktop app has no native frame. A 32px title bar row in the sidebar
 - Don't add new looping motion beyond progress indicators.
 - Do keep the sidebar at its fixed sizes when changing density.
 - Don't use type below 11px. Small print and sidebar metadata sit at that floor.
+- Don't add buttons. A new action goes through something that already exists: a card in Triage, a lane move, the command palette, or the CLI. When a feature needs a decision from Tom, file a card for it, not a notice with its own controls.

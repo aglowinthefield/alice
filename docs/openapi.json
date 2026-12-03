@@ -1628,6 +1628,213 @@
         }
       }
     },
+    "/api/running/view": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "active": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "kind": {
+                            "type": "string",
+                            "enum": [
+                              "run",
+                              "review",
+                              "draft",
+                              "pr"
+                            ]
+                          },
+                          "cardId": {
+                            "type": "string"
+                          },
+                          "boardId": {
+                            "type": "string"
+                          },
+                          "repo": {
+                            "type": "string"
+                          },
+                          "title": {
+                            "type": "string"
+                          },
+                          "startedAt": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "tool": {
+                            "type": "string"
+                          },
+                          "queued": {
+                            "type": "boolean"
+                          },
+                          "continues": {
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "cardId",
+                          "boardId",
+                          "repo",
+                          "title",
+                          "startedAt",
+                          "tool",
+                          "queued",
+                          "continues"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "waiting": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "title": {
+                            "type": "string"
+                          },
+                          "repo": {
+                            "type": "string"
+                          },
+                          "status": {
+                            "type": "string",
+                            "enum": [
+                              "triage",
+                              "ready",
+                              "running",
+                              "review",
+                              "failed",
+                              "interrupted",
+                              "done",
+                              "archived"
+                            ]
+                          },
+                          "reviewWait": {
+                            "anyOf": [
+                              {
+                                "type": "string",
+                                "enum": [
+                                  "agent_review",
+                                  "ci_fix",
+                                  "github",
+                                  "rerun_queued"
+                                ]
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "reviewAction": {
+                            "anyOf": [
+                              {
+                                "type": "string",
+                                "enum": [
+                                  "pr_ready",
+                                  "accept_findings",
+                                  "agent_approved",
+                                  "needs_you"
+                                ]
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "reviewSince": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "updatedAt": {
+                            "type": "string"
+                          },
+                          "failureSummary": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "title",
+                          "repo",
+                          "status",
+                          "reviewWait",
+                          "reviewAction",
+                          "reviewSince",
+                          "updatedAt",
+                          "failureSummary"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "queued": {
+                      "type": "object",
+                      "properties": {
+                        "total": {
+                          "type": "number"
+                        },
+                        "runs": {
+                          "type": "number"
+                        },
+                        "reviews": {
+                          "type": "number"
+                        },
+                        "drafts": {
+                          "type": "number"
+                        },
+                        "prs": {
+                          "type": "number"
+                        }
+                      },
+                      "required": [
+                        "total",
+                        "runs",
+                        "reviews",
+                        "drafts",
+                        "prs"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "active",
+                    "waiting",
+                    "queued"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/stats": {
       "get": {
         "parameters": [

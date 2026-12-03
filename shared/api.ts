@@ -523,6 +523,32 @@ export const runningItem = z.strictObject({
   continues: z.boolean(),
 });
 export type RunningItem = z.infer<typeof runningItem>;
+/** Every board's running view (`runningView` in shared/card-state.ts), for `topiary running` and the Herdr sidebar. */
+export const runningView = z.strictObject({
+  active: z.array(runningItem),
+  /** The cards waiting for you, trimmed to what a pane shows. */
+  waiting: z.array(
+    card.pick({
+      id: true,
+      title: true,
+      repo: true,
+      status: true,
+      reviewWait: true,
+      reviewAction: true,
+      reviewSince: true,
+      updatedAt: true,
+      failureSummary: true,
+    }),
+  ),
+  /** How many will start without you, by kind. */
+  queued: z.strictObject({
+    total: z.number(),
+    runs: z.number(),
+    reviews: z.number(),
+    drafts: z.number(),
+    prs: z.number(),
+  }),
+});
 
 /** One open pull request as gh lists it for the Pull requests page. Nested GitHub objects keep the fields gh sends. */
 const repoPullRequest = z.strictObject({

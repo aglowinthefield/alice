@@ -28,6 +28,7 @@ import { Chats, writeTopic } from "./chat.js";
 import { chatImagePath, publishChatImages, rasterType, rasterTypes } from "./chat-images.js";
 import { draftPullRequest } from "./pr-draft.js";
 import { runningWork } from "./running.js";
+import { runningView } from "../shared/card-state.js";
 import { Readiness } from "./readiness.js";
 import { createWithUploads, StagedUploads } from "./staged-uploads.js";
 import { attachmentPath, attachmentsPrompt, removeAttachmentFiles, removeCardAttachmentFiles, safeFileName, storeUpload, sweepOrphanAttachments } from "./attachments.js";
@@ -297,6 +298,13 @@ function attachmentOf(params: { board: string; card: string; attachment: string 
   if (!attachment) throw new HttpError(404, "Attachment not found");
   return attachment;
 }
+/** Every visible board's cards, as Today lists them: removed boards and archived cards stay out. */
+function visibleCards(boards = board.listBoards()) {
+  const repos = new Set(boards.map(item => item.repo));
+  return board.listCards().filter(card => repos.has(card.repo) && card.status !== "archived");
+}
+/** The scheduler's work on every board: what runs now and what waits for a slot. */
+const running = () => runningWork(board, { runs: worker.activeRuns(), reviews: autoReview.inProgress, drafts: readiness.drafts(), opening: autoPullRequest.inProgress, pushing });
 /** Title, body and an optional priority, as a card create or edit takes them. */
 function cardInput({ title, body: text, priority }: z.output<typeof cardFields>) {
   return { title, body: text, ...(priority !== undefined ? { priority } : {}) };
@@ -392,13 +400,11 @@ const routes = routeTable([
     const added = board.addRepo(root);
     send(res, 201, (await detectGithubIntegration(board, added.id, github, true)) ?? added);
   }),
-  route("GET", "/api/cards", {}, ({ res }) => {
-    // Every visible board's cards, for the Today view. Removed boards and archived cards stay out.
-    const repos = new Set(board.listBoards().map(item => item.repo));
-    send(res, 200, worker.withLive(board.listCards().filter(card => repos.has(card.repo) && card.status !== "archived")));
-  }),
-  route("GET", "/api/running", {}, ({ res }) => {
-    send(res, 200, runningWork(board, { runs: worker.activeRuns(), reviews: autoReview.inProgress, drafts: readiness.drafts(), opening: autoPullRequest.inProgress, pushing }));
+  route("GET", "/api/cards", {}, ({ res }) => { send(res, 200, worker.withLive(visibleCards())); }),
+  route("GET", "/api/running", {}, ({ res }) => { send(res, 200, running()); }),
+  route("GET", "/api/running/view", {}, ({ res }) => {
+    const boards = board.listBoards();
+    send(res, 200, runningView(running(), visibleCards(boards), boards));
   }),
   route("GET", "/api/stats", {}, ({ res, query }) => {
     const days = statsRange(query.get("days"));

@@ -43,6 +43,7 @@ import {
 import { parsePlan } from "./plan.js";
 import { MergeConflictPanel, ReviewPanel } from "./review.js";
 import { PullRequestDialog } from "./pr-dialog.js";
+import { ErrorMessage } from "./error-message.js";
 import { CloseCardDialog } from "./close-card.js";
 import {
   PRIORITY_MAX,
@@ -1108,7 +1109,9 @@ export function CardDetails({
                           ? "Provider request failed"
                           : "Run failed")}
                     </strong>
-                    <p className="mt-1 text-status-danger">{runs[0].error}</p>
+                    <div className="mt-1 text-status-danger">
+                      <ErrorMessage error={runs[0].error} />
+                    </div>
                     <p className="mt-2 text-xs text-ink-muted">
                       Inspect the latest attempt and its worktree below before
                       you retry. Topiary merged no changes from this run.
@@ -1935,11 +1938,8 @@ function PullRequestLink({
           ` \u00b7 sent back for CI ${card.ciReworks} time${card.ciReworks === 1 ? "" : "s"}`}
       </div>
       {card.prError && (
-        <div
-          role="status"
-          className="mt-1 whitespace-pre-wrap text-destructive"
-        >
-          {card.prError}
+        <div role="status" className="mt-1 text-destructive">
+          <ErrorMessage error={card.prError} />
         </div>
       )}
       <form

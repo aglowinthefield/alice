@@ -12,7 +12,7 @@ import { atMachineCapacity, atRunCapacity, autoStartRefusal, freeAgentSlots, fre
 import { validateRunCostLimit, validateRunTimeoutMinutes } from "../shared/run-limits.js";
 import type { MergeMethod, QueueMethod } from "../shared/merge-method.js";
 import { isProviderFailureKind, type ProviderFailureKind } from "./provider-failure.js";
-import { isManualStop, isRunTimeout, summarizeFailure } from "./failure-summary.js";
+import { clipMiddle, isManualStop, isRunTimeout, summarizeFailure } from "./failure-summary.js";
 import { addWebhookSecret, redact, redactValue, settlePending, splitPending } from "./secrets.js";
 import type { FollowUp } from "../src/follow-ups.js";
 import { parsePlan } from "../src/plan.js";
@@ -518,7 +518,7 @@ export class Board {
     this.db.prepare("UPDATE cards SET prStatusComment=? WHERE id=?").run(value, cardId);
   }
   recordPullRequestError(cardId: string, error: string): void {
-    this.db.prepare("UPDATE cards SET prError=? WHERE id=?").run(redact(error).slice(0, 4000), cardId);
+    this.db.prepare("UPDATE cards SET prError=? WHERE id=?").run(clipMiddle(redact(error), 4000), cardId);
   }
   /**
    * The PR's checks failed at `headSha`: count a CI rework round and keep the failures for the next run.

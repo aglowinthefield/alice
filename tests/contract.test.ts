@@ -805,6 +805,7 @@ test("every route answers what the contract says", async () => {
     const H = await create(L, "HANG-ME", { source: "contract" });
     await hit("POST /api/boards/:board/cards/:card/start", on(L, H), 202);
     await hit("GET /api/running", {}, 200);
+    await hit("GET /api/running/view", {}, 200);
     await hit("GET /api/cards", {}, 200);
     await hit("GET /metrics", {}, 200);
     await hit("POST /api/boards/:board/cards/:card/stop", on(L, H), 202);
@@ -1038,6 +1039,7 @@ test("every route answers what the contract says", async () => {
     await hit("GET /api/cards", {}, 200);
     await hit("GET /api/stats", { query: "?days=all" }, 200);
     await hit("GET /api/running", {}, 200);
+    await hit("GET /api/running/view", {}, 200);
 
     // Every route was called, and all but the ones listed above answered a success.
     const missing = Object.keys(api).filter((key) => !answered.has(key as Key));

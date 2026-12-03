@@ -575,7 +575,7 @@ test("a refused push at the run limit keeps the hook output and goes to the agen
 });
 
 test("a refused push held by the run limit shows in running as a queued run, not as a card waiting for you", async () => {
-  const { runningView } = await import(new URL("../scripts/cli-board.mjs", import.meta.url).href);
+  const { runningView } = await import("../shared/card-state.ts");
   const item = fixture();
   try {
     const refused = item.card("Refused push"), busy = item.card("Busy");

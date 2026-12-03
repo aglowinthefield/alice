@@ -1385,36 +1385,6 @@
                       "staleReviewDays": {
                         "type": "number"
                       },
-                      "conflictHotspots": {
-                        "type": "array",
-                        "items": {
-                          "type": "object",
-                          "properties": {
-                            "file": {
-                              "type": "string"
-                            },
-                            "cards": {
-                              "type": "number"
-                            },
-                            "cardIds": {
-                              "type": "array",
-                              "items": {
-                                "type": "string"
-                              }
-                            },
-                            "lastAt": {
-                              "type": "string"
-                            }
-                          },
-                          "required": [
-                            "file",
-                            "cards",
-                            "cardIds",
-                            "lastAt"
-                          ],
-                          "additionalProperties": false
-                        }
-                      },
                       "cardCounts": {
                         "type": "object",
                         "propertyNames": {
@@ -1483,7 +1453,6 @@
                       "autoPullRequestEnabledAt",
                       "sharedCaches",
                       "staleReviewDays",
-                      "conflictHotspots",
                       "cardCounts",
                       "newCards",
                       "chatUnread"
@@ -3030,73 +2999,6 @@
                     ],
                     "additionalProperties": false
                   }
-                }
-              }
-            }
-          },
-          "default": {
-            "description": "Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/boards/{board}/conflict-hotspots/dismiss": {
-      "post": {
-        "parameters": [
-          {
-            "name": "board",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "pattern": "^[\\w-]+$"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "properties": {
-                  "file": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 4096
-                  }
-                },
-                "required": [
-                  "file"
-                ]
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "ok": {
-                      "type": "boolean",
-                      "const": true
-                    }
-                  },
-                  "required": [
-                    "ok"
-                  ],
-                  "additionalProperties": false
                 }
               }
             }
@@ -4823,7 +4725,7 @@
                     "anyOf": [
                       {
                         "type": "string",
-                        "pattern": "^(?!(?:manual|plan|sentinel|pr-comment)$)[a-z0-9][a-z0-9._-]{0,39}$"
+                        "pattern": "^(?!(?:manual|plan|sentinel|pr-comment|conflict-hotspot)$)[a-z0-9][a-z0-9._-]{0,39}$"
                       },
                       {
                         "type": "null"

@@ -276,15 +276,6 @@ export const api = {
   "GET /api/boards/:board/conflicts": {
     responses: { 200: z.array(mergeFailure) },
   },
-  "POST /api/boards/:board/conflict-hotspots/dismiss": {
-    body: z.object({
-      file: z
-        .string(rule("file must name the conflicting file"))
-        .min(1, rule("file must name the conflicting file"))
-        .max(4096, rule("file must name the conflicting file")),
-    }),
-    responses: { 200: ok },
-  },
   "POST /api/boards/:board/resolve-create": {
     body: resolveCreate,
     request: resolveCreateRequest,

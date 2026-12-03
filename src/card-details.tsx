@@ -2354,6 +2354,10 @@ function RunReport({
               </h4>
               {"error" in plan ? (
                 <p className="mt-2 text-sm text-destructive">{plan.error}</p>
+              ) : !plan.subtasks.length ? (
+                <p className="mt-2 text-sm text-muted-foreground">
+                  No subtasks: the plan needs no new cards.
+                </p>
               ) : (
                 <>
                   <ol className="mt-2 list-decimal space-y-1 pl-5 text-sm">

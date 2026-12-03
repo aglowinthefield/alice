@@ -672,11 +672,6 @@ test("every route answers what the contract says", async () => {
       { params: { board: L } },
       200,
     );
-    await hit(
-      "POST /api/boards/:board/conflict-hotspots/dismiss",
-      { params: { board: L }, json: { file: "feature.txt" } },
-      200,
-    );
     await hit("DELETE /api/boards/:board/cards/:card/conflict", on(L, F2), 200);
     // Feature merged into local main only: publishing it opens a pull request, and then local main can go back to origin's.
     await hit(

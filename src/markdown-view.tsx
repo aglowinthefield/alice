@@ -354,7 +354,7 @@ function renderBlocks(blocks: Block[], top = false): ReactNode[] {
           <p key={index}>
             <span className="markdown-lead small-print">
               <Label>{lead.label}</Label>
-            </span>{" "}
+            </span>
             {renderInline(lead.rest)}
           </p>
         );

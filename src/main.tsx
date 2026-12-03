@@ -51,7 +51,6 @@ import { Input, Select } from "./components/ui/input";
 import { SidebarItem } from "./components/ui/navigation";
 import { PageHeader } from "./page-header.js";
 import { cn } from "./lib/utils";
-import { ConflictHotspots } from "./conflict-hotspots.js";
 import {
   Dialog,
   DialogContent,
@@ -2966,28 +2965,6 @@ export function App() {
               View conflicts
             </Button>
           </HouseCard>
-        )}
-        {!selected && currentBoard && view === "board" && (
-          <ConflictHotspots
-            key={currentBoard.id}
-            hotspots={currentBoard.conflictHotspots ?? []}
-            busy={busy}
-            onDismiss={(file) => {
-              const target = currentBoard;
-              void action(async () => {
-                await api(`/boards/${target.id}/conflict-hotspots/dismiss`, {
-                  method: "POST",
-                  body: JSON.stringify({ file }),
-                });
-                updateBoard({
-                  ...target,
-                  conflictHotspots: (target.conflictHotspots ?? []).filter(
-                    (item) => item.file !== file,
-                  ),
-                });
-              });
-            }}
-          />
         )}
         {moveNotice && (
           <HouseCard

@@ -69,7 +69,7 @@ const lockPath = join(dataDir, "server.lock");
 const lock = acquireLock(lockPath);
 if (promoteStagedUi(process.cwd())) console.log("Serving the UI built by the last update.");
 let board: Board;
-try { board = new Board(join(dataDir, "topiary.sqlite")); board.recoverAutoReviews(); sweepOrphanAttachments(dataDir, board.allAttachmentKeys()); }
+try { board = new Board(join(dataDir, "topiary.sqlite")); board.recoverAutoReviews(); board.fileConflictHotspots(); sweepOrphanAttachments(dataDir, board.allAttachmentKeys()); }
 catch (error) { closeSync(lock); unlinkSync(lockPath); throw error; }
 // A relative path in a binary setting is one from where the server started, as with TOPIARY_DATA_DIR (dataDir); agents,
 // hooks and gh run elsewhere. A bare name still resolves from PATH.
@@ -391,8 +391,8 @@ const routes = routeTable([
     send(res, 200, { root, hasCommit });
   }),
   route("GET", "/api/boards", {}, ({ res }) => {
-    const counts = board.cardCounts(), fresh = board.newCardCounts(), unread = board.chatUnreadCounts(), hotspots = board.conflictHotspots();
-    send(res, 200, board.listBoards().map(item => ({ ...item, conflictHotspots: hotspots[item.repo] ?? [], cardCounts: counts[item.repo] ?? {}, newCards: fresh[item.repo] ?? 0, chatUnread: unread[item.id] ?? 0 })));
+    const counts = board.cardCounts(), fresh = board.newCardCounts(), unread = board.chatUnreadCounts();
+    send(res, 200, board.listBoards().map(item => ({ ...item, cardCounts: counts[item.repo] ?? {}, newCards: fresh[item.repo] ?? 0, chatUnread: unread[item.id] ?? 0 })));
   }),
   route("POST", "/api/boards", {}, async ({ res, body }) => {
     const root = repoRoot((await body()).repo);
@@ -503,11 +503,6 @@ const routes = routeTable([
     send(res, 200, { cardIds: board.markCardsSeen(repoBoard.id, (await body()).cardIds) });
   }),
   route("GET", "/api/boards/:board/conflicts", {}, ({ res, params }) => send(res, 200, board.listMergeFailures(boardOf(params.board).repo))),
-  route("POST", "/api/boards/:board/conflict-hotspots/dismiss", {}, async ({ res, params, body }) => {
-    const repoBoard = boardOf(params.board);
-    board.dismissConflictHotspot(repoBoard.repo, (await body()).file);
-    send(res, 200, { ok: true });
-  }),
   // A client whose create reply was lost settles that create before it sends an edited draft: { card } is the card the
   // key made, or null once the key is closed, so a late request under it makes no card (409 card_changed).
   route("POST", "/api/boards/:board/resolve-create", {}, async ({ res, params, body }) => {

@@ -157,17 +157,8 @@ export const repoBoard = z
   })
   .meta({ id: "Board" });
 export type RepoBoard = z.infer<typeof repoBoard>;
-/** A file that conflicted on `cards` distinct cards within `conflictHotspotDays` (src/model.ts). */
-const conflictHotspot = z.strictObject({
-  file: z.string(),
-  cards: z.number(),
-  cardIds: z.array(z.string()),
-  lastAt: z.string(),
-});
-export type ConflictHotspot = z.infer<typeof conflictHotspot>;
 /** A board in the board list, with its lanes' counts and what is new on it. */
 export const listedBoard = repoBoard.extend({
-  conflictHotspots: z.array(conflictHotspot),
   cardCounts: z.partialRecord(
     z.enum([...cardStatus.options, "reviewWaiting"]),
     z.number(),

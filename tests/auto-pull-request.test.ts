@@ -108,7 +108,7 @@ test("a failed automatic push is recorded for a person and not retried for the s
 });
 
 test("an automatic pull request shows once in its phase: queued for a draft slot, drafting, then opening; a failed open asks for you", async () => {
-  const { runningView } = await import(new URL("../scripts/cli-board.mjs", import.meta.url).href);
+  const { runningView } = await import("../shared/card-state.ts");
   const item = fixture();
   try {
     item.board.setAutoPullRequest(item.repoBoard.id, true);

@@ -8,8 +8,8 @@ import { fileURLToPath } from "node:url";
 import { doctor, report } from "./doctor.mjs";
 import { commandHelp, overview, suggest, usageLine } from "./cli-help.mjs";
 import { c, columns, layout, paint, plain, pretty, watch } from "./cli-style.mjs";
-import { renderBoard, renderRunning, runningLines, runningScreen, runningView } from "./cli-board.mjs";
-import { agentApproved, approveAllOrder, approveInOrder, mergesLocally } from "../shared/card-state.ts";
+import { renderBoard, renderRunning, runningLines, runningScreen } from "./cli-board.mjs";
+import { agentApproved, approveAllOrder, approveInOrder, mergesLocally, runningView } from "../shared/card-state.ts";
 import { backupDatabase, restoreDatabase } from "../server/backup.ts";
 import { dataDir } from "../server/data-dir.ts";
 import { ACTIONS as SERVICE_ACTIONS, service } from "./service.mjs";
@@ -84,7 +84,7 @@ async function request(origin, path, method = "GET", input, timeoutMs = 10000) {
   }
   const data = await response.json().catch(() => null);
   // The server's text goes to a terminal, so it loses escape sequences and line breaks on the way.
-  if (!response.ok) throw new Error(`Topiary ${response.status}: ${plain(data?.error ?? response.statusText)}`);
+  if (!response.ok) throw Object.assign(new Error(`Topiary ${response.status}: ${plain(data?.error ?? response.statusText)}`), { status: response.status });
   return data;
 }
 
@@ -312,7 +312,11 @@ async function main() {
   }
   if (command === "running") {
     if (opts.board) throw new Error("--board is not valid with running; it covers every board");
-    const load = async () => runningView(...await Promise.all(["/api/running", "/api/cards", "/api/boards"].map(route => request(origin, route))));
+    // One small request; a server older than /api/running/view answers 404, so build the same view from the three lists.
+    const load = () => request(origin, "/api/running/view").catch(async error => {
+      if (error.status !== 404) throw error;
+      return runningView(...await Promise.all(["/api/running", "/api/cards", "/api/boards"].map(route => request(origin, route))));
+    });
     if (opts.watch) return watch(load, (view, { rows, cols }) => runningScreen(view, { width: cols, rows }));
     const view = await load();
     if (opts.json) console.log(JSON.stringify(view, null, 2));

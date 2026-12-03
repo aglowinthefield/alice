@@ -5,6 +5,7 @@ import { killTree, spawnTree } from "./platform.js";
 import { Board, RunLimitError, type Attachment, type AutoReviewJob, type Card, type RepoBoard, type Run, type VerdictContext } from "./board.js";
 import { agentsInStream, settledReply, usageInStream } from "./agent.js";
 import { piModelArgs } from "../shared/agent-models.js";
+import { criteriaWords } from "../shared/criteria.js";
 import { Integration } from "./integration.js";
 import { attachmentPath } from "./attachments.js";
 import { atReviewCapacity, loopGuards, needsPatchSize, reviewDiffRefusal } from "./repo-limits.js";
@@ -116,7 +117,6 @@ function criteriaReReviewPrompt({ changes, since, followUps }: PreviousReview): 
   return `\n\nThis is a re-review: the agent reviewer already reviewed an earlier version of this card's work. ${earlier} what changed since that review: ${sinceText}. Check earlier findings, requirements and invariants against the whole result, including unchanged code.${carried}`;
 }
 
-const criteriaWords = String.raw`(?:acceptance(?:\s+criteri(?:a|on))?|criteria|done\s+when|definition\s+of\s+done|success\s+criteria)(?:\s*\([^)]*\))?`;
 /**
  * What opens a card's acceptance criteria: a Markdown heading ("## Acceptance criteria"), a bold label with the
  * criteria after it or below ("**Done when** the lane shows the count", "**Done when:**"), or a plain label alone on

@@ -545,7 +545,7 @@ export function CardDetails({
               ? "left-0 top-[var(--titlebar-h)] h-[calc(100dvh_-_var(--titlebar-h))] max-h-[calc(100dvh_-_var(--titlebar-h))] w-screen translate-0 rounded-none"
               : side
                 ? "right-0 left-auto top-[var(--titlebar-h)] h-[calc(100dvh_-_var(--titlebar-h))] max-h-[calc(100dvh_-_var(--titlebar-h))] w-screen translate-0 rounded-none lg:w-[min(var(--card-width),95vw)] origin-right"
-                : "w-[min(94vw,750px)]"
+                : "h-[90vh] w-[min(94vw,750px)]"
           }
         >
           {side && !expandedDetails && (

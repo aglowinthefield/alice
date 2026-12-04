@@ -239,6 +239,52 @@ test("slot: starts and outcomes never pass through the action paths, and an oper
   assert.deepEqual(written, ["readiness", "readiness.end", "readiness", "readiness.end"]);
 }));
 
+test("slot: a start's write cannot begin another operation on the card, so the slot never holds two tokens (N3)", () => withCard((board, cardId) => {
+  const refused: string[] = [];
+  const reenter = (catching: boolean): Row => ({ id: "readiness", from: ["triage"], event: "readiness", write: () => {
+    try { lifecycle.begin(cardId, "push"); } catch (error) { if (!catching) throw error; refused.push(String(error)); }
+  } });
+  let lifecycle = new Lifecycle(board.sqlite, [reenter(false)]);
+  // The inner refusal rolls the start back, and the refused start leaves the slot free.
+  assert.throws(() => lifecycle.begin(cardId, "readiness"), /already changing this card/);
+  assert.equal(lifecycle.facts(cardId)!.hold, null);
+  // A write that swallows the refusal still leaves one holder, the outer start.
+  lifecycle = new Lifecycle(board.sqlite, [reenter(true)]);
+  const op = lifecycle.begin(cardId, "readiness");
+  assert.match(refused[0], /already changing this card/);
+  assert.equal(lifecycle.facts(cardId)!.hold, "readiness");
+  assert.equal(lifecycle.end(op), true);
+  assert.equal(lifecycle.facts(cardId)!.hold, null);
+}));
+
+test("slot: an outcome's write cannot end its operation again or take the slot it is about to free (N7)", () => withCard((board, cardId) => {
+  const written: string[] = [], refused: string[] = [];
+  let op: Operation | undefined;
+  const lifecycle = new Lifecycle(board.sqlite, [{ id: "readiness.end", from: ["triage"], event: "readiness.end", write: () => {
+    written.push("readiness.end");
+    for (const reenter of [() => lifecycle.end(op!), () => lifecycle.begin(cardId, "readiness")])
+      try { reenter(); } catch (error) { refused.push(String(error)); }
+  } }]);
+  op = lifecycle.begin(cardId, "readiness");
+  assert.equal(lifecycle.end(op), true);
+  assert.deepEqual(written, ["readiness.end"]);
+  assert.equal(refused.length, 2);
+  for (const message of refused) assert.match(message, /already changing this card/);
+  assert.equal(lifecycle.facts(cardId)!.hold, null);
+  // An action applied from inside a write is refused the same way.
+  const nested = new Lifecycle(board.sqlite, [{ id: "claim", from: ["triage"], event: "claim", write: () => { nested.apply(cardId, { type: "claim" }); } }]);
+  assert.throws(() => nested.apply(cardId, { type: "claim" }), /already changing this card/);
+}));
+
+test("apply: a writer must finish inside its transaction, so a promise-returning one is refused (N6)", () => withCard((board, cardId) => {
+  const move = (db: typeof board.sqlite) => { db.prepare("UPDATE cards SET status='ready' WHERE id=?").run(cardId); };
+  // @ts-expect-error An async writer would resume after the transaction commits.
+  const typed: Row = { id: "T1", from: ["triage"], event: "set-status", write: async (db: typeof board.sqlite) => move(db), reason: () => "Moved" };
+  // A cast stands in for an untyped caller: the write's synchronous part rolls back.
+  assert.throws(() => new Lifecycle(board.sqlite, [typed]).apply(cardId, { type: "set-status" }), /T1 returned a promise/);
+  assert.equal(board.getCard(cardId)!.status, "triage");
+}));
+
 test("apply: an action needs a row, and a guard refuses before anything is written", () => withCard((board, cardId) => {
   const written: string[] = [];
   assert.throws(() => new Lifecycle(board.sqlite).apply(cardId, { type: "claim" }), /No claim from triage/);
@@ -251,7 +297,7 @@ test("apply: every status change a transition writes needs a reason, or the tran
   const statuses = () => [board.getCard(cardId)!.status, board.getCard(dependency)!.status];
   const moves = () => [cardId, dependency].map(id => board.listCardEvents(id).filter(event => event.toStatus).length);
   const before = moves();
-  const move = (ids: string[], status: string) => (db: typeof board.sqlite) => { for (const id of ids) db.prepare("UPDATE cards SET status=? WHERE id=?").run(status, id); };
+  const move = (ids: string[], status: string) => (db: typeof board.sqlite): undefined => { for (const id of ids) db.prepare("UPDATE cards SET status=? WHERE id=?").run(status, id); };
   const lifecycle = (write: Row["write"], reason?: Row["reason"]) => new Lifecycle(board.sqlite, [{ id: "T1", from: ["triage"], event: "set-status", write, reason }]);
   const setStatus = { type: "set-status" } as const;
   // A dependency moved in the same transaction, while the card itself stays put.
@@ -261,7 +307,7 @@ test("apply: every status change a transition writes needs a reason, or the tran
   // A blank reason, by JavaScript's whitespace rule: SQLite's trim keeps tabs and newlines.
   assert.throws(() => lifecycle(move([cardId, dependency], "ready"), () => " \t\n ").apply(cardId, setStatus), /without a reason/);
   // A blank reason the write set itself, with no transition reason to fall back on.
-  const explain = (id: string, status: string, reason: string) => (db: typeof board.sqlite) => {
+  const explain = (id: string, status: string, reason: string) => (db: typeof board.sqlite): undefined => {
     move([id], status)(db);
     db.prepare("UPDATE card_events SET reason=? WHERE id=(SELECT MAX(id) FROM card_events WHERE cardId=?)").run(reason, id);
   };
@@ -269,7 +315,7 @@ test("apply: every status change a transition writes needs a reason, or the tran
   assert.deepEqual(statuses(), ["triage", "triage"]);
   assert.deepEqual(moves(), before);
   // A reason the write set stays; a blank one, set or not, takes the transition's.
-  const write = (db: typeof board.sqlite) => { explain(cardId, "ready", "The writer's own reason")(db); explain(dependency, "ready", "\t\n")(db); };
+  const write = (db: typeof board.sqlite): undefined => { explain(cardId, "ready", "The writer's own reason")(db); explain(dependency, "ready", "\t\n")(db); };
   assert.equal(lifecycle(write, () => "Moved with its dependency").apply(cardId, setStatus), "ready");
   assert.deepEqual(statuses(), ["ready", "ready"]);
   assert.deepEqual([cardId, dependency].map(id => board.listCardEvents(id).at(-1)!.reason), ["The writer's own reason", "Moved with its dependency"]);

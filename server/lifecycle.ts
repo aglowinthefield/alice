@@ -219,6 +219,9 @@ export function releaseSlot(slot: Slot | undefined, token: number): Slot | undef
   return slot?.token === token ? undefined : slot;
 }
 
+/** Any value but a promise. A write must finish inside its transaction, and TypeScript lets an async function pass as `() => void`. */
+type NotAPromise = null | undefined | string | number | boolean | bigint | symbol | { then?: never };
+
 /** One row of the transition table: `event` on any stage in `from`. See "Transition table". */
 type Transition = {
   id: string;
@@ -226,7 +229,7 @@ type Transition = {
   event: EventType;
   /** Why the event is refused, or null. */
   guard?: (facts: Facts, event: LifecycleEvent) => string | null;
-  write: (db: DatabaseSync, cardId: string, facts: Facts, event: LifecycleEvent) => void;
+  write: (db: DatabaseSync, cardId: string, facts: Facts, event: LifecycleEvent) => NotAPromise;
   /** The `card_events` reason for every status change the write makes, on any card (N6). */
   reason?: (facts: Facts, event: LifecycleEvent) => string;
 };
@@ -243,6 +246,8 @@ type Held = { slot: Slot; op: Operation; abort: AbortController; released: Promi
 
 export class Lifecycle {
   private readonly held = new Map<string, Held>();
+  /** Cards whose transition is writing now. A write that reaches the lifecycle for the same card is refused (N3, N7). */
+  private readonly writing = new Set<string>();
   private nextToken = 1;
   constructor(private readonly db: DatabaseSync, private readonly table: readonly Transition[] = transitions) {}
 
@@ -331,6 +336,15 @@ export class Lifecycle {
 
   /** An action without a row is refused; an operation's start or outcome without one writes nothing. */
   private applyNow(cardId: string, event: LifecycleEvent, source: "action" | "operation"): Stage {
+    // A start's write that began another operation would take the slot before the outer start sets its holder, and an
+    // outcome's write that ended its own operation would write twice. Refuse both, and any action, from inside a write.
+    if (this.writing.has(cardId)) throw new LifecycleRefusal(`A transition is already changing this card, so ${event.type} cannot start from inside its write`);
+    this.writing.add(cardId);
+    try { return this.applyRow(cardId, event, source); }
+    finally { this.writing.delete(cardId); }
+  }
+
+  private applyRow(cardId: string, event: LifecycleEvent, source: "action" | "operation"): Stage {
     const facts = this.facts(cardId);
     if (!facts) throw new LifecycleRefusal("No such card");
     const holder = this.held.get(cardId)?.slot;
@@ -347,7 +361,9 @@ export class Lifecycle {
     const refusal = row.guard?.(facts, event);
     if (refusal) throw new LifecycleRefusal(refusal);
     const { last } = this.db.prepare("SELECT COALESCE(MAX(id), 0) AS last FROM card_events").get() as { last: number };
-    row.write(this.db, cardId, facts, event);
+    // Types refuse an async writer; this catches a cast. Its synchronous part rolls back with the transaction.
+    const result: unknown = row.write(this.db, cardId, facts, event);
+    if (typeof (result as { then?: unknown } | null)?.then === "function") throw new Error(`${row.id} returned a promise; a write must finish inside its transaction`);
     // N6: the card_status_events trigger records every status change the write made, on any card. Each needs a reason
     // that is not blank by JavaScript's rule (SQLite's trim keeps tabs and newlines), whether the write set it or not.
     const written = this.db.prepare("SELECT id, reason FROM card_events WHERE id>? AND toStatus IS NOT NULL").all(last) as { id: number; reason: string }[];

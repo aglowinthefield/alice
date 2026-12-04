@@ -254,6 +254,8 @@ function chatTitle(message: string): string {
 
 /** A run could not start because the repository already has as many runs as its auto-pickup concurrency allows. */
 export class RunLimitError extends Error {}
+/** A run could not start because the server is draining for a restart; the next server can start it. */
+export class DrainingError extends Error {}
 /** Why a card refuses runs, comments and review changes while Approve holds it or has recorded its approval. */
 export const approvalInProgress = "Approval is in progress; wait for Approve to finish, or retry or withdraw it";
 /** A checklist save named a revision that is no longer current: another save or a re-review changed the list. */

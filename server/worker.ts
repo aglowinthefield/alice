@@ -7,7 +7,7 @@ import { basename, dirname, join } from "node:path";
 import { initialPiStreamState, INVALID_STREAM, reducePiLine, stuckTool, type LiveActivity, type PiEffect } from "./pi-events.js";
 import { piModelArgs, type AgentPhase } from "../shared/agent-models.js";
 import { attachmentsPrompt, evidencePrompt } from "./attachments.js";
-import { Board, RunLimitError, type Card, type CiFeedbackSource, type Run } from "./board.js";
+import { Board, DrainingError, RunLimitError, type Card, type CiFeedbackSource, type Run } from "./board.js";
 import { classifyProviderFailure, describeProviderFailure, type ProviderFailureKind } from "./provider-failure.js";
 import { isRunTimeout } from "./failure-summary.js";
 import { runCostExceeded } from "./repo-limits.js";
@@ -346,7 +346,7 @@ export class Worker {
    * Every attempt but a conflict repair starts on current main; see `catchUp`.
    */
   start(card: Card, startedBy: "manual" | "auto" = "manual", why = "", recoverFrom?: Run, byPerson = false): Run {
-    if (this.draining) throw new Error("Topiary is waiting for active runs to finish before restarting to load code changes; start this run after the restart");
+    if (this.draining) throw new DrainingError("Topiary is waiting for active runs to finish before restarting to load code changes; start this run after the restart");
     if (card.status === "triage") throw new Error("Move this card to Ready before starting a run");
     // Validate the workspace before claiming. Never run an agent in the app's own directory by default.
     const root = git("worker.start.repo-root", card.repo, "rev-parse", "--show-toplevel");

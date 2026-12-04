@@ -279,6 +279,7 @@ export class Lifecycle {
    */
   begin(cardId: string, kind: OperationKind): Operation {
     if (!operations.has(kind)) throw new LifecycleRefusal(`${kind} is not an operation; actions go through apply`);
+    this.refuseInsideWrite(cardId, kind);
     const holder = this.held.get(cardId)?.slot, decision = slotDecision(holder, kind);
     if (decision !== "free") throw new LifecycleRefusal(busy(holder!, kind, decision));
     const facts = transaction(this.db, () => {
@@ -310,6 +311,8 @@ export class Lifecycle {
   end(op: Operation): boolean {
     const held = this.held.get(op.cardId);
     if (held?.op !== op || held.slot.token !== op.token) return false;
+    // Refused before the try, so a write that calls `end` cannot free the slot its own operation still holds.
+    this.refuseInsideWrite(op.cardId, `${op.kind}.end`);
     try {
       transaction(this.db, () => this.applyNow(op.cardId, { type: `${op.kind}.end` }, "operation"));
     } finally {
@@ -338,10 +341,14 @@ export class Lifecycle {
   private applyNow(cardId: string, event: LifecycleEvent, source: "action" | "operation"): Stage {
     // A start's write that began another operation would take the slot before the outer start sets its holder, and an
     // outcome's write that ended its own operation would write twice. Refuse both, and any action, from inside a write.
-    if (this.writing.has(cardId)) throw new LifecycleRefusal(`A transition is already changing this card, so ${event.type} cannot start from inside its write`);
+    this.refuseInsideWrite(cardId, event.type);
     this.writing.add(cardId);
     try { return this.applyRow(cardId, event, source); }
     finally { this.writing.delete(cardId); }
+  }
+
+  private refuseInsideWrite(cardId: string, type: EventType): void {
+    if (this.writing.has(cardId)) throw new LifecycleRefusal(`A transition is already changing this card, so ${type} cannot start from inside its write`);
   }
 
   private applyRow(cardId: string, event: LifecycleEvent, source: "action" | "operation"): Stage {

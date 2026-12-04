@@ -258,22 +258,34 @@ test("slot: a start's write cannot begin another operation on the card, so the s
 }));
 
 test("slot: an outcome's write cannot end its operation again or take the slot it is about to free (N7)", () => withCard((board, cardId) => {
-  const written: string[] = [], refused: string[] = [];
+  const written: string[] = [], refused: string[] = [], holds: (string | null)[] = [];
   let op: Operation | undefined;
   const lifecycle = new Lifecycle(board.sqlite, [{ id: "readiness.end", from: ["triage"], event: "readiness.end", write: () => {
     written.push("readiness.end");
-    for (const reenter of [() => lifecycle.end(op!), () => lifecycle.begin(cardId, "readiness")])
+    for (const reenter of [() => lifecycle.end(op!), () => lifecycle.begin(cardId, "readiness")]) {
       try { reenter(); } catch (error) { refused.push(String(error)); }
+      // The refused call leaves the slot with the operation still ending.
+      holds.push(lifecycle.facts(cardId)!.hold);
+    }
   } }]);
   op = lifecycle.begin(cardId, "readiness");
   assert.equal(lifecycle.end(op), true);
   assert.deepEqual(written, ["readiness.end"]);
   assert.equal(refused.length, 2);
   for (const message of refused) assert.match(message, /already changing this card/);
+  assert.deepEqual(holds, ["readiness", "readiness"]);
   assert.equal(lifecycle.facts(cardId)!.hold, null);
   // An action applied from inside a write is refused the same way.
   const nested = new Lifecycle(board.sqlite, [{ id: "claim", from: ["triage"], event: "claim", write: () => { nested.apply(cardId, { type: "claim" }); } }]);
   assert.throws(() => nested.apply(cardId, { type: "claim" }), /already changing this card/);
+  // An action the hold lets through cannot end the holder from its write: the slot stays held and its own end still frees it.
+  let approve: Operation | undefined;
+  const ending = new Lifecycle(board.sqlite, [{ id: "override", from: ["triage"], event: "override", write: () => { ending.end(approve!); } }]);
+  approve = ending.begin(cardId, "approve");
+  assert.throws(() => ending.apply(cardId, { type: "override" }), /already changing this card/);
+  assert.equal(ending.facts(cardId)!.hold, "approve");
+  assert.equal(ending.end(approve), true);
+  assert.equal(ending.facts(cardId)!.hold, null);
 }));
 
 test("apply: a writer must finish inside its transaction, so a promise-returning one is refused (N6)", () => withCard((board, cardId) => {

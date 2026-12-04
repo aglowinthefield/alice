@@ -9,7 +9,8 @@ import {
   type AgentPhase,
 } from "./agent-models.js";
 import { sharedCaches } from "./shared-caches.js";
-import { card, cardStatus, usageFields } from "./wire.js";
+import { mergeMethods } from "./merge-method.js";
+import { card, cardStatus, logEntry, usageFields } from "./wire.js";
 import { repoColors, repoIcons } from "../src/repo-appearance.js";
 import { themeNames } from "../src/themes.js";
 
@@ -41,6 +42,48 @@ export const apiError = z
   })
   .meta({ id: "Error" });
 export const ok = z.strictObject({ ok: z.literal(true) });
+/**
+ * What the merge button did, as GitHub reported it afterwards: `merged`; `queued` when GitHub put the PR in its own
+ * merge queue; `posted` when GitHub accepted the board's queue command as a comment (whether the queue took the PR is
+ * the queue's to say); `open` when `gh` exited without merging or queuing it.
+ */
+export const pullRequestMerged = z.strictObject({
+  outcome: z.enum(["merged", "queued", "posted", "open"]),
+});
+export type PullRequestMerged = z.infer<typeof pullRequestMerged>;
+/** The Pi models `pi --list-models` offers; `error` says why the list is empty. */
+export const modelList = z.strictObject({
+  models: z.array(z.string()),
+  error: z.string().optional(),
+});
+export type ModelList = z.infer<typeof modelList>;
+/** The server log since a sequence number. `startedAt` changes when the server restarts and numbers its lines from 1 again. */
+export const logPage = z.strictObject({
+  startedAt: z.string(),
+  entries: z.array(logEntry),
+});
+export type LogPage = z.infer<typeof logPage>;
+/** The VAPID key a browser subscribes to push notices with. */
+export const pushKey = z.strictObject({ publicKey: z.string() });
+export type PushKey = z.infer<typeof pushKey>;
+/** The Git root a path belongs to, and whether it has a commit for card worktrees to start from. */
+export const repositoryRoot = z.strictObject({
+  root: z.string(),
+  hasCommit: z.boolean(),
+});
+export type RepositoryRoot = z.infer<typeof repositoryRoot>;
+/** The cards a board visit marked as seen. */
+export const cardsSeen = z.strictObject({ cardIds: z.array(z.string()) });
+export type CardsSeen = z.infer<typeof cardsSeen>;
+/** Whether an Approve is in progress on the card. */
+export const approvalState = z.strictObject({ pending: z.boolean() });
+export type ApprovalState = z.infer<typeof approvalState>;
+/** Only the review diff's fingerprint, for noticing that the work changed since the diff was loaded. */
+export const reviewFingerprint = z.strictObject({ fingerprint: z.string() });
+export type ReviewFingerprint = z.infer<typeof reviewFingerprint>;
+/** The card an idempotency key made, or null once the key is closed. */
+export const resolvedCreate = z.strictObject({ card: card.nullable() });
+export type ResolvedCreate = z.infer<typeof resolvedCreate>;
 
 const agentModel = z.strictObject({
   model: z.string(),
@@ -100,6 +143,12 @@ export const repoBoard = z
     pushMainAfterMerge: z.boolean(),
     autoMergeEnabled: z.boolean(),
     autoMergePausedSha: z.string(),
+    /**
+     * How PRs merge: what main's config on GitHub says (`.mergify.yml`, Trunk's merge queue), unless `mergeMethodChosen`.
+     * Null when Topiary has not read it yet or could not read it; nothing merges until it can.
+     */
+    mergeMethod: z.enum(mergeMethods).nullable(),
+    mergeMethodChosen: z.boolean(),
     autoPullRequestEnabled: z.boolean(),
     autoPullRequestEnabledAt: z.string().nullable(),
     sharedCaches: z.array(z.enum(cacheNames)),
@@ -108,17 +157,8 @@ export const repoBoard = z
   })
   .meta({ id: "Board" });
 export type RepoBoard = z.infer<typeof repoBoard>;
-/** A file that conflicted on `cards` distinct cards within `conflictHotspotDays` (src/model.ts). */
-const conflictHotspot = z.strictObject({
-  file: z.string(),
-  cards: z.number(),
-  cardIds: z.array(z.string()),
-  lastAt: z.string(),
-});
-export type ConflictHotspot = z.infer<typeof conflictHotspot>;
 /** A board in the board list, with its lanes' counts and what is new on it. */
 export const listedBoard = repoBoard.extend({
-  conflictHotspots: z.array(conflictHotspot),
   cardCounts: z.partialRecord(
     z.enum([...cardStatus.options, "reviewWaiting"]),
     z.number(),
@@ -224,6 +264,12 @@ export const discussionMessage = z.strictObject({
   attachments: z.array(attachment),
 });
 export type DiscussionMessage = z.infer<typeof discussionMessage>;
+/** A card's Discuss chat, and whether the agent is replying. */
+export const discussion = z.strictObject({
+  messages: z.array(discussionMessage),
+  pending: z.boolean(),
+});
+export type Discussion = z.infer<typeof discussion>;
 
 /**
  * A board chat: a general agent session about one repo and its board. Pi keeps the conversation; Topiary keeps what to show.
@@ -270,7 +316,7 @@ export const chatMessage = z
   .meta({ id: "ChatMessage" });
 export type ChatMessage = z.infer<typeof chatMessage>;
 /** The agent turn in progress, or null. */
-export const chatLive = z
+const chatLive = z
   .strictObject({ startedAt: z.string(), parts: z.array(chatPart) })
   .nullable();
 export type ChatLive = z.infer<typeof chatLive>;
@@ -283,6 +329,22 @@ export const chatEvent = z
   ])
   .meta({ id: "ChatEvent" });
 export type ChatEvent = z.infer<typeof chatEvent>;
+/** One chat with its saved messages and the reply being written. */
+export const chatDetail = z.strictObject({
+  chat,
+  messages: z.array(chatMessage),
+  live: chatLive,
+});
+export type ChatDetail = z.infer<typeof chatDetail>;
+/** A view report's answer; `known` is false when the server no longer tracks this viewer, which then reconnects. */
+export const chatViewed = z.strictObject({
+  ok: z.literal(true),
+  known: z.boolean(),
+});
+export type ChatViewed = z.infer<typeof chatViewed>;
+/** Whether discarding an empty chat removed it; a chat with messages stays. */
+export const chatDiscarded = z.strictObject({ discarded: z.boolean() });
+export type ChatDiscarded = z.infer<typeof chatDiscarded>;
 
 /**
  * `handoff` is what Topiary posts on the pull request it opens when the review leaves the card for a person on a
@@ -319,18 +381,39 @@ export const autoReviewJob = z
     humanChecksRevision: z.number(),
     /** Goes up only when a re-review is queued, starts or finishes, so a client knows a list was replaced even when its checks read the same. */
     humanChecksGeneration: z.number(),
+    /**
+     * The context of the last verdict on this run, which a review that fails, or starts again, leaves alone: its
+     * follow-ups (JSON `{ title, body, key }`, work the card did not ask for), the changes a request_changes verdict asked
+     * for (JSON, sent back or handed off; only `changes` counts as a send-back), and how many follow-up key indexes of the
+     * run have been handed out. Empty for a run no verdict has judged.
+     */
+    followUps: z.string(),
+    requests: z.string(),
+    followUpsIssued: z.number(),
     /** JSON `{ base, tree, text }`: the merge base, tree and card text a reviewer hand-off judged (see `AutoReview`); empty for every other outcome. */
     reviewedWork: z.string(),
     /** The run whose hand-off this row repeats for a later attempt, without an agent review; empty for a real review. */
     reusedFrom: z.string(),
-    /** The merge base with main and the Git tree a send-back reviewed, so the next review can diff what changed since; empty otherwise. */
+    /** The merge base with main and the Git tree the last verdict on this run saw, so the next review can diff what changed since; empty otherwise. */
     reviewedBase: z.string(),
     approvedTree: z.string(),
     reviewedTree: z.string(),
+    /** 1 when the reviewer stopped before a verdict and Topiary did not refuse the work itself; see `Board.reviewAgainJob`. */
+    noVerdict: z.number(),
+    /** JSON `StoppedReview` (server/board.ts): the review a person's Review again repeats, until the retry finishes or is cancelled; empty otherwise. */
+    retry: z.string(),
     ...usageFields,
   })
   .meta({ id: "AutoReviewJob" });
 export type AutoReviewJob = z.infer<typeof autoReviewJob>;
+/** A card's agent review as its list serves it. */
+export const autoReviewEntry = autoReviewJob
+  .extend({
+    /** True on the latest review when it stopped without a verdict and the work is unchanged since: Review again queues another. */
+    reviewAgain: z.boolean(),
+  })
+  .meta({ id: "AutoReviewEntry" });
+export type AutoReviewEntry = z.infer<typeof autoReviewEntry>;
 export const mergeFailure = z.strictObject({
   cardId: z.string(),
   files: z.array(z.string()),
@@ -402,7 +485,7 @@ export const pushProgress = z.strictObject({
 });
 export type PushProgress = z.infer<typeof pushProgress>;
 /** Local main has commits origin/main lacks. `resettable` means they are only published card merges. */
-export const mainRecovery = z.strictObject({
+const mainRecovery = z.strictObject({
   tip: z.string(),
   originMain: z.string(),
   recoveryBranch: z.string(),
@@ -423,6 +506,13 @@ export const localMerges = z.strictObject({
   cards: z.array(localMerge),
   main: mainRecovery.nullable(),
 });
+export type LocalMerges = z.infer<typeof localMerges>;
+/** Local main after a reset, or after publishing a local merge: null once nothing needs recovering. */
+export const mainState = z.strictObject({ main: mainRecovery.nullable() });
+export type MainState = z.infer<typeof mainState>;
+/** A published local merge: the card, and local main afterwards. */
+export const published = mainState.extend({ card });
+export type Published = z.infer<typeof published>;
 
 /**
  * One row of `GET /api/running`. `queued` rows have a null `startedAt`. `continues` says Topiary carries on with the card
@@ -441,6 +531,32 @@ export const runningItem = z.strictObject({
   continues: z.boolean(),
 });
 export type RunningItem = z.infer<typeof runningItem>;
+/** Every board's running view (`runningView` in shared/card-state.ts), for `topiary running` and the Herdr sidebar. */
+export const runningView = z.strictObject({
+  active: z.array(runningItem),
+  /** The cards waiting for you, trimmed to what a pane shows. */
+  waiting: z.array(
+    card.pick({
+      id: true,
+      title: true,
+      repo: true,
+      status: true,
+      reviewWait: true,
+      reviewAction: true,
+      reviewSince: true,
+      updatedAt: true,
+      failureSummary: true,
+    }),
+  ),
+  /** How many will start without you, by kind. */
+  queued: z.strictObject({
+    total: z.number(),
+    runs: z.number(),
+    reviews: z.number(),
+    drafts: z.number(),
+    prs: z.number(),
+  }),
+});
 
 /** One open pull request as gh lists it for the Pull requests page. Nested GitHub objects keep the fields gh sends. */
 const repoPullRequest = z.strictObject({
@@ -448,6 +564,8 @@ const repoPullRequest = z.strictObject({
   title: z.string(),
   url: z.string(),
   headRefName: z.string(),
+  /** The head commit the list shows; the merge button sends it back so a PR that moved since is not merged. */
+  headRefOid: z.string(),
   isDraft: z.boolean(),
   updatedAt: z.string(),
   author: z.looseObject({ login: z.string().optional() }).nullable().optional(),
@@ -503,6 +621,7 @@ export type ReadinessProgress = z.infer<typeof readinessProgress>;
 export const draftProgress = readinessProgress.extend({
   hooks: hookCheck.nullable(),
 });
+export type DraftProgress = z.infer<typeof draftProgress>;
 /** The semantic-PR title rules a repository enforces (src/pr-title.ts). */
 const semanticTitleRules = z.strictObject({
   types: z.array(z.string()),

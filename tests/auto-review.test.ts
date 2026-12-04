@@ -11,7 +11,7 @@ import { Board } from "../server/board.js";
 import { Integration } from "../server/integration.js";
 import { agentApproved, approveInOrder } from "../shared/card-state.js";
 import { AutoReview, personaPaths, promptDiff, reviewerPrompt, reviewerVerdict, sinceInstruction } from "../server/auto-review.js";
-import { RunLimitError, StaleChecklistError } from "../server/board.js";
+import { DrainingError, RunLimitError, StaleChecklistError } from "../server/board.js";
 import { AutoPickup } from "../server/auto-pickup.js";
 import { cardHistory } from "../server/card-history.js";
 import { renderMetrics } from "../server/metrics.js";
@@ -110,7 +110,7 @@ test("on a local board an agent approval is advice: the card waits in Review for
     assert.equal(item.board.listAutoReviewJobs(current.card.id).length, 1, "the same run is not reviewed twice");
     // Your Approve merges the agent-approved card.
     const integration = new Integration(item.board, item.data);
-    assert.equal(integration.approve(item.board.getCard(current.card.id)!, integration.review(item.board.getCard(current.card.id)!).fingerprint).status, "done");
+    assert.equal((await integration.approve(item.board.getCard(current.card.id)!, integration.review(item.board.getCard(current.card.id)!).fingerprint)).status, "done");
     assert.match(readFileSync(join(item.repo, "README.md"), "utf8"), new RegExp(current.card.id));
   } finally { item.close(); }
 });
@@ -884,6 +884,18 @@ async function approvedQueue() {
 }
 const names = (list: { title: string }[]) => list.map(card => card.title);
 
+test("an agent-approved card on a pull-request board is not merged locally by Approve all", async () => {
+  const item = await approvedQueue();
+  try {
+    const before = git(item.repo, "rev-parse", "main");
+    // The board switched to GitHub pull requests after the agent approved its cards.
+    item.board.sqlite.prepare("UPDATE boards SET integration='github-pr' WHERE id=?").run(item.repoBoard.id);
+    await assert.rejects(item.integration.approveAgentApproved(item.ids[0]), /integrates through GitHub pull requests; Approve opens a pull request instead of merging locally/);
+    assert.equal(item.status(item.ids[0]), "review");
+    assert.equal(git(item.repo, "rev-parse", "main"), before, "main did not move");
+  } finally { item.close(); }
+});
+
 test("Approve all merges the agent-approved cards oldest first and never touches the others", async () => {
   const item = await approvedQueue();
   try {
@@ -900,7 +912,7 @@ test("Approve all merges the agent-approved cards oldest first and never touches
     assert.deepEqual(git(item.repo, "log", "--first-parent", "--format=%s", "-3", "main").split("\n"), ["Merge card: Third", "Merge card: First", "Merge card: Second"]);
     for (const id of item.ids) assert.equal(item.status(id), "done");
     assert.equal(item.status(handedOff.card.id), "review", "a card the agent handed to a person is left alone");
-    assert.throws(() => item.integration.approveAgentApproved(handedOff.card.id), /not agent-approved/);
+    await assert.rejects(item.integration.approveAgentApproved(handedOff.card.id), /not agent-approved/);
     assert.equal(item.status(handedOff.card.id), "review");
   } finally { item.close(); }
 });
@@ -1035,6 +1047,24 @@ test("a reviewer's send-back at the run limit waits for a free slot instead of l
     full = false;
     new AutoPickup(item.board, worker).tick();
     assert.deepEqual(started, [current.card.id]);
+  } finally { item.close(); }
+});
+
+test("a reviewer's send-back during a restart drain waits for the next server instead of landing in Review for a person", async () => {
+  const item = fixture(requestChanges);
+  try {
+    pullRequestBoard(item);
+    await new Promise(resolve => setTimeout(resolve, 5));
+    const current = item.reviewedCard();
+    await new AutoReview(item.board, new Integration(item.board, item.data), join(item.dir, "fake-pi"), () => { throw new DrainingError("restarting"); }).tick();
+    assert.equal(item.board.getCard(current.card.id)!.reviewWait, "rerun_queued");
+    assert.equal(item.board.listAutoPullRequestCandidates().length, 0, "no pull request opens with the findings");
+    assert.equal(item.board.autoReviewHandoff(current.run.id) ?? "", "", "nothing is handed to a person");
+    // The queued start lives in the database, so the next server's AutoPickup starts it with the reviewer's changes.
+    const started: string[] = [];
+    new AutoPickup(item.board, { start: (card: { id: string }) => { started.push(card.id); } } as unknown as Worker).tick();
+    assert.deepEqual(started, [current.card.id]);
+    assert.equal(item.board.getReviewerChanges(current.run.id).length, 1);
   } finally { item.close(); }
 });
 

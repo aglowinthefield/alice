@@ -17,6 +17,7 @@ import { api, type Endpoint, type Media } from "../server/contract.js";
 import { apiError } from "../shared/api.js";
 import { fakeGh } from "./github-pr-fixture.js";
 import { Board } from "../server/board.js";
+import { Integration } from "../server/integration.js";
 import { killTree, spawnTree } from "../server/platform.js";
 
 // Every route in the contract (server/contract.ts) is called against a test server, and each answer is checked against
@@ -47,6 +48,13 @@ function gitRepo(path: string) {
   git(path, ...commit, "init");
 }
 const isMedia = (value: z.ZodType | Media): value is Media => "media" in value;
+/** A response's Content-Type as the contract declares media types: without its charset, which is UTF-8 throughout. */
+const mediaType = (response: Response) =>
+  (response.headers.get("content-type") ?? "")
+    .split(";")
+    .map((part) => part.trim())
+    .filter((part) => part && !/^charset=/i.test(part))
+    .join("; ");
 // A 1x1 PNG, for attachments and chat images.
 const png = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
@@ -140,7 +148,7 @@ test("every route answers what the contract says", async () => {
           mergedAt: null,
           mergeCommit: null,
           headRefName: "outside",
-          headRefOid: "",
+          headRefOid: "7".repeat(40),
           isDraft: false,
           updatedAt: "2026-01-02T00:00:00Z",
           createdAt: "2026-01-01T00:00:00Z",
@@ -163,7 +171,7 @@ test("every route answers what the contract says", async () => {
       ]),
     );
     const repos = Object.fromEntries(
-      ["local", "renamed", "rename-target", "added", "seeded"].map((name) => [
+      ["local", "renamed", "rename-target", "added", "seeded", "stopped"].map((name) => [
         name,
         join(home, name),
       ]),
@@ -244,6 +252,39 @@ test("every route answers what the contract says", async () => {
     );
     const I = seededCard("Interrupted");
     seeded.attach(seeded.claim(I).id, holder.pid!, home);
+    // On a board of its own with auto-review on: a Review card whose agent review stopped without a verdict, on
+    // unchanged work, so Review again is offered.
+    const SR = seeded.addRepo(repos.stopped, false).id;
+    seeded.setAutoReview(SR, true);
+    seeded.sqlite
+      .prepare("UPDATE boards SET autoReviewEnabledAt=? WHERE id=?")
+      .run("2000-01-01T00:00:00.000Z", SR);
+    const RA = seeded.createCard({
+      title: "Stopped review",
+      body: "Stopped review body",
+      repo: repos.stopped,
+      source: "contract",
+    }).id;
+    const stoppedRun = seeded.claim(RA).id,
+      stoppedTree = join(data, "worktrees", RA);
+    git(repos.stopped, "worktree", "add", "-qb", `topiary/${RA}`, stoppedTree);
+    seeded.attach(stoppedRun, process.pid, stoppedTree);
+    writeFileSync(join(stoppedTree, "stopped.txt"), "work\n");
+    seeded.finish(stoppedRun, "review");
+    seeded.sqlite
+      .prepare(
+        "INSERT INTO auto_review_jobs(cardId, runId, state, startedAt) VALUES (?, ?, 'running', ?)",
+      )
+      .run(RA, stoppedRun, new Date().toISOString());
+    seeded.finishAutoReview(
+      stoppedRun,
+      "needs_human",
+      "The agent reviewer gave no usable verdict",
+      new Integration(seeded, data).reviewFingerprint(seeded.getCard(RA)!),
+      undefined,
+      "The agent review stopped before a verdict",
+      { noVerdict: true },
+    );
     seeded.close();
 
     // The server's own TOPIARY_* settings only: a caller that is itself a Topiary run must not pass its run ID to the fake Pi.
@@ -347,13 +388,12 @@ test("every route answers what the contract says", async () => {
       assert.ok(declared, `${where}, a status the contract does not declare`);
       if (!isMedia(declared))
         return check(declared, await response.json(), where);
-      const type = response.headers.get("content-type") ?? "";
+      const type = mediaType(response);
       assert.ok(
-        declared.media === "*/*" ||
-          type.startsWith(declared.media.replace(/\*$/, "")),
-        `${where} with ${type}, not ${declared.media}`,
+        declared.media.includes(type),
+        `${where} with ${type}, not one of ${declared.media.join(", ")}`,
       );
-      return Buffer.from(await response.arrayBuffer());
+      return { type, bytes: Buffer.from(await response.arrayBuffer()) };
     }
     function check(schema: z.ZodType, value: unknown, where: string) {
       const parsed = schema.safeParse(value);
@@ -389,8 +429,13 @@ test("every route answers what the contract says", async () => {
       }
     }
 
-    // Server-wide routes.
-    await hit("GET /metrics", {}, 200);
+    // Server-wide routes. Metrics come as Prometheus text.
+    const metrics = await hit("GET /metrics", {}, 200);
+    assert.equal(metrics.type, "text/plain; version=0.0.4");
+    assert.match(
+      metrics.bytes.toString("utf8"),
+      /^# TYPE topiary_info gauge$/m,
+    );
     await hit("GET /api/status", {}, 200);
     await hit("GET /api/push/key", {}, 200);
     const subscription = {
@@ -478,9 +523,18 @@ test("every route answers what the contract says", async () => {
       { params: { board: G } },
       200,
     );
+    // The merge button posts the board's queue command; main has no queue config, so choose Trunk's.
+    await hit(
+      "PATCH /api/boards/:board/settings",
+      { params: { board: G }, json: { mergeMethod: "trunk" } },
+      200,
+    );
     await hit(
       "POST /api/boards/:board/pull-requests/:number/merge",
-      { params: { board: G, number: "7" } },
+      {
+        params: { board: G, number: "7" },
+        json: { url: "https://github.com/example/contract/pull/7", method: "trunk", head: "7".repeat(40) },
+      },
       200,
     );
 
@@ -618,11 +672,6 @@ test("every route answers what the contract says", async () => {
       { params: { board: L } },
       200,
     );
-    await hit(
-      "POST /api/boards/:board/conflict-hotspots/dismiss",
-      { params: { board: L }, json: { file: "feature.txt" } },
-      200,
-    );
     await hit("DELETE /api/boards/:board/cards/:card/conflict", on(L, F2), 200);
     // Feature merged into local main only: publishing it opens a pull request, and then local main can go back to origin's.
     await hit(
@@ -700,6 +749,24 @@ test("every route answers what the contract says", async () => {
     );
     assert.equal(stale.code, "checklist_stale");
     await hit("POST /api/boards/:board/cards/:card/withdraw", on(S, W.id), 200);
+    // Git cannot finish the snapshot until the same server answers a second request.
+    // A synchronous snapshot would deadlock until the clean filter's failure timeout.
+    writeFileSync(join(repos.stopped, ".git/info/attributes"), "stopped.txt filter=ping\n");
+    git(repos.stopped, "config", "filter.ping.required", "true");
+    git(repos.stopped, "config", "filter.ping.clean", `node -e 'fetch("${base}/api/boards",{signal:AbortSignal.timeout(5000)}).then(r=>{if(!r.ok)process.exit(1);process.stdin.pipe(process.stdout)})'`);
+    const [stopped] = await hit(
+      "GET /api/boards/:board/cards/:card/auto-review",
+      on(SR, RA),
+      200,
+    );
+    assert.equal(stopped.reviewAgain, true);
+    rmSync(join(repos.stopped, ".git/info/attributes"));
+    const again = await hit(
+      "POST /api/boards/:board/cards/:card/review-again",
+      on(SR, RA),
+      202,
+    );
+    assert.equal(again.reviewWait, "agent_review");
     assert.equal(
       (await peek(`/api/boards/${S}/cards`)).find(
         (item: { id: string }) => item.id === I,
@@ -733,6 +800,7 @@ test("every route answers what the contract says", async () => {
     const H = await create(L, "HANG-ME", { source: "contract" });
     await hit("POST /api/boards/:board/cards/:card/start", on(L, H), 202);
     await hit("GET /api/running", {}, 200);
+    await hit("GET /api/running/view", {}, 200);
     await hit("GET /api/cards", {}, 200);
     await hit("GET /metrics", {}, 200);
     await hit("POST /api/boards/:board/cards/:card/stop", on(L, H), 202);
@@ -750,6 +818,20 @@ test("every route answers what the contract says", async () => {
       "POST /api/boards/:board/cards/:card/pr-draft",
       { ...on(G, GC), json: { fingerprint: githubReview.fingerprint } },
       200,
+    );
+    // A GitHub board reads agentApproved: true as Approve all does, and refuses it: the card isn't agent-approved, and
+    // an approved one would still not merge locally. tests/openapi.test.ts relies on this.
+    const notApproved = await hit(
+      "POST /api/boards/:board/cards/:card/approve",
+      { ...on(G, GC), json: { agentApproved: true } },
+      400,
+    );
+    assert.match(notApproved.error, /not agent-approved/);
+    assert.equal(
+      (await peek(`/api/boards/${G}/cards`)).find(
+        (card: { id: string }) => card.id === GC,
+      )?.status,
+      "review",
     );
 
     // Dependencies, and a move to Ready that brings the card's dependency along.
@@ -793,26 +875,25 @@ test("every route answers what the contract says", async () => {
       },
       201,
     );
-    const file = await hit(
-      "POST /api/boards/:board/cards/:card/attachments",
-      {
-        ...on(L, D1),
-        query: "?name=shot.png",
-        raw: { body: new Blob([png]), type: "image/png" },
-      },
-      201,
-    );
-    await hit("GET /api/boards/:board/cards/:card/attachments", on(L, D1), 200);
-    await hit(
-      "GET /api/boards/:board/cards/:card/attachments/:attachment",
-      { params: { board: L, card: D1, attachment: file.id } },
-      200,
-    );
-    await hit(
-      "DELETE /api/boards/:board/cards/:card/attachments/:attachment",
-      { params: { board: L, card: D1, attachment: file.id } },
-      200,
-    );
+    // The same PNG bytes come back with different media types according to the stored upload type.
+    for (const [name, bytes, sent, expected] of [
+      ["shot.png", png, "image/png", "image/png"],
+      ["shot.png", png, "application/octet-stream", "application/octet-stream"],
+      ["notes.txt", Buffer.from("notes"), "text/plain", "application/octet-stream"],
+    ] as const) {
+      const file = await hit(
+        "POST /api/boards/:board/cards/:card/attachments",
+        { ...on(L, D1), query: `?name=${name}`, raw: { body: new Blob([bytes]), type: sent } },
+        201,
+      );
+      await hit("GET /api/boards/:board/cards/:card/attachments", on(L, D1), 200);
+      const params = { board: L, card: D1, attachment: file.id };
+      const key = "/api/boards/:board/cards/:card/attachments/:attachment";
+      const download = await hit(`GET ${key}`, { params }, 200);
+      assert.equal(download.type, expected);
+      assert.deepEqual(download.bytes, bytes);
+      await hit(`DELETE ${key}`, { params }, 200);
+    }
 
     // Closing, archiving and purging.
     await hit(
@@ -862,13 +943,10 @@ test("every route answers what the contract says", async () => {
     );
     answered.set("GET /api/boards/:board/chats/:chat/events", [events.status]);
     assert.equal(events.status, 200);
-    assert.match(
-      events.headers.get("content-type") ?? "",
-      /^text\/event-stream/,
-    );
-    const declared = (
-      api["GET /api/boards/:board/chats/:chat/events"].responses[200] as Media
-    ).events!;
+    const stream200 = api["GET /api/boards/:board/chats/:chat/events"]
+      .responses[200] as Media;
+    assert.deepEqual([mediaType(events)], stream200.media);
+    const declared = stream200.events!;
     const reader = events.body!.getReader(),
       seen: string[] = [];
     let buffered = "";
@@ -921,11 +999,13 @@ test("every route answers what the contract says", async () => {
     const hash = "b".repeat(64);
     mkdirSync(join(data, "chat-sessions", "images", chat), { recursive: true });
     writeFileSync(join(data, "chat-sessions", "images", chat, hash), png);
-    await hit(
+    const chatImage = await hit(
       "GET /api/boards/:board/chats/:chat/images/:hash",
       { params: { board: L, chat, hash } },
       200,
     );
+    assert.equal(chatImage.type, "image/png");
+    assert.ok(chatImage.bytes.equals(png));
     const empty = (
       await hit(
         "POST /api/boards/:board/chats",
@@ -954,6 +1034,7 @@ test("every route answers what the contract says", async () => {
     await hit("GET /api/cards", {}, 200);
     await hit("GET /api/stats", { query: "?days=all" }, 200);
     await hit("GET /api/running", {}, 200);
+    await hit("GET /api/running/view", {}, 200);
 
     // Every route was called, and all but the ones listed above answered a success.
     const missing = Object.keys(api).filter((key) => !answered.has(key as Key));

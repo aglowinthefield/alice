@@ -1,9 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, type ChildProcess } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -16,16 +15,8 @@ import type { Integration } from "../server/integration.js";
 import { LogBuffer } from "../server/logs.js";
 import { parseDraftReply } from "../server/pr-draft.js";
 import { Readiness } from "../server/readiness.js";
-import { addSecret, addWebhookSecret, redact } from "../server/secrets.js";
-
-async function freePort(): Promise<number> {
-  const listener = createNetServer();
-  await new Promise<void>(resolve => listener.listen(0, "127.0.0.1", resolve));
-  const address = listener.address();
-  if (!address || typeof address === "string") throw new Error("No test port");
-  await new Promise<void>(resolve => listener.close(() => resolve()));
-  return address.port;
-}
+import { addSecret, addWebhookSecret, redact, redactingStream } from "../server/secrets.js";
+import { startServer } from "./server.js";
 
 async function until<T>(read: () => Promise<T | undefined | false>, what: string): Promise<T> {
   const end = Date.now() + 20_000;
@@ -55,6 +46,20 @@ const emit = (event: unknown) => `printf '%s\\n' '${JSON.stringify(event)}'`;
 /** A fake process waits here until the test creates `file`, so the test can look at what was stored mid-stream. */
 const waitFor = (file: string) => `while [ ! -f "${file}" ]; do sleep 0.05; done`;
 
+test("a stream redacted on its own hides a secret written in parts, though another stream's output came between them", () => {
+  const secret = "interleaved_secret_value_for_the_test";
+  addSecret(secret);
+  const stdout = redactingStream(), stderr = redactingStream();
+  // How a reader that mixes the two streams sees the chunks arrive.
+  const mixed = [stdout.write(`token ${secret.slice(0, 12)}`), stderr.write("checking\n"), stdout.write(`${secret.slice(12)} is set\n`), stdout.end(), stderr.end()].join("");
+  assert.equal(mixed, "token checking\n[redacted] is set\n");
+  // A stream that ends on most of a secret replaces it; a short tail that only might start one is kept.
+  const cut = redactingStream();
+  assert.equal(cut.write(`end ${secret.slice(0, 20)}`) + cut.end(), "end [redacted]");
+  const short = redactingStream();
+  assert.equal(short.write(`end ${secret.slice(0, 3)}`) + short.end(), `end ${secret.slice(0, 3)}`);
+});
+
 test("a run with the Discord webhook set leaves no copy of it in the logs or the database", async () => {
   const home = mkdtempSync(join(tmpdir(), "topiary-secrets-"));
   const repo = join(home, "code", "alpha"), dataDir = join(home, "data"), go = join(home, "go");
@@ -66,7 +71,7 @@ test("a run with the Discord webhook set leaves no copy of it in the logs or the
   // All but the last character catches a prefix written before the rest arrived; all but the first, a cap that cut
   // the start of the token and kept the rest.
   const partial = token.slice(0, -1), suffix = token.slice(1);
-  let server: ChildProcess | undefined, serverOutput = "";
+  let server: ChildProcess | undefined;
   try {
     mkdirSync(repo, { recursive: true });
     execFileSync("git", ["init", "-q", "-b", "main", repo]);
@@ -89,23 +94,13 @@ test("a run with the Discord webhook set leaves no copy of it in the logs or the
       `head -c ${1500 - token.length} /dev/zero | tr '\\0' x >&2`,
       "exit 1",
     ].join("\n"));
-    const port = await freePort(), url = `http://127.0.0.1:${port}`;
-    server = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
-      cwd: process.cwd(),
-      env: { ...process.env, TOPIARY_HOST: "", TOPIARY_ALLOWED_HOSTS: "", HOME: home, TOPIARY_DATA_DIR: dataDir, TOPIARY_PORT: String(port), TOPIARY_PI_BIN: pi, TOPIARY_WT_BIN: "", TOPIARY_DISCORD_WEBHOOK_URL: hook, ALICE_DISCORD_WEBHOOK_URL: hook },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    const child = server;
-    child.stdout?.on("data", chunk => { serverOutput += chunk.toString(); });
-    child.stderr?.on("data", chunk => { serverOutput += chunk.toString(); });
+    const started = await startServer({ HOME: home, TOPIARY_DATA_DIR: dataDir, TOPIARY_PI_BIN: pi, TOPIARY_WT_BIN: "", TOPIARY_DISCORD_WEBHOOK_URL: hook, ALICE_DISCORD_WEBHOOK_URL: hook });
+    const { child, url, output: serverOutput } = started;
+    server = child;
     const request = async (path: string, method = "GET", input?: unknown) => {
       const response = await fetch(`${url}/api${path}`, { method, headers: input ? { "Content-Type": "application/json" } : undefined, body: input ? JSON.stringify(input) : undefined });
       return { status: response.status, data: await response.json() };
     };
-    await until(async () => {
-      if (child.exitCode !== null) throw new Error(`Server exited: ${serverOutput}`);
-      try { await fetch(`${url}/api/boards`); return true; } catch { return false; }
-    }, "the server to listen");
 
     const boardId = (await request("/boards", "POST", { repo })).data.id;
     const card = (await request(`/boards/${boardId}/cards`, "POST", { title: "Leak the webhook", body: `Post to ${hook} when done.` })).data;
@@ -137,7 +132,7 @@ test("a run with the Discord webhook set leaves no copy of it in the logs or the
     assert.ok(readFileSync(join(dataDir, "logs", "topiary.log"), "utf8").includes("finished"), "the server wrote its log");
     for (const part of [partial, suffix]) {
       assert.deepEqual(filesContaining(dataDir, part), [], "no file in the data dir (database, WAL, logs) holds the webhook");
-      assert.ok(!serverOutput.includes(part), "the server's stdout and stderr do not print the webhook");
+      assert.ok(!serverOutput().includes(part), "the server's stdout and stderr do not print the webhook");
     }
   } finally {
     server?.kill("SIGKILL");

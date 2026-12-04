@@ -28,7 +28,7 @@ What this domain refuses. Each id is written in full as `server/I1` elsewhere. I
 - Restoring a backup takes the data-directory lock, so it never replaces the database under a running server (card acfb78cf, extends I4).
 - Startup refuses a database whose `user_version` is above what the code knows, naming both versions, before any migration runs (card 61de31fe).
 - An install on the release channel moves `main` only to a commit that a stable `vX.Y.Z` tag points at, never to a commit on `origin/main` past it (card ad334eaf, `tests/update-channel.test.ts`).
-- Every API route is declared once in `server/contract.ts`, with its request and response schemas: the route table refuses a route missing from either side, `docs/openapi.json` is generated from it and the build fails when that file is stale, and `tests/contract.test.ts` checks every route's answers against it (card cf67c9dd).
+- Every API route is declared once in `server/contract.ts`, with its request and response schemas: the route table refuses a route missing from either side, `docs/openapi.json` is generated from it and the build fails when that file is stale, and `tests/contract.test.ts` checks every route's answers against it, including the Content-Type and bytes of answers that are not JSON (card cf67c9dd). `tests/openapi.test.ts` feeds the same valid and invalid request bodies and query values to the document and to the server's own checks, the body schema plus the static checks Board makes on what the handler passes it, and every route with a body needs examples there (card 3f71c3d9).
 
 ## Standing questions
 

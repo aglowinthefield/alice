@@ -2,7 +2,11 @@ import { useEffect, useState } from "react";
 import { Button } from "./components/ui/button";
 import { api } from "./api.js";
 import { confirmAction } from "./confirm.js";
-import type { LocalMerge, MainRecovery } from "../shared/api.js";
+import type {
+  LocalMerges as LocalMergesWire,
+  MainRecovery,
+  MainState,
+} from "../shared/api.js";
 
 export type { MainRecovery };
 
@@ -54,7 +58,7 @@ export function MainReset({
           setBusy(true);
           onError("");
           try {
-            const result = await api<{ main: MainRecovery | null }>(
+            const result = await api<MainState>(
               `/boards/${boardId}/main/reset`,
               { method: "POST", body: JSON.stringify({ tip: main.tip }) },
             );
@@ -85,19 +89,14 @@ export function LocalMerges({
   integration: "local" | "github-pr";
   onChanged: () => void;
 }) {
-  const [data, setData] = useState<{
-    cards: LocalMerge[];
-    main: MainRecovery | null;
-  } | null>(null);
+  const [data, setData] = useState<LocalMergesWire | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [reload, setReload] = useState(0);
   useEffect(() => {
     let current = true;
     setError("");
-    api<{ cards: LocalMerge[]; main: MainRecovery | null }>(
-      `/boards/${boardId}/local-merges`,
-    )
+    api<LocalMergesWire>(`/boards/${boardId}/local-merges`)
       .then(
         (result) =>
           current &&

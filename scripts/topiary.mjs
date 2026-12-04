@@ -8,8 +8,8 @@ import { fileURLToPath } from "node:url";
 import { doctor, report } from "./doctor.mjs";
 import { commandHelp, overview, suggest, usageLine } from "./cli-help.mjs";
 import { c, columns, layout, paint, plain, pretty, watch } from "./cli-style.mjs";
-import { renderBoard, renderRunning, runningLines, runningScreen, runningView } from "./cli-board.mjs";
-import { agentApproved, approveAllOrder, approveInOrder, mergesLocally } from "../shared/card-state.ts";
+import { renderBoard, renderRunning, runningLines, runningScreen } from "./cli-board.mjs";
+import { agentApproved, approveAllOrder, approveInOrder, mergesLocally, runningView } from "../shared/card-state.ts";
 import { backupDatabase, restoreDatabase } from "../server/backup.ts";
 import { dataDir } from "../server/data-dir.ts";
 import { ACTIONS as SERVICE_ACTIONS, service } from "./service.mjs";
@@ -84,7 +84,7 @@ async function request(origin, path, method = "GET", input, timeoutMs = 10000) {
   }
   const data = await response.json().catch(() => null);
   // The server's text goes to a terminal, so it loses escape sequences and line breaks on the way.
-  if (!response.ok) throw new Error(`Topiary ${response.status}: ${plain(data?.error ?? response.statusText)}`);
+  if (!response.ok) throw Object.assign(new Error(`Topiary ${response.status}: ${plain(data?.error ?? response.statusText)}`), { status: response.status });
   return data;
 }
 
@@ -223,7 +223,7 @@ async function main() {
     return;
   }
   const variadic = ["start", "recover", "archive", "add", "purge-attachments", "attach"];
-  const expected = { "approve-approved": 0, service: 1, backup: 0, "restore-backup": 1, doctor: 0, open: 0, limits: 0, agents: 0, board: 0, "board-add": 0, pr: 1, boards: 0, cards: 0, running: 0, tui: 0, create: 0, ready: 1, triage: 1, runs: 1, conflicts: 0, show: 1, edit: 1, restore: 1, close: 1, stats: 0, depend: 1, undepend: 1 };
+  const expected = { "approve-approved": 0, service: 1, backup: 0, "restore-backup": 1, doctor: 0, open: 0, limits: 0, agents: 0, board: 0, "board-add": 0, pr: 1, boards: 0, cards: 0, running: 0, tui: 0, create: 0, ready: 1, triage: 1, "review-again": 1, runs: 1, conflicts: 0, show: 1, edit: 1, restore: 1, close: 1, stats: 0, depend: 1, undepend: 1 };
   if (!(command in expected) && command !== "pickup" && !variadic.includes(command)) throw unknown(command);
   if ((command === "board" || command === "board-add" || command === "open") && args.length > 1 || command === "pr" && args.length > 2) throw new Error(`Invalid arguments for ${command}\n${usageLine(command)}`);
   if (command === "attach" && args.length < 2) throw new Error(`attach needs a card ID and at least one file\n${usageLine(command)}`);
@@ -243,7 +243,7 @@ async function main() {
   if (opts.integration !== undefined && !["local", "github-pr"].includes(opts.integration)) throw new Error("Integration must be local or github-pr");
   if (command === "board" && args.length && opts.board) throw new Error("Name the board once, as ID|PATH or with --board");
   if (command === "pr") cardId(args[0]);
-  if (["show", "edit", "archive", "purge-attachments", "close", "restore", "depend", "undepend"].includes(command)) args.forEach(cardId);
+  if (["show", "edit", "archive", "purge-attachments", "close", "restore", "depend", "undepend", "review-again"].includes(command)) args.forEach(cardId);
   if (command === "attach") cardId(args[0]);
   if (opts.all && command !== "cards") throw new Error("--all is only valid with cards");
   if (opts.watch && command !== "cards" && command !== "running") throw new Error("--watch is only valid with cards or running");
@@ -255,7 +255,7 @@ async function main() {
   if ((command === "depend" || command === "undepend") && !opts.on.length) throw new Error(`${command} requires --on CARD_ID`);
   [...opts.after, ...opts.on].forEach(cardId);
   if (command !== "pickup" && (opts.concurrency !== undefined || opts.limit !== undefined || opts.budget !== undefined)) throw new Error("--concurrency, --limit and --budget are only valid with pickup");
-  if (opts.yes && !(command === "ready" || command === "pickup" || command === "start" || command === "recover" || command === "approve-approved" || command === "purge-attachments" || command === "service")) throw new Error("--yes is only valid with ready, start, recover, pickup, approve-approved, purge-attachments or service");
+  if (opts.yes && !(command === "ready" || command === "pickup" || command === "start" || command === "recover" || command === "review-again" || command === "approve-approved" || command === "purge-attachments" || command === "service")) throw new Error("--yes is only valid with ready, start, recover, review-again, pickup, approve-approved, purge-attachments or service");
   if (opts.host !== undefined && !(command === "service" && args[0] === "install")) throw new Error("--host is only valid with service install");
   if (command === "service") {
     if (!SERVICE_ACTIONS.includes(args[0])) throw new Error(`Unknown service action: ${args[0]}. Use one of ${SERVICE_ACTIONS.join(", ")}.\n${usageLine(command)}`);
@@ -279,6 +279,7 @@ async function main() {
     args.forEach(cardId);
     if (!opts.yes) throw new Error(`Starting ${args.length === 1 ? "a run" : `${args.length} runs`} uses paid Pi. Repeat with --yes to confirm.`);
   }
+  if (command === "review-again" && !opts.yes) throw new Error("An agent review uses paid Pi. Repeat with --yes to confirm.");
   const origin = await serverUrl();
   if (command === "doctor") {
     if (opts.board) throw new Error("--board is not valid with doctor");
@@ -311,7 +312,11 @@ async function main() {
   }
   if (command === "running") {
     if (opts.board) throw new Error("--board is not valid with running; it covers every board");
-    const load = async () => runningView(...await Promise.all(["/api/running", "/api/cards", "/api/boards"].map(route => request(origin, route))));
+    // One small request; a server older than /api/running/view answers 404, so build the same view from the three lists.
+    const load = () => request(origin, "/api/running/view").catch(async error => {
+      if (error.status !== 404) throw error;
+      return runningView(...await Promise.all(["/api/running", "/api/cards", "/api/boards"].map(route => request(origin, route))));
+    });
     if (opts.watch) return watch(load, (view, { rows, cols }) => runningScreen(view, { width: cols, rows }));
     const view = await load();
     if (opts.json) console.log(JSON.stringify(view, null, 2));
@@ -399,6 +404,10 @@ async function main() {
     }
     print(results, opts.json, results.map(item => item.run ? `${item.cardId}\tattempt #${item.run.attempt}\t${item.run.status}` : `${item.cardId}\terror\t${item.error}`));
     if (results.some(item => item.error)) process.exitCode = 1;
+  } else if (command === "review-again") {
+    const card = await request(origin, `${path}/cards/${args[0]}/review-again`, "POST");
+    const queue = card.reviewQueue ? ` (${card.reviewQueue.position} of ${card.reviewQueue.of})` : "";
+    print(card, opts.json, [`${card.id}\tagent review queued${queue}\t${card.title ?? ""}`]);
   } else if (command === "runs") {
     const id = cardId(args[0]);
     const runs = await request(origin, `${path}/cards/${id}/runs`);
@@ -425,6 +434,7 @@ async function main() {
       `attempts\t${runs.length}`,
       ...runs.map(run => `#${run.attempt}\t${run.status}\t${run.agent || "-"}${run.error ? `\t${run.error}` : ""}`),
       `auto-review\t${review ? `${review.state}${review.details ? `\t${review.details}` : ""}` : "none"}`,
+      ...(review?.reviewAgain ? [`review again\tstopped without a verdict; topiary review-again ${card.id}${opts.board ? ` --board ${board.id}` : ""} --yes`] : []),
       ...humanChecks(review).map(check => `check\t[${check.ticked ? "x" : " "}] ${oneRow(check.text)}`),
     ]);
   } else if (command === "edit") {

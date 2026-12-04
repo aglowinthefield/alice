@@ -1,3 +1,4 @@
+import type { DraftProgress } from "../shared/api.js";
 import { useEffect, useState } from "react";
 import { api } from "./api.js";
 import { Button } from "./components/ui/button";
@@ -9,6 +10,7 @@ import {
 } from "./dialog.js";
 import type { Card, PullRequestDraft } from "./model.js";
 import { semanticTitleProblem } from "./pr-title.js";
+import { ErrorMessage } from "./error-message.js";
 import { PushProgressPanel, type PushProgress } from "./push-progress.js";
 
 const field =
@@ -45,10 +47,9 @@ export function PullRequestDialog({
   const [error, setError] = useState("");
   const [title, setTitle] = useState("");
   const [body, setBody] = useState("");
-  const [progress, setProgress] = useState<{
-    startedAt: number;
-    steps: { at: number; text: string }[];
-  }>({ startedAt: 0, steps: [] });
+  const [progress, setProgress] = useState<
+    Pick<DraftProgress, "startedAt" | "steps">
+  >({ startedAt: 0, steps: [] });
   const [now, setNow] = useState(Date.now());
   useEffect(() => {
     if (!open || draft || error) return;
@@ -98,7 +99,7 @@ export function PullRequestDialog({
           Nothing merges locally. The card is Done when the pull request merges
           on GitHub.
         </DialogDescription>
-        {error && <ErrorMessage error={error} />}
+        {error && <DialogError error={error} />}
         {!draft && !error && (
           <div
             role="status"
@@ -192,7 +193,7 @@ export function PullRequestDialog({
                 (submitError && pushProgress.error)) && (
                 <PushProgressPanel progress={pushProgress} />
               )}
-            {submitError && <ErrorMessage error={submitError} />}
+            {submitError && <DialogError error={submitError} />}
             <div className="flex justify-end gap-2">
               <Button
                 type="button"
@@ -229,22 +230,10 @@ function hooksNote(hooks: NonNullable<PullRequestDraft["hooks"]>): string {
   return "Topiary could not check the hooks at Review, so they run when you approve.";
 }
 
-/** Push failures carry a summary line, then the hook's own output, whose line breaks matter. */
-function ErrorMessage({ error }: { error: string }) {
-  const [summary, ...rest] = error.split("\n");
-  const detail = rest.join("\n").trim();
+function DialogError({ error }: { error: string }) {
   return (
     <div role="alert" className="mt-4 text-sm text-destructive">
-      {detail ? (
-        <>
-          <p className="font-medium">{summary}</p>
-          <pre className="mt-2 max-h-64 overflow-auto rounded bg-muted p-2 font-mono text-xs whitespace-pre-wrap">
-            {detail}
-          </pre>
-        </>
-      ) : (
-        error
-      )}
+      <ErrorMessage error={error} />
     </div>
   );
 }

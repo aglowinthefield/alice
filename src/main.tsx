@@ -1,6 +1,7 @@
 import { BrandIcon } from "./brand-icon";
 import { WindowControls } from "./window-controls";
 import { sharedCaches, type SharedCache } from "../shared/shared-caches.js";
+import { mergeMethods } from "../shared/merge-method.js";
 import { Fragment, useEffect, useRef, useState, type FormEvent } from "react";
 import {
   Archive,
@@ -50,7 +51,6 @@ import { Input, Select } from "./components/ui/input";
 import { SidebarItem } from "./components/ui/navigation";
 import { PageHeader } from "./page-header.js";
 import { cn } from "./lib/utils";
-import { ConflictHotspots } from "./conflict-hotspots.js";
 import {
   Dialog,
   DialogContent,
@@ -70,6 +70,7 @@ import {
   type Created,
 } from "./api.js";
 import { applyOrder, laneName, moveId } from "./model.js";
+import type { CardsSeen, RepositoryRoot, ServerStatus } from "../shared/api.js";
 import {
   agentPhases,
   emptyAgentModels,
@@ -84,7 +85,7 @@ import { AgentBadge, reworkSummary, SendBackBadge } from "./attempts.js";
 import { reworkHeavy } from "./run-kinds.js";
 import { formatCost } from "./usage.js";
 import { CardDetails } from "./card-details.js";
-import { PullRequests } from "./pull-requests.js";
+import { PullRequests, mergeMethodLabels } from "./pull-requests.js";
 import { Visualizer } from "./visualizer/visualizer.js";
 import { ChatView } from "./chat.js";
 import { Statistics } from "./statistics.js";
@@ -191,7 +192,7 @@ const unlessSame =
 function ServerHost() {
   const [host, setHost] = useState("");
   useEffect(() => {
-    void api<{ hostname?: string }>("/status")
+    void api<Partial<Pick<ServerStatus, "hostname">>>("/status")
       .then((status) => setHost(status.hostname ?? ""))
       .catch(() => {});
   }, []);
@@ -776,9 +777,11 @@ export function App() {
       return;
     let current = true;
     const timer = setTimeout(() => {
-      void api<{ root: string; hasCommit?: boolean }>(
-        `/repository-root?path=${encodeURIComponent(repoPath)}`,
-      )
+      // Older servers answer without `hasCommit`.
+      void api<
+        Pick<RepositoryRoot, "root"> &
+          Partial<Pick<RepositoryRoot, "hasCommit">>
+      >(`/repository-root?path=${encodeURIComponent(repoPath)}`)
         .then(({ root, hasCommit }) => {
           if (!current) return;
           // Card worktrees start from HEAD, so a repository needs its first commit before it gets a board.
@@ -1428,7 +1431,7 @@ export function App() {
     if (!visit || !boardLoaded || !boardHasNew || ackInFlight.current) return;
     ackInFlight.current = true;
     const target = visit;
-    api<{ cardIds: string[] }>(`/boards/${target}/cards-seen`, {
+    api<CardsSeen>(`/boards/${target}/cards-seen`, {
       method: "POST",
       body: JSON.stringify({ cardIds: loadedCards.current.map((c) => c.id) }),
     })
@@ -2566,6 +2569,8 @@ export function App() {
             </header>
             <PullRequests
               boardId={boardId}
+              mergeMethod={currentBoard?.mergeMethod ?? null}
+              onBoardChanged={refresh}
               highlight={pullHighlight}
               onOpenCard={(id) => {
                 openBoard(boardId);
@@ -2960,28 +2965,6 @@ export function App() {
               View conflicts
             </Button>
           </HouseCard>
-        )}
-        {!selected && currentBoard && view === "board" && (
-          <ConflictHotspots
-            key={currentBoard.id}
-            hotspots={currentBoard.conflictHotspots ?? []}
-            busy={busy}
-            onDismiss={(file) => {
-              const target = currentBoard;
-              void action(async () => {
-                await api(`/boards/${target.id}/conflict-hotspots/dismiss`, {
-                  method: "POST",
-                  body: JSON.stringify({ file }),
-                });
-                updateBoard({
-                  ...target,
-                  conflictHotspots: (target.conflictHotspots ?? []).filter(
-                    (item) => item.file !== file,
-                  ),
-                });
-              });
-            }}
-          />
         )}
         {moveNotice && (
           <HouseCard
@@ -4070,6 +4053,62 @@ export function App() {
                   </span>
                 </label>
               )}
+              {supportsPullRequests(editingBoard) && (
+                <label className="mt-4 block text-xs">
+                  How pull requests merge
+                  <Select
+                    aria-label="How pull requests merge"
+                    value={
+                      (editingBoard.mergeMethodChosen &&
+                        editingBoard.mergeMethod) ||
+                      "detect"
+                    }
+                    disabled={busy}
+                    onChange={(event) => {
+                      const value = event.target.value;
+                      const mergeMethod = value === "detect" ? null : value;
+                      void action(async () => {
+                        const updated = await api<Board>(
+                          `/boards/${editingBoard.id}/settings`,
+                          {
+                            method: "PATCH",
+                            body: JSON.stringify({ mergeMethod }),
+                          },
+                        );
+                        setBoards((previous) =>
+                          previous.map((item) =>
+                            item.id === updated.id ? updated : item,
+                          ),
+                        );
+                        setEditingBoard(updated);
+                      });
+                    }}
+                    className="mt-2 w-full"
+                  >
+                    <option value="detect">
+                      From main&apos;s config
+                      {editingBoard.mergeMethodChosen
+                        ? ""
+                        : editingBoard.mergeMethod
+                          ? ` (${mergeMethodLabels[editingBoard.mergeMethod]})`
+                          : " (not read yet)"}
+                    </option>
+                    {mergeMethods.map((method) => (
+                      <option key={method} value={method}>
+                        {mergeMethodLabels[method]}
+                      </option>
+                    ))}
+                  </Select>
+                  <span className="mt-1 block text-muted-foreground">
+                    The Merge button and automatic merging use this. Topiary
+                    reads it from main on GitHub: .mergify.yml means @mergifyio
+                    queue, a Trunk merge queue config means /trunk merge, and
+                    anything else merges directly. Until it can read main,
+                    nothing merges. Before it pushes to a pull request it
+                    queued, Topiary takes it out of the queue.
+                  </span>
+                </label>
+              )}
               {(editingBoard.integration ?? "local") === "github-pr" && (
                 <label className="mt-4 flex items-start gap-2 text-xs">
                   <input
@@ -4100,9 +4139,9 @@ export function App() {
                   <span>
                     Merge automatically
                     <span className="block text-muted-foreground">
-                      Topiary squash-merges a card&apos;s pull request once the
-                      agent reviewer approved its latest attempt, you ticked
-                      every check it left for you, the head is the commit
+                      Topiary merges a card&apos;s pull request, or queues it,
+                      once the agent reviewer approved its latest attempt, you
+                      ticked every check it left for you, the head is the commit
                       Topiary pushed, GitHub reports no conflict and its checks
                       pass. It pauses while main&apos;s latest commit fails its
                       checks.

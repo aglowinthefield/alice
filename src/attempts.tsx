@@ -12,6 +12,7 @@ import {
   type Run,
 } from "./model.js";
 import { costByKind, runKindLabels } from "./run-kinds.js";
+import { ErrorMessage } from "./error-message.js";
 import { formatCost, usageTitle, type UsageFields } from "./usage.js";
 
 // Cost of one attempt or review. Older attempts without a usage record show "—", never $0.
@@ -330,9 +331,9 @@ export function AttemptList({
                     </div>
                   )}
                   {run.error && (
-                    <p className="px-4 pt-3 text-xs text-destructive">
-                      {run.error}
-                    </p>
+                    <div className="px-4 pt-3 text-xs text-destructive">
+                      <ErrorMessage error={run.error} />
+                    </div>
                   )}
                   <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-words p-4 font-mono text-[11px] leading-5 text-foreground/75">
                     {run.output ||

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Keeps a Topiary checkout run with `npm start` (for example under systemd) up to date with its update channel.
-#   scripts/update.sh          fetch origin/main and the release tags only. The server picks the commit its channel
-#                              follows (the newest v* release tag, or origin/main with TOPIARY_UPDATE_CHANNEL=main),
-#                              shows what it brings in the UI, and installs it when asked, or by itself while no run
-#                              is active. The update timer runs this.
+#   scripts/update.sh          fetch only. On the release channel (the default) it records origin's latest published
+#                              GitHub release (scripts/latest-release.mjs); with TOPIARY_UPDATE_CHANNEL=main it
+#                              fetches origin/main. The server shows what that brings in the UI and installs it when
+#                              asked, or by itself while no run is active. The update timer runs this.
 #   scripts/update.sh install <commit>
 #                              fast-forward main to <commit>, npm install, build the UI into dist-next. The server
 #                              runs this, then drains active runs and exits so the service manager restarts it on the
@@ -17,8 +17,11 @@ cd "$(dirname "$0")/.."
 
 case ${1:-fetch} in
   fetch)
-    # --force: a release tag moved on origin replaces the local one instead of failing the fetch.
-    git fetch -q --force --tags origin main
+    if [ "${TOPIARY_UPDATE_CHANNEL:-release}" = main ]; then
+      git fetch -q origin main
+    else
+      node scripts/latest-release.mjs
+    fi
     ;;
   install)
     target=${2:?Usage: scripts/update.sh install <commit>}

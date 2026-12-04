@@ -116,24 +116,28 @@
                                 "additionalProperties": false
                               }
                             },
-                            "releases": {
-                              "type": "array",
-                              "items": {
-                                "type": "object",
-                                "properties": {
-                                  "tag": {
-                                    "type": "string"
+                            "release": {
+                              "anyOf": [
+                                {
+                                  "type": "object",
+                                  "properties": {
+                                    "tag": {
+                                      "type": "string"
+                                    },
+                                    "notes": {
+                                      "type": "string"
+                                    }
                                   },
-                                  "notes": {
-                                    "type": "string"
-                                  }
+                                  "required": [
+                                    "tag",
+                                    "notes"
+                                  ],
+                                  "additionalProperties": false
                                 },
-                                "required": [
-                                  "tag",
-                                  "notes"
-                                ],
-                                "additionalProperties": false
-                              }
+                                {
+                                  "type": "null"
+                                }
+                              ]
                             },
                             "installing": {
                               "type": "boolean"
@@ -157,7 +161,7 @@
                           "required": [
                             "channel",
                             "commits",
-                            "releases",
+                            "release",
                             "installing",
                             "error",
                             "restart",
@@ -413,24 +417,28 @@
                         "additionalProperties": false
                       }
                     },
-                    "releases": {
-                      "type": "array",
-                      "items": {
-                        "type": "object",
-                        "properties": {
-                          "tag": {
-                            "type": "string"
+                    "release": {
+                      "anyOf": [
+                        {
+                          "type": "object",
+                          "properties": {
+                            "tag": {
+                              "type": "string"
+                            },
+                            "notes": {
+                              "type": "string"
+                            }
                           },
-                          "notes": {
-                            "type": "string"
-                          }
+                          "required": [
+                            "tag",
+                            "notes"
+                          ],
+                          "additionalProperties": false
                         },
-                        "required": [
-                          "tag",
-                          "notes"
-                        ],
-                        "additionalProperties": false
-                      }
+                        {
+                          "type": "null"
+                        }
+                      ]
                     },
                     "installing": {
                       "type": "boolean"
@@ -454,7 +462,7 @@
                   "required": [
                     "channel",
                     "commits",
-                    "releases",
+                    "release",
                     "installing",
                     "error",
                     "restart",

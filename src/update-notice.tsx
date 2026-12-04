@@ -5,9 +5,9 @@ import { Button } from "./components/ui/button.js";
 import { Markdown } from "./markdown-view.js";
 import type { ServerStatus, UpdateState } from "../shared/api.js";
 
-/** Pending updates (shared/api.ts); older servers send none of `restart`, `ui`, `channel` and `releases`. */
-type Updates = Omit<UpdateState, "restart" | "ui" | "channel" | "releases"> &
-  Partial<Pick<UpdateState, "restart" | "ui" | "channel" | "releases">>;
+/** Pending updates (shared/api.ts); older servers send none of `restart`, `ui`, `channel` and `release`. */
+type Updates = Omit<UpdateState, "restart" | "ui" | "channel" | "release"> &
+  Partial<Pick<UpdateState, "restart" | "ui" | "channel" | "release">>;
 /** The server status (shared/api.ts) this notice reads; only the drain fields are on every server version. */
 type Status = Pick<ServerStatus, "draining" | "activeRuns"> &
   Partial<Pick<ServerStatus, "cards" | "version" | "commit" | "date">> & {
@@ -24,10 +24,9 @@ const installHint = (updates: Updates, activeRuns: number) =>
       ? `Restarts after ${runs(activeRuns)} finish.`
       : "Nothing is running, so it restarts right away.";
 
-// On the release channel the notice names the newest release; otherwise it counts the pending commits.
+// On the release channel the notice names the release; otherwise it counts the pending commits.
 const availableText = (updates: Updates) => {
-  const [newest] = updates.releases ?? [];
-  if (newest) return `Topiary ${newest.tag} available`;
+  if (updates.release) return `Topiary ${updates.release.tag} available`;
   const count = updates.commits.length;
   return `${count} update${count === 1 ? "" : "s"} available`;
 };
@@ -65,7 +64,7 @@ function Changelog({
   );
 }
 
-/** What the update brings: each pending release's notes, newest first, or else the pending commits. */
+/** What the update brings: the release's published notes, or else the pending commits. */
 function Pending({
   updates,
   testId,
@@ -75,8 +74,8 @@ function Pending({
   testId: string;
   className?: string;
 }) {
-  const releases = updates.releases ?? [];
-  if (releases.length === 0)
+  const release = updates.release;
+  if (!release)
     return (
       <Changelog
         commits={updates.commits}
@@ -89,18 +88,11 @@ function Pending({
       data-testid={testId}
       className={`overflow-y-auto overscroll-contain ${className ?? ""}`}
     >
-      {releases.map((release) => (
-        <section key={release.tag} className="py-1">
-          <h3 className="font-mono text-xs tabular-nums text-muted-foreground">
-            {release.tag}
-          </h3>
-          {release.notes ? (
-            <Markdown source={release.notes} className="mt-1 leading-6" />
-          ) : (
-            <p className="mt-1 text-muted-foreground">No release notes.</p>
-          )}
-        </section>
-      ))}
+      {release.notes ? (
+        <Markdown source={release.notes} className="py-1 leading-6" />
+      ) : (
+        <p className="py-1 text-muted-foreground">No release notes.</p>
+      )}
     </div>
   );
 }
@@ -270,7 +262,7 @@ export function UpdateNotice({
 }
 
 /**
- * Settings → Updates: the running version and update channel, then the pending releases or commits with the same
+ * Settings → Updates: the running version and update channel, then the pending release or commits with the same
  * install action as the notice.
  */
 export function UpdatesPanel() {
@@ -332,9 +324,7 @@ export function UpdatesPanel() {
           <>
             <dt className="text-muted-foreground">Updates from</dt>
             <dd data-testid="settings-update-channel">
-              {updates.channel === "main"
-                ? "Every commit on main"
-                : "Releases"}
+              {updates.channel === "main" ? "Every commit on main" : "Releases"}
             </dd>
           </>
         )}

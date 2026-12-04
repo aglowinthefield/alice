@@ -71,14 +71,13 @@ test("on the release channel the notice names the release and shows its notes in
   const updates = {
     channel: "release", installing: false, error: null, restart: true, ui: "old1234",
     commits: [{ sha: "abc1234", subject: "Topiary card: Follow release tags" }],
-    releases: [{ tag: "v0.3.0", notes: "### Updates\n\n- A service installs the newest release." }, { tag: "v0.2.1", notes: "" }],
+    release: { tag: "v0.3.0", notes: "### Updates\n\n- A service installs the newest release." },
   };
   const { page, close } = await openApp({ draining: false, activeRuns: 0, cards: [], updates });
   try {
     await page.getByTestId("update-notice-toggle").getByText("Topiary v0.3.0 available").click();
     const notes = page.getByTestId("update-notice-changelog-list");
     await notes.getByText("A service installs the newest release.").waitFor();
-    await notes.getByText("No release notes.").waitFor();
     assert.equal(await notes.getByText("Follow release tags").count(), 0);
   } finally { await close(); }
 });

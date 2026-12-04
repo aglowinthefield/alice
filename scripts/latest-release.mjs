@@ -37,6 +37,23 @@ function hasRef() {
   }
 }
 
+/** Forgets the recorded release, so the server offers none. */
+function forget(file) {
+  rmSync(file, { force: true });
+  if (hasRef()) git("update-ref", "-d", ref);
+}
+
+/** The object origin's tag `tag` names now, or null when origin has no such tag. */
+function remoteTag(tag) {
+  try {
+    return git("ls-remote", "--exit-code", "origin", `refs/tags/${tag}`).split("\t")[0];
+  } catch (error) {
+    if (error.status === 2) return null;
+    throw error;
+  }
+}
+
+/** Records the latest published release and returns it, or returns why there is none. */
 async function record() {
   let url = "";
   try {
@@ -53,28 +70,33 @@ async function record() {
   const response = await fetch(`${api}/repos/${repo}/releases/latest`, {
     headers: { Accept: "application/vnd.github+json", "User-Agent": "topiary-update", ...(previous?.etag ? { "If-None-Match": previous.etag } : {}) },
   });
-  if (response.status === 304 && previous) return previous;
-  if (response.status === 404) {
-    rmSync(file, { force: true });
-    if (hasRef()) git("update-ref", "-d", ref);
-    return null;
+  let release;
+  if (response.status === 304 && previous) release = { tag: previous.tag, notes: previous.notes, etag: previous.etag };
+  else if (response.status === 404) {
+    forget(file);
+    return "origin has no published release yet.";
+  } else if (!response.ok) fail(`GitHub answered ${response.status} for the latest release of ${repo}: ${(await response.text()).slice(0, 300)}`);
+  else {
+    const body = await response.json();
+    release = { tag: body.tag_name, notes: typeof body.body === "string" ? body.body.replace(/\r\n/g, "\n").trim() : "", etag: response.headers.get("etag") };
   }
-  if (!response.ok) fail(`GitHub answered ${response.status} for the latest release of ${repo}: ${(await response.text()).slice(0, 300)}`);
-  const release = await response.json();
-  const tag = release.tag_name;
   try {
-    git("check-ref-format", `refs/tags/${tag}`);
+    git("check-ref-format", `refs/tags/${release.tag}`);
   } catch {
-    fail(`GitHub named a tag Git can't use: ${tag}`);
+    fail(`GitHub named a tag Git can't use: ${release.tag}`);
   }
-  // The commit the tag on origin points at, whatever a local tag of the same name says.
-  git("fetch", "-q", "--no-tags", "origin", `+refs/tags/${tag}:${ref}`);
-  const state = {
-    tag,
-    commit: git("rev-parse", `${ref}^{commit}`),
-    notes: typeof release.body === "string" ? release.body.replace(/\r\n/g, "\n").trim() : "",
-    etag: response.headers.get("etag"),
-  };
+  // The ETag only says the release's name and notes are unchanged. The commit comes from origin's tag on every check,
+  // whatever a local tag of the same name says, so a tag that moved or went away never leaves the old commit on offer.
+  const object = remoteTag(release.tag);
+  if (!object) {
+    forget(file);
+    return `origin has no tag ${release.tag} for its latest published release.`;
+  }
+  if (!hasRef() || git("rev-parse", ref) !== object) {
+    forget(file); // A failed fetch then leaves no release rather than the old one.
+    git("fetch", "-q", "--no-tags", "origin", `+refs/tags/${release.tag}:${ref}`);
+  }
+  const state = { tag: release.tag, commit: git("rev-parse", `${ref}^{commit}`), notes: release.notes, etag: release.etag };
   writeFileSync(file, `${JSON.stringify(state, null, 2)}\n`);
   return state;
 }
@@ -82,9 +104,9 @@ async function record() {
 const command = process.argv[2] ?? "fetch";
 if (command !== "fetch" && command !== "checkout") fail("usage: node scripts/latest-release.mjs [fetch|checkout]");
 const release = await record();
-if (!release) {
-  if (command === "checkout") fail("origin has no published release yet. To run main instead, skip this step and set TOPIARY_UPDATE_CHANNEL=main.");
-  console.log("No published release.");
+if (typeof release === "string") {
+  if (command === "checkout") fail(`${release} To run main instead, skip this step (see the README).`);
+  console.log(release);
   process.exit(0);
 }
 const short = `${release.tag} (${release.commit.slice(0, 7)})`;
@@ -93,6 +115,8 @@ if (command === "fetch") {
   process.exit(0);
 }
 if (git("rev-parse", "--abbrev-ref", "HEAD") !== "main") fail("check out main first: updates install only on main.");
+// reset --keep can drop staged content even where the file is the same in both commits, so any change stops it.
+if (git("status", "--porcelain", "--untracked-files=no")) fail("the checkout has uncommitted changes. Commit or stash them, then run this again.");
 if (git("rev-list", "--count", "refs/remotes/origin/main..HEAD") !== "0") fail("main has commits origin/main lacks, so moving it to the release would leave them behind.");
 git("reset", "-q", "--keep", release.commit);
 console.log(`main is at the latest release, ${short}.`);

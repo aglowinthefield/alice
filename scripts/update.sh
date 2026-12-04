@@ -31,6 +31,8 @@ case ${1:-fetch} in
     npm install --no-audit --no-fund
     rm -rf dist-next dist-next.partial
     npx vite build --outDir dist-next.partial --emptyOutDir
+    # The server reads this to tell which commit the UI it serves was built from (server/updates.ts).
+    git rev-parse HEAD > dist-next.partial/.build-commit
     mv dist-next.partial dist-next
     ;;
   *) echo "Usage: scripts/update.sh [fetch|install <commit>]" >&2; exit 2 ;;

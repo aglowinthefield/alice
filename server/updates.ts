@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { execFileSync } from "./blocking.js";
-import { cpSync, existsSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
+import { cpSync, existsSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 
 // Updates for a hosted Topiary checkout. A timer runs scripts/update.sh, which on the release channel (the default)
@@ -42,7 +42,8 @@ export class Updates {
   private restart = false;
   // The commit the server process started on: its code. Changes since then decide whether an install restarts.
   private serverHead: string | null;
-  // The commit the installed code is at: serverHead, or later after UI-only installs. Local merges move HEAD past it.
+  // The commit the installed build is at: the one the served UI was built from, or serverHead when that is unknown.
+  // It trails HEAD after local merges, and after an install that fast-forwarded but failed to build.
   private installedHead: string | null;
   // Files the running server loads, read once at startup.
   private serverFiles: Set<string>;
@@ -58,7 +59,8 @@ export class Updates {
     private onInstalled: () => void,
     private onUiInstalled: () => void = () => promoteStagedUi(root, { keepOldAssets: true }),
   ) {
-    this.serverHead = this.installedHead = this.revParse("updates.constructor.rev-parse", "HEAD");
+    this.serverHead = this.revParse("updates.constructor.rev-parse", "HEAD");
+    this.installedHead = this.builtCommit();
     this.serverFiles = serverModules(root);
     try { this.releaseFile = this.git("updates.constructor.git-path", "rev-parse", "--path-format=absolute", "--git-path", "topiary-release.json"); } catch { this.releaseFile = null; }
   }
@@ -155,7 +157,7 @@ export class Updates {
       console.error(`UI update failed: ${this.error}`);
       return;
     }
-    this.installedHead = this.revParse("updates.run.rev-parse", "HEAD");
+    this.installedHead = this.builtCommit();
     this.installing = false;
     console.log(`Installed UI-only update (${count}); no restart needed.`);
     this.refresh();
@@ -194,6 +196,25 @@ export class Updates {
     const { tag, commit, notes } = JSON.parse(readFileSync(this.releaseFile, "utf8"));
     const found = typeof tag === "string" && typeof commit === "string" ? this.revParse("updates.latestRelease.rev-parse", `${commit}^{commit}`) : null;
     return found ? { tag, commit: found, notes: typeof notes === "string" ? notes : "" } : null;
+  }
+
+  /**
+   * The commit the served UI was built from: scripts/update.sh install writes it to `.build-commit` in the build. A UI
+   * built another way (by hand, or by `topiary service install`) has none when the server first starts on it, and is
+   * taken to be built from HEAD. That is recorded in the build, so an install that later fast-forwards main but fails
+   * to build doesn't pass for installed after a restart.
+   */
+  private builtCommit(): string | null {
+    const file = join(this.root, "dist", ".build-commit");
+    let stamp = "";
+    try { stamp = readFileSync(file, "utf8").trim(); } catch { /* no stamp yet */ }
+    const built = stamp && this.revParse("updates.builtCommit.rev-parse-stamp", `${stamp}^{commit}`);
+    if (built) return built;
+    const head = this.revParse("updates.builtCommit.rev-parse-head", "HEAD");
+    if (head && existsSync(join(this.root, "dist"))) {
+      try { writeFileSync(file, `${head}\n`); } catch (error) { console.warn(`Could not record the UI build's commit: ${error instanceof Error ? error.message : error}`); }
+    }
+    return head;
   }
 
   /** Whether `commit` contains `ancestor`. */

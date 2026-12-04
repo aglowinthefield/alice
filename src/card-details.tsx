@@ -43,6 +43,7 @@ import {
 import { parsePlan } from "./plan.js";
 import { MergeConflictPanel, ReviewPanel } from "./review.js";
 import { PullRequestDialog } from "./pr-dialog.js";
+import { ErrorMessage } from "./error-message.js";
 import { CloseCardDialog } from "./close-card.js";
 import {
   PRIORITY_MAX,
@@ -544,7 +545,7 @@ export function CardDetails({
               ? "left-0 top-[var(--titlebar-h)] h-[calc(100dvh_-_var(--titlebar-h))] max-h-[calc(100dvh_-_var(--titlebar-h))] w-screen translate-0 rounded-none"
               : side
                 ? "right-0 left-auto top-[var(--titlebar-h)] h-[calc(100dvh_-_var(--titlebar-h))] max-h-[calc(100dvh_-_var(--titlebar-h))] w-screen translate-0 rounded-none lg:w-[min(var(--card-width),95vw)] origin-right"
-                : "w-[min(94vw,750px)]"
+                : "h-[90vh] w-[min(94vw,750px)]"
           }
         >
           {side && !expandedDetails && (
@@ -1108,7 +1109,9 @@ export function CardDetails({
                           ? "Provider request failed"
                           : "Run failed")}
                     </strong>
-                    <p className="mt-1 text-status-danger">{runs[0].error}</p>
+                    <div className="mt-1 text-status-danger">
+                      <ErrorMessage error={runs[0].error} />
+                    </div>
                     <p className="mt-2 text-xs text-ink-muted">
                       Inspect the latest attempt and its worktree below before
                       you retry. Topiary merged no changes from this run.
@@ -1935,11 +1938,8 @@ function PullRequestLink({
           ` \u00b7 sent back for CI ${card.ciReworks} time${card.ciReworks === 1 ? "" : "s"}`}
       </div>
       {card.prError && (
-        <div
-          role="status"
-          className="mt-1 whitespace-pre-wrap text-destructive"
-        >
-          {card.prError}
+        <div role="status" className="mt-1 text-destructive">
+          <ErrorMessage error={card.prError} />
         </div>
       )}
       <form
@@ -2354,6 +2354,10 @@ function RunReport({
               </h4>
               {"error" in plan ? (
                 <p className="mt-2 text-sm text-destructive">{plan.error}</p>
+              ) : !plan.subtasks.length ? (
+                <p className="mt-2 text-sm text-muted-foreground">
+                  No subtasks: the plan needs no new cards.
+                </p>
               ) : (
                 <>
                   <ol className="mt-2 list-decimal space-y-1 pl-5 text-sm">

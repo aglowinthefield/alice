@@ -11,7 +11,7 @@ import { Board } from "../server/board.js";
 import { Integration } from "../server/integration.js";
 import { agentApproved, approveInOrder } from "../shared/card-state.js";
 import { AutoReview, personaPaths, promptDiff, reviewerPrompt, reviewerVerdict, sinceInstruction } from "../server/auto-review.js";
-import { RunLimitError, StaleChecklistError } from "../server/board.js";
+import { DrainingError, RunLimitError, StaleChecklistError } from "../server/board.js";
 import { AutoPickup } from "../server/auto-pickup.js";
 import { cardHistory } from "../server/card-history.js";
 import { renderMetrics } from "../server/metrics.js";
@@ -1047,6 +1047,24 @@ test("a reviewer's send-back at the run limit waits for a free slot instead of l
     full = false;
     new AutoPickup(item.board, worker).tick();
     assert.deepEqual(started, [current.card.id]);
+  } finally { item.close(); }
+});
+
+test("a reviewer's send-back during a restart drain waits for the next server instead of landing in Review for a person", async () => {
+  const item = fixture(requestChanges);
+  try {
+    pullRequestBoard(item);
+    await new Promise(resolve => setTimeout(resolve, 5));
+    const current = item.reviewedCard();
+    await new AutoReview(item.board, new Integration(item.board, item.data), join(item.dir, "fake-pi"), () => { throw new DrainingError("restarting"); }).tick();
+    assert.equal(item.board.getCard(current.card.id)!.reviewWait, "rerun_queued");
+    assert.equal(item.board.listAutoPullRequestCandidates().length, 0, "no pull request opens with the findings");
+    assert.equal(item.board.autoReviewHandoff(current.run.id) ?? "", "", "nothing is handed to a person");
+    // The queued start lives in the database, so the next server's AutoPickup starts it with the reviewer's changes.
+    const started: string[] = [];
+    new AutoPickup(item.board, { start: (card: { id: string }) => { started.push(card.id); } } as unknown as Worker).tick();
+    assert.deepEqual(started, [current.card.id]);
+    assert.equal(item.board.getReviewerChanges(current.run.id).length, 1);
   } finally { item.close(); }
 });
 

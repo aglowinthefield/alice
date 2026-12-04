@@ -80,6 +80,7 @@ import {
   reviewDiff,
   reviewFingerprint,
   runningItem,
+  runningView,
   serverStatus,
   settings,
   stagedUpload,
@@ -217,6 +218,7 @@ export const api = {
   "POST /api/boards": { body: repoPath, responses: { 201: repoBoard } },
   "GET /api/cards": { responses: { 200: z.array(card) } },
   "GET /api/running": { responses: { 200: z.array(runningItem) } },
+  "GET /api/running/view": { responses: { 200: runningView } },
   "GET /api/stats": {
     query: {
       days: z
@@ -275,15 +277,6 @@ export const api = {
   },
   "GET /api/boards/:board/conflicts": {
     responses: { 200: z.array(mergeFailure) },
-  },
-  "POST /api/boards/:board/conflict-hotspots/dismiss": {
-    body: z.object({
-      file: z
-        .string(rule("file must name the conflicting file"))
-        .min(1, rule("file must name the conflicting file"))
-        .max(4096, rule("file must name the conflicting file")),
-    }),
-    responses: { 200: ok },
   },
   "POST /api/boards/:board/resolve-create": {
     body: resolveCreate,

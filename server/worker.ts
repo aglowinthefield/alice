@@ -7,7 +7,7 @@ import { basename, dirname, join } from "node:path";
 import { initialPiStreamState, INVALID_STREAM, reducePiLine, stuckTool, type LiveActivity, type PiEffect } from "./pi-events.js";
 import { piModelArgs, type AgentPhase } from "../shared/agent-models.js";
 import { attachmentsPrompt, evidencePrompt } from "./attachments.js";
-import { Board, RunLimitError, type Card, type CiFeedbackSource, type Run } from "./board.js";
+import { Board, DrainingError, RunLimitError, type Card, type CiFeedbackSource, type Run } from "./board.js";
 import { classifyProviderFailure, describeProviderFailure, type ProviderFailureKind } from "./provider-failure.js";
 import { isRunTimeout } from "./failure-summary.js";
 import { runCostExceeded } from "./repo-limits.js";
@@ -161,8 +161,6 @@ const MANUAL_STOP = "manual stop";
 const piShim = join(import.meta.dirname, "pi-shim.mjs");
 /** How often a run's event log and exit are checked besides when the log changes. */
 const FOLLOW_MS = 500;
-/** How much of a reattached run's replayed text is kept to restore the transcript tail the board held back. */
-const HELD_TAIL_MAX = 10_000;
 /** Most of a run's event log read in one go before the server yields to other work. */
 const READ_BATCH = 1 << 20;
 /** The transient systemd scope a run's shim starts in under a systemd user service. */
@@ -348,7 +346,7 @@ export class Worker {
    * Every attempt but a conflict repair starts on current main; see `catchUp`.
    */
   start(card: Card, startedBy: "manual" | "auto" = "manual", why = "", recoverFrom?: Run, byPerson = false): Run {
-    if (this.draining) throw new Error("Topiary is waiting for active runs to finish before restarting to load code changes; start this run after the restart");
+    if (this.draining) throw new DrainingError("Topiary is waiting for active runs to finish before restarting to load code changes; start this run after the restart");
     if (card.status === "triage") throw new Error("Move this card to Ready before starting a run");
     // Validate the workspace before claiming. Never run an agent in the app's own directory by default.
     const root = git("worker.start.repo-root", card.repo, "rev-parse", "--show-toplevel");
@@ -921,8 +919,10 @@ export class Worker {
       return read.length > 0 && start + read.length < end;
     };
     // A reattached run first rebuilds what the board already holds, without applying any of it again: the stream
-    // state, the live activity and the transcript tail the board held back.
+    // state, the live activity and the transcript tail the board held back. Only that tail's `heldOutput` characters are
+    // kept, however long: the text before them is already in the transcript.
     let replaying = !launched, replayedText = "";
+    const heldLength = run.heldOutput;
     const replayLine = (line: string) => {
       const result = reducePiLine(stream, line, { now: Date.now(), worktree, redact });
       stream = result.state;
@@ -930,7 +930,7 @@ export class Worker {
         if (effect.type === "live") this.live.set(run.id, effect.activity);
         // The raw tail, not this server's idea of what might start a secret: the board held back as much of it as the
         // last server's secrets called for (`heldOutput`), and this server may know fewer.
-        if (effect.type === "append") replayedText = (replayedText + effect.text).slice(-HELD_TAIL_MAX);
+        if (effect.type === "append" && heldLength) replayedText = (replayedText + effect.text).slice(-heldLength);
       }
     };
     const applyLine = (line: string) => {

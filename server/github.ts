@@ -6,6 +6,7 @@ import { join } from "node:path";
 import type { AutoReviewJob, Board, Card, RepoBoard, Run } from "./board.js";
 import { githubRepo, parsePullRequestUrl } from "./github-url.js";
 import { githubMarkdown } from "./github-markdown.js";
+import { adviseOnFirstLine } from "./failure-summary.js";
 import { conflictRepairRefusal, loopGuards } from "./repo-limits.js";
 import { redact } from "./secrets.js";
 import { moveRootMain, pendingRootMove } from "./root-main.js";
@@ -1497,7 +1498,7 @@ export class GitHubSync {
       await this.autoApprove(card);
       return true;
     } catch (error) {
-      this.board.recordPullRequestError(card.id, `Topiary could not push the CI fix: ${error instanceof Error ? error.message : String(error)}. Review it and Approve to push it yourself.`);
+      this.board.recordPullRequestError(card.id, adviseOnFirstLine(`Topiary could not push the CI fix: ${error instanceof Error ? error.message : String(error)}`, "Review it and Approve to push it yourself."));
       return true;
     }
   }

@@ -2,7 +2,7 @@ import type { ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { execFileSync } from "./blocking.js";
 import { killTree, spawnTree } from "./platform.js";
-import { Board, RunLimitError, type Attachment, type AutoReviewJob, type Card, type RepoBoard, type Run, type VerdictContext } from "./board.js";
+import { Board, DrainingError, RunLimitError, type Attachment, type AutoReviewJob, type Card, type RepoBoard, type Run, type VerdictContext } from "./board.js";
 import { agentsInStream, settledReply, usageInStream } from "./agent.js";
 import { piModelArgs } from "../shared/agent-models.js";
 import { criteriaWords } from "../shared/criteria.js";
@@ -548,11 +548,13 @@ export class AutoReview {
         try { this.sendBack(latest); console.log(`Auto-review sent card ${card.id} back to its implementer`); }
         catch (error) {
           const message = error instanceof Error ? error.message : String(error);
-          // At the run limit the attempt waits for a slot. The run keeps the reviewer's changes, so the worker hands
-          // them to the attempt AutoPickup starts once a run finishes.
-          if (error instanceof RunLimitError) {
+          // At the run limit or during a restart drain the attempt waits in the queue, which the database keeps across
+          // the restart. The run keeps the reviewer's changes, so the worker hands them to the attempt AutoPickup starts.
+          if (error instanceof RunLimitError || error instanceof DrainingError) {
             this.board.queueStart(card.id, { why: sendBackReason });
-            this.board.noteCard(card.id, `The agent reviewer sent this back while the board is at its run limit (${message}); the new attempt starts when a run finishes.`);
+            this.board.noteCard(card.id, error instanceof RunLimitError
+              ? `The agent reviewer sent this back while the board is at its run limit (${message}); the new attempt starts when a run finishes.`
+              : "The agent reviewer sent this back while Topiary was restarting to load code changes; the new attempt starts after the restart.");
             console.log(`Auto-review queued card ${card.id} to go back to its implementer when a run slot frees`);
             return;
           }

@@ -152,14 +152,18 @@ function workerFixture(stderr: string) {
   const churn = () => buildStats(board.statsInput({ churn: true }), { days: null, repo: null }).churn[0];
   // The shim can add diagnostics before Pi's stderr. Both lines must still be in stderr, outside the worker's reason.
   const assertStderr = (error: string | null) => assert.deepEqual(error?.split("; stderr: ")[1]?.split("\n").slice(-2), ["fixture diagnostic", stderr]);
-  return { board, worker, card, marker, churn, assertStderr, cleanup: () => { board.close(); rmSync(dir, { recursive: true, force: true }); } };
+  return { board, worker, card, marker, dataDir: join(dir, "data"), churn, assertStderr, cleanup: () => { board.close(); rmSync(dir, { recursive: true, force: true }); } };
 }
 
 test("a run killed at the run timeout counts as a timeout, though its stderr names a provider error", async () => {
   const f = workerFixture("overloaded [rate-limit: The provider is rate limiting requests]; Pi exited (0); settled");
   try {
-    f.worker.timing = { runTimeoutMs: 1500, wrapUpLeadMs: 500 };
+    f.worker.timing = { runTimeoutMs: 60 * 60_000, wrapUpLeadMs: 5 * 60_000 };
     const run = f.worker.start(f.board.getCard(f.card.id)!);
+    // At its deadline the run's shim records the timeout as the run's stop reason and stops Pi. The test records it
+    // once Pi has written its stderr, so a slow start (seconds on a Windows runner) cannot reach the deadline first.
+    await waitFor(() => existsSync(f.marker));
+    writeFileSync(join(f.dataDir, "runs", run.id, "stop-reason"), "60-minute run timeout", { flag: "wx" });
     await waitFor(() => f.board.getRun(run.id)?.status !== "running");
     const finished = f.board.getRun(run.id)!;
     f.assertStderr(finished.error);

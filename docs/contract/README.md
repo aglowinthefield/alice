@@ -12,3 +12,5 @@ How Topiary fills it:
 - `verdict` is the agent reviewer's latest verdict and reason. Its `criteria` list is empty, since Topiary's reviewer doesn't judge each criterion yet, and `findings` holds only the requested changes that are already contract findings. Reviews from before Topiary saved the verdict get the one their record proves (see `server/migrations/20261205T0038-review-verdict.ts`); when it can't tell, such as an approval that then failed with an error, the review counts as having no verdict.
 - `mergedSha` is the commit that brought the card into main: Topiary's merge on a local board, or the pull request's merge commit.
 - `prUrl` is the card's pull request, when it has one.
+
+Each change in an agent reviewer's `request_changes` verdict is a Verdict `findings` item. `shared/findings.ts` checks reviewer output against that item, and `tests/review-findings.test.ts` checks the parser against `verdict.schema.json` and the fixtures.

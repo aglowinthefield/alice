@@ -46,7 +46,9 @@ test("after the upgrade, reviews from before it report the verdict their row pro
       const run = board.claim(card.id);
       board.finish(run.id, "review");
       board.sqlite.prepare("INSERT INTO auto_review_jobs(cardId, runId, state, startedAt) VALUES (?, ?, 'running', ?)").run(card.id, run.id, new Date().toISOString());
-      board.finishAutoReview(run.id, state, details, "", marks.changes, marks.handoff ?? "", { approvedTree: marks.approvedTree ?? "", noVerdict: marks.noVerdict });
+      board.finishAutoReview(run.id, state, details, "", undefined, marks.handoff ?? "", { approvedTree: marks.approvedTree ?? "", noVerdict: marks.noVerdict });
+      // The old `{path, comment}` shape, which finishAutoReview no longer writes.
+      if (marks.changes) board.sqlite.prepare("UPDATE auto_review_jobs SET changes=? WHERE runId=?").run(JSON.stringify(marks.changes), run.id);
       if (marks.requests) board.sqlite.prepare("UPDATE auto_review_jobs SET requests=? WHERE runId=?").run(marks.requests, run.id);
       expected[key] = verdict;
       return run.id;

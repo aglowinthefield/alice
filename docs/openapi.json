@@ -8732,6 +8732,9 @@
                   "tool": {
                     "type": "string"
                   },
+                  "detail": {
+                    "type": "string"
+                  },
                   "turn": {
                     "type": "number"
                   },
@@ -8741,6 +8744,7 @@
                 },
                 "required": [
                   "tool",
+                  "detail",
                   "turn",
                   "since"
                 ],

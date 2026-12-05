@@ -418,7 +418,7 @@ test("the reviewer's follow-ups are kept on its job, after the report's in the c
     board.finish(run.id, "review");
     board.beginAutoReview(card.id, run.id);
     const suggestion = { title: "Audit enums", body: "Check every enum", key: `follow-up:${run.id}:1` };
-    board.finishAutoReview(run.id, "approved", "AC1 met; AC2 met", "", undefined, "", { verdict: { reviewed: { base: "b", tree: "t" }, followUps: [suggestion], followUpsIssued: 2 } });
+    board.finishAutoReview(run.id, "approved", "AC1 met; AC2 met", "", undefined, "", { verdict: { verdict: "approve", reason: "AC1 met; AC2 met", reviewed: { base: "b", tree: "t" }, followUps: [suggestion], followUpsIssued: 2 } });
     const job = board.getAutoReviewJob(run.id)!;
     assert.deepEqual(reviewerFollowUps(job.followUps), [suggestion]);
     assert.equal(job.followUpsIssued, 2);
@@ -429,7 +429,7 @@ test("the reviewer's follow-ups are kept on its job, after the report's in the c
     board.requeueAutoReview(card.id, run.id);
     board.beginAutoReview(card.id, run.id);
     assert.deepEqual(reviewerFollowUps(board.getAutoReviewJob(run.id)!.followUps), [suggestion], "a review in progress leaves the last verdict's");
-    board.finishAutoReview(run.id, "approved", "AC1 met; AC2 met", "", undefined, "", { verdict: { reviewed: { base: "b", tree: "t2" }, followUpsIssued: 1 } });
+    board.finishAutoReview(run.id, "approved", "AC1 met; AC2 met", "", undefined, "", { verdict: { verdict: "approve", reason: "AC1 met; AC2 met", reviewed: { base: "b", tree: "t2" }, followUpsIssued: 1 } });
     assert.equal(board.getAutoReviewJob(run.id)!.followUps, "", "a verdict with none replaces them");
     assert.equal(board.getAutoReviewJob(run.id)!.followUpsIssued, 2, "the count of issued indexes never goes down");
   } finally {
@@ -443,7 +443,7 @@ test("a verdict whose context cannot be stored does not publish approval", () =>
   const { board, card, run } = item;
   board.beginAutoReview(card.id, run.id);
   board.sqlite.exec("CREATE TRIGGER refuse_context BEFORE UPDATE OF requests ON auto_review_jobs BEGIN SELECT RAISE(ABORT, 'context refused'); END");
-  assert.throws(() => board.finishAutoReview(run.id, "approved", "done", "", undefined, "", { approvedTree: "tree", verdict: { reviewed: { base: "base", tree: "tree" } } }), /context refused/);
+  assert.throws(() => board.finishAutoReview(run.id, "approved", "done", "", undefined, "", { approvedTree: "tree", verdict: { verdict: "approve", reason: "done", reviewed: { base: "base", tree: "tree" } } }), /context refused/);
   const job = board.getAutoReviewJob(run.id)!;
   assert.deepEqual([job.state, job.approvedTree, job.finishedAt], ["running", "", null]);
 }));

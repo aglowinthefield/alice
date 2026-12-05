@@ -83,7 +83,9 @@ test("cancelling a test process stops a server that never reports readiness", as
   const control = createServer((socket) => {
     sockets.add(socket);
     // Windows resets the connection of a process that is ended, which arrives as ECONNRESET before the close.
-    socket.on("error", () => {});
+    socket.on("error", (error: NodeJS.ErrnoException) => {
+      if (error.code !== "ECONNRESET") throw error;
+    });
     socket.on("close", () => sockets.delete(socket));
     socket.once("data", (chunk) => {
       const message = JSON.parse(chunk.toString()) as {

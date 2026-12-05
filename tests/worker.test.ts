@@ -426,7 +426,9 @@ test("an agent run is given 60 minutes from its start, wrap-up 10 minutes before
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-async function waitFor(predicate: () => boolean, timeoutMs = 5000) {
+// A deadline, not a wait: a run reaches Review well inside it. On a Windows runner each run starts PowerShell for its
+// job and a shim, so 5 s was too little for a run that first brings its card up to date.
+async function waitFor(predicate: () => boolean, timeoutMs = 30_000) {
   const end = Date.now() + timeoutMs;
   while (!predicate()) {
     if (Date.now() > end) throw new Error("Worker did not finish");
@@ -1449,7 +1451,9 @@ for (const behaviour of ["append-untracked", "rewrite-tracked"] as const) {
     const f = stuckFixture(behaviour, 40);
     try {
       const run = f.worker.start(f.board.getCard(f.card.id)!);
-      await waitFor(() => f.board.getRun(run.id)?.status !== "running", 15_000);
+      // Each turn waits for Topiary to count the one before, which on a Windows runner takes up to Topiary's half-second
+      // poll of the event log: 40 turns took about 20 s there.
+      await waitFor(() => f.board.getRun(run.id)?.status !== "running", 60_000);
       const finished = f.board.getRun(run.id)!;
       assert.equal(finished.status, "review", finished.error ?? "");
       assert.ok(finished.turns >= 40, `ran ${finished.turns} turns`);

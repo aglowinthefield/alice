@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { execFileSync } from "./blocking.js";
 import { commitIdentityArgs } from "./git-identity.js";
-import { killTree, spawnTree } from "./platform.js";
+import { killTree, spawnHelper } from "./platform.js";
 import { redactedTail } from "./secrets.js";
 
 // Bringing a card worktree up to date with main, keeping its uncommitted work uncommitted. Planning runs Git
@@ -24,10 +24,10 @@ type Result = { code: number | null; stdout: string; stderr: string };
 /** No single step of a catch-up takes longer than this, so a hung merge driver cannot hold an attempt or a review for ever. */
 const stepTimeoutMs = 10 * 60_000;
 
-/** Runs a program in its own process group and resolves with its exit code and output. A timeout ends the whole group. */
+/** Runs a program as a `spawnHelper` and resolves with its exit code and output. A timeout ends what it started too. */
 export function runProcess(bin: string, args: string[], { cwd, env, onSpawn }: { cwd: string; env?: NodeJS.ProcessEnv; onSpawn?: OnSpawn }): Promise<Result> {
   return new Promise((resolve, reject) => {
-    const child = spawnTree(bin, args, { cwd, env: env ?? process.env, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawnHelper(bin, args, { cwd, env: env ?? process.env, stdio: ["ignore", "pipe", "pipe"] });
     onSpawn?.(child);
     let stdout = "", stderr = "", timedOut = false;
     const timer = setTimeout(() => {

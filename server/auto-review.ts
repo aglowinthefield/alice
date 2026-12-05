@@ -1,7 +1,7 @@
 import type { ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { execFileSync } from "./blocking.js";
-import { killTree, spawnTree } from "./platform.js";
+import { killTree, spawnHelper, spawnTree } from "./platform.js";
 import { Board, DrainingError, RunLimitError, type Attachment, type AutoReviewJob, type Card, type RepoBoard, type Run, type VerdictContext } from "./board.js";
 import { agentsInStream, settledReply, usageInStream } from "./agent.js";
 import { piModelArgs } from "../shared/agent-models.js";
@@ -60,11 +60,11 @@ const replayTimeoutMs = 60_000;
 
 /**
  * `then`'s card changes replayed onto `now`'s base, as a tree, or null when they conflict, Git fails, or it takes longer
- * than `timeoutMs`. Git runs through `spawnTree` so a timeout stops any merge driver it started too.
+ * than `timeoutMs`. Git runs through `spawnHelper` so a timeout stops any merge driver it started too.
  */
 function replay(cwd: string, then: ReviewedWork, now: ReviewedWork, timeoutMs: number): Promise<string | null> {
   return new Promise(resolve => {
-    const child = spawnTree("git", ["-C", cwd, "merge-tree", "--write-tree", `--merge-base=${then.base}`, now.base, then.tree], { stdio: ["ignore", "pipe", "ignore"] });
+    const child = spawnHelper("git", ["-C", cwd, "merge-tree", "--write-tree", `--merge-base=${then.base}`, now.base, then.tree], { stdio: ["ignore", "pipe", "ignore"] });
     let out = "";
     const done = (tree: string | null) => { clearTimeout(timer); resolve(tree); };
     const timer = setTimeout(() => {

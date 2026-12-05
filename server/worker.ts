@@ -959,18 +959,23 @@ export class Worker {
       });
     };
 
-    let ended!: () => void, closed = false, shimExited = false, reading = false, livenessDue = true, unreadable = false;
+    let ended!: () => void, closed = false, shimExited = false, reading = false, livenessDue = true, unreadable = false, backstop: NodeJS.Timeout | undefined;
     // A reattached shim is known only by pid, so each check also compares its start time: a pid reused after the shim
     // exited is never mistaken for the run.
     const shimAlive = () => child ? !shimExited : sameProcess(run.pid, run.pidStart);
     const owned: Owned = {
       // `terminate` records the reason in the run's `stop-reason` file, which the shim watches for: it then ends Pi's
-      // process group, SIGTERM first and SIGKILL after the grace period. On Windows the whole tree goes at once.
-      stop: () => process.platform === "win32" ? !!child && killTree(child) : shimAlive(),
+      // process group, SIGTERM first and SIGKILL after the grace period. On Windows the shim ends Pi at once, keeps the
+      // last of its stderr and exits, and its launcher's job then ends whatever Pi started. Ending the job straight away
+      // would lose that stderr, so it is only the backstop for a shim that has not exited by the end of its grace period.
+      stop: () => {
+        if (!shimAlive()) return false;
+        if (process.platform === "win32" && child && !backstop) backstop = setTimeout(() => { if (!shimExited) killTree(child); }, spec.graceMs + 5000);
+        return true;
+      },
       ended: new Promise(resolve => { ended = resolve; }),
     };
-    // The shim enforces the deadline and sends the wrap-up itself; these do it too, so the transcript says so at once
-    // and Windows, where the shim stops only Pi, ends the whole tree.
+    // The shim enforces the deadline and sends the wrap-up itself; these do it too, so the transcript says so at once.
     // Once Pi has exited (the shim writes pi-exit.json then), neither applies, however long the shim takes to clean up.
     const piExited = () => !!this.record(run.id, "pi-exit");
     const timer = setTimeout(() => { if (!piExited()) this.terminate(run.id, timeoutLabel); }, Math.max(0, deadline - Date.now()));
@@ -985,7 +990,7 @@ export class Worker {
       // Once: a failure while finishing (the board gone, say) can reach here again.
       if (closed) return;
       closed = true;
-      clearInterval(poll); clearTimeout(timer); clearTimeout(wrapUpTimer); watcher?.close(); closeSync(log);
+      clearInterval(poll); clearTimeout(timer); clearTimeout(wrapUpTimer); clearTimeout(backstop); watcher?.close(); closeSync(log);
       this.live.delete(run.id);
       this.release(run.id, owned);
       ended();
@@ -1024,8 +1029,8 @@ export class Worker {
         livenessDue = false;
         if (shimAlive()) return;
         if (readExit()) return check();
-        // The shim died without recording Pi's exit. On Windows, where stopping a run ends its whole tree, that is the
-        // stop; elsewhere whatever is left of Pi is ended before the run counts as over.
+        // The shim died without recording Pi's exit. On Windows, where its job ends the whole tree with it, that was the
+        // stop's backstop; elsewhere whatever is left of Pi is ended before the run counts as over.
         if (process.platform !== "win32" && reap()) return;
         close(null);
       } catch (error) {
@@ -1065,7 +1070,7 @@ export class Worker {
         if (foundDead || !launched || uncertain) { this.board.interruptRun(run.id, uncertain); removeDir(); return; }
       }
       if (exit?.error !== undefined) { this.board.finish(run.id, "failed", `Pi could not start: ${exit.error}`); removeDir(); return; }
-      // On Windows a stopped run's shim goes with Pi's tree, so the shim's exit stands in for Pi's.
+      // On Windows a shim the stop's backstop ended went with Pi's tree, so the shim's exit stands in for Pi's.
       const lost = !exit && process.platform !== "win32";
       // A lost exit's code and signal are the shim's, not Pi's, so none is reported.
       const code = exit ? exit.code ?? null : lost ? null : child?.exitCode ?? null, signal = exit ? exit.signal ?? null : lost ? null : child?.signalCode ?? null;

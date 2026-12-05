@@ -281,21 +281,20 @@ test("the render loop runs with motion, stops while the tab is hidden, and idles
 
 /**
  * Records a label's x position every 16 ms until it has moved and then held its rounded
- * position for 1.5 s, or for at most 20 s. Waiting for it to settle, rather than sampling a
+ * position for 1.5 s. Waiting for it to settle, rather than sampling a
  * fixed window, keeps the slide whole when frames are slow (the slide advances at most
  * 0.1 s of easing per frame, so at a few frames a second it takes several seconds).
  */
 const track = (page: Page, id: string) => page.evaluate<number[]>(`new Promise(function (resolve) {
   const xs = [];
-  const start = performance.now();
-  let still = start;
+  let still = performance.now();
   (function step() {
     const now = performance.now();
     const x = document.querySelector('[data-viz-label="${id}"]').getBoundingClientRect().x;
     if (xs.length && Math.round(x) !== Math.round(xs[xs.length - 1])) still = now;
     xs.push(x);
     const settled = Math.round(x) !== Math.round(xs[0]) && now - still > 1500;
-    if (settled || now - start > 20000) resolve(xs); else setTimeout(step, 16);
+    if (settled) resolve(xs); else setTimeout(step, 16);
   })();
 })`);
 

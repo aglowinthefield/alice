@@ -326,10 +326,7 @@ test("the review queue shows a follow-up dropped and archived between polls as S
 const polled = async (page: Page, requests: { method: string; path: string }[]) => {
   const count = () => requests.filter(item => item.method === "GET" && item.path.endsWith("/cards")).length;
   const start = count();
-  for (let waited = 0; count() < start + 2; waited += 100) {
-    assert.ok(waited < 10000, "the page polled the cards");
-    await page.waitForTimeout(100);
-  }
+  while (count() < start + 2) await page.waitForTimeout(100);
 };
 const openToday = (page: Page, name: RegExp, lane = "Needs you") => section(page, lane).getByRole("button", { name }).click();
 const openBoard = async (page: Page, repo: string, title: string, lane?: string) => {

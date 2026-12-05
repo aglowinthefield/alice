@@ -334,13 +334,15 @@ test("clicking a thumbnail opens a lightbox carousel over the card's images, wit
     // Press until one starts closing it: a handled press sets data-state="closed" in the same render, so the loop never
     // presses twice for one close.
     // evaluateAll reads without waiting, so a lightbox that already unmounted ends the loop instead of stalling it.
-    while (await first.evaluateAll(dialogs => dialogs.some(dialog => dialog.getAttribute("data-state") === "open"))) {
+    const open = (dialogs: Locator) => dialogs.evaluateAll(found => found.filter(dialog => dialog.getAttribute("data-state") === "open").length);
+    assert.equal(await open(first), 1, "the lightbox is open before Escape");
+    while (await open(first)) {
       await page.keyboard.press("Escape");
       await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     }
     await first.waitFor({ state: "hidden" });
-    await page.waitForTimeout(300);
-    assert.equal(await page.getByRole("dialog").count(), 1);
+    // An Escape that reached the card too would have closed it in the same render, and a closing dialog is not open.
+    assert.equal(await open(page.getByRole("dialog")), 1);
     await section.waitFor({ state: "visible" });
   } finally { await browser.close(); await server.close(); }
 });

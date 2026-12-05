@@ -136,10 +136,11 @@ const finishedStatuses = "('done', 'archived')";
 type CardRow = Omit<Card, "dependsOn" | "blocked" | "reviewWait" | "reviewQueue" | "reviewAction" | "startQueued" | "startQueuedForSlot" | "locallyMerged" | "planOnly" | "createdCardIds" | "failureSummary"> & { createdCardIds: string | null; dependsOn: string; blocked: number; locallyMerged: number; planOnly: number; failedError: string | null; failedKind: string | null };
 export type Approval = { cardId: string; runId: string; candidate: string; preparedHead: string | null; merged: number };
 /**
- * What a review that reached a verdict leaves for the next review of its run: the work it saw, its follow-ups (keyed),
- * the changes a request_changes verdict asked for, and how many follow-up key indexes the run has handed out.
+ * What a review that reached a verdict leaves for the next review of its run: the verdict and its reason (which a
+ * TaskState reports), the work it saw, its follow-ups (keyed), the changes a request_changes verdict asked for, and
+ * how many follow-up key indexes the run has handed out.
  */
-export type VerdictContext = { reviewed: { base: string; tree: string }; followUps?: FollowUp[]; requests?: Finding[]; followUpsIssued?: number };
+export type VerdictContext = { verdict: "approve" | "request_changes" | "needs_human"; reason: string; reviewed: { base: string; tree: string }; followUps?: FollowUp[]; requests?: Finding[]; followUpsIssued?: number };
 /** Stored JSON with every string in it redacted, decoded first because JSON escapes a secret's newlines; "" and unreadable text stay as they are. */
 function redactedJson(text: string): string {
   try { return text ? JSON.stringify(redactValue(JSON.parse(text))) : text; } catch { return text; }
@@ -1298,10 +1299,10 @@ export class Board {
    */
   finishAutoReview(runId: string, state: "needs_human" | "approved" | "merged" | "pull_request", details: string, fingerprint = "", changes?: Finding[], handoff = "",
     { humanChecks, verdict, reviewedWork = "", work = "", approvedTree = "", noVerdict = false }: { humanChecks?: string[]; verdict?: VerdictContext; reviewedWork?: string; work?: string; approvedTree?: string; noVerdict?: boolean } = {}): void {
-    const context = verdict ? ", reviewedBase=?, reviewedTree=?, followUps=?, requests=?, followUpsIssued=MAX(followUpsIssued, ?)" : "";
+    const context = verdict ? ", verdict=?, verdictReason=?, reviewedBase=?, reviewedTree=?, followUps=?, requests=?, followUpsIssued=MAX(followUpsIssued, ?)" : "";
     this.db.prepare(`UPDATE auto_review_jobs SET state=?, details=?, fingerprint=?, work=?, finishedAt=?, changes=COALESCE(?, changes), handoff=?, humanChecks=?, humanChecksTicked='', humanChecksRevision=humanChecksRevision+1, humanChecksGeneration=humanChecksGeneration+1, reviewedWork=?, approvedTree=?, noVerdict=?, retry=''${context} WHERE runId=? AND state='running'`)
       .run(state, redact(details).slice(0, 4000), fingerprint, work, now(), changes ? JSON.stringify(redactValue(changes)) : null, redact(handoff), humanChecks?.length ? JSON.stringify(redactValue(humanChecks)) : "", reviewedWork, state === "approved" || state === "pull_request" ? approvedTree : "", noVerdict ? 1 : 0,
-        ...(verdict ? [verdict.reviewed.base, verdict.reviewed.tree, verdict.followUps?.length ? JSON.stringify(redactValue(verdict.followUps)) : "", JSON.stringify(redactValue(verdict.requests ?? [])), verdict.followUpsIssued ?? 0] : []), runId);
+        ...(verdict ? [verdict.verdict, redact(verdict.reason).slice(0, 4000), verdict.reviewed.base, verdict.reviewed.tree, verdict.followUps?.length ? JSON.stringify(redactValue(verdict.followUps)) : "", JSON.stringify(redactValue(verdict.requests ?? [])), verdict.followUpsIssued ?? 0] : []), runId);
   }
   /**
    * Keeps the reviewer hand-off on `fromRunId` (this run's own, or the card's previous run's) for `runId` at `fingerprint`
@@ -1314,8 +1315,8 @@ export class Board {
         // The same run keeps its row, so its spend and ticked checks stay.
         ? this.db.prepare("UPDATE auto_review_jobs SET fingerprint=?, requeued=0, retry='' WHERE runId=? AND requeued=1 AND state='needs_human'").run(fingerprint, runId).changes === 1
         // A new run gets a copy marked reused: it cost nothing, names no agent, asks for no rerun, and is not a review.
-        : this.db.prepare(`INSERT OR IGNORE INTO auto_review_jobs(cardId,runId,state,details,fingerprint,startedAt,finishedAt,handoff,humanChecks,followUps,requests,reviewedBase,reviewedTree,reviewedWork,reusedFrom,inputTokens,outputTokens,cacheReadTokens,cacheWriteTokens,cost)
-          SELECT cardId, ?, 'needs_human', details, ?, ?, ?, handoff, humanChecks, followUps, requests, reviewedBase, reviewedTree, reviewedWork, CASE WHEN reusedFrom<>'' THEN reusedFrom ELSE runId END, 0, 0, 0, 0, 0
+        : this.db.prepare(`INSERT OR IGNORE INTO auto_review_jobs(cardId,runId,state,details,fingerprint,startedAt,finishedAt,handoff,humanChecks,followUps,requests,verdict,verdictReason,reviewedBase,reviewedTree,reviewedWork,reusedFrom,inputTokens,outputTokens,cacheReadTokens,cacheWriteTokens,cost)
+          SELECT cardId, ?, 'needs_human', details, ?, ?, ?, handoff, humanChecks, followUps, requests, verdict, verdictReason, reviewedBase, reviewedTree, reviewedWork, CASE WHEN reusedFrom<>'' THEN reusedFrom ELSE runId END, 0, 0, 0, 0, 0
           FROM auto_review_jobs WHERE runId=? AND cardId=? AND state='needs_human'`)
           .run(runId, fingerprint, now(), now(), fromRunId, cardId).changes === 1);
       this.db.exec("COMMIT");

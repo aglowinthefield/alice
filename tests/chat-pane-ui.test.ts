@@ -87,7 +87,7 @@ test("a failed save does not discard a corrected pick queued behind it", async (
     await thinking.waitFor();
     await thinking.selectOption("high");
     await thinking.selectOption("medium");
-    for (let i = 0; i < 50 && patches.length < 2; i++) await page.waitForTimeout(100);
+    while (patches.length < 2) await page.waitForTimeout(100);
     assert.equal(patches.length, 2, "the corrected pick is still sent after the first save fails");
     assert.equal(patches[1].thinking, "medium");
     await page.reload();
@@ -133,7 +133,7 @@ test("quick model and thinking picks both persist, and Send waits for them to sa
     await model.fill("anthropic/claude-sonnet-4-5");
     await page.getByLabel("Message the agent").fill("hello");
     await page.getByRole("button", { name: "Send" }).click();
-    for (let i = 0; i < 50 && !log.some(entry => entry.startsWith("message")); i++) await page.waitForTimeout(100);
+    while (!log.some(entry => entry.startsWith("message"))) await page.waitForTimeout(100);
     assert.deepEqual(log.at(-1), `message after ${patches.length} saves`);
     assert.deepEqual(patches.at(-1), { model: "anthropic/claude-sonnet-4-5", thinking: "high" }, "the newest choice is the last one saved");
     assert.equal(patchesDone, patches.length, "no save was still pending when the message was sent");

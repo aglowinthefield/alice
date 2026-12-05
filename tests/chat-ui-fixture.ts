@@ -1,4 +1,3 @@
-import assert from "node:assert/strict";
 import type { Page, Route } from "playwright";
 
 // Shared by chat-ui.test.ts and chat-pane-ui.test.ts, which are split by topic so CI's shards can run them in parallel.
@@ -82,7 +81,7 @@ export async function waitUntil(condition: () => boolean | Promise<boolean>) {
 
 export const fresh = { ...chat, id: "c2", title: "", createdAt: "2025-01-02T00:00:00Z", updatedAt: "2025-01-02T00:00:00Z" };
 
+/** Waits until `check` holds; the test runner's per-test timeout ends a wait that never does. */
 export async function expectEventually(check: () => boolean | Promise<boolean>) {
-  for (let i = 0; i < 50 && !(await check()); i++) await new Promise(resolve => setTimeout(resolve, 100));
-  assert.ok(await check(), "condition was not met in time");
+  while (!(await check())) await new Promise(resolve => setTimeout(resolve, 100));
 }

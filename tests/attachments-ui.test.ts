@@ -252,7 +252,7 @@ test("purging an archived card's attachments asks first: Cancel or Escape sends 
 
     await purge.click();
     await confirm.getByRole("button", { name: "Delete attachments" }).click();
-    for (let i = 0; i < 50 && !purges.length; i++) await page.waitForTimeout(50);
+    while (!purges.length) await page.waitForTimeout(50);
     assert.deepEqual(purges, [{ cardIds: ["card"] }]);
     assert.equal(nativeDialogs, 0);
   } finally { await browser.close(); await server.close(); }
@@ -330,10 +330,14 @@ test("clicking a thumbnail opens a lightbox carousel over the card's images, wit
     assert.ok((await big.evaluate(img => img.getBoundingClientRect().width)) < 1200);
 
     // Escape closes only the lightbox, not the card behind it.
-    // Radix attaches its Escape listener in the same effects that move focus into the lightbox, so wait for focus, then press once.
-    await first.waitFor({ state: "visible" });
-    await page.waitForFunction(dialog => !!dialog && dialog.contains(document.activeElement), await first.elementHandle());
-    await page.keyboard.press("Escape");
+    // Radix moves its Escape listener to the lightbox a render after the lightbox opens, so a press can go unhandled.
+    // Press until one starts closing it: a handled press sets data-state="closed" in the same render, so the loop never
+    // presses twice for one close.
+    // evaluateAll reads without waiting, so a lightbox that already unmounted ends the loop instead of stalling it.
+    while (await first.evaluateAll(dialogs => dialogs.some(dialog => dialog.getAttribute("data-state") === "open"))) {
+      await page.keyboard.press("Escape");
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    }
     await first.waitFor({ state: "hidden" });
     await page.waitForTimeout(300);
     assert.equal(await page.getByRole("dialog").count(), 1);

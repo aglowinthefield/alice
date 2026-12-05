@@ -60,7 +60,7 @@ test("Move to Ready in the card's details flags a physical-device ask and moves 
     const lane = (status: string) => page.locator(`section[data-status="${status}"]`);
     const check = page.getByRole("dialog", { name: "This card may need another pass" });
 
-    // The first render waits on a cold Vite compile, so it gets the page-load timeout.
+    // The first render waits on a cold Vite compile.
     await lane("triage").getByRole("button", { name: /rename card/ }).waitFor();
     // A plain code task moves straight away.
     await lane("triage").getByRole("button", { name: /rename card/ }).click();

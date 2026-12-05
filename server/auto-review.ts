@@ -540,7 +540,7 @@ export class AutoReview {
       const keyed = keyFollowUps(verdict.followUps ?? [], run.id, previous?.followUps ?? [], taken, prior?.followUpsIssued ?? 0);
       if (verdict.followUps) verdict.followUps = keyed.items;
       // What the next review of this card starts from: the work this one saw, its follow-ups, and what it asked for.
-      const context: VerdictContext = { reviewed, followUps: verdict.followUps, requests: verdict.changes, followUpsIssued: keyed.issued };
+      const context: VerdictContext = { verdict: verdict.verdict, reason: verdict.reason, reviewed, followUps: verdict.followUps, requests: verdict.changes, followUpsIssued: keyed.issued };
       // Topiary's own conflict repair on a local board is never sent back for another run: its findings go to a person.
       const repair = !pullRequests && this.board.repairMergeRun(card.id) === run.id;
       if (verdict.verdict === "request_changes" && this.sendBack && !repair && this.board.reviewerSendBacks(card.id) < maxReviewerSendBacks) {

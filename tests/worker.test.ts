@@ -1188,7 +1188,8 @@ setInterval(() => { emit({ type: "turn_start" }); emit(turn(0.25)); emit({ type:
     assert.match(finished.error ?? "", /^Run cost limit of \$0\.50 exceeded: spent \$[\d.]+; Pi exited \(SIGKILL\); Topiary sent SIGTERM: run cost limit of \$0\.50 \(spent \$0\.75\)/);
     // Without the kill it would spend until the 60-minute timeout; a few turns during the grace period are expected.
     assert.ok((finished.cost ?? 0) < 3, `it stopped spending soon after the limit, got ${finished.cost}`);
-    assert.throws(() => process.kill(finished.pid!, 0), /ESRCH/, "the Pi process is gone");
+    // A killed process lingers until its parent reaps it, which takes a moment on a busy machine.
+    await waitFor(() => { try { process.kill(finished.pid!, 0); return false; } catch { return true; } }, 5_000);
   } finally { await f.cleanup(); }
 });
 
@@ -1510,6 +1511,8 @@ else {
     const finished = board.getRun(run.id)!;
     assert.equal(finished.status, "failed");
     assert.match(finished.error ?? "", /Topiary sent SIGTERM: \d+-minute run timeout/);
+    // Only the hanging run should time out: a slow runner (Windows) can take longer than 1.5 s to start the next one.
+    worker.timing = { runTimeoutMs: 60_000, wrapUpLeadMs: 500 };
     return finished;
   };
   return { dir, board, worker, card, settled, called, timeOut, cleanup: () => { board.close(); rmSync(dir, { recursive: true, force: true }); } };

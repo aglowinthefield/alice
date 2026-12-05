@@ -3287,7 +3287,7 @@ export function App() {
                           const content = (
                             <>
                               <div className="mb-1.5 flex items-start justify-between gap-2 empty:hidden [&:has(>span:empty)]:hidden">
-                                <span className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                                <span className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
                                   {item.blocked && (
                                     <WaitingBadge
                                       waiting={waitingOn(item, cards)}
@@ -3302,6 +3302,7 @@ export function App() {
                                   <ActivityBadge
                                     card={item}
                                     activity={activity}
+                                    split={splitReview}
                                   />
                                   {isStaleReview(
                                     item,
@@ -4929,9 +4930,12 @@ function OriginMainBadge({ state }: { state: "pushed" | "local" }) {
 function ActivityBadge({
   card,
   activity,
+  split,
 }: {
   card: Card;
   activity: ReturnType<typeof cardActivity>;
+  /** The board splits Review into lanes named for the wait, so a tile skips a badge its lane already says. */
+  split: boolean;
 }) {
   if (card.status === "interrupted")
     return (
@@ -4939,6 +4943,20 @@ function ActivityBadge({
         Interrupted
       </Badge>
     );
+  if (card.status === "review" && card.reviewWait && split) {
+    if (card.reviewWait === "agent_review" && card.reviewQueue)
+      return (
+        <Badge
+          tone="neutral"
+          data-testid="activity-badge"
+          title={reviewWaitText(card)}
+        >
+          Queued {card.reviewQueue.position} of {card.reviewQueue.of}
+        </Badge>
+      );
+    if (card.reviewWait === "agent_review" || card.reviewWait === "github")
+      return null;
+  }
   if (card.status === "review" && card.reviewWait)
     return (
       <Badge
@@ -5037,15 +5055,33 @@ function StaleBadge({ card }: { card: Card }) {
   );
 }
 
+/** Names the first unfinished card this one waits on, so you can see what has to finish before it starts. */
 function WaitingBadge({ waiting }: { waiting: Card[] }) {
   return (
     <Badge
       tone="info"
       hollow
       data-testid="waiting-badge"
-      title={`Starts after ${waiting.map((item) => item.title).join(", ")} ${waiting.length === 1 ? "is" : "are"} Done`}
+      className="max-w-full min-w-0 [&>span:first-child]:shrink-0"
+      title={
+        waiting.length
+          ? `Starts after ${waiting.map((item) => item.title).join(", ")} ${waiting.length === 1 ? "is" : "are"} Done`
+          : "Starts after the cards it depends on are Done"
+      }
     >
-      Waiting on {waiting.length}
+      {waiting.length ? (
+        <>
+          After{" "}
+          <span className="truncate font-sans text-xs tracking-normal text-ink-muted normal-case">
+            {waiting[0].title}
+          </span>
+          {waiting.length > 1 && (
+            <span className="shrink-0">+{waiting.length - 1}</span>
+          )}
+        </>
+      ) : (
+        "Waiting"
+      )}
     </Badge>
   );
 }

@@ -43,7 +43,7 @@ test("a blocked Ready card shows a waiting badge, and details list, link, add an
     const child = ready.getByRole("button", { name: /child card/ });
     await child.waitFor();
     // A blocked card stays in Ready; only one of its two dependencies is unfinished.
-    assert.equal((await child.getByTestId("waiting-badge").textContent())?.trim(), "Waiting on 1");
+    assert.equal((await child.getByTestId("waiting-badge").textContent())?.trim(), "After parent card");
     assert.equal(await child.getByTestId("waiting-badge").getAttribute("title"), "Starts after parent card is Done");
     assert.equal(await ready.getByRole("button", { name: /free card/ }).getByTestId("waiting-badge").count(), 0);
 

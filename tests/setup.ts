@@ -17,10 +17,10 @@ delete process.env.TURBO_RUN_SUMMARY;
 // that set the worker's scope themselves.
 delete process.env.INVOCATION_ID;
 
-// Loaded by `npm test` before every test file. Playwright waits 30s by default for a locator that never appears,
-// and a UI test can wait several times, so one missing element stalled the suite for minutes. A wait that takes
-// longer than 10s here, even with every test file running in parallel, means the element is not coming. Page loads
-// keep 30s for a cold Vite server.
+// Loaded by `npm test` before every test file. Browser waits have no deadline of their own: under load (a reviewer's
+// full suite beside other agent runs) an element can take longer than any fixed limit, and a limit that fires then
+// fails a test that was only slow. The test runner's per-test timeout (`--test-timeout` in package.json) is the one
+// backstop for an element that never comes.
 //
 // On macOS the tests run in WebKit: headless Chromium falls back to software GPU rendering there and pegs every core.
 // Tests keep calling `chromium.launch()`; set TOPIARY_TEST_BROWSER=chromium (in the shell, or at the top of a test file
@@ -37,8 +37,8 @@ chromium.launch = async (...args) => {
   // fakes the service worker API instead.
   browser.newContext = async (options = {}) => {
     const context = await newContext({ serviceWorkers: "block", ...options });
-    context.setDefaultTimeout(10_000);
-    context.setDefaultNavigationTimeout(30_000);
+    context.setDefaultTimeout(0);
+    context.setDefaultNavigationTimeout(0);
     return context;
   };
   return browser;

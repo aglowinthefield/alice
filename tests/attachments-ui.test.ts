@@ -330,11 +330,10 @@ test("clicking a thumbnail opens a lightbox carousel over the card's images, wit
     assert.ok((await big.evaluate(img => img.getBoundingClientRect().width)) < 1200);
 
     // Escape closes only the lightbox, not the card behind it.
-    // Radix attaches its Escape listener a tick after the dialog shows, so retry, but never press twice for one close.
-    for (let i = 0; i < 10; i++) {
-      await page.keyboard.press("Escape");
-      if (await first.waitFor({ state: "hidden", timeout: 1000 }).then(() => true, () => false)) break;
-    }
+    // Radix attaches its Escape listener in the same effects that move focus into the lightbox, so wait for focus, then press once.
+    await first.waitFor({ state: "visible" });
+    await page.waitForFunction(dialog => !!dialog && dialog.contains(document.activeElement), await first.elementHandle());
+    await page.keyboard.press("Escape");
     await first.waitFor({ state: "hidden" });
     await page.waitForTimeout(300);
     assert.equal(await page.getByRole("dialog").count(), 1);

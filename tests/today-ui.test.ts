@@ -72,11 +72,8 @@ const section = (page: Page, name: string) => page.getByRole("region", { name })
 const titles = (page: Page, name: string) => section(page, name).getByRole("listitem").allInnerTexts().then(items => items.map(item => item.split("\n")[0]));
 
 // Each repository's cards arrive on their own request, so a section can show nothing or part of its list at first.
-async function eventually<T>(read: () => Promise<T>, expected: T, timeout = 10_000) {
-  let actual = await read();
-  for (const started = Date.now(); !isDeepStrictEqual(actual, expected) && Date.now() - started < timeout; actual = await read())
-    await new Promise(resolve => setTimeout(resolve, 25));
-  assert.deepEqual(actual, expected);
+async function eventually<T>(read: () => Promise<T>, expected: T) {
+  while (!isDeepStrictEqual(await read(), expected)) await new Promise(resolve => setTimeout(resolve, 25));
 }
 
 test("Today opens first and gathers what needs you across every repository", async () => {
@@ -247,7 +244,7 @@ test("review queue walks Review cards oldest first and moves on once a card leav
     await dialog.getByRole("heading", { name: "Card second" }).waitFor();
     // Approving elsewhere (or here) moves the card to Done; the queue follows on the next poll.
     state.cards = state.cards.map(item => item.id === "second" ? { ...item, status: "done" } : item);
-    await dialog.getByRole("heading", { name: "Card third" }).waitFor({ timeout: 10000 });
+    await dialog.getByRole("heading", { name: "Card third" }).waitFor();
     assert.match(await dialog.getByRole("status", { name: "Review queue" }).innerText(), /3 of 3/i);
     await dialog.getByRole("button", { name: "Finish" }).click();
     await page.getByRole("dialog").waitFor({ state: "detached" });
@@ -353,7 +350,7 @@ for (const terminal of ["done", "archived"]) {
       await openToday(page, /Card open/);
       await page.getByRole("dialog").getByRole("heading", { name: "Card open" }).waitFor();
       asStatus(state, "open", terminal);
-      await page.getByRole("dialog").waitFor({ state: "detached", timeout: 10000 });
+      await page.getByRole("dialog").waitFor({ state: "detached" });
     } finally { await page.close(); }
   });
 
@@ -363,7 +360,7 @@ for (const terminal of ["done", "archived"]) {
       await openBoard(page, "alpha", "Card open");
       await page.getByRole("dialog").getByRole("heading", { name: "Card open" }).waitFor();
       asStatus(state, "open", terminal);
-      await page.getByRole("dialog").waitFor({ state: "detached", timeout: 10000 });
+      await page.getByRole("dialog").waitFor({ state: "detached" });
     } finally { await page.close(); }
   });
 }

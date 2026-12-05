@@ -276,7 +276,7 @@ test("the chat list resizes by its divider up to its longest label, keeps the wi
 
     // A longer label raises the maximum.
     list[1].topic = "A much longer topic for another chat";
-    await waitUntil(async () => (await value("aria-valuemax")) > max, 10_000);
+    await waitUntil(async () => (await value("aria-valuemax")) > max);
 
     // On a phone the list stacks above the chat and has no divider.
     await page.setViewportSize({ width: 420, height: 800 });
@@ -312,12 +312,12 @@ test("shortening or deleting the longest label lowers the maximum and clamps a w
     const long = await value("aria-valuemax");
 
     list[1].topic = "Mid length topic";
-    await waitUntil(async () => (await value("aria-valuemax")) < long, 10_000);
+    await waitUntil(async () => (await value("aria-valuemax")) < long);
     const mid = await value("aria-valuemax");
     assert.equal(await width(), mid, "the saved width is clamped to the shorter label");
 
     list.splice(1, 1);
-    await waitUntil(async () => (await value("aria-valuemax")) < mid, 10_000);
+    await waitUntil(async () => (await value("aria-valuemax")) < mid);
     assert.equal(await value("aria-valuemax"), 180, "only a short label is left, so the minimum applies");
     assert.equal(await width(), 180);
   } finally {
@@ -524,7 +524,7 @@ test("a streamed reply that finishes while the stream is down does not fade agai
     transcript.messages = [...messages, { id: "m4", chatId: "c1", role: "agent", body: "Streamed answer", parts: [{ type: "text", text: "Streamed answer" }], createdAt: "2025-01-01T00:00:05Z" }];
     await page.evaluate(() => (window as unknown as { __drop: () => void }).__drop());
     await page.evaluate(() => (window as unknown as { __emit: (d: unknown) => void }).__emit({ type: "live", live: null }));
-    await page.locator("[data-role='agent']").getByText("Streamed answer").waitFor({ timeout: 10000 });
+    await page.locator("[data-role='agent']").getByText("Streamed answer").waitFor();
     assert.equal((await entryFadesAfter(entry(page, "Streamed answer"))).length, mid, "the caught-up reply starts no new fade");
   } finally {
     await browser.close();

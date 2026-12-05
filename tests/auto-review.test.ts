@@ -771,6 +771,7 @@ test("the reviewer prompt has it run checks itself and hand person-only evidence
   const text = reviewerPrompt({ title: "Port the feed", body: "Run verify:pr and attach screenshots" }, "DIFF");
   assert.match(text, /run it and judge the result/);
   assert.match(text, /Never send the work back only because the implementer did not report running it/);
+  assert.match(text, /passes when you rerun it alone, in a file the diff does not touch, is not a failing check/);
   assert.match(text, /answer needs_human and name the check; do not send it back/);
   assert.match(text, /Card body: Run verify:pr and attach screenshots\n\nDIFF$/);
   assert.doesNotMatch(text, /verification command/);
